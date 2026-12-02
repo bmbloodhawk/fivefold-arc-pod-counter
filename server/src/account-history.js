@@ -1,5 +1,6 @@
 import { recordedAward, studioRewardStatus } from './studio-reward-evidence.js';
 import { createHash, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from 'node:util';
 import { chooseMatchMoment, RECENT_ACCOLADE_LIMIT } from "./match-moments.js";
 import { APPEARANCE_ACHIEVEMENTS, DEEP_NIGHT_ACHIEVEMENT, NIGHT_SHIFT_ID, NIGHT_WATCH_REWARD, NIGHT_WATCH_SKIN_ID, nextAppearanceAchievement, PRISMATIC_CONFLUENCE_SKIN_ID, PRISMATIC_PATH_ACHIEVEMENT, PRISMATIC_PREREQUISITES } from "./appearance-milestones.js";
 import { appearanceCommanderGames, legacyAppearanceGames } from './appearance-history-recovery.js';
@@ -13,6 +14,10 @@ const explorationEnrollmentPath = accountId => `account-history/exploration-enro
 const completionClaimPath = (key) => `account-history/completion-claims/${key}.json`;
 const AWARD_RULE_VERSION = 1;
 const subjectKey = (subject) => createHash("sha256").update(String(subject)).digest("hex");
+const deletionUnavailable = () => Object.assign(new Error('Account deletion could not be confirmed. Try again.'), { status: 503, code: 'ACCOUNT_DELETION_UNAVAILABLE' });
+const deletionTarget = accountId => {
+  if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)) throw Object.assign(new Error('Invalid deletion target.'), { status: 400, code: 'ACCOUNT_DELETION_INPUT' });
+};
 const text = (value, max) => {
   if (value == null || value === "") return null;
   if (typeof value !== "string") throw new TypeError("Text must be a string");
@@ -918,6 +923,36 @@ export class AccountHistory {
 
   async export(accountId) {
     return { schemaVersion: 1, exportedAt: this.now(), history: await this.summary(accountId), decks: await this.decks(accountId, { includeArchived: true }), preferences: await this.preferences(accountId) };
+  }
+
+  // Fixed-target primitives for the unexposed deletion coordinator. They never
+  // discover/create an account or substitute a replacement provider mapping.
+  async closeDeletionTarget(accountId) {
+    deletionTarget(accountId);
+    for (const path of [progressPath(accountId), explorationEnrollmentPath(accountId)]) {
+      const result = await this.store.update(path, () => ({ closed: true }));
+      if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
+    }
+    return { targetAccountId: accountId, closed: true };
+  }
+
+  async purgeDeletionTarget(accountId) {
+    deletionTarget(accountId);
+    await Promise.all([gamesPath(accountId), decksPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
+    return { targetAccountId: accountId, purged: true };
+  }
+
+  async detachDeletionTarget(providerSubject, accountId) {
+    deletionTarget(accountId);
+    if (typeof providerSubject !== 'string' || !providerSubject) throw new TypeError('Account subject is required');
+    let observed = false, expected;
+    const result = await this.store.update(`account-history/subjects/${subjectKey(providerSubject)}.json`, current => {
+      const next = current?.accountId === accountId ? null : current;
+      observed = true; expected = structuredClone(next);
+      return next;
+    });
+    if (!observed || !isDeepStrictEqual(result, expected)) throw deletionUnavailable();
+    return { targetAccountId: accountId, detached: true };
   }
 
   async deleteAccount(providerSubject) {

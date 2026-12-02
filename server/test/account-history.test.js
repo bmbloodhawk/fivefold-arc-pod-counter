@@ -327,3 +327,26 @@ test("account deletion removes the subject mapping and every saved account recor
   assert.deepEqual(await history.decks(accountId), []);
   assert.notEqual(await history.ensureAccount("subject"), accountId);
 });
+
+test('fixed-target deletion primitives close and purge A without touching replacement B', async () => {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store, createId: (() => { let id = 0; return () => String(++id); })() });
+  const a = await history.ensureAccount('subject'); await history.createDeck(a, { commanderName: 'A' });
+  await history.closeDeletionTarget(a);
+  assert.deepEqual(await store.read(`account-history/verified-progress/${a}.json`), { closed: true });
+  assert.deepEqual(await store.read(`account-history/exploration-enrollments/${a}.json`), { closed: true });
+  await history.detachDeletionTarget('subject', a);
+  const b = await history.ensureAccount('subject'); await history.createDeck(b, { commanderName: 'B' });
+  const before = structuredClone(store.values);
+  assert.deepEqual(await history.purgeDeletionTarget(a), { targetAccountId: a, purged: true });
+  assert.deepEqual(await history.detachDeletionTarget('subject', a), { targetAccountId: a, detached: true });
+  assert.equal(await history.existingAccount('subject'), b);
+  for (const kind of ['accounts', 'decks']) assert.deepEqual(await store.read(`account-history/${kind}/${b}.json`), before.get(`account-history/${kind}/${b}.json`));
+  for (const kind of ['accounts', 'decks', 'games']) assert.equal(await store.read(`account-history/${kind}/${a}.json`), null);
+});
+
+test('fixed-target unlink rejects a valid-shaped acknowledgement that differs from its CAS result', async () => {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const a = await history.ensureAccount('subject'), update = store.update.bind(store);
+  store.update = async (path, change) => { await update(path, change); return { accountId: 'acct_other' }; };
+  await assert.rejects(history.detachDeletionTarget('subject', a), { code: 'ACCOUNT_DELETION_UNAVAILABLE' });
+});
