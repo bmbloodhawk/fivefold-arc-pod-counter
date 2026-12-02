@@ -90,11 +90,17 @@ export class AccountDeletion {
     let row = bound(journal(await storage(() => this.store.read(path))), intent);
     if (!row) {
       const accountId = await storage(() => this.history.existingAccount(providerSubject));
-      if (accountId !== intent.targetAccountId || !await storage(() => this.history.isAccountAvailable(accountId))) throw changed();
-      // This owned-target observation may precede a mapping change. The durable
-      // intent still binds A only; it never recaptures a later replacement B.
-      const createdAt = this.now(); if (!timestamp(createdAt)) throw unavailable();
-      row = await this.#update(path, intent, existing => existing || { ...intent, step: 0, createdAt });
+      if (accountId !== intent.targetAccountId || !await storage(() => this.history.isAccountAvailable(accountId))) {
+        // An identical call may have bound/finished A during these observations.
+        // Failed authority permits only replay of that exact durable binding.
+        row = bound(journal(await storage(() => this.store.read(path))), intent);
+        if (!row) throw changed();
+      } else {
+        // This owned-target observation may precede a mapping change. The durable
+        // intent still binds A only; it never recaptures a later replacement B.
+        const createdAt = this.now(); if (!timestamp(createdAt)) throw unavailable();
+        row = await this.#update(path, intent, existing => existing || { ...intent, step: 0, createdAt });
+      }
     }
     if (row.step === 5) return receipt(row);
     if (typeof this.eraser?.eraseAccount !== 'function') throw unavailable();

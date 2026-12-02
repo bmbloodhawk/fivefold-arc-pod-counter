@@ -41,3 +41,13 @@ Historical partial legacy deletions without a bound journal have no safe automat
 Later HTTP and actual-client migration must land together: pinned expected target at confirmation, stable intent across unknown results/reload, same-provider late-A result isolation from B UI, and fail-closed bodyless legacy requests. Release/cache pins belong to the lead. No HTTP, app/index, client, configuration, shared authority, gameplay/scoring or competition source changes were made here.
 
 No provider/browser/hosted/physical-device acceptance, live data/service action, push or deployment occurred. All specialist and integration branches remain preserved.
+
+## Required P2 follow-up: raced admission
+
+Parent candidate `8b4d948b5d5629a6f733670f2fdcbf7b2039437a` could report `ACCOUNT_DELETION_TARGET_CHANGED` after initially missing its journal while an identical call bound/finished A and B was recreated. The lead's supplied probe was reproduced unchanged before editing (one semantic failure); its artifacts remain untouched.
+
+When new-admission mapping/availability checks fail, the coordinator now rereads and validates only the exact subject-owned ID/target binding. A matching row resumes/replays original A. Failed authority never creates another binding; missing ID, mismatched target and foreign subject remain rejected. This does not add cross-record atomicity.
+
+Five new repository cases were written before the correction: both mapping/availability replay windows and three rejection cases. RED: three failed, two passed. GREEN: five passed; unchanged independent probe one passed. The same six-file focused command above now reports **123 passed**, zero failures/cancellations/skips, 11,479.8078 ms. Syntax and diff checks passed. No full suite was run.
+
+Evidence: `.local/FFA-PRIVACY-002/raced-admission/{independent-red.log,repository-red.log,focused-green.log,independent-green.log,regression-green.log}`. Follow-up changes only the coordinator, its test file, and this handoff. Independent read-only review found no actionable finding in the narrow delta; lead recheck remains pending. Read-only FFA-PRIVACY-003a migration notes were preserved while this correction took priority.

@@ -289,3 +289,34 @@ test('actual process death after unlink commit resumes the durable original inte
   assert.equal((await replacement.message).result.status, 'complete'); assert.equal((await done)[0], 0); await preserved(f, b);
   assert.equal((await f.open().inspect(f.subject, f.intent)).targetAccountId, f.a);
 });
+
+for (const waitAt of ['mapping', 'availability']) test(`same-intent admission racing ${waitAt} failure replays its newly bound original target`, async () => {
+  const f = await fixture(), original = f.open(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const method = waitAt === 'mapping' ? 'existingAccount' : 'isAccountAvailable', lookup = original.history[method].bind(original.history);
+  original.history[method] = async (...args) => { entered.resolve(); await release.promise; return lookup(...args); };
+  const outcome = original.delete(f.subject, f.intent).then(value => ({ value }), error => ({ error }));
+  await entered.promise;
+  try {
+    await f.open().delete(f.subject, f.intent); const b = await freshB(f);
+    release.resolve(); const result = await outcome;
+    assert.equal(result.error?.code, undefined); assert.deepEqual(result.value, { ...f.intent, step: 5, status: 'complete' });
+    await preserved(f, b); assert.deepEqual(f.erased, [f.a], 'completed replay must not restart effects');
+  } finally { release.resolve(); await outcome; }
+});
+
+for (const mismatch of ['missing ID', 'different target', 'foreign subject']) test(`failed admission never creates a binding after a raced ${mismatch}`, async () => {
+  const f = await fixture(), original = f.open(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const stale = mismatch === 'missing ID' ? { ...f.intent, deletionId: randomUUID() }
+    : mismatch === 'different target' ? { ...f.intent, targetAccountId: 'acct_foreign' } : f.intent;
+  const subject = mismatch === 'foreign subject' ? 'foreign-subject' : f.subject;
+  const lookup = original.history.existingAccount.bind(original.history);
+  original.history.existingAccount = async (...args) => { entered.resolve(); await release.promise; return lookup(...args); };
+  const outcome = original.delete(subject, stale).then(value => ({ value }), error => ({ error })); await entered.promise;
+  try {
+    await f.open().delete(f.subject, f.intent); const b = await freshB(f), before = structuredClone(f.store.values);
+    release.resolve(); const result = await outcome;
+    assert.equal(result.error?.code, mismatch === 'different target' ? 'ACCOUNT_DELETION_CONFLICT' : 'ACCOUNT_DELETION_TARGET_CHANGED');
+    assert.deepEqual(f.store.values, before, 'failed authority may only inspect the new journal, never bind another intent');
+    await preserved(f, b); assert.deepEqual(f.erased, [f.a]);
+  } finally { release.resolve(); await outcome; }
+});
