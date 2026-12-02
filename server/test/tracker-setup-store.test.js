@@ -381,3 +381,21 @@ for (const executable of ['getter', 'toJSON']) test(`corrupt profile-map ${execu
   await assert.rejects(setups.read(A), code('INVALID_TRACKER_STATE'));
   assert.equal(calls, 0);
 });
+for (const kind of ['account', 'deck']) test(`valid pre-purge ${kind} ACK cannot confirm terminal erasure`, async () => {
+  const memory = new MemoryAccountHistoryStore(); let previousAck = false;
+  const store = { read: path => memory.read(path), update: async (path, change) => {
+    const before = structuredClone(await memory.read(path)); const result = await memory.update(path, change);
+    return previousAck ? before : result;
+  } };
+  const { setups } = await paidPair({ store });
+  if (kind === 'account') await setups.close(A, 3); else await setups.eraseDeck(A, 'deck_unrelated');
+  previousAck = true;
+  const erase = () => kind === 'account' ? setups.eraseAccount(A) : setups.eraseDeck(A, 'deck_a');
+  await assert.rejects(erase(), code('TRACKER_ERASURE_UNCONFIRMED'));
+  const physical = await memory.read(trackerSetupPath(A));
+  assert.equal(Object.hasOwn(physical.profiles || {}, 'deck_a'), false);
+  if (kind === 'account') assert.equal(physical.erased, true); else assert.equal(physical.closedDecks.deck_a, true);
+  previousAck = false;
+  const retry = await erase();
+  assert.equal(retry.revision, 5); assert.equal(Object.hasOwn(retry.profiles, 'deck_a'), false);
+});

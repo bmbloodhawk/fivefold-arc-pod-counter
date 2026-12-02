@@ -190,7 +190,13 @@ export class TrackerSetupStore {
       if (current.revision < Number.MAX_SAFE_INTEGER) current.revision += 1;
       return encoded(current);
     });
-    return state(result, accountId);
+    const acknowledged = state(result, accountId);
+    const terminal = source === null
+      ? acknowledged.closed && acknowledged.erased && acknowledged.freeDeckId === null && Object.keys(acknowledged.profiles).length === 0
+      : acknowledged.erased || Object.hasOwn(acknowledged.closedDecks, source)
+        && !Object.hasOwn(acknowledged.profiles, source) && acknowledged.freeDeckId !== source;
+    if (!terminal) throw error('TRACKER_ERASURE_UNCONFIRMED', 'The erasure outcome was not confirmed. Reconcile the same captured target.', 503);
+    return acknowledged;
   }
 
   async eraseAccount(accountId) { return this.#erase(accountId, null); }

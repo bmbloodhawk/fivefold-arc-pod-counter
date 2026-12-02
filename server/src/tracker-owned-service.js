@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { TrackerSetupStore, trackerSetupPath } from './tracker-setup-store.js';
 
@@ -19,7 +20,7 @@ export class TrackerOwnedService {
     const result = await this.#authority.run(subject, target, {}, operation);
     // Authority observation awaits storage too. Do not publish an earlier body erased during that I/O.
     const latest = await this.#setups.read(result.accountId);
-    if (JSON.stringify(latest) !== JSON.stringify(result.data)) {
+    if (!isDeepStrictEqual(latest, result.data)) {
       throw error('TRACKER_SETUP_CHANGED', 'Saved setup data changed. Reopen this feature.');
     }
     const { schemaVersion, revision, closed, erased, freeDeckId, profiles } = latest;

@@ -171,3 +171,45 @@ test('fixed-target purge resumes after earlier close and original account unavai
   const raw = await f.backing.read(trackerSetupPath(f.accountId)); assert.equal(raw.erased, true);
   assert.equal(JSON.stringify(raw).includes('PRIVATE'), false);
 });
+for (const kind of ['account', 'deck']) test(`lifecycle never emits erased:true from a valid stale ${kind} ACK`, async () => {
+  const f = await fixture();
+  const request = kind === 'account' ? accountIntent(f.accountId) : deckIntent(f.accountId, f.deck.deckId);
+  if (kind === 'account') await f.setups.close(f.accountId, 3);
+  else await f.setups.eraseDeck(f.accountId, 'deck_unrelated');
+  const eraser = lifecycle(f.setups, request); const update = f.store.update;
+  f.store.update = async (path, change) => {
+    const before = structuredClone(await f.backing.read(path)); await update(path, change); return before;
+  };
+  await assert.rejects(eraser.erase(request), code('TRACKER_ERASURE_UNCONFIRMED'));
+  const physical = await f.backing.read(trackerSetupPath(f.accountId));
+  assert.equal(Object.hasOwn(physical.profiles || {}, f.deck.deckId), false);
+  f.store.update = update;
+  const retry = await eraser.erase(request); assert.equal(retry.erased, true); assert.equal(retry.revision, 5);
+});
+
+for (const method of ['read', 'export']) test(`${method} accepts semantically identical profile maps with reordered keys`, async () => {
+  const f = await fixture();
+  await f.setups.eraseDeck(f.accountId, 'deck_unused-1'); await f.setups.eraseDeck(f.accountId, 'deck_unused-2');
+  let reads = 0;
+  f.readHook((path, value) => { if (path === trackerSetupPath(f.accountId) && ++reads === 2) {
+    value.profiles = Object.fromEntries(Object.entries(value.profiles).reverse());
+    value.closedDecks = Object.fromEntries(Object.entries(value.closedDecks).reverse());
+  } });
+  const result = await f.owned[method]('provider', f.accountId);
+  assert.equal(result.accountId, f.accountId); assert.equal(result.data.revision, 5);
+  assert.equal(result.data.profiles[f.deck.deckId].name, 'PRIVATE A');
+  assert.equal(result.data.profiles[f.second.deckId].name, 'PRIVATE B');
+  assert.equal(reads, 2);
+});
+
+test('semantic snapshot comparison still treats tracker array order as meaningful', async () => {
+  const f = await fixture(); const ordered = definition('Two rows');
+  ordered.trackers.push({ id: 'second', kind: 'count', label: 'Second', defaults: { count: 0 } });
+  await f.setups.save(f.accountId, f.deck.deckId, { revision: 3, definition: ordered });
+  let reads = 0;
+  f.readHook((path, value) => { if (path === trackerSetupPath(f.accountId) && ++reads === 2) {
+    const body = JSON.parse(value.profiles[f.deck.deckId]); body.trackers.reverse();
+    value.profiles[f.deck.deckId] = JSON.stringify(body);
+  } });
+  await assert.rejects(f.owned.export('provider', f.accountId), code('TRACKER_SETUP_CHANGED'));
+});
