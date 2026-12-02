@@ -29,12 +29,12 @@ async function nextRound(f) {
   event = await f.tournaments.startRound(f.host, f.event.id, { roundId: event.rounds.at(-1).id, baseVersion: event.version });
   return event;
 }
-async function playAssignment(f, assignment, { finish = true } = {}) {
+async function playAssignment(f, assignment, { finish = true, supportedTableProtocols = [1, 2] } = {}) {
   const entrants = assignment.participantIds.map(id => {
     const index = f.entrants.findIndex(entry => entry.me === id);
     return { account: `account_${index}`, name: `Player ${index}`, id };
   });
-  const connections = entrants.map(() => f.service.createConnection({ supportedTableProtocols: [1, 2] }).connectionId);
+  const connections = entrants.map(() => f.service.createConnection({ supportedTableProtocols }).connectionId);
   const created = f.service.createRoom(connections[0], { playerCount: entrants.length, startingLife: 40, name: entrants[0].name });
   const code = created.snapshot.code;
   for (let i = 1; i < entrants.length; i++) f.service.claimSeat(code, connections[i], { seatId: i, name: entrants[i].name });
@@ -335,4 +335,101 @@ test('an interrupted reservation that never started can be reset then cancelled 
   await f.tables.reset(room.code, room.seats[room.hostSeatId].ownerConnectionId, { baseVersion: room.version });
   const current = await f.tournaments.cancelUnplayedTable(f.host, f.event.id, assignment.id);
   assert.equal(current.status, 'completed'); assert.equal(current.standings.every(row => row.points === 0), true);
+});
+
+async function agreedTieAssignment(f, assignment) {
+  const table = await playAssignment(f, assignment, { finish: false, supportedTableProtocols: [1, 2, 3] });
+  for (let seatId = assignment.participantIds.length - 1; seatId >= 2; seatId--) {
+    f.service.eliminatePlayer(table.code, table.connections[0], {
+      baseVersion: f.service.room(table.code).version, targetSeatId: seatId, reason: 'milled_out',
+    });
+  }
+  f.service.declareTie(table.code, table.connections[0], { baseVersion: f.service.room(table.code).version });
+  await f.tables.reconcile('tournament', f.event.id);
+  const gameId = f.service.room(table.code).gameId;
+  const game = (await f.domain.readScope('tournament', f.event.id)).games[gameId];
+  assert.equal(game.original.kind, 'agreed_tie');
+  assert.deepEqual(game.original.inferredOrder, [assignment.participantIds.slice(0, 2),
+    ...assignment.participantIds.slice(2).map(id => [id])]);
+  return { gameId, game };
+}
+
+test('confirmed four-player agreed ties award both surviving players one win without changing placement points', async () => {
+  const f = await fixture({ count: 4, rounds: 1 });
+  const event = await nextRound(f); const assignment = event.rounds[0].assignments[0];
+  const { gameId, game } = await agreedTieAssignment(f, assignment);
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, {
+    order: game.original.inferredOrder, baseRevision: 0, requestId: 'shared_win_four_players',
+  });
+  const final = await f.tournaments.get(f.host, f.event.id);
+  const rows = assignment.participantIds.map(id => final.standings.find(row => row.id === id));
+  assert.deepEqual(rows.map(row => row.points), [2.5, 2.5, 1, 0]);
+  assert.deepEqual(rows.map(row => row.gamesPlayed), [1, 1, 1, 1]);
+  assert.deepEqual(rows.map(row => row.wins), [1, 1, 0, 0]);
+});
+
+test('a two-player agreed tie keeps both tournament win counts at zero and preserves split points', async () => {
+  const f = await fixture({ count: 2, rounds: 1, preferredSize: 2 });
+  const event = await nextRound(f); const assignment = event.rounds[0].assignments[0];
+  const { gameId, game } = await agreedTieAssignment(f, assignment);
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, {
+    order: game.original.inferredOrder, baseRevision: 0, requestId: 'shared_win_two_players',
+  });
+  const final = await f.tournaments.get(f.host, f.event.id);
+  assert.deepEqual(final.standings.map(row => row.points), [1.5, 1.5]);
+  assert.deepEqual(final.standings.map(row => row.wins), [0, 0]);
+  assert.deepEqual(final.standings.map(row => row.gamesPlayed), [1, 1]);
+});
+
+test('manually correcting an ordinary tournament win to shared first place does not invent agreed-tie wins', async () => {
+  const f = await fixture({ count: 4, rounds: 1 });
+  const event = await nextRound(f); const assignment = event.rounds[0].assignments[0];
+  await playAssignment(f, assignment);
+  let scope = await f.domain.readScope('tournament', f.event.id);
+  const game = Object.values(scope.games)[0];
+  assert.equal(game.original.kind, 'winner');
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].wins), [1, 0, 0, 0]);
+  await f.tables.confirm(f.host, 'tournament', f.event.id, game.gameId, {
+    order: [assignment.participantIds.slice(0, 2), ...assignment.participantIds.slice(2).map(id => [id])],
+    baseRevision: 1, reasonCode: 'tie_correction', requestId: 'manual_shared_first_place',
+  });
+  scope = await f.domain.readScope('tournament', f.event.id);
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].points), [2.5, 2.5, 1, 0]);
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].wins), [0, 0, 0, 0]);
+});
+
+test('agreed-tie confirmation retries and correction rebuilds count once while preserving earlier ordinary wins', async () => {
+  const f = await fixture({ count: 4, rounds: 2 });
+  const first = await nextRound(f); const firstAssignment = first.rounds[0].assignments[0];
+  await playAssignment(f, firstAssignment);
+  const earlier = structuredClone((await f.domain.readScope('tournament', f.event.id)).standings);
+  const second = await nextRound(f); const assignment = second.rounds[1].assignments[0];
+  const { gameId, game } = await agreedTieAssignment(f, assignment);
+  const original = structuredClone(game.original);
+  const confirmation = { order: game.original.inferredOrder, baseRevision: 0, requestId: 'confirm_shared_win_replay' };
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, confirmation);
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, confirmation);
+  let scope = await f.domain.readScope('tournament', f.event.id);
+  const expectedWins = Object.fromEntries(assignment.participantIds.map((id, index) => [id, earlier[id].wins + Number(index < 2)]));
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].wins), assignment.participantIds.map(id => expectedWins[id]));
+  assert.ok(assignment.participantIds.every(id => scope.standings[id].gamesPlayed === 2));
+  assert.equal(scope.games[gameId].revisions.length, 1);
+  const correction = {
+    order: [game.original.inferredOrder[0], ...game.original.inferredOrder.slice(1).reverse()],
+    baseRevision: 1, reasonCode: 'order_error', requestId: 'correct_shared_win_replay',
+  };
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, correction);
+  await f.tables.confirm(f.host, 'tournament', f.event.id, gameId, correction);
+  scope = await f.domain.readScope('tournament', f.event.id);
+  assert.equal(scope.games[gameId].revisions.length, 2);
+  assert.deepEqual(scope.games[gameId].original, original, 'The frozen agreed-tie source must remain unchanged');
+  const expectedPoints = [2.5, 2.5, 0, 1];
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].points), assignment.participantIds.map((id, index) => earlier[id].points + expectedPoints[index]));
+  assert.deepEqual(assignment.participantIds.map(id => scope.standings[id].wins), assignment.participantIds.map(id => expectedWins[id]));
+  const beforeRebuild = structuredClone(scope.standings);
+  await f.domain.changeScope('tournament', f.event.id, current => {
+    current.standings = {};
+    f.tournaments.applyStandings(current);
+  });
+  assert.deepEqual((await f.domain.readScope('tournament', f.event.id)).standings, beforeRebuild);
 });

@@ -37,6 +37,16 @@ export function tournamentPoints(order, starterIds) {
   });
 }
 
+export function gameWinIds({ order, starterIds, original }) {
+  const first = order[0];
+  if (first.length === 1) return [...first];
+  if (original?.kind !== 'agreed_tie' || starterIds.length <= 2 || first.length !== 2) return [];
+  const finalists = original.inferredOrder?.[0];
+  if (!Array.isArray(finalists) || finalists.length !== 2 || new Set(finalists).size !== 2
+    || !finalists.every(id => starterIds.includes(id) && first.includes(id))) return [];
+  return [...first].sort();
+}
+
 export function ratePodGame({ order, starterIds, eligibleIds, ratings = {} }) {
   const places = rankPlacements(order, starterIds);
   if (!Array.isArray(eligibleIds) || new Set(eligibleIds).size !== eligibleIds.length) {
@@ -70,19 +80,20 @@ export function replayPodGames(input) {
     if (game.status !== 'confirmed') continue;
     if (game.ratingVersion !== RATING_RULE_VERSION) throw new Error('Unsupported rating rule version.');
     if (!game.gameId || !Number.isFinite(game.completedAt)) throw new Error('Invalid source game.');
+    const winIds = gameWinIds(game);
     const canonical = JSON.stringify({
       completedAt: game.completedAt, starterIds: [...game.starterIds].sort(),
       order: game.order.map(group => [...group].sort()), eligibleIds: [...game.eligibleIds].sort(),
-      ratingVersion: game.ratingVersion,
+      ratingVersion: game.ratingVersion, winIds,
     });
     if (unique.has(game.gameId) && unique.get(game.gameId).canonical !== canonical) {
       throw new Error('Conflicting reuse of a source game.');
     }
-    unique.set(game.gameId, { game, canonical });
+    unique.set(game.gameId, { game, canonical, winIds });
   }
   const members = Object.create(null);
   const games = [];
-  for (const { game } of [...unique.values()].sort((a, b) =>
+  for (const { game, winIds } of [...unique.values()].sort((a, b) =>
     a.game.completedAt - b.game.completedAt || a.game.gameId.localeCompare(b.game.gameId))) {
     const result = ratePodGame({ ...game, ratings: Object.fromEntries(
       Object.entries(members).map(([id, member]) => [id, member.rating]),
@@ -90,7 +101,7 @@ export function replayPodGames(input) {
     for (const id of game.eligibleIds) {
       const member = members[id] ??= { rating: INITIAL_RATING, gamesPlayed: 0, ratedGames: 0, wins: 0, provisional: true };
       member.gamesPlayed++;
-      if (game.order[0].length === 1 && game.order[0][0] === id) member.wins++;
+      if (winIds.includes(id)) member.wins++;
       const update = result.updates.find(row => row.id === id);
       if (update) {
         member.rating = update.after;
