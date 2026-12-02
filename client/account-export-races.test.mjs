@@ -18,7 +18,7 @@ const deck = {
   colors: ['R'], notes: 'SYNTHETIC_PRIVATE_ACCOUNT_A_NOTE',
 };
 const games = [
-  { gameId: 'win-A', deckId: 'deck-A', won: true, place: 1 },
+  { gameId: 'win-A', deckId: 'deck-A', won: true, tied: true, place: 1 },
   { gameId: 'loss-A', deckId: 'deck-A', won: false, place: null },
   { gameId: 'other-deck', deckId: 'other', won: true, place: 2 },
 ];
@@ -89,7 +89,7 @@ for (const kind of kinds) {
     const expected = kind.name === 'account' ? accountExport : {
       exportedAt: EXPORTED_AT,
       deck: { commanderNames: deck.commanderNames, name: deck.name, colors: deck.colors, notes: deck.notes },
-      results: { gamesPlayed: 2, wins: 1, winRate: 0.5, placements: [1] },
+      results: { gamesPlayed: 2, wins: 1, ties: 1, winRate: 0.5, placements: [1] },
     };
     assert.deepEqual(JSON.parse(await f.blobs[0].blob.text()), expected);
     assert.deepEqual(f.downloads, [{ href: f.blobs[0].url,

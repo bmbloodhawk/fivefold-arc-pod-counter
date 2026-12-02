@@ -60,7 +60,7 @@ export class CompetitionTables {
   }
   enableDrawSupport(room) {
     this.requireDrawSupport(room);
-    if (room.protocolVersion === TIMED_DRAW_TABLE_PROTOCOL) return false;
+    if (room.protocolVersion >= TIMED_DRAW_TABLE_PROTOCOL) return false;
     room.protocolVersion = TIMED_DRAW_TABLE_PROTOCOL; room.version++;
     this.service.recordLedger(room, 'timed_draw_protocol_enabled', room.hostSeatId, { protocolVersion: TIMED_DRAW_TABLE_PROTOCOL });
     this.service.broadcast(room);
@@ -508,8 +508,10 @@ export class CompetitionTables {
       if (me.role !== 'admin' && me.id !== game.hostId) throw competitionError('Only this game’s original host or an admin may confirm or correct it.', 403, 'HOST_ONLY');
       rankPlacements(order, game.starterIds);
       const normalized = order.map(group => [...group].sort());
-      if (game.original.kind === 'timed_draw' && JSON.stringify(normalized[0]) !== JSON.stringify([...game.original.inferredOrder[0]].sort())) {
-        throw competitionError('The recorded surviving players must share the top places in a timed draw.');
+      if (['timed_draw', 'agreed_tie'].includes(game.original.kind) && JSON.stringify(normalized[0]) !== JSON.stringify([...game.original.inferredOrder[0]].sort())) {
+        throw competitionError(game.original.kind === 'agreed_tie'
+          ? 'The recorded surviving players must share the top places in an agreed tie.'
+          : 'The recorded surviving players must share the top places in a timed draw.');
       }
       const payloadHash = digest({ order: normalized, reasonCode });
       const previous = game.revisions.find(item => item.requestId === requestId);

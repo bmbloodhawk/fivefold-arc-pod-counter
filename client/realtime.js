@@ -3,7 +3,7 @@ import { getTableDeviceId } from './table-device-id.js?v=1';
 /** HTTP + SSE transport. Shared writes use exact versions and are never queued. */
 const SNAPSHOT_SAFETY_REFRESH_MS = 30_000;
 const CONNECTION_INCIDENT_REPORT_INTERVAL_MS = 30_000;
-const SUPPORTED_TABLE_PROTOCOLS = [1, 2];
+const SUPPORTED_TABLE_PROTOCOLS = [1, 2, 3];
 const creationOperationId = () => typeof crypto.randomUUID === 'function' ? crypto.randomUUID()
   : [...crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, '0')).join('');
 
@@ -278,6 +278,7 @@ export class RealtimeAdapter extends EventTarget {
     } catch (error) { if (!this.#isCurrentSession(epoch)) return { ignored: true }; return this.#handleConflict(error, epoch); }
   }
 
+  async declareTie() { return this.#hostGameRequest('/declare-tie'); }
   async beginIntermission() { return this.#hostGameRequest('/begin-intermission'); }
   async openTableSeats() { return this.#hostGameRequest('/open-seats'); }
   async setNextGameCommanderSetup(commanderCount, commanderNames, commanderColors) { return this.#turnRequest('/next-game-setup', { commanderCount, commanderNames, commanderColors }); }

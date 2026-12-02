@@ -457,7 +457,7 @@ test('the confirmed winner, personal accolade, and next-game setup are separate 
   assert.match(html, /id="victoryDialog"[\s\S]*assets\/victory-seal-v1\.png[\s\S]*id="victoryEyebrow"[\s\S]*id="victoryTapHint"[^>]*>Enjoy the win/);
   assert.match(html, /class="victory-winner-copy"[\s\S]*id="personalMatchMoment"[\s\S]*class="victory-dismissal"/);
   assert.match(app, /if \(key !== shownVictoryKey\)/);
-  assert.match(app, /if \(!result \|\| \(!winner && !timedDraw\)\) \{ shownVictoryKey = null; victoryStage = 'winner';/);
+  assert.match(app, /if \(!result \|\| \(!winner && !timedDraw && !tied\)\) \{ shownVictoryKey = null; victoryStage = 'winner';/);
   assert.match(app, /const youWon = winner\?\.id === actingSeatId/);
   assert.match(app, /victoryDismissReady && dom\.victoryDialog\.open/);
   assert.match(styles, /\.victory-art \{[\s\S]*object-position: center 31%/);

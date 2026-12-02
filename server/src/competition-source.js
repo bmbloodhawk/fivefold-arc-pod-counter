@@ -23,7 +23,7 @@ export function sourceFromRoom(room, starters, completedAt, sessionKind) {
     startedAt: room.turn.originalGameStartedAt ?? room.turn.gameStartedAt, completedAt,
     gameFormat: room.config.gameFormat, sessionKind,
     starters: starters.map(seat => ({ seatId: seat.seatId, ownerHash: hash(seat.tokenHash) })),
-    originalOutcome: { kind: original.reason === 'timed_draw' ? 'timed_draw' : 'winner',
+    originalOutcome: { kind: original.reason === 'agreed_tie' ? 'agreed_tie' : original.reason === 'timed_draw' ? 'timed_draw' : 'winner',
       winnerSeatId: Number.isInteger(original.winnerSeatId) ? original.winnerSeatId : null,
       reason: original.reason, finishingOrder: inferredOrder },
     inferredOrder,

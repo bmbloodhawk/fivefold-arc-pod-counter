@@ -445,11 +445,11 @@ function diagnosticMetadata({ gameId, roomCode, recap = null, events = [], check
     ...(sessionKind !== "development" && startedAt && observedDurationMs < requiredGameplayMs ? ["Rapid conclusion"] : []),
     ...(sessionKind !== "development" && !qualified ? ["Exploratory table"] : []),
     ...(recap?.incomplete ? ["Incomplete game"] : []),
-    ...(recap && !recap.incomplete && !recap.winner ? ["Completed without winner"] : []),
+    ...(recap && !recap.incomplete && !recap.winner && !recap.tie ? ["Completed without winner"] : []),
     ...(snapshots.some((snapshot) => snapshot.seats?.some((seat) => Number(seat.counters?.life) < 0)) ? ["Life below zero"] : []),
     ...(events.length && !checkpoints.length ? ["No periodic snapshot"] : []),
   ];
-  return { gameId, roomCode, startedAt: recap?.createdAt || events[0]?.at || checkpoints.at(-1)?.at || 0, lastEventAt: Math.max(recap?.completedAt || 0, events.at(-1)?.at || 0, checkpoints[0]?.at || 0), eventCount: events.length, snapshotCount: checkpoints.length, playerCount, durationMs: observedDurationMs, requiredGameplayMs, qualificationPolicyVersion: QUALIFICATION_POLICY.version, sessionKind, qualified, handoffCount: handoffs.length, gameplaySeatCount: gameplayActors.size, outcome: recap ? (recap.incomplete ? "Reset early" : recap.winner ? "Winner recorded" : "Completed") : "Not archived", winnerSeatId: recap?.winner?.seatId ?? null, counterChanges, flags, recap, events, checkpoints };
+  return { gameId, roomCode, startedAt: recap?.createdAt || events[0]?.at || checkpoints.at(-1)?.at || 0, lastEventAt: Math.max(recap?.completedAt || 0, events.at(-1)?.at || 0, checkpoints[0]?.at || 0), eventCount: events.length, snapshotCount: checkpoints.length, playerCount, durationMs: observedDurationMs, requiredGameplayMs, qualificationPolicyVersion: QUALIFICATION_POLICY.version, sessionKind, qualified, handoffCount: handoffs.length, gameplaySeatCount: gameplayActors.size, outcome: recap ? (recap.incomplete ? "Reset early" : recap.tie ? "Tie recorded" : recap.winner ? "Winner recorded" : "Completed") : "Not archived", winnerSeatId: recap?.winner?.seatId ?? null, counterChanges, flags, recap, events, checkpoints };
 }
 
 export function createPlaytestLedgerFromEnv(env = process.env) {
@@ -497,7 +497,8 @@ export function recapFromRoom(room, completedAt) {
     startingLife: room.config.startingLife,
     players: room.seats.filter((seat) => seat.claimed).map(publicSeat),
     firstPlayerSeatId: room.turn.startingPlayerSeatId,
-    winner: result ? { seatId: result.winnerSeatId, reason: result.reason, declarationDetail: result.declarationDetail || null, decidedAt: result.decidedAt } : null,
+    winner: result && result.reason !== 'agreed_tie' ? { seatId: result.winnerSeatId, reason: result.reason, declarationDetail: result.declarationDetail || null, decidedAt: result.decidedAt } : null,
+    ...(result?.reason === "agreed_tie" ? { tie: { seatIds: [...result.tiedSeatIds], winnerSeatIds: [...(result.winnerSeatIds || [])], reason: result.reason, decidedAt: result.decidedAt } } : {}),
     latestTurnStartedAt: lastTurnAt,
   };
 }

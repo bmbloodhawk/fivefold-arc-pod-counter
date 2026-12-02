@@ -10,7 +10,7 @@ const activeLink = (scope, directory, now) => scope.spectatorLink?.expiresAt > n
   && organizer(scope.members[scope.spectatorLink.by], directory);
 const identity = room => Buffer.from(room.hostRecoveryKeyHash || []).toString('base64');
 const seatNumber = value => Number(value) + 1;
-const resultReasons = new Set(['declared_winner', 'last_player_standing', 'timed_draw']);
+const resultReasons = new Set(['declared_winner', 'last_player_standing', 'timed_draw', 'agreed_tie']);
 const selector = value => {
   if (!/^[1-9]\d{0,5}$/.test(String(value)) || !['number', 'string'].includes(typeof value)) {
     throw competitionError('Choose a valid round and Table number.');

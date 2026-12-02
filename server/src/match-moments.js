@@ -97,7 +97,9 @@ function royalThreshold(seat, seats) {
   return 10 + (2 * Math.max(0, playerCount - 2));
 }
 
-function earnedMatchMoments({ seat, seats, winnerSeatId, context = {} }) {
+function earnedMatchMoments({ seat, seats, winnerSeatId, winnerSeatIds = [], context = {} }) {
+  const sharedWinner = winnerSeatIds.includes(seat.seatId);
+  const won = seat.seatId === winnerSeatId || sharedWinner;
   const m = seat.matchMoment || blankMatchMoment(seat.counters.life);
   const low = m.lowestLife < m.startingLife ? m.lowestLife : Infinity;
   const survivedPoison = m.peakPoison >= 9 && !context.eliminatedSeatIds?.includes(seat.seatId);
@@ -142,6 +144,7 @@ function earnedMatchMoments({ seat, seats, winnerSeatId, context = {} }) {
   }
   if (seat.seatId === winnerSeatId && context.finishReason === 'last_player_standing') add(['Last One Standing', 'Table Monarch', 'Arc Victor'], 'You were the final remaining player.', 'Last player standing');
   if (seat.seatId === winnerSeatId && context.finishReason === 'declared_winner') add(['Table Victor'], 'Your table recorded the win.', 'Declared winner', 'table-victor');
+  if (sharedWinner) add(['Arc Victor'], 'The final two players agreed to share the victory.', 'Shared win', 'arc-victor');
   // Expansion catalog: each condition is deliberately stricter or mixed so it
   // adds a new moment instead of duplicating an existing accolade.
   if (m.lostHalfLifeInOneTurn) add(['Turning Point'], 'One brutal turn changed the whole game.', `Lost ${m.largestLifeLossInTurn} life in one turn`, 'arc-turning-point-v1');
@@ -167,7 +170,7 @@ function earnedMatchMoments({ seat, seats, winnerSeatId, context = {} }) {
   if (m.usedLocalD20) add(['Opening Ceremony'], 'The table began with a local roll.', 'Local D20 start', 'arc-opening-ceremony-v1');
   if (m.tableGameNumber === 5) add(['Familiar Seats'], 'This table had become familiar ground.', `Game ${m.tableGameNumber} at this table`, 'arc-familiar-seats-v1');
   if (context.durationMs > 3_600_000) add(['Late Chapter'], 'This game became a long chapter.', `${Math.round(context.durationMs / 60000)} minutes`, 'arc-late-chapter-v1');
-  if (seat.seatId === winnerSeatId && low <= 5) add(['Arc Victor'], 'You won after fighting from the brink.', `Lowest life: ${m.lowestLife}`, 'arc-arc-victor-v2');
+  if (won && low <= 5) add(['Arc Victor'], 'You won after fighting from the brink.', `Lowest life: ${m.lowestLife}`, 'arc-arc-victor-v2');
   if (context.everyStarterTwoTurns && m.playerCountAtStart >= 4) add(['Table Tale'], 'Every starter had time to make a story.', `${m.playerCountAtStart}-player complete game`, 'arc-table-tale-v2');
   if (low <= 2 && m.lifeGainedAfterLow >= 25) add(['Second Wind'], 'You found a second wind at the edge.', `Lowest life: ${m.lowestLife} · +${m.lifeGainedAfterLow} recovered`, 'arc-second-wind-v2');
   return earned;
@@ -246,7 +249,7 @@ export function chooseMatchMoment(moments = [], recentIds = []) {
   return leastRecent;
 }
 
-function completionChoices(seat, seats, winnerSeatId, context) {
+function completionChoices(seat, seats, winnerSeatId, context, winnerSeatIds = []) {
   const position = seats.indexOf(seat) + 1;
   const seatLabel = 'Seat ' + (seat.seatId + 1);
   const m = seat.matchMoment;
@@ -269,12 +272,13 @@ function completionChoices(seat, seats, winnerSeatId, context) {
     const minutes = Math.floor(context.durationMs / 60_000);
     add('clock', 'Your table recorded its playing time.', (minutes ? minutes + ' min recorded' : 'Less than 1 min recorded') + ' · ' + seatLabel);
   }
-  if (seats.some(item => item.seatId === winnerSeatId)) {
-    const result = seat.seatId === winnerSeatId ? 'Win recorded' : 'Participating seat';
+  if (seats.some(item => item.seatId === winnerSeatId) || context.finishReason === 'agreed_tie') {
+    const result = seat.seatId === winnerSeatId || winnerSeatIds.includes(seat.seatId) ? 'Win recorded'
+      : context.finishReason === 'agreed_tie' && seats.length === 2 ? 'Tie recorded' : 'Participating seat';
     add('result', 'Your seat was included in the finished result.', result + ' · ' + seatLabel);
   }
-  if (context.finishReason === 'declared_winner' || context.finishReason === 'last_player_standing') {
-    const reason = context.finishReason === 'declared_winner' ? 'Winner declared' : 'Last player standing';
+  if (context.finishReason === 'declared_winner' || context.finishReason === 'last_player_standing' || context.finishReason === 'agreed_tie') {
+    const reason = context.finishReason === 'agreed_tie' ? 'Agreed tie' : context.finishReason === 'declared_winner' ? 'Winner declared' : 'Last player standing';
     add('finish', 'The table recorded how this game ended.', reason + ' · ' + seatLabel);
   }
   if (Number.isFinite(seat.counters?.life)) add('closing', 'Your seat’s life total was recorded at the finish.', seat.counters.life + ' life at the finish · ' + seatLabel);
@@ -295,11 +299,11 @@ function rankOptions(options, recent, seed) {
   });
 }
 
-export function tableMatchMomentDecisions({ seats, winnerSeatId, seed, recentCategoriesBySeat = {}, recentAccoladeIdsBySeat = {}, context = {} }) {
+export function tableMatchMomentDecisions({ seats, winnerSeatId, winnerSeatIds = [], seed, recentCategoriesBySeat = {}, recentAccoladeIdsBySeat = {}, context = {} }) {
   const starters = seats.filter(seat => seat.claimed !== false);
   const entries = starters.map(seat => {
-    const matched = earnedMatchMoments({ seat, seats: starters, winnerSeatId, context });
-    const finish = completionChoices(seat, starters, winnerSeatId, context);
+    const matched = earnedMatchMoments({ seat, seats: starters, winnerSeatId, winnerSeatIds, context });
+    const finish = completionChoices(seat, starters, winnerSeatId, context, winnerSeatIds);
     const recent = [...(recentAccoladeIdsBySeat[seat.seatId] || []), ...(recentCategoriesBySeat[seat.seatId] || [])];
     const seatSeed = String(seed) + ':' + seat.seatId;
     return { seat, matched, finish, options: rankOptions([...matched, ...finish], recent, seatSeed), order: seededIndex(seatSeed, 0x100000000) };
@@ -381,4 +385,4 @@ export function tableMatchMomentDecisions({ seats, winnerSeatId, seed, recentCat
 
 export function tableMatchMoments(input) { return new Map([...tableMatchMomentDecisions(input)].map(([seatId, decision]) => [seatId, decision.moment])); }
 
-export function personalMatchMoment({ seat, seats, winnerSeatId, seed, recentAccoladeIds = [] }) { return tableMatchMoments({ seats, winnerSeatId, seed, recentAccoladeIdsBySeat: { [seat.seatId]: recentAccoladeIds } }).get(seat.seatId); }
+export function personalMatchMoment({ seat, seats, winnerSeatId, winnerSeatIds, seed, recentAccoladeIds = [] }) { return tableMatchMoments({ seats, winnerSeatId, winnerSeatIds, seed, recentAccoladeIdsBySeat: { [seat.seatId]: recentAccoladeIds } }).get(seat.seatId); }

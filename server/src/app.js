@@ -40,7 +40,8 @@ const REQUEST_LOG_FEATURES = new Set([
 ]);
 // This is the shared-table contract, not a browser or visual build number.
 // Future clients can advertise support for more than one table protocol.
-const CURRENT_TABLE_PROTOCOL_VERSION = 1;
+const CURRENT_TABLE_PROTOCOL_VERSION = 3;
+const LEGACY_TABLE_PROTOCOL_VERSION = 1;
 const MAX_TABLE_PROTOCOL_VERSION = 100;
 const DICE_IDENTITY_COLORS = { w: "#eee4c9", u: "#4f92c6", b: "#6f5b91", r: "#bd5a4c", g: "#4f8a63" };
 const STARTER_SKINS = Object.freeze([
@@ -95,7 +96,7 @@ function tokenMatches(token, expectedHash) {
 }
 
 function supportedTableProtocols(input) {
-  if (input === undefined) return [CURRENT_TABLE_PROTOCOL_VERSION];
+  if (input === undefined) return [LEGACY_TABLE_PROTOCOL_VERSION];
   if (!Array.isArray(input) || !input.length || input.length > 8
     || input.some((version) => !Number.isInteger(version) || version < 1 || version > MAX_TABLE_PROTOCOL_VERSION)) {
     throw Object.assign(new Error("supportedTableProtocols must be a short list of positive protocol versions"), { status: 400, code: "INVALID_INPUT" });
@@ -104,7 +105,7 @@ function supportedTableProtocols(input) {
 }
 
 function roomProtocolVersion(value) {
-  if (value === undefined) return CURRENT_TABLE_PROTOCOL_VERSION;
+  if (value === undefined) return LEGACY_TABLE_PROTOCOL_VERSION;
   if (!Number.isInteger(value) || value < 1 || value > MAX_TABLE_PROTOCOL_VERSION) {
     throw Object.assign(new Error("The saved table protocol is invalid"), { status: 422, code: "INVALID_RECOVERY_RECORD" });
   }
@@ -640,7 +641,8 @@ export class RoomService {
     }
     const previous = connection.createdRoom;
     if (connection.seatKey && (!operationId || previous?.operationId !== operationId)) throw Object.assign(new Error("One connection may own only one seat"), { status: 409, code: "CONNECTION_HAS_SEAT" });
-    this.requireCompatibleTableProtocol(connection, CURRENT_TABLE_PROTOCOL_VERSION);
+    const protocolVersion = connection.supportedTableProtocols.includes(CURRENT_TABLE_PROTOCOL_VERSION) ? CURRENT_TABLE_PROTOCOL_VERSION : LEGACY_TABLE_PROTOCOL_VERSION;
+    this.requireCompatibleTableProtocol(connection, protocolVersion);
     const gameFormat = normalizeGameFormat(input.gameFormat);
     const playerCount = asInteger(input.playerCount, "playerCount", 2, 8);
     const seatCapacity = input.seatCapacity === undefined ? playerCount : asInteger(input.seatCapacity, "seatCapacity", playerCount, 8);
@@ -684,7 +686,7 @@ export class RoomService {
     const room = {
       code,
       version: 1,
-      protocolVersion: CURRENT_TABLE_PROTOCOL_VERSION,
+      protocolVersion,
       createdAt: startedAt,
       lastActiveAt: startedAt,
       hostSeatId: 0,
@@ -850,7 +852,7 @@ export class RoomService {
         eliminatedSeatIds: starters.filter(seatIsEliminated).map(seat => seat.seatId),
       };
       room.recentAccoladeCategories ||= {};
-      const decisions = tableMatchMomentDecisions({ seats: starters, winnerSeatId: room.gameResult.winnerSeatId, seed: room.gameId, recentCategoriesBySeat: room.recentAccoladeCategories, context });
+      const decisions = tableMatchMomentDecisions({ seats: starters, winnerSeatId: room.gameResult.winnerSeatId, winnerSeatIds: room.gameResult.winnerSeatIds, seed: room.gameId, recentCategoriesBySeat: room.recentAccoladeCategories, context });
       const finished = {
         gameId: room.gameId,
         ...(this.completionEvidenceEnabled ? { source: sourceFromRoom(room, starters, completedAt, sessionKind) } : {}),
@@ -1032,15 +1034,17 @@ export class RoomService {
     const isOpposing = id => opposingIds.has(Number(id.split("-")[1]));
     const opposingCommanderSourceIds = sourceIds.filter(isOpposing);
     const millEliminations = starters.filter(item => item.alternateElimination?.reason === "milled_out").length;
-    const won = room.gameResult.winnerSeatId === seat.seatId;
+    const tied = room.gameResult.reason === 'agreed_tie' && room.gameResult.tiedSeatIds.includes(seat.seatId);
+    const won = room.gameResult.winnerSeatId === seat.seatId || Boolean(room.gameResult.winnerSeatIds?.includes(seat.seatId));
     const place = (room.gameResult.finishingOrder?.indexOf(seat.seatId) ?? -1) + 1;
     const trackedCommanderRounds = room.config.gameFormat === "commander" && room.turn.trackingEnabled && room.turn.roundTrackingComplete !== false;
     return {
       tableSize: starters.length,
       gameFormat: room.config.gameFormat,
       won,
+      ...(tied ? { tied: true } : {}),
       place: place || null,
-      outcomeDescription: room.gameResult.declarationDetail || null,
+      outcomeDescription: tied ? (won ? 'Agreed tie · shared win' : 'Agreed tie') : room.gameResult.declarationDetail || null,
       commanderName: seat.commanderNames?.filter(Boolean).join(" / ") || null,
       ...(room.turn.startingCommanderEvidence?.[seat.seatId] ? { startingCommanderEvidence: structuredClone(room.turn.startingCommanderEvidence[seat.seatId]) } : {}),
       playedColors: [...new Set(seat.commanderColors?.flat() || [])],
@@ -1477,6 +1481,31 @@ export class RoomService {
     room.lifecycle.status = "complete";
     room.version += 1;
     this.recordLedger(room, "winner_declared", seatId, { winnerSeatId, winCondition, declarationDetail: declarationDetail || null });
+    this.recordCompletion(room);
+    this.broadcast(room);
+    return { snapshot: this.snapshot(room) };
+  }
+
+  declareTie(code, connectionId, input = {}) {
+    const room = this.room(code); this.requireNoPendingFinish(room);
+    const { seatId } = this.requireOwner(room, connectionId);
+    if (seatId !== room.hostSeatId) throw Object.assign(new Error("Only the host seat may record a tie"), { status: 403, code: "HOST_ONLY" });
+    if (!room.turn.gameStarted) throw Object.assign(new Error("Start the game before recording a tie"), { status: 409, code: "GAME_NOT_STARTED", snapshot: this.snapshot(room) });
+    if (input.baseVersion !== room.version) throw Object.assign(new Error("State changed; apply the latest snapshot before retrying"), { status: 409, code: "VERSION_CONFLICT", snapshot: this.snapshot(room) });
+    if (room.protocolVersion !== CURRENT_TABLE_PROTOCOL_VERSION) throw Object.assign(new Error("Start a new pod with the updated app to record a tie."), { status: 409, code: "TIE_REQUIRES_NEW_POD", snapshot: this.snapshot(room) });
+    if (room.gameResult || room.lifecycle?.status !== "playing") throw Object.assign(new Error("This game has already ended"), { status: 409, code: "GAME_ALREADY_COMPLETE", snapshot: this.snapshot(room) });
+    const participants = gameSeats(room);
+    const tiedSeatIds = participants.filter((seat) => !seatIsEliminated(seat)).map((seat) => seat.seatId);
+    if (tiedSeatIds.length !== 2) throw Object.assign(new Error("A tie requires exactly two remaining players"), { status: 409, code: "TIE_REQUIRES_TWO_PLAYERS", snapshot: this.snapshot(room) });
+    const winnerSeatIds = participants.length > 2 ? [...tiedSeatIds] : [];
+    const eliminated = participants.filter(seatIsEliminated).map(seat => seat.seatId);
+    const inferred = [...new Set(room.automaticEliminationOrder || [])].filter(id => eliminated.includes(id)).toReversed();
+    for (const id of eliminated) if (!inferred.includes(id)) inferred.push(id);
+    room.gameResult = { winnerSeatId: null, reason: "agreed_tie", tiedSeatIds, winnerSeatIds, decidedAt: this.now(),
+      placementGroups: [tiedSeatIds, ...inferred.map(id => [id])] };
+    room.lifecycle.status = "complete";
+    room.version += 1;
+    this.recordLedger(room, "tie_declared", seatId, { tiedSeatIds, winnerSeatIds });
     this.recordCompletion(room);
     this.broadcast(room);
     return { snapshot: this.snapshot(room) };
@@ -2661,6 +2690,7 @@ export function createRealtimeServer(options = {}) {
         }
         if (req.method === "GET" && parts[3] === "saved-playtests") return json(res, 200, await service.hostArchive(code, connectionId));
         if (req.method === "POST" && parts[3] === "declare-winner") return await roomJson(res, 200, service.declareWinner(code, connectionId, await readJson(req)));
+        if (req.method === "POST" && parts[3] === "declare-tie") return await roomJson(res, 200, service.declareTie(code, connectionId, await readJson(req)));
         if (req.method === "POST" && parts[3] === "eliminate-player") return await roomJson(res, 200, service.eliminatePlayer(code, connectionId, await readJson(req)));
         if (req.method === "POST" && parts[3] === "choose-starting-player") return await roomJson(res, 200, service.chooseStartingPlayer(code, connectionId, await readJson(req)));
         if (req.method === "POST" && parts[3] === "report-starting-player-roll") return await roomJson(res, 200, service.reportStartingPlayerRoll(code, connectionId, await readJson(req)));

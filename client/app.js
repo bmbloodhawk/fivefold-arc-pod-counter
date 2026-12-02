@@ -1,4 +1,4 @@
-import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=95';
+import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=96';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
 import { LifeAdjustmentBatcher } from './life-adjustment-batcher.js?v=74';
@@ -11,7 +11,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=10';
+import { createCompetitionHub } from './competition-ui.js?v=11';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -52,7 +52,7 @@ const dom = {
   podStrip: $('#podStrip'), podLabel: $('#podLabel'), modeTitle: $('#modeTitle'), mainValue: $('#mainValue'), dialControls: $('#dialControls'), dialGesture: $('#dialGesture'),
   counterContext: $('#counterContext > span') || $('#counterContext'), statusMessage: $('#statusMessage'), lethalMark: $('#lethalMark'), lethalImage: $('#lethalMark img'), eliminationOutcome: $('#eliminationOutcome'), lifeChangeIndicator: $('#lifeChangeIndicator'), sourcePanel: $('#sourcePanel'), commanderSourceDialog: $('#commanderSourceDialog'), commanderSourceTitle: $('#commanderSourceTitle'), commanderSourceDetail: $('#commanderSourceDetail'), commanderSourceList: $('#commanderSourceList'), inspectionNotice: $('#inspectionNotice'), commanderDamageDetails: $('#viewCommanderDamageButton'), sideSeats: $('#sideSeats'),
   activeSeatBar: $('#activeSeatBar'), gameMenu: $('#gameMenu'), gameMenuBackdrop: $('#gameMenuBackdrop'), moreButton: $('#moreButton'), tableSkinMenuField: $('#tableSkinMenuField'), tableSkinMenu: $('#tableSkinMenu'), deviceAppearanceField: $('#deviceAppearanceField'), deviceAppearanceChoice: $('#deviceAppearanceChoice'), viewCelebrationButton: $('#viewCelebrationButton'),
-  disconnectBanner: $('#disconnectBanner'), syncBanner: $('#syncBanner'), coinTossNotice: $('#coinTossNotice'), victoryNotice: $('#victoryNotice'), intermission: $('#intermissionView'), intermissionPanel: $('#intermissionPanel'), intermissionTitle: $('#intermissionTitle'), intermissionDetail: $('#intermissionDetail'), intermissionInvite: $('#intermissionInvite'), intermissionInviteCode: $('#intermissionInviteCode'), copyIntermissionJoinLinkButton: $('#copyIntermissionJoinLinkButton'), showIntermissionJoinQrButton: $('#showIntermissionJoinQrButton'), intermissionRoster: $('#intermissionRoster'), intermissionReadyButton: $('#intermissionReadyButton'), intermissionStartButton: $('#intermissionStartButton'), intermissionLeaveButton: $('#intermissionLeaveButton'), intermissionLeaveDialog: $('#intermissionLeaveDialog'), intermissionLeaveForm: $('#intermissionLeaveForm'), coinTossButton: $('#coinTossButton'), coinTossDialog: $('#coinTossDialog'), coinTossResult: $('#coinTossResult'), tossAgainButton: $('#tossAgainButton'), resetDialog: $('#resetDialog'), resetTitle: $('#resetTitle'), resetDetail: $('#resetDetail'), confirmResetButton: $('#confirmResetButton'), saveGameButton: $('#saveGameButton'), saveGameDeck: $('#saveGameDeck'), commanderSetupButton: $('#commanderSetupButton'), backToSetupButton: $('#backToSetupButton'), declareWinnerButton: $('#declareWinnerButton'), declareWinnerDialog: $('#declareWinnerDialog'), declareWinnerForm: $('#declareWinnerForm'), winnerSeat: $('#winnerSeat'), winnerReason: $('#winnerReason'), victoryDialog: $('#victoryDialog'), victoryArt: $('.victory-art'), victoryEyebrow: $('#victoryEyebrow'), victoryTitle: $('#victoryTitle'), victoryDetail: $('#victoryDetail'), personalMatchMoment: $('#personalMatchMoment'), personalMatchArt: $('#personalMatchArt'), personalMatchMomentTitle: $('#personalMatchMomentTitle'), personalMatchMomentLine: $('#personalMatchMomentLine'), personalMatchMomentFact: $('#personalMatchMomentFact'),
+  disconnectBanner: $('#disconnectBanner'), syncBanner: $('#syncBanner'), coinTossNotice: $('#coinTossNotice'), victoryNotice: $('#victoryNotice'), intermission: $('#intermissionView'), intermissionPanel: $('#intermissionPanel'), intermissionTitle: $('#intermissionTitle'), intermissionDetail: $('#intermissionDetail'), intermissionInvite: $('#intermissionInvite'), intermissionInviteCode: $('#intermissionInviteCode'), copyIntermissionJoinLinkButton: $('#copyIntermissionJoinLinkButton'), showIntermissionJoinQrButton: $('#showIntermissionJoinQrButton'), intermissionRoster: $('#intermissionRoster'), intermissionReadyButton: $('#intermissionReadyButton'), intermissionStartButton: $('#intermissionStartButton'), intermissionLeaveButton: $('#intermissionLeaveButton'), intermissionLeaveDialog: $('#intermissionLeaveDialog'), intermissionLeaveForm: $('#intermissionLeaveForm'), coinTossButton: $('#coinTossButton'), coinTossDialog: $('#coinTossDialog'), coinTossResult: $('#coinTossResult'), tossAgainButton: $('#tossAgainButton'), resetDialog: $('#resetDialog'), resetTitle: $('#resetTitle'), resetDetail: $('#resetDetail'), confirmResetButton: $('#confirmResetButton'), saveGameButton: $('#saveGameButton'), saveGameDeck: $('#saveGameDeck'), commanderSetupButton: $('#commanderSetupButton'), backToSetupButton: $('#backToSetupButton'), declareWinnerButton: $('#declareWinnerButton'), declareWinnerDialog: $('#declareWinnerDialog'), declareWinnerForm: $('#declareWinnerForm'), confirmWinnerButton: $('#confirmWinnerButton'), tieOption: $('#tieOption'), tieDetail: $('#tieDetail'), winnerSeat: $('#winnerSeat'), winnerReason: $('#winnerReason'), victoryDialog: $('#victoryDialog'), victoryArt: $('.victory-art'), victoryEyebrow: $('#victoryEyebrow'), victoryTitle: $('#victoryTitle'), victoryDetail: $('#victoryDetail'), personalMatchMoment: $('#personalMatchMoment'), personalMatchArt: $('#personalMatchArt'), personalMatchMomentTitle: $('#personalMatchMomentTitle'), personalMatchMomentLine: $('#personalMatchMomentLine'), personalMatchMomentFact: $('#personalMatchMomentFact'),
   lobbyControls: $('#lobbyControls'), lobbyStatus: $('#lobbyStatus'), lobbyInviteCode: $('#lobbyInviteCode'), lobbyRoster: $('#lobbyRoster'), copyLobbyJoinLinkButton: $('#copyLobbyJoinLinkButton'), showJoinQrButton: $('#showJoinQrButton'), showJoinQrMenuButton: $('#showJoinQrMenuButton'), firstPlayerOptions: $('#firstPlayerOptions'), startingSeatField: $('#startingSeatField'), startingSeat: $('#startingSeat'), chooseFirstButton: $('#chooseFirstButton'), winnerFirstButton: $('#winnerFirstButton'), randomFirstButton: $('#randomFirstButton'), startGameButton: $('#startGameButton'), nextGameConfirmDialog: $('#nextGameConfirmDialog'), nextGameConfirmForm: $('#nextGameConfirmForm'), nextGameConfirmDetail: $('#nextGameConfirmDetail'), nextGameConfirmRoster: $('#nextGameConfirmRoster'), confirmNextGameStart: $('#confirmNextGameStart'), startingRollDialog: $('#startingRollDialog'), startingRollStatus: $('#startingRollStatus'), rollMyD20Button: $('#rollMyD20Button'), startingRollCanvas: $('#startingRollCanvas'), startingRollFinalDice: $('#startingRollFinalDice'), startingRollOverlays: $('#startingRollOverlays'), startingRollLive: $('#startingRollLive'), turnCueDialog: $('#turnCueDialog'), turnCueForm: $('#turnCueForm'), turnSoundDialog: $('#turnSoundDialog'), turnSoundForm: $('#turnSoundForm'), turnSoundChoice: $('#turnSoundChoice'), turnSoundVolume: $('#turnSoundVolume'), turnSoundVolumeValue: $('#turnSoundVolumeValue'), previewTurnSoundButton: $('#previewTurnSoundButton'), turnSoundPreferencesButton: $('#turnSoundPreferencesButton'), turnBanner: $('#turnBanner'), turnLabel: $('#turnLabel'), turnPlayer: $('#turnPlayer'), turnElapsed: $('#turnElapsed'), gameTimer: $('#gameTimer'), lastTurnSummary: $('#lastTurnSummary'), turnActions: $('#turnActions'), endTurnButton: $('#endTurnButton'), undoTurnButton: $('#undoTurnButton'), pauseTurnButton: $('#pauseTurnButton'), toggleTurnTrackingButton: $('#toggleTurnTrackingButton'), toggleTurnCuesButton: $('#toggleTurnCuesButton'), toggleDeviceCuesButton: $('#toggleDeviceCuesButton'), toggleTouchFeedbackButton: $('#toggleTouchFeedbackButton'), turnActionDetail: $('#turnActionDetail'),
   commanderCountDialog: $('#commanderCountDialog'), commanderCountDetail: $('#commanderCountDetail'), commanderCountForm: $('#commanderCountForm'), saveCommanderCountButton: $('#saveCommanderCountButton'), commanderDeckField: $('#commanderDeckField'), commanderDeck: $('#commanderDeck'), joinQrDialog: $('#joinQrDialog'), joinQrImage: $('#joinQrImage'), joinQrCode: $('#joinQrCode'), shareJoinLinkButton: $('#shareJoinLinkButton'), copyJoinLinkButton: $('#copyJoinLinkButton'),
   commanderTaxQuickButton: $('#commanderTaxQuickButton'), commanderTaxDialog: $('#commanderTaxDialog'), commanderTaxDetail: $('#commanderTaxDetail'), commanderTaxList: $('#commanderTaxList'), toggleInterfaceStyleButton: $('#toggleInterfaceStyleButton'),
@@ -377,7 +377,7 @@ function stateFromSnapshot(snapshot) {
   return {
     pendingFinish: snapshot.pendingFinish || null,
     playerCount: snapshot.config.playerCount, seatCapacity: snapshot.config.seatCapacity || snapshot.config.playerCount, startingLife: snapshot.config.startingLife, gameFormat: snapshot.config.gameFormat || 'commander', roundLimitMinutes: snapshot.config.roundLimitMinutes || null, commanderSources, commanderCastCounts: castCountsFromSnapshot(snapshot, commanderSources), ownerPlayerId, activePlayerId, turnSeatId: `P${turn.activeSeatId + 1}`, turn,
-    localSimulation: false, podCode: snapshot.code, version: snapshot.version, hostSeatId: snapshot.hostSeatId, tableSkinId: snapshot.config.tableSkinId || '', earnedTableSkinName: snapshot.config.earnedTableSkinName || '', sessionKind: snapshot.sessionKind || 'standard', feedbackPromptSeatId: snapshot.feedbackPromptSeatId, lastCoinToss: snapshot.lastCoinToss || null, gameResult: snapshot.gameResult ? { ...snapshot.gameResult, gameId: snapshot.completedGameId, saveEligible: snapshot.completedGameEligible === true } : null, lifecycle: snapshot.lifecycle || { status: snapshot.turn?.gameStarted ? 'playing' : 'lobby', seatIds: snapshot.seats.filter(seat => seat.claimed).map(seat => seat.seatId), readySeatIds: [] }, lastGameWinnerSeatId: Number.isInteger(snapshot.lastGameWinnerSeatId) ? snapshot.lastGameWinnerSeatId : null, mode: previous?.mode || 'life', selectedSourceId: previous?.selectedSourceId || null,
+    localSimulation: false, podCode: snapshot.code, protocolVersion: snapshot.protocolVersion ?? 1, version: snapshot.version, hostSeatId: snapshot.hostSeatId, tableSkinId: snapshot.config.tableSkinId || '', earnedTableSkinName: snapshot.config.earnedTableSkinName || '', sessionKind: snapshot.sessionKind || 'standard', feedbackPromptSeatId: snapshot.feedbackPromptSeatId, lastCoinToss: snapshot.lastCoinToss || null, gameResult: snapshot.gameResult ? { ...snapshot.gameResult, gameId: snapshot.completedGameId, saveEligible: snapshot.completedGameEligible === true } : null, lifecycle: snapshot.lifecycle || { status: snapshot.turn?.gameStarted ? 'playing' : 'lobby', seatIds: snapshot.seats.filter(seat => seat.claimed).map(seat => seat.seatId), readySeatIds: [] }, lastGameWinnerSeatId: Number.isInteger(snapshot.lastGameWinnerSeatId) ? snapshot.lastGameWinnerSeatId : null, mode: previous?.mode || 'life', selectedSourceId: previous?.selectedSourceId || null,
     players: snapshot.seats.map(seat => ({ id: `P${seat.seatId + 1}`, name: seat.name, commanderCount: seat.commanderCount === 2 ? 2 : 1, commanderNames: seat.commanderNames || [], commanderColors: (seat.commanderColors || []).map(normaliseIdentity), life: seat.counters.life, poison: seat.counters.poison, poisonReceived: seat.counterTotals?.poison || 0, commanderDamage: damageFromSnapshot(seat, commanderSources), radiation: seat.counters.radiation ?? 0, energy: seat.counters.energy, generic: seat.counters.generic, alternateElimination: seat.alternateElimination || null, eliminationUndo: seat.eliminationUndo || null, connectionStatus: seat.connected ? 'connected' : seat.claimed ? 'disconnected' : 'waiting', eliminated: false, lethalCause: null, warning: null }))
   };
 }
@@ -434,6 +434,13 @@ function localLastPlayerStanding() {
 }
 function victoryKey(result) { return result ? result.gameId || `${result.winnerSeatId}:${result.reason}:${result.decidedAt}` : null; }
 function winnerFromResult() { return Number.isInteger(state?.gameResult?.winnerSeatId) ? state.players.find(player => player.id === `P${state.gameResult.winnerSeatId + 1}`) : null; }
+function remainingTiePlayers() {
+  return (state?.players || []).filter(player => !player.eliminated && player.connectionStatus !== 'waiting' && (!state.lifecycle?.seatIds || state.lifecycle.seatIds.includes(Number(player.id.slice(1)) - 1)));
+}
+function canRecordTie() {
+  return Boolean(state?.turn.gameStarted && state.lifecycle?.status === 'playing' && !state.gameResult && (state.localSimulation || (state.protocolVersion === 3 && transport.seatId === state.hostSeatId && transport.status === 'connected')) && remainingTiePlayers().length === 2);
+}
+let pendingTieSeatIds = null;
 function accoladeArtUrl(title) { return `assets/accolades/${String(title || 'arc-complete').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')}.png`; }
 function personalMatchArt(moment) {
   if (moment.art) return moment.art;
@@ -571,12 +578,16 @@ async function loadSetupDecks() {
 function renderVictory() {
   const result = state?.gameResult; const winner = winnerFromResult();
   const timedDraw = result?.reason === 'timed_draw';
-  dom.victoryNotice.hidden = !result || (!winner && !timedDraw);
-  dom.viewCelebrationButton.hidden = !result || (!winner && !timedDraw);
+  const tied = result?.reason === 'agreed_tie';
+  const tiedPlayers = tied ? state.players.filter(player => result.tiedSeatIds.includes(Number(player.id.slice(1)) - 1)) : [];
+  const tiedNames = tiedPlayers.map(displayName).join(' and ');
+  dom.viewCelebrationButton.textContent = tied || timedDraw ? 'View result' : 'View celebration';
+  dom.victoryNotice.hidden = !result || (!winner && !timedDraw && !tied);
+  dom.viewCelebrationButton.hidden = !result || (!winner && !timedDraw && !tied);
   dom.saveGameButton.hidden = !result?.saveEligible;
-  if (!result || (!winner && !timedDraw)) { shownVictoryKey = null; victoryStage = 'winner'; if (dom.victoryDialog.open) dom.victoryDialog.close('game-reset'); return; }
+  if (!result || (!winner && !timedDraw && !tied)) { shownVictoryKey = null; victoryStage = 'winner'; if (dom.victoryDialog.open) dom.victoryDialog.close('game-reset'); return; }
   const declared = result.reason === 'declared_winner';
-  dom.victoryNotice.textContent = timedDraw ? 'TIMED DRAW · Surviving players share placement points' : `${declared ? 'WINNER' : 'LAST PLAYER STANDING'} · ${displayName(winner)}`;
+  dom.victoryNotice.textContent = tied ? `AGREED TIE · ${tiedNames}` : timedDraw ? 'TIMED DRAW · Surviving players share placement points' : `${declared ? 'WINNER' : 'LAST PLAYER STANDING'} · ${displayName(winner)}`;
   if (practiceRelease !== null) {
     dom.viewCelebrationButton.hidden = true;
     return;
@@ -602,13 +613,13 @@ function renderVictory() {
   if (key !== shownVictoryKey) {
     shownVictoryKey = key;
     const youWon = winner?.id === actingSeatId;
-    dom.victoryEyebrow.textContent = timedDraw ? 'ROUND COMPLETE' : declared ? 'THE TABLE HAS SPOKEN' : 'LAST PLAYER STANDING';
-    dom.victoryTitle.textContent = timedDraw ? 'Timed draw' : youWon ? 'You win' : `${displayName(winner)} wins`;
+    dom.victoryEyebrow.textContent = tied ? 'THE TABLE HAS SPOKEN' : timedDraw ? 'ROUND COMPLETE' : declared ? 'THE TABLE HAS SPOKEN' : 'LAST PLAYER STANDING';
+    dom.victoryTitle.textContent = tied ? 'Agreed tie' : timedDraw ? 'Timed draw' : youWon ? 'You win' : `${displayName(winner)} wins`;
     const declaredDetail = String(result.declarationDetail || '');
-    dom.victoryDetail.textContent = timedDraw ? 'No winner was recorded. Surviving players share the remaining top placement points after the host confirms the order.' : declaredDetail
+    dom.victoryDetail.textContent = tied ? `${tiedNames} agreed to a tie. ${result.winnerSeatIds?.length ? 'Both players receive a win.' : 'No wins awarded in a two-player game.'}` : timedDraw ? 'No winner was recorded. Surviving players share the remaining top placement points after the host confirms the order.' : declaredDetail
       ? `${youWon ? 'The table declared you the winner' : `${displayName(winner)} was declared the winner`}: ${declaredDetail}`
       : (youWon ? (declared ? 'The table declared you the winner.' : 'You are the last player standing.') : (declared ? `${displayName(winner)} was declared the winner.` : `${displayName(winner)} is the last player standing.`));
-    dom.victoryArt.src = timedDraw ? accoladeArtUrl('arc-complete') : winnerArtUrl(winner, key);
+    dom.victoryArt.src = tied ? 'assets/victory-seal-v1.png' : timedDraw ? accoladeArtUrl('arc-complete') : winnerArtUrl(winner, key);
     // A completed shared-table result is the record of the game. Save it for
     // each signed-in player without relying on them to remember a final tap.
     const saving = automaticSavePromises.get(key);
@@ -946,9 +957,9 @@ async function showMyGames() {
     if (!currentProfile()) return;
     renderHomeAccount(true); void loadSetupDecks(); applyAccountPreferences(preferences, skins);
     if (preferences.preferredName) { dom.createName.value ||= preferences.preferredName; dom.joinName.value ||= preferences.preferredName; } const playerDefault = $(`input[name="playerCount"][value="${preferences.defaultPlayerCount || 4}"]`); if (playerDefault) playerDefault.checked = true; dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
-    myGamesStatus.textContent = `${history.wins} wins in ${history.gamesPlayed} games${history.gamesPlayed ? ` · ${Math.round(history.winRate * 100)}% win rate` : ''}`;
+    myGamesStatus.textContent = `${history.wins} wins${history.ties ? ` · ${history.ties} ties` : ''} in ${history.gamesPlayed} games${history.gamesPlayed ? ` · ${Math.round(history.winRate * 100)}% win rate` : ''}`;
     const historyItems = history.games || history.recentGames;
-    myGamesContent.innerHTML = `<section><h3>This month</h3><p>${history.thisMonth?.wins || 0} wins in ${history.thisMonth?.gamesPlayed || 0} games.${historyItems[0] ? ` Last saved ${new Date(historyItems[0].savedAt).toLocaleDateString()}.` : ''}</p></section><section><h3>Private milestones</h3><p>${(history.milestones || []).map(item => `${item.reached ? '✓' : '○'} ${escapeHtml(item.label)}`).join(' · ') || 'Save your first game to begin.'}</p></section>${history.deckStats?.length ? `<section><h3>Deck statistics</h3><ul>${history.deckStats.map(stat => `<li>${escapeHtml(stat.name || 'Saved deck')}: ${stat.wins}/${stat.gamesPlayed} wins${stat.gamesPlayed ? ` · ${Math.round(stat.winRate * 100)}%` : ''}</li>`).join('')}</ul></section>` : ''}<section><h3>Game history</h3><label class="select-field">Find a game<input id="gameHistorySearch" type="search" placeholder="Commander or result"></label><ul id="gameHistoryList">${historyItems.map(game => `<li data-history-game><strong>${game.won ? 'Win' : 'Game'} · ${game.tableSize} players${game.place ? ` · ${game.place}${game.place === 1 ? 'st' : game.place === 2 ? 'nd' : game.place === 3 ? 'rd' : 'th'}` : ''}</strong><br><small>${new Date(game.savedAt).toLocaleDateString()}${game.commanderName ? ` · ${escapeHtml(game.commanderName)}` : ''}${game.outcomeDescription ? ` · ${escapeHtml(game.outcomeDescription)}` : ''}</small><br><button type="button" class="text-action" data-remove-game="${escapeHtml(game.gameId)}">Remove</button></li>`).join('') || '<li>No saved games yet.</li>'}</ul></section>`;
+    myGamesContent.innerHTML = `<section><h3>This month</h3><p>${history.thisMonth?.wins || 0} wins${history.thisMonth?.ties ? ` · ${history.thisMonth.ties} ties` : ''} in ${history.thisMonth?.gamesPlayed || 0} games.${historyItems[0] ? ` Last saved ${new Date(historyItems[0].savedAt).toLocaleDateString()}.` : ''}</p></section><section><h3>Private milestones</h3><p>${(history.milestones || []).map(item => `${item.reached ? '✓' : '○'} ${escapeHtml(item.label)}`).join(' · ') || 'Save your first game to begin.'}</p></section>${history.deckStats?.length ? `<section><h3>Deck statistics</h3><ul>${history.deckStats.map(stat => `<li>${escapeHtml(stat.name || 'Saved deck')}: ${stat.wins}/${stat.gamesPlayed} wins${stat.ties ? ` · ${stat.ties} ties` : ''}${stat.gamesPlayed ? ` · ${Math.round(stat.winRate * 100)}%` : ''}</li>`).join('')}</ul></section>` : ''}<section><h3>Game history</h3><label class="select-field">Find a game<input id="gameHistorySearch" type="search" placeholder="Commander or result"></label><ul id="gameHistoryList">${historyItems.map(game => `<li data-history-game><strong>${game.tied ? (game.won ? 'Win (tie)' : 'Tie') : game.won ? 'Win' : 'Game'} · ${game.tableSize} players${game.place ? ` · ${game.place}${game.place === 1 ? 'st' : game.place === 2 ? 'nd' : game.place === 3 ? 'rd' : 'th'}` : ''}</strong><br><small>${new Date(game.savedAt).toLocaleDateString()}${game.commanderName ? ` · ${escapeHtml(game.commanderName)}` : ''}${game.outcomeDescription ? ` · ${escapeHtml(game.outcomeDescription)}` : ''}</small><br><button type="button" class="text-action" data-remove-game="${escapeHtml(game.gameId)}">Remove</button></li>`).join('') || '<li>No saved games yet.</li>'}</ul></section>`;
     const achievements = history.achievements || []; const achievementSection = myGamesContent.querySelector(':scope > section:nth-of-type(2)'); achievementSection.querySelector('h3').textContent = 'Achievements'; achievementSection.querySelector('p').textContent = achievements.length ? `You have uncovered ${achievements.length} achievement${achievements.length === 1 ? '' : 's'}. More await.` : 'Save a completed game to uncover your first achievement.'; if (achievements.length) { const rarities = ['common', 'uncommon', 'rare', 'epic', 'legendary']; const achievementFolder = (rarity) => achievements.filter(achievement => (achievement.rarity || 'common') === rarity); achievementSection.insertAdjacentHTML('beforeend', `<div class="achievement-folders" aria-label="Achievement rarity folders"><div class="achievement-rarity-tabs" role="tablist" aria-label="Achievement rarity">${rarities.map(rarity => { const items = achievementFolder(rarity); const unread = items.filter(item => item.isNew).length; return `<button type="button" role="tab" aria-selected="false" data-achievement-rarity-tab="${rarity}"><span>${achievementRarityMark(rarity)} ${achievementRarityLabel(rarity)}</span>${unread ? `<b class="achievement-new-mark" aria-label="${unread} new">${unread > 9 ? '9+' : unread}</b>` : ''}</button>`; }).join('')}</div><p class="achievement-folder-prompt">Choose a rarity to view the achievements you have uncovered.</p>${rarities.map(rarity => `<div class="achievement-folder" data-achievement-rarity-panel="${rarity}" hidden>${achievementFolder(rarity).map(achievement => achievementCardHtml(achievement, true)).join('') || `<p class="achievement-folder-empty">No ${achievementRarityLabel(rarity).toLowerCase()} achievements uncovered yet.</p>`}</div>`).join('')}</div>`); }
     const missionPanel = document.createElement('div');
     achievementSection.append(missionPanel);
@@ -1256,7 +1267,7 @@ async function exportDeckSummary(deckId) {
     if (!deck) return;
     const games = history.games.filter(game => game.deckId === deckId);
     const wins = games.filter(game => game.won).length;
-    const summary = { exportedAt: Date.now(), deck: { commanderNames: deck.commanderNames, name: deck.name, colors: deck.colors, notes: deck.notes }, results: { gamesPlayed: games.length, wins, winRate: games.length ? wins / games.length : null, placements: games.map(game => game.place).filter(Boolean) } };
+    const summary = { exportedAt: Date.now(), deck: { commanderNames: deck.commanderNames, name: deck.name, colors: deck.colors, notes: deck.notes }, results: { gamesPlayed: games.length, wins, ties: games.filter(game => game.tied).length, winRate: games.length ? wins / games.length : null, placements: games.map(game => game.place).filter(Boolean) } };
     const url = URL.createObjectURL(new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' }));
     const link = document.createElement('a'); link.href = url; link.download = `${(deck.name || deck.commanderName).replace(/[^a-z0-9]+/gi, '-').replace(/^-|-$/g, '') || 'fivefold-arc-deck'}-summary.json`; link.click(); URL.revokeObjectURL(url);
   } catch (error) {
@@ -2261,8 +2272,8 @@ function confirmLifeChange(playerId) {
   render();
 }
 async function openPlaytestNotes() { try { const { notes } = await transport.listPlaytestNotes(); dom.playtestNotesList.innerHTML = notes.length ? notes.map(note => `<li><strong>${note.authorSeatId === transport.seatId ? 'You' : escapeHtml(displayName(state.players[note.authorSeatId]))}</strong><p>${escapeHtml(note.text)}</p></li>`).join('') : '<li>No notes yet. Add something while it is fresh.</li>'; dom.gameMenu.hidden = true; dom.playtestNotesDialog.showModal(); } catch (error) { showError(error); } }
-async function openPlaytestRecap() { try { const { recap } = await transport.getPlaytestRecap(); const winner = recap.winner ? displayName(state.players[recap.winner.seatId]) : 'Not recorded yet'; const players = recap.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); dom.playtestRecapContent.innerHTML = `<p><strong>Duration:</strong> ${Math.round(recap.durationMs / 60000)} min</p><p><strong>Winner:</strong> ${escapeHtml(winner)}</p><p><strong>Players:</strong><br>${players || 'No claimed players'}</p><p><strong>Notes:</strong> ${recap.notes.length}</p>`; dom.gameMenu.hidden = true; dom.playtestRecapDialog.showModal(); } catch (error) { showError(error); } }
-async function openSavedPlaytests() { try { const { playtests } = await transport.getSavedPlaytests(); dom.savedPlaytestsContent.innerHTML = playtests.length ? playtests.map(item => { const players = item.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); const winner = item.winner ? escapeHtml(item.players.find(player => player.seatId === item.winner.seatId)?.name || 'Recorded winner') : 'Interrupted'; return `<section class="playtest-notes-list"><p><strong>${winner}</strong> · ${Math.round(item.durationMs / 60000)} min</p><p>${players}</p><p>${item.notes?.length || 0} note(s)</p></section>`; }).join('') : '<p>No completed or interrupted playtests are saved for this table yet.</p>'; dom.gameMenu.hidden = true; dom.savedPlaytestsDialog.showModal(); } catch (error) { showError(error); } }
+async function openPlaytestRecap() { try { const { recap } = await transport.getPlaytestRecap(); const winner = recap.tie ? `${recap.tie.winnerSeatIds?.length ? 'Shared win' : 'Agreed tie'} · ${recap.tie.seatIds.map(id => displayName(state.players.find(player => player.id === `P${id + 1}`) || { id: `P${id + 1}` })).join(' and ')}` : recap.winner ? displayName(state.players[recap.winner.seatId]) : 'Not recorded yet'; const players = recap.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); dom.playtestRecapContent.innerHTML = `<p><strong>Duration:</strong> ${Math.round(recap.durationMs / 60000)} min</p><p><strong>Result:</strong> ${escapeHtml(winner)}</p><p><strong>Players:</strong><br>${players || 'No claimed players'}</p><p><strong>Notes:</strong> ${recap.notes.length}</p>`; dom.gameMenu.hidden = true; dom.playtestRecapDialog.showModal(); } catch (error) { showError(error); } }
+async function openSavedPlaytests() { try { const { playtests } = await transport.getSavedPlaytests(); dom.savedPlaytestsContent.innerHTML = playtests.length ? playtests.map(item => { const players = item.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); const winner = item.tie ? `${item.tie.winnerSeatIds?.length ? 'Shared win' : 'Agreed tie'} · ${item.tie.seatIds.map(id => escapeHtml(item.players.find(player => player.seatId === id)?.name || `P${id + 1}`)).join(' and ')}` : item.winner ? escapeHtml(item.players.find(player => player.seatId === item.winner.seatId)?.name || 'Recorded winner') : 'Interrupted'; return `<section class="playtest-notes-list"><p><strong>${winner}</strong> · ${Math.round(item.durationMs / 60000)} min</p><p>${players}</p><p>${item.notes?.length || 0} note(s)</p></section>`; }).join('') : '<p>No completed or interrupted playtests are saved for this table yet.</p>'; dom.gameMenu.hidden = true; dom.savedPlaytestsDialog.showModal(); } catch (error) { showError(error); } }
 function canReturnToSetup() { return Boolean(state?.localSimulation || transport.seatId === state?.hostSeatId); }
 function renderJoinSeatClaim() {
   if (!dom.joinSeatClaim) return;
@@ -2637,11 +2648,25 @@ async function toggleTurnPause() {
   if (transport.status === 'local') { const now = Date.now(); const pausedFor = !paused && state.turn.pausedAt ? now - state.turn.pausedAt : 0; state.turn = { ...state.turn, pausedAt: paused ? now : null, turnStartedAt: pausedFor ? state.turn.turnStartedAt + pausedFor : state.turn.turnStartedAt, gameStartedAt: pausedFor ? state.turn.gameStartedAt + pausedFor : state.turn.gameStartedAt, roundEndsAt: pausedFor && state.turn.roundEndsAt ? state.turn.roundEndsAt + pausedFor : state.turn.roundEndsAt }; render(); return; }
   try { const result = await transport.setTurnPaused(paused); if (result.conflict) showError(new Error('The table changed first. The latest timer state is shown.')); } catch (error) { showError(error); }
 }
+function renderWinnerChoice() {
+  const tied = winnerCondition.value === 'agreed_tie';
+  const players = remainingTiePlayers();
+  pendingTieSeatIds = tied ? players.map(player => Number(player.id.slice(1)) - 1) : null;
+  dom.winnerSeat.closest('label').hidden = tied;
+  dom.winnerReason.closest('label').hidden = tied;
+  dom.tieDetail.hidden = !tied;
+  dom.tieDetail.textContent = tied ? `${players.map(displayName).join(' and ')} must both agree. ${(state.lifecycle?.seatIds?.length || 0) > 2 ? 'This game started with more than two players, so both receive a win.' : 'This game started with two players, so no wins are awarded.'}` : '';
+  dom.confirmWinnerButton.textContent = tied ? 'Record tie' : 'Celebrate winner';
+  dom.confirmWinnerButton.disabled = tied && !canRecordTie();
+}
 function openDeclareWinner() {
   if (!state || (!state.localSimulation && transport.seatId !== state.hostSeatId)) return;
   dom.gameMenu.hidden = true; dom.moreButton.setAttribute('aria-expanded', 'false');
   dom.winnerSeat.innerHTML = state.players.filter(player => player.connectionStatus !== 'waiting').map(player => `<option value="${Number(player.id.slice(1)) - 1}">${escapeHtml(displayPlayer(player))}</option>`).join('');
   winnerCondition.value = 'alternate_win'; dom.winnerReason.value = '';
+  dom.tieOption.disabled = !canRecordTie();
+  $('#tieAvailability').hidden = state.localSimulation || state.protocolVersion === 3;
+  renderWinnerChoice();
   dom.declareWinnerDialog.showModal();
 }
 async function beginIntermission(gameKey) {
@@ -2905,11 +2930,33 @@ async function eliminatePlayer() {
   } catch (error) { showError(error); }
 }
 async function declareWinner() {
+  if (winnerCondition.value === 'agreed_tie') return declareTie();
   const form = new FormData(dom.declareWinnerForm); const winnerSeatId = Number(form.get('winnerSeat')); const winCondition = String(form.get('winnerCondition') || 'other_declared'); const declarationDetail = String(form.get('winnerReason') || '').trim();
   if (!Number.isInteger(winnerSeatId) || !state.players[winnerSeatId]) return;
-  if (state.localSimulation) { state.gameResult = { winnerSeatId, reason: 'declared_winner', winCondition, declarationDetail: declarationDetail || null, decidedAt: Date.now() }; render(); return; }
-  try { const result = await transport.declareWinner(winnerSeatId, declarationDetail, winCondition); if (result.conflict) showError(new Error('The table changed first. The latest game state is shown.')); }
+  if (state.localSimulation) { state.gameResult = { winnerSeatId, reason: 'declared_winner', winCondition, declarationDetail: declarationDetail || null, decidedAt: Date.now() }; dom.declareWinnerDialog.close('confirm'); render(); return; }
+  try { const result = await transport.declareWinner(winnerSeatId, declarationDetail, winCondition); if (result.conflict) showError(new Error('The table changed first. The latest game state is shown.')); else if (!result.blocked && !result.ignored) dom.declareWinnerDialog.close('confirm'); }
   catch (error) { showError(error); }
+}
+async function declareTie() {
+  if (dom.confirmWinnerButton.disabled) return;
+  const tiedSeatIds = remainingTiePlayers().map(player => Number(player.id.slice(1)) - 1);
+  if (!canRecordTie() || !pendingTieSeatIds || pendingTieSeatIds.join(',') !== tiedSeatIds.join(',')) {
+    showError(new Error('The remaining players changed. Reopen Declare winner to check the result.'));
+    return;
+  }
+  dom.confirmWinnerButton.disabled = true;
+  try {
+    if (state.localSimulation) {
+      state.gameResult = { winnerSeatId: null, winnerSeatIds: state.lifecycle.seatIds.length > 2 ? tiedSeatIds : [], reason: 'agreed_tie', tiedSeatIds, decidedAt: Date.now() };
+      state.lifecycle = { ...state.lifecycle, status: 'complete' };
+      dom.declareWinnerDialog.close('confirm'); render(); return;
+    }
+    const result = await transport.declareTie();
+    if (result.conflict) throw new Error('The table changed first. Check the remaining players before recording a tie.');
+    if (result.blocked) throw new Error('Reconnect before recording a tie.');
+    if (!result.ignored) dom.declareWinnerDialog.close('confirm');
+  } catch (error) { showError(error); }
+  finally { dom.confirmWinnerButton.disabled = false; }
 }
 function showTurnHandoff() {
   dom.turnBanner.classList.remove('handoff'); void dom.turnBanner.offsetWidth; dom.turnBanner.classList.add('handoff');
@@ -3384,7 +3431,7 @@ dom.commanderCountForm.addEventListener('submit', saveCommanderSetupDraft);
 dom.commanderCountDialog.addEventListener('cancel', event => { if (commanderSetupDraft?.writing) event.preventDefault(); });
 dom.commanderCountDialog.addEventListener('close', () => { commanderSetupDraft = null; commanderDecks = []; dom.commanderCountDialog.removeAttribute('closedby'); });
 dom.intermissionSetupButton.addEventListener('click', () => void openNextGameSetup());
-dom.declareWinnerForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') declareWinner(); });
+winnerCondition.addEventListener('change', renderWinnerChoice); dom.declareWinnerForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') { event.preventDefault(); void declareWinner(); } });
 dom.intermissionReadyButton.addEventListener('click', () => void setNextGameReady()); dom.intermissionStartButton.addEventListener('click', () => void confirmNextGameStart()); dom.intermissionLeaveButton.addEventListener('click', () => dom.intermissionLeaveDialog.showModal()); dom.intermissionLeaveForm.addEventListener('submit', event => { if (event.submitter?.value !== 'confirm') return; event.preventDefault(); dom.intermissionLeaveDialog.close('confirm'); void leaveNextGameTable(); }); dom.nextGameConfirmForm.addEventListener('submit', submitNextGameStart);
 tournamentRoundButton.addEventListener('click', () => void competitionHub.openTournamentClock().catch(showTableRequestError));
 returnToTournamentButton.addEventListener('click', () => void competitionHub.returnToTournament().catch(showTableRequestError));

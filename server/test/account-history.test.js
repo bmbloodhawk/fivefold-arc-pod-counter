@@ -34,6 +34,84 @@ test("saving the same completed table twice is idempotent", async () => {
   assert.equal((await history.summary(accountId)).gamesPlayed, 1);
 });
 
+test("two-player ties count as saved games without awarding wins and remain distinct from losses", async () => {
+  const history = new AccountHistory({ store: new MemoryAccountHistoryStore(), now: () => 20, createId: (() => { let id = 0; return () => String(++id); })() });
+  const accountId = await history.ensureAccount("subject");
+  const deck = await history.createDeck(accountId, { commanderName: "Alela" });
+  const tie = await history.saveGame(accountId, { tableSize: 2, won: false, tied: true, deckId: deck.deckId, sourceGameId: "table:tie:0", counterTotals: { energy: 3 } });
+  const tiedSummary = await history.summary(accountId);
+  assert.equal(tie.won, false);
+  assert.equal(tie.tied, true);
+  assert.equal(tie.place, null);
+  assert.equal(tiedSummary.gamesPlayed, 1);
+  assert.equal(tiedSummary.ties, 1);
+  assert.equal(tiedSummary.wins, 0);
+  assert.equal(tiedSummary.counterTotals.energy, 3);
+  assert.equal(tiedSummary.achievements.some(achievement => achievement.id === "first-chronicle"), true);
+  assert.equal(tiedSummary.achievements.some(achievement => ["first-crown", "duelist", "pod-victor"].includes(achievement.id)), false);
+  await history.saveGame(accountId, { tableSize: 4, won: true, deckId: deck.deckId });
+  const loss = await history.saveGame(accountId, { tableSize: 4, won: false, deckId: deck.deckId });
+  const summary = await history.summary(accountId);
+  assert.equal(Object.hasOwn(loss, "tied"), false);
+  assert.deepEqual({ gamesPlayed: summary.gamesPlayed, wins: summary.wins, ties: summary.ties, winRate: summary.winRate }, { gamesPlayed: 3, wins: 1, ties: 1, winRate: 1 / 3 });
+  assert.deepEqual(summary.deckStats, [{ deckId: deck.deckId, name: "Alela", gamesPlayed: 3, wins: 1, ties: 1, winRate: 1 / 3 }]);
+  assert.deepEqual(summary.thisMonth, { gamesPlayed: 3, wins: 1, ties: 1 });
+  const repeatedTie = await history.saveGame(accountId, { tableSize: 2, won: false, tied: true, sourceGameId: "table:tie:0" });
+  assert.equal(repeatedTie.gameId, tie.gameId);
+  assert.equal((await history.summary(accountId)).gamesPlayed, 3);
+});
+
+test("multiplayer shared wins retain the tie and count toward win stats and achievements", async () => {
+  const history = new AccountHistory({ store: new MemoryAccountHistoryStore(), now: () => 20, createId: (() => { let id = 0; return () => String(++id); })() });
+  const accountId = await history.ensureAccount("subject");
+  const deck = await history.createDeck(accountId, { commanderName: "Alela" });
+  for (const tableSize of [3, 4]) {
+    const game = await history.saveGame(accountId, { tableSize, won: true, tied: true, deckId: deck.deckId });
+    assert.equal(game.won, true);
+    assert.equal(game.tied, true);
+    assert.equal(game.place, null);
+  }
+  const summary = await history.summary(accountId);
+  assert.deepEqual({ gamesPlayed: summary.gamesPlayed, wins: summary.wins, ties: summary.ties, winRate: summary.winRate }, { gamesPlayed: 2, wins: 2, ties: 2, winRate: 1 });
+  assert.deepEqual(summary.deckStats, [{ deckId: deck.deckId, name: "Alela", gamesPlayed: 2, wins: 2, ties: 2, winRate: 1 }]);
+  assert.deepEqual(summary.thisMonth, { gamesPlayed: 2, wins: 2, ties: 2 });
+  assert.equal(summary.achievements.some(achievement => achievement.id === "first-crown"), true);
+  assert.equal(summary.achievements.some(achievement => achievement.id === "pod-victor"), true);
+  assert.equal(summary.achievements.some(achievement => achievement.id === "duelist"), false);
+});
+
+test("a saved two-player tie rejects a simultaneous win and tie flags must be boolean", async () => {
+  const history = new AccountHistory({ store: new MemoryAccountHistoryStore() });
+  const accountId = await history.ensureAccount("subject");
+  await assert.rejects(() => history.saveGame(accountId, { tableSize: 2, won: true, tied: true }), /Tie is invalid/);
+  await assert.rejects(() => history.saveGame(accountId, { tableSize: 2, won: false, tied: "true" }), /Tie is invalid/);
+});
+
+test("verified completions retain ties and overlapping shared-win stats on save and retry", async () => {
+  const history = new AccountHistory({ store: new MemoryAccountHistoryStore(), now: () => 20, createId: (() => { let id = 0; return () => String(++id); })() });
+  const accountId = await history.ensureAccount("subject");
+  const deck = await history.createDeck(accountId, { commanderName: "Alela" });
+  for (const tableSize of [2, 4]) {
+    const completion = {
+      gameId: `verified-tie-${tableSize}`, seatId: 0, tableIdentity: "tie-table",
+      startedAt: 10, completedAt: 20, sessionKind: "standard", moments: [],
+      game: { tableSize, won: tableSize > 2, tied: true, place: null, achievementFacts: {}, counterTotals: {} },
+    };
+    const saved = await history.saveCompletedGame(accountId, completion, deck.deckId);
+    assert.equal(saved.game.tied, true);
+    assert.equal(saved.game.won, tableSize > 2);
+    assert.equal(saved.game.completionVerified, true);
+    assert.equal(saved.unlockedAchievements.some(achievement => achievement.id === "first-crown"), tableSize > 2);
+    const repeated = await history.saveCompletedGame(accountId, completion, deck.deckId);
+    assert.equal(repeated.game.gameId, saved.game.gameId);
+    assert.equal(repeated.game.tied, true);
+  }
+  const summary = await history.summary(accountId);
+  assert.deepEqual({ gamesPlayed: summary.gamesPlayed, wins: summary.wins, ties: summary.ties }, { gamesPlayed: 2, wins: 1, ties: 2 });
+  assert.deepEqual(summary.deckStats, [{ deckId: deck.deckId, name: "Alela", gamesPlayed: 2, wins: 1, ties: 2, winRate: .5 }]);
+  assert.deepEqual(summary.thisMonth, { gamesPlayed: 2, wins: 1, ties: 2 });
+});
+
 test("account history rejects room details and unrecorded placement data", async () => {
   const history = new AccountHistory({ store: new MemoryAccountHistoryStore() }); const accountId = await history.ensureAccount("subject");
   await assert.rejects(() => history.saveGame(accountId, { tableSize: 4, won: true, place: 5 }), /Place is invalid/);

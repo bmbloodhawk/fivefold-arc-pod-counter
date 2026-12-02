@@ -718,9 +718,10 @@ export class AccountHistory {
   }
 
   async saveGame(accountId, input = {}) {
-    const extra = Object.keys(input).find((key) => !["tableSize", "won", "place", "outcomeDescription", "commanderName", "deckId", "poisonCounters", "counterTotals", "achievementFacts", "sourceGameId", "accoladeId"].includes(key));
+    const extra = Object.keys(input).find((key) => !["tableSize", "won", "tied", "place", "outcomeDescription", "commanderName", "deckId", "poisonCounters", "counterTotals", "achievementFacts", "sourceGameId", "accoladeId"].includes(key));
     if (extra) throw new TypeError(`Game field is not allowed: ${extra}`);
-    const tableSize = Number(input.tableSize); const won = input.won === true;
+    const tableSize = Number(input.tableSize); const won = input.won === true; const tied = input.tied === true;
+    if ((input.tied !== undefined && typeof input.tied !== "boolean") || (tied && won && tableSize <= 2)) throw new TypeError("Tie is invalid");
     const place = input.place == null ? null : Number(input.place);
     if (!Number.isInteger(tableSize) || tableSize < 2 || tableSize > 8) throw new TypeError("Table size is invalid");
     if (place !== null && (!Number.isInteger(place) || place < 1 || place > tableSize)) throw new TypeError("Place is invalid");
@@ -744,7 +745,7 @@ export class AccountHistory {
     const achievementFacts = Object.fromEntries(factKeys.filter(key => rawFacts[key] != null).map(key => { const value = Number(rawFacts[key]); if (!Number.isInteger(value) || value < 0 || value > 9_999_999_999) throw new TypeError("Achievement facts are invalid"); return [key, value]; }));
     const accoladeId = input.accoladeId == null ? null : text(input.accoladeId, 80);
     if (accoladeId && !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(accoladeId)) throw new TypeError("Accolade is invalid");
-    const game = { gameId, savedAt: this.now(), tableSize, won, place, outcomeDescription: text(input.outcomeDescription, 160), commanderName: text(input.commanderName, 120), deckId: input.deckId || null, counterTotals, achievementFacts, ...(accoladeId ? { accoladeId } : {}), ...(sourceGameId ? { sourceGameId } : {}) };
+    const game = { gameId, savedAt: this.now(), tableSize, won, ...(tied ? { tied: true } : {}), place, outcomeDescription: text(input.outcomeDescription, 160), commanderName: text(input.commanderName, 120), deckId: input.deckId || null, counterTotals, achievementFacts, ...(accoladeId ? { accoladeId } : {}), ...(sourceGameId ? { sourceGameId } : {}) };
     const savedGames = { ...games, [gameId]: game };
     await this.store.write(gamesPath(accountId), savedGames);
     const account = (await this.store.read(accountPath(accountId))) || { accountId, createdAt: this.now(), consentVersion: null };
@@ -869,11 +870,12 @@ export class AccountHistory {
     const allGames = [...legacyGames.map(gameForProfile), ...Object.values(progress?.games || {})];
     const games = [...allGames].sort((a, b) => b.savedAt - a.savedAt);
     const wins = games.filter(game => game.won).length;
+    const ties = games.filter(game => game.tied).length;
     const decks = Object.values(deckRecords || {});
     const deckStats = decks.map(deck => {
       const deckGames = games.filter(game => game.deckId === deck.deckId);
       const deckWins = deckGames.filter(game => game.won).length;
-      return { deckId: deck.deckId, name: deck.name || deck.commanderName, gamesPlayed: deckGames.length, wins: deckWins, winRate: deckGames.length ? deckWins / deckGames.length : null };
+      return { deckId: deck.deckId, name: deck.name || deck.commanderName, gamesPlayed: deckGames.length, wins: deckWins, ties: deckGames.filter(game => game.tied).length, winRate: deckGames.length ? deckWins / deckGames.length : null };
     });
     const now = this.now();
     const monthGames = gamesInCurrentMonth(games, now);
@@ -888,11 +890,11 @@ export class AccountHistory {
     if (!progress?.closed && recordedAward(progress?.awards?.[EXPLORATION_COMMISSION.id])) earned.push(EXPLORATION_COMMISSION);
     const achievements = earned.map(achievement => ({ ...achievement, isNew: !seen.has(achievement.id) }));
     return {
-      gamesPlayed: games.length, wins, winRate: games.length ? wins / games.length : null,
+      gamesPlayed: games.length, wins, ties, winRate: games.length ? wins / games.length : null,
       counterTotals: lifetimeCounterTotals(games), recentGames: games.slice(0, 12), games, deckStats,
       achievements, recentAccoladeIds: recentAccolades(allGames),
       explorationCommission: explorationCommissionProgress(progress?.closed ? null : progress?.explorationCommission || (enrollment?.closed ? null : enrollment)),
-      thisMonth: { gamesPlayed: monthGames.length, wins: monthGames.filter(game => game.won).length },
+      thisMonth: { gamesPlayed: monthGames.length, wins: monthGames.filter(game => game.won).length, ties: monthGames.filter(game => game.tied).length },
     };
   }
 

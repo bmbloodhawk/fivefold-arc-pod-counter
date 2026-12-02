@@ -462,6 +462,7 @@ export function createCompetitionHub(adapter) {
     const order = game.revisions.at(-1)?.order || game.original.inferredOrder || (game.original.winnerId ? [[game.original.winnerId]] : []);
     const choices = finishingChoices(order); const canEdit = scope.role === 'admin' || scope.me === game.hostId;
     const showEditor = canEdit && (game.status === 'pending' || editing);
+    const sharedFinishLabel = { agreed_tie: 'Agreed tie', timed_draw: 'Timed draw' }[game.original.kind];
     const player = playerId => game.players.find(row => row.id === playerId);
     const orderHtml = groups => { let place = 1; return groups.map(group => {
       const label = `${group.length > 1 ? 'Tied ' : ''}${place}`; place += group.length;
@@ -471,13 +472,13 @@ export function createCompetitionHub(adapter) {
       <ol id="resultOrder" class="competition-order">${orderHtml(order)}</ol>
       ${!order.length || order.flat().length !== game.players.length ? '<p>The app knows only part of this finish. Choose every player’s position.</p>' : ''}
       ${game.status !== 'pending' ? '<p class="competition-eyebrow">Saved · Finishing order confirmed</p>' : ''}
-      ${showEditor ? `<form id="confirmOrderForm"><p>Check every position. Choose the same number to record a tie.</p>${game.original.kind === 'timed_draw' ? '<p>Timed draw: the recorded surviving players must remain tied at the top.</p>' : ''}
+      ${showEditor ? `<form id="confirmOrderForm"><p>Check every position. Choose the same number to record a tie.</p>${sharedFinishLabel ? `<p>${sharedFinishLabel}: the recorded surviving players must remain tied at the top.</p>` : ''}
         ${game.players.map(row => `<label class="competition-place"><span><strong>${escape(row.name)}</strong><small>${row.kind === 'guest' ? (row.provenance === 'self_named_guest' ? 'Guest · self-entered name' : 'Organizer-attested guest') : (kind === 'tournament' ? 'Signed-in player' : 'Verified Pod member')}</small></span><select name="${escape(row.id)}" aria-label="Finishing position for ${escape(row.name)}" required><option value="">Choose</option>${Array.from({ length: game.players.length }, (_, i) => `<option value="${i + 1}" ${choices[row.id] === i + 1 ? 'selected' : ''}>${i + 1}</option>`).join('')}</select></label>`).join('')}
         ${game.revisions.length ? '<label class="select-field">Correction reason<select name="reasonCode" required><option value="order_error">Finishing order was wrong</option><option value="tie_correction">Tie was recorded incorrectly</option><option value="recording_error">Recording mistake</option></select></label>' : ''}
         <p id="orderPreview" class="competition-help" aria-live="polite"></p><button class="primary-action" type="submit">${game.revisions.length ? 'Save corrected order' : 'Confirm finishing order'}</button></form>` : canEdit ? button('correctOrder', 'Correct order') : '<p>Only this game’s original host or an admin can confirm or correct this order.</p>'}
       ${game.ratingChanges.length ? `<details open><summary>Rating changes</summary>${game.ratingChanges.map(row => `<p>${escape(player(row.id)?.name)}: ${Math.round(row.before)} → ${Math.round(row.after)} (${row.delta >= 0 ? '+' : ''}${row.delta.toFixed(1)})</p>`).join('')}</details>` : ''}
       <details><summary>Original app order and revisions</summary>
-        <p>Original finish: ${game.original.kind === 'timed_draw' ? 'timed draw' : game.original.reason === 'declared_winner' ? 'winner declared at the Table' : 'last player standing'}${game.original.winnerId ? ` · ${escape(player(game.original.winnerId)?.name || 'Player')}` : ''}.</p>
+        <p>Original finish: ${sharedFinishLabel ? sharedFinishLabel.toLowerCase() : game.original.reason === 'declared_winner' ? 'winner declared at the Table' : 'last player standing'}${game.original.winnerId ? ` · ${escape(player(game.original.winnerId)?.name || 'Player')}` : ''}.</p>
         <ol class="competition-order">${orderHtml(game.original.inferredOrder || [])}</ol>
         ${game.revisions.map(row => `<h4>Revision ${row.revision} · ${escape(row.actor)}</h4><p>${escape(row.reasonCode.replaceAll('_', ' '))} · ${escape(dateLabel(row.at))}</p><ol class="competition-order">${orderHtml(row.order)}</ol>`).join('') || '<p>No confirmed order yet.</p>'}
       </details>`, previous);

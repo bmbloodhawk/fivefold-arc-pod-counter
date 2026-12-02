@@ -715,19 +715,21 @@
   <dialog id="declareWinnerDialog" aria-labelledby="declareWinnerTitle">
     <form id="declareWinnerForm" method="dialog">
       <h2 id="declareWinnerTitle">Declare winner</h2>
-      <p>Use this for an alternate win condition or any finish the counters cannot recognize.</p>
+      <p>Record an alternate win or a tie agreed by the last two players.</p>
+      <p id="tieAvailability" class="field-help" hidden>This pod was started with an older app. Start a new pod to record a tie.</p>
       <label class="select-field">Winner
         <select id="winnerSeat" name="winnerSeat"></select>
       </label>
-      <label class="select-field">Win condition
-        <select id="winnerCondition" name="winnerCondition"><option value="alternate_win">Alternate card win</option><option value="concession">Concession or table decision</option><option value="other_declared">Other declared result</option></select>
+      <label class="select-field">Win condition or tie
+        <select id="winnerCondition" name="winnerCondition"><option value="alternate_win">Alternate card win</option><option value="concession">Concession or table decision</option><option value="other_declared">Other declared result</option><option id="tieOption" value="agreed_tie" disabled>Agreed tie</option></select>
       </label>
+      <p id="tieDetail" aria-live="polite" hidden></p>
       <label>How did they win? (optional)
         <input id="winnerReason" name="winnerReason" type="text" maxlength="160" autocomplete="off" placeholder="e.g. alternate win card, concession">
       </label>
       <div class="dialog-actions">
         <button value="cancel" class="secondary-action">Cancel</button>
-        <button value="confirm" class="primary-action">Celebrate winner</button>
+        <button id="confirmWinnerButton" value="confirm" class="primary-action">Celebrate winner</button>
       </div>
     </form>
   </dialog>
@@ -819,6 +821,6 @@
   </dialog>
   <p id="competitionSetupStatus" role="status" hidden></p>
   <script src="vendor/jsqr.js?v=1"></script>
-  <script type="module" src="app.js?v=355"></script>
+  <script type="module" src="app.js?v=356"></script>
 </body>
 </html>

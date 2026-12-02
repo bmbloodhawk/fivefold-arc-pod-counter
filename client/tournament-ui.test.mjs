@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import { createContext, runInContext } from 'node:vm';
-import { finishedTableTransition, parseCompetitionFragment, tournamentAttendance } from './competition-model.mjs';
+import { finishedTableTransition, finishingChoices, parseCompetitionFragment, tournamentAttendance } from './competition-model.mjs';
 import { createTournamentRefresh } from './tournament-refresh.mjs';
 import * as spectator from './tournament-spectator.mjs';
 
@@ -16,6 +16,27 @@ function extract(from, to) {
 const escape = value => String(value ?? '').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
 const button = (id, text) => `<button id="${id}">${text}</button>`;
 const field = (name, label, options) => `<label>${label}<input name="${name}" ${options}></label>`;
+
+for (const kind of ['agreed_tie', 'timed_draw']) test(`actual game result labels ${kind} and explains its tied top placement`, async () => {
+  let html;
+  const game = { completedAt: 1, status: 'pending', hostId: 'host', starterIds: ['a', 'b', 'c'],
+    players: ['a', 'b', 'c'].map(id => ({ id, name: id, kind: 'member' })),
+    original: { kind, reason: kind, winnerId: null, inferredOrder: [['a', 'b'], ['c']] },
+    provenance: 'Recorded at Table', revisions: [], ratingChanges: [] };
+  const context = createContext({
+    request: async path => path.endsWith('/games/game_one') ? game : { role: 'admin', me: 'host' },
+    route: (scopeKind, id, suffix = '') => `${scopeKind}/${id}/${suffix}`,
+    draw(title, value) { html = value; }, dateLabel: () => 'Today', finishingChoices,
+    escape, button, bind() {}, submit() {}, crypto: webcrypto,
+    content: { querySelector: () => null },
+  });
+  const screen = runInContext(extract('  async function gameScreen(', '  async function eventScreen(') + 'gameScreen;', context);
+  await screen('tournament', 'event_one', 'game_one', () => {});
+  const label = kind === 'agreed_tie' ? 'Agreed tie' : 'Timed draw';
+  assert.ok(html.includes(`${label}: the recorded surviving players must remain tied at the top.`));
+  assert.ok(html.includes(`Original finish: ${label.toLowerCase()}`));
+  assert.doesNotMatch(html, /Original finish: last player standing/);
+});
 
 test('spectator fetch sends only the viewer capability and never account, entrant or connection credentials', async () => {
   const requests = [];
