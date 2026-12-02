@@ -1,0 +1,245 @@
+import { createHash } from 'node:crypto';
+import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication } from './pod-group-store.js';
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const plain = value => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const exact = (value, fields) => plain(value) && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
+const ownerId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const podId = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
+const bucketId = value => typeof value === 'string' && /^b_[a-f0-9]{2}$/.test(value);
+const referenceId = value => typeof value === 'string' && /^ref_[a-f0-9]{64}$/.test(value);
+class RegistryError extends Error {
+  constructor(code, status, message) { super(message); this.code = `GROUP_REGISTRY_${code}`; this.status = status; }
+}
+const invalid = () => new RegistryError('INPUT', 400, 'Invalid group registry input.');
+const closed = () => new RegistryError('CLOSED', 409, 'Group content enrollment is closed or unavailable.');
+const corrupt = () => new RegistryError('STORAGE', 503, 'Group content cleanup or enrollment could not be confirmed.');
+const full = () => new RegistryError('LIMIT', 409, 'Group registry storage capacity was reached.');
+const io = async operation => { try { return await operation(); } catch (error) { throw error instanceof RegistryError ? error : corrupt(); } };
+const terminal = () => ({ schemaVersion: 1, state: 'closed' });
+const removed = (namespace, id, peer) => ({ state: 'erased', peer, binding: hash({ namespace, id, peer }) });
+const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key, map[key]]));
+
+function scope(input) {
+  try { return captureGroupScope(input); } catch { throw invalid(); }
+}
+function author(owner) { if (!ownerId(owner)) throw invalid(); return `author_${hash(owner)}`; }
+function pod(pod) { if (!podId(pod)) throw invalid(); return pod; }
+const refKey = value => `ref_${hash(value)}`;
+const bucketKey = key => `b_${key.slice(4, 6)}`;
+const headPath = key => `pod-group-registry-v1/${key}/head.json`;
+const bucketPath = (key, bucket) => `pod-group-registry-v1/${key}/buckets/${bucket}.json`;
+function head(raw) {
+  if (raw === null) return null;
+  if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'closed') return terminal();
+  if (!exact(raw, ['schemaVersion', 'state', 'buckets']) || raw.schemaVersion !== 1 || !['active', 'closing'].includes(raw.state)
+    || !plain(raw.buckets) || Object.keys(raw.buckets).length < 1 || Object.keys(raw.buckets).length > 256
+    || Object.entries(raw.buckets).some(([key, value]) => !bucketId(key) || value !== true)) throw corrupt();
+  return { schemaVersion: 1, state: raw.state, buckets: sorted(raw.buckets) };
+}
+function reference(raw, namespaceKey, bucket, key) {
+  if (!referenceId(key) || bucketKey(key) !== bucket) throw corrupt();
+  if (raw?.state === 'erased') {
+    if (!exact(raw, ['state', 'peer', 'binding'])
+      || !(namespaceKey.startsWith('author_') ? podId(raw.peer) : typeof raw.peer === 'string' && /^author_[a-f0-9]{64}$/.test(raw.peer))
+      || raw.binding !== removed(namespaceKey, key, raw.peer).binding) throw corrupt();
+    return removed(namespaceKey, key, raw.peer);
+  }
+  let value;
+  try { value = scope(raw); } catch { throw corrupt(); }
+  if (refKey(value) !== key || (namespaceKey.startsWith('author_') ? author(value.ownerId) !== namespaceKey : value.podId !== namespaceKey)) throw corrupt();
+  return value;
+}
+function bucket(raw, namespaceKey, key) {
+  if (raw === null) return null;
+  if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'closed') return terminal();
+  if (!exact(raw, ['schemaVersion', 'state', 'refs']) || raw.schemaVersion !== 1 || !['active', 'closing'].includes(raw.state)
+    || !plain(raw.refs) || Object.keys(raw.refs).length < 1 || Object.keys(raw.refs).length > 128) throw corrupt();
+  return { schemaVersion: 1, state: raw.state,
+    refs: Object.fromEntries(Object.keys(raw.refs).sort().map(id => [id, reference(raw.refs[id], namespaceKey, key, id)])) };
+}
+function options(input, allowed) {
+  if (!plain(input) || Object.keys(input).some(key => !allowed.includes(key))) throw invalid();
+  const { limit = 5 } = input;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw invalid();
+  return limit;
+}
+const cursorFor = (key, bucket, after) => 'gr1.' + Buffer.from(JSON.stringify({ key, bucket, after })).toString('base64url');
+function cursor(value, key) {
+  if (value === null) return null;
+  if (typeof value !== 'string' || value.length > 512 || !/^gr1\.[A-Za-z0-9_-]+$/.test(value)) throw invalid();
+  let parsed;
+  try { parsed = JSON.parse(Buffer.from(value.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
+  if (!exact(parsed, ['key', 'bucket', 'after']) || parsed.key !== key || !bucketId(parsed.bucket)
+    || parsed.after !== null && (!referenceId(parsed.after) || bucketKey(parsed.after) !== parsed.bucket)
+    || cursorFor(key, parsed.bucket, parsed.after) !== value) throw invalid();
+  return parsed;
+}
+
+// Cleanup enrollment only. Callers still supply verified identity, current source
+// admission and permissions; neither registry membership nor a scope ID grants them.
+export class PodGroupRegistry {
+  #point;
+  constructor({ store, now = Date.now } = {}) {
+    if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
+      throw new TypeError('Group registry requires conditional storage and bounded pages.');
+    }
+    this.store = store; this.#point = new PodGroupStore({ store, now });
+  }
+  async #change(path, change, check) {
+    let expected;
+    const raw = await io(() => this.store.update(path, current => {
+      const next = change(current); expected = JSON.stringify(check(next)); return next;
+    }));
+    const saved = check(raw);
+    if (expected === undefined || JSON.stringify(saved) !== expected) throw corrupt();
+    return saved;
+  }
+  async #head(key) { return head(await io(() => this.store.read(headPath(key)))); }
+  async #bucket(key, id) { return bucket(await io(() => this.store.read(bucketPath(key, id))), key, id); }
+  async #available(key) { const value = await this.#head(key); if (value && value.state !== 'active') throw closed(); }
+  async #assertOne(key, value) {
+    const id = refKey(value), part = bucketKey(id), before = await this.#head(key);
+    if (!before || before.state !== 'active' || !before.buckets[part]) throw closed();
+    const row = await this.#bucket(key, part);
+    if (!row || row.state !== 'active' || !row.refs[id] || row.refs[id].state === 'erased') throw closed();
+    const after = await this.#head(key);
+    if (!after || after.state !== 'active' || !after.buckets[part]) throw closed();
+  }
+  async #assertBoth(value) { await this.#assertOne(author(value.ownerId), value); await this.#assertOne(value.podId, value); }
+  async #enroll(key, value) {
+    const id = refKey(value), part = bucketKey(id);
+    await this.#change(headPath(key), current => {
+      const row = head(current);
+      if (row && row.state !== 'active') throw closed();
+      if (row?.buckets[part]) return current;
+      return { schemaVersion: 1, state: 'active', buckets: { ...row?.buckets, [part]: true } };
+    }, head);
+    await this.#change(bucketPath(key, part), current => {
+      const row = bucket(current, key, part);
+      if (row && row.state !== 'active' || row?.refs[id]?.state === 'erased') throw closed();
+      if (row?.refs[id]) return current;
+      if (Object.keys(row?.refs || {}).length >= 128) throw full();
+      return { schemaVersion: 1, state: 'active', refs: { ...row?.refs, [id]: value } };
+    }, raw => bucket(raw, key, part));
+    await this.#assertOne(key, value);
+  }
+  async register(input) {
+    const value = scope(input);
+    await this.#available(author(value.ownerId)); await this.#available(value.podId);
+    await this.#enroll(author(value.ownerId), value); await this.#enroll(value.podId, value);
+    await this.#assertBoth(value);
+    return { registered: true, referenceId: refKey(value) };
+  }
+  async #withBoth(value, operation) {
+    await this.#assertBoth(value);
+    let result, failure, failed = false;
+    try { result = await operation(); } catch (error) { failure = error; failed = true; }
+    await this.#assertBoth(value);
+    if (failed) throw failure;
+    return result;
+  }
+  async stage(input, content) {
+    const { scope: value, content: body } = captureGroupStage(input, content);
+    await this.register(value);
+    return this.#withBoth(value, () => this.#point.stage(value, body));
+  }
+  async publish(input, revision) { const { scope: value } = captureGroupPublication(input, revision); return this.#withBoth(value, () => this.#point.publish(value, revision)); }
+  async revise(input, change) { const { scope: value, change: edit } = captureGroupChange(input, change); return this.#withBoth(value, () => this.#point.revise(value, edit)); }
+  async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
+
+  async #close(key) {
+    return this.#change(headPath(key), current => {
+      const row = head(current);
+      return !row || row.state === 'closed' ? terminal() : row.state === 'closing' ? current : { ...row, state: 'closing' };
+    }, head);
+  }
+  async closeAuthor(owner) { const value = await this.#close(author(owner)); return { state: value.state }; }
+  async closePod(id) { const value = await this.#close(pod(id)); return { state: value.state }; }
+  async #peerTombstone(key, id, origin) {
+    const part = bucketKey(id);
+    const before = await this.#change(headPath(key), current => {
+      const row = head(current);
+      if (row && row.state !== 'active' || row?.buckets[part]) return current;
+      return { schemaVersion: 1, state: 'active', buckets: { ...row?.buckets, [part]: true } };
+    }, head);
+    // No writer can reach a previously unregistered bucket behind a closed head.
+    if (before.state === 'closed' || !before.buckets[part]) return;
+    await this.#change(bucketPath(key, part), current => {
+      const row = bucket(current, key, part);
+      if (row?.state === 'closed') return current;
+      if (row?.refs[id]?.state === 'erased') {
+        if (row.refs[id].peer !== origin) throw corrupt();
+        return current;
+      }
+      // Active slots never disappear/evict; a full bucket already excludes this
+      // absent key. Once closing, registrations are forbidden regardless of size.
+      if (!row?.refs[id] && Object.keys(row?.refs || {}).length >= 128) return current;
+      return { schemaVersion: 1, state: row?.state || 'active', refs: { ...row?.refs, [id]: removed(key, id, origin) } };
+    }, raw => bucket(raw, key, part));
+  }
+  async #erase(key, input) {
+    const limit = options(input, ['limit']), closedHead = await this.#close(key);
+    if (closedHead.state === 'closed') return { erased: true };
+    const part = Object.keys(closedHead.buckets)[0];
+    const snapshot = await this.#change(bucketPath(key, part), current => {
+      const row = bucket(current, key, part);
+      return !row || row.state === 'closed' ? terminal() : row.state === 'closing' ? current : { ...row, state: 'closing' };
+    }, raw => bucket(raw, key, part));
+    const selected = Object.keys(snapshot.refs || {}).slice(0, limit);
+    for (const id of selected) {
+      const value = snapshot.refs[id];
+      if (value.state !== 'erased') {
+        const acknowledgement = await io(() => this.#point.erase(value));
+        if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
+      }
+      // Even an erased marker retains a route to the other witness: its worker
+      // may have lost the marker ACK before retiring the counterpart tuple.
+      const peer = value.state === 'erased' ? value.peer : key.startsWith('author_') ? value.podId : author(value.ownerId);
+      await this.#peerTombstone(peer, id, key);
+    }
+    const progress = await this.#change(bucketPath(key, part), current => {
+      const row = bucket(current, key, part);
+      if (row?.state === 'closed') return current;
+      if (row?.state !== 'closing') throw corrupt();
+      const remaining = { ...row.refs }; for (const id of selected) delete remaining[id];
+      return Object.keys(remaining).length ? { ...row, refs: remaining } : terminal();
+    }, raw => bucket(raw, key, part));
+    if (progress.state !== 'closed') return { erased: false };
+    const final = await this.#change(headPath(key), current => {
+      const row = head(current);
+      if (row?.state === 'closed') return current;
+      if (row?.state !== 'closing') throw corrupt();
+      const remaining = { ...row.buckets }; delete remaining[part];
+      return Object.keys(remaining).length ? { ...row, buckets: remaining } : terminal();
+    }, head);
+    return { erased: final.state === 'closed' };
+  }
+  async eraseAuthor(owner, input = {}) { return this.#erase(author(owner), input); }
+  async erasePod(id, input = {}) { return this.#erase(pod(id), input); }
+
+  async #list(key, input) {
+    const limit = options(input, ['limit', 'cursor']), previous = cursor(input.cursor ?? null, key);
+    const observed = await this.#head(key);
+    const parts = Object.keys(observed?.buckets || {});
+    const part = previous && parts.includes(previous.bucket) ? previous.bucket : parts.find(id => !previous || id > previous.bucket);
+    if (!part) return { items: [], nextCursor: null };
+    const state = await this.#bucket(key, part);
+    const nextPart = parts.find(id => id > part);
+    if (!state || state.state === 'closed') return { items: [], nextCursor: nextPart ? cursorFor(key, nextPart, null) : null };
+    const after = previous?.bucket === part ? previous.after : null;
+    const page = await io(() => this.store.page(`${bucketPath(key, part).slice(0, -5)}/refs.json`, { limit, cursor: after, direction: 'asc' }));
+    if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > limit
+      || page.nextCursor !== null && (!referenceId(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+    const items = []; let last = after;
+    for (const row of page.items) {
+      if (!exact(row, ['key', 'value']) || last !== null && row.key <= last) throw corrupt();
+      const value = reference(row.value, key, part, row.key); last = row.key;
+      if (value.state !== 'erased') items.push(value);
+    }
+    return { items, nextCursor: page.nextCursor ? cursorFor(key, part, page.nextCursor) : nextPart ? cursorFor(key, nextPart, null) : null };
+  }
+  async listAuthor(owner, input = {}) { return this.#list(author(owner), input); }
+  async listPod(id, input = {}) { return this.#list(pod(id), input); }
+}

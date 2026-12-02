@@ -86,6 +86,23 @@ const sealed = (value, podId) => ({ ...value, bodyDigest: bodyDigest(value, podI
 const view = value => ({ id: value.id, kind: value.kind, ownerId: value.ownerId, createdAt: value.createdAt,
   updatedAt: value.updatedAt, revision: value.revision, content: structuredClone(value.content) });
 const sameContent = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+export const captureGroupScope = input => checkedScope(input);
+export function captureGroupStage(input, body) {
+  const scope = checkedScope(input);
+  return { scope, content: content(scope.kind, body) };
+}
+export function captureGroupPublication(input, revision) {
+  const scope = checkedScope(input);
+  if (!Number.isInteger(revision) || revision < 1 || revision > 128) throw invalid();
+  return { scope, revision };
+}
+export function captureGroupChange(input, change) {
+  const scope = checkedScope(input);
+  if (!exact(change, ['requestId', 'expectedRevision', 'content'])) throw invalid();
+  const { requestId: id, expectedRevision, content: body } = change;
+  if (!requestKey(id) || !Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+  return { scope, change: { requestId: id, expectedRevision, content: content(scope.kind, body) } };
+}
 function pageOptions(podId, input) {
   if (!podKey(podId) || !plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'direction'].includes(key))) throw invalid();
   const { limit = 20, cursor = null, direction = 'asc' } = input;
@@ -136,7 +153,7 @@ export class PodGroupStore {
     if ((await this.#open(scope)).key !== key) throw corrupt();
   }
   async stage(input, body) {
-    const scope = checkedScope(input), savedContent = content(scope.kind, body), id = idFor(scope), createdAt = this.now();
+    const { scope, content: savedContent } = captureGroupStage(input, body), id = idFor(scope), createdAt = this.now();
     if (!time(createdAt)) throw corrupt();
     const reserved = await this.#change(locatorPath(scope), current => {
       if (current !== null) return current;
@@ -161,8 +178,7 @@ export class PodGroupStore {
     return view(saved);
   }
   async publish(input, expectedRevision) {
-    const scope = checkedScope(input);
-    if (!Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+    const { scope } = captureGroupPublication(input, expectedRevision);
     const found = await this.#open(scope);
     const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
       if (current === null) throw unavailable();
@@ -176,11 +192,7 @@ export class PodGroupStore {
     await this.#stillOpen(scope, found.key); return view(saved);
   }
   async revise(input, change) {
-    const scope = checkedScope(input);
-    if (!exact(change, ['requestId', 'expectedRevision', 'content'])) throw invalid();
-    const { requestId, expectedRevision, content: next } = change;
-    const savedContent = content(scope.kind, next), updatedAt = this.now();
-    if (!requestKey(requestId) || !Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+    const { scope, change: { requestId, expectedRevision, content: savedContent } } = captureGroupChange(input, change), updatedAt = this.now();
     if (!time(updatedAt)) throw corrupt();
     const found = await this.#open(scope);
     const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
