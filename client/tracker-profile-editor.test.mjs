@@ -367,3 +367,89 @@ test('detected release failure cannot be cleared by ordinary ready status from t
     await editor.save(); assert.equal(calls, 1); assert.match(editor.getState().status, /unconfirmed/i);
   }
 });
+
+for (const outcome of ['acknowledged', 'invalid', 'denied', 'conflict', 'reconcile-acknowledged', 'reconcile-write-fenced']) {
+  for (const transition of ['clearPrivate', 'account-switch', 'same-deck-reopen', 'new-pending']) {
+    test(`release reentry: ${outcome} cannot overwrite ${transition}`, async () => {
+      const host = barrier(), actualRelease = host.release, nextResponse = deferred();
+      let editor, reentered = false, nextSave, nextRequest, calls = 0;
+      const markers = [];
+      host.release = marker => {
+        markers.push(copy(marker));
+        const released = actualRelease(marker);
+        if (reentered) return released;
+        reentered = true;
+        if (transition === 'clearPrivate') editor.clearPrivate();
+        else {
+          const accountId = transition === 'same-deck-reopen' ? 'A' : 'B';
+          const deckId = transition === 'same-deck-reopen' ? 'deck' : 'other';
+          void editor.open({ accountId, deckId, discard: true, snapshot: snapshot(profile('New screen'), 20, accountId, deckId) });
+          if (transition === 'new-pending') nextSave = editor.save();
+        }
+        return released;
+      };
+      const fixtureState = await fixture({
+        writeBarrier: host,
+        saveSetup: async request => {
+          calls++;
+          if (calls > 1) { nextRequest = request; return nextResponse.promise; }
+          return outcome.startsWith('reconcile-') ? null : outcome === 'acknowledged' ? acknowledged(request) : { kind: outcome, fieldErrors: { name: 'Old field error' } };
+        },
+        reconcileSave: async request => ({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken,
+          resolution: outcome.slice('reconcile-'.length), snapshot: snapshot(request.submitted.definition, 5) }),
+      });
+      editor = fixtureState.editor;
+      editor.setDraft(profile('OLD_PRIVATE')); editor.preview();
+      const oldGeneration = editor.getState().scope.openGeneration;
+      await editor.save();
+      if (outcome.startsWith('reconcile-')) await editor.reconcile();
+      const state = editor.getState();
+      assert.equal(markers.length, 1, 'The old completion releases only its captured marker once.');
+      if (transition === 'clearPrivate') {
+        assert.equal(state.scope, null); assert.equal(state.acknowledged, null); assert.equal(state.draft, null);
+        assert.equal(state.status, ''); assert.equal(state.pending, false); assert.equal(fixtureState.root.textContent, '');
+      } else {
+        assert.notEqual(state.scope.openGeneration, oldGeneration); assert.equal(state.acknowledged.revision, 20);
+        assert.equal(state.draft.name, 'New screen'); assert.equal(state.dirty, false); assert.equal(state.pending, transition === 'new-pending');
+        assert.equal(state.preview.definition, null); assert.doesNotMatch(fixtureState.root.textContent, /OLD_PRIVATE|Old field error/);
+        assert.equal(state.status, transition === 'new-pending' ? 'Saving setup…' : 'Setup ready.');
+      }
+      if (nextSave) {
+        nextResponse.resolve(acknowledged(nextRequest)); await nextSave;
+        assert.equal(editor.getState().acknowledged.revision, 21); assert.equal(editor.getState().pending, false);
+        assert.equal(markers.length, 2); assert.notEqual(markers[0].requestToken, markers[1].requestToken);
+      }
+    });
+  }
+}
+for (const operation of ['save', 'reconcile']) {
+  for (const failure of ['false', 'throw']) {
+    test(`release reentry: ${operation} ${failure} after teardown stays private`, async () => {
+      const host = barrier(), actualRelease = host.release; let editor;
+      host.release = marker => { actualRelease(marker); editor.clearPrivate(); if (failure === 'throw') throw Error('release after teardown'); return false; };
+      const fixtureState = await fixture({ writeBarrier: host, saveSetup: async request => operation === 'save' ? acknowledged(request) : null,
+        reconcileSave: async request => ({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken, resolution: 'acknowledged', snapshot: snapshot(request.submitted.definition, 5) }) });
+      editor = fixtureState.editor; await editor.save(); if (operation === 'reconcile') await editor.reconcile();
+      assert.equal(editor.getState().acknowledged, null); assert.equal(editor.getState().status, ''); assert.equal(editor.getState().draft, null); assert.equal(fixtureState.root.textContent, '');
+    });
+  }
+}
+for (const draftKind of ['clean-different-baseline', 'clean-same-baseline', 'invalid-partial', 'newer-typing']) {
+  test(`write fence dirty state: ${draftKind}`, async () => {
+    const response = deferred(); let request;
+    const { editor, root } = await fixture({ saveSetup: async () => null, reconcileSave: value => { request = value; return response.promise; } });
+    assert.equal(editor.getState().dirty, false); await editor.save(); const checking = editor.reconcile();
+    if (draftKind === 'invalid-partial') { const amount = input(root, 'r-count.count'); amount.value = '-'; amount.fire('input'); }
+    if (draftKind === 'newer-typing') editor.setDraft(profile('Newer typing'));
+    const nextDefinition = draftKind === 'clean-same-baseline' ? profile() : profile('Other writer');
+    response.resolve({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken, resolution: 'write-fenced', snapshot: snapshot(nextDefinition, 5) });
+    await checking;
+    const state = editor.getState(), expectedDirty = draftKind !== 'clean-same-baseline';
+    assert.equal(state.acknowledged.definition.name, nextDefinition.name); assert.equal(state.dirty, expectedDirty);
+    assert.doesNotMatch(state.status, /setup saved/i);
+    if (draftKind === 'invalid-partial') assert.equal(state.draft.trackers[0].defaults.count, '-');
+    if (draftKind === 'newer-typing') assert.equal(state.draft.name, 'Newer typing');
+    assert.equal(editor.close(), !expectedDirty);
+    if (expectedDirty) assert.match(root.textContent, /Discard unsaved/);
+  });
+}

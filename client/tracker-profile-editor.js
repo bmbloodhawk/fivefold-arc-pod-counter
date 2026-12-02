@@ -259,14 +259,26 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     if (!current(attempt)) return false;
     try { result = callbackOutcome(result); } catch { result = null; }
     const next = validAck(result, attempt);
-    if (next && release(attempt)) { acknowledged = next; dirty = draftGeneration !== attempt.draftGeneration; pending = null; uncertain = null; announce(dirty ? 'Setup saved. Newer unsaved changes remain.' : 'Setup saved.'); return true; }
-    if (result && ['invalid', 'denied', 'conflict'].includes(result.kind) && release(attempt)) {
-      pending = null; uncertain = null;
-      if (draftGeneration === attempt.draftGeneration && result.kind === 'invalid' && result.fieldErrors && typeof result.fieldErrors === 'object') {
-        for (const [key, message] of Object.entries(result.fieldErrors)) if (fields.has(key) && typeof message === 'string' && message.length > 0 && message.length <= 500) fieldError(key, message);
+    if (next) {
+      const released = release(attempt);
+      // Host release may synchronously retire this UI or start another attempt.
+      if (!current(attempt)) return false;
+      if (released) {
+        acknowledged = next; dirty = draftGeneration !== attempt.draftGeneration; pending = null; uncertain = null;
+        announce(dirty ? 'Setup saved. Newer unsaved changes remain.' : 'Setup saved.'); return true;
       }
-      announce(result.kind === 'conflict' ? 'Setup changed elsewhere. Your draft is kept; explicitly review the latest setup before saving again.' : result.kind === 'denied' ? 'Saving was not permitted. Your draft is kept.' : 'Saving was rejected. Check the setup fields.');
-      return false;
+    }
+    if (result && ['invalid', 'denied', 'conflict'].includes(result.kind)) {
+      const released = release(attempt);
+      if (!current(attempt)) return false;
+      if (released) {
+        pending = null; uncertain = null;
+        if (draftGeneration === attempt.draftGeneration && result.kind === 'invalid' && result.fieldErrors && typeof result.fieldErrors === 'object') {
+          for (const [key, message] of Object.entries(result.fieldErrors)) if (fields.has(key) && typeof message === 'string' && message.length > 0 && message.length <= 500) fieldError(key, message);
+        }
+        announce(result.kind === 'conflict' ? 'Setup changed elsewhere. Your draft is kept; explicitly review the latest setup before saving again.' : result.kind === 'denied' ? 'Saving was not permitted. Your draft is kept.' : 'Saving was rejected. Check the setup fields.');
+        return false;
+      }
     }
     pending = null; uncertain = attempt; announce('Save outcome is unconfirmed. Your draft is kept; saving is blocked until the host verifies this exact attempt.'); return false;
   }
@@ -279,11 +291,18 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     try { result = callbackOutcome(result, true); } catch { result = null; }
     let next = null;
     try { if (result?.kind === 'resolved' && result.requestToken === requestToken && sameScope(result.scope, requestScope) && result.attemptToken === attempt.requestToken && ['acknowledged', 'write-fenced'].includes(result.resolution)) { next = normalizeSnapshot(result.snapshot); if (!monotonicSnapshot(next) || next.revision < attempt.revision || next.writeState !== 'ready' || result.resolution === 'acknowledged' && (next.revision <= attempt.revision || !equalDefinition(next.definition, attempt.definition))) next = null; } } catch { next = null; }
+    if (!next) { pending = null; announce('Save outcome is still unconfirmed. Saving remains blocked.'); return false; }
+    const released = release(attempt);
+    if (!current(attempt) || uncertain !== attempt || !sameScope(scope, requestScope)) return false;
     pending = null;
-    if (!next || !release(attempt)) { announce('Save outcome is still unconfirmed. Saving remains blocked.'); return false; }
-    acknowledged = next; uncertain = null;
+    if (!released) { announce('Save outcome is still unconfirmed. Saving remains blocked.'); return false; }
     if (result.resolution === 'acknowledged') dirty = draftGeneration !== attempt.draftGeneration;
-    announce(result.resolution === 'acknowledged' ? dirty ? 'Setup saved. Newer unsaved changes remain.' : 'Setup saved.' : 'The host confirmed a write fence. Your unsaved draft is kept.'); return true;
+    else {
+      const currentDefinition = validation().definition;
+      dirty = dirty || draftGeneration !== attempt.draftGeneration || !currentDefinition || !equalDefinition(currentDefinition, next.definition);
+    }
+    acknowledged = next; uncertain = null;
+    announce(result.resolution === 'acknowledged' ? dirty ? 'Setup saved. Newer unsaved changes remain.' : 'Setup saved.' : 'The host confirmed a write fence. Your draft is kept.'); return true;
   }
   return {
     open, close, clearPrivate, save, reconcile, preview: applyPreview,
