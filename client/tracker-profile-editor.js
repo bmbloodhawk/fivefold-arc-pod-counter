@@ -66,7 +66,7 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
       return ['ready', 'unconfirmed'].includes(state) ? state : 'unavailable';
     } catch { return 'unavailable'; }
   }
-  const blocked = () => barrierState() !== 'ready' || acknowledged?.writeState === 'unconfirmed';
+  const blocked = () => !!uncertain || barrierState() !== 'ready' || acknowledged?.writeState === 'unconfirmed';
   const canSave = () => !!scope && !!acknowledged && typeof saveSetup === 'function' && barrierState() !== 'unavailable';
   function announce(message) { status = message; if (statusNode) statusNode.textContent = message; updateControls(); }
   function updateControls() {

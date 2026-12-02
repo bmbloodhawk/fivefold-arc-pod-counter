@@ -357,3 +357,13 @@ test('matching ACK compares maps semantically while preserving tracker array ord
   } });
   await editor.save(); assert.equal(editor.getState().blocked, false); assert.equal(editor.getState().acknowledged.revision, 5);
 });
+
+test('detected release failure cannot be cleared by ordinary ready status from the host', async () => {
+  for (const failure of ['false', 'throw']) {
+    let calls = 0; const host = barrier(), actualRelease = host.release;
+    host.release = marker => { actualRelease(marker); if (failure === 'throw') throw Error('release failed after write'); return false; };
+    const { editor } = await fixture({ writeBarrier: host, saveSetup: async request => { calls++; return acknowledged(request); } });
+    await editor.save(); assert.equal(editor.getState().pending, false); assert.equal(editor.getState().blocked, true);
+    await editor.save(); assert.equal(calls, 1); assert.match(editor.getState().status, /unconfirmed/i);
+  }
+});
