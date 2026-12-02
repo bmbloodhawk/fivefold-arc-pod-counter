@@ -2448,7 +2448,34 @@ export function createRealtimeServer(options = {}) {
             intent = fields.length ? Object.fromEntries(fields) : null;
           } else {
             if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') throw invalid();
-            try { intent = await readJson(req); } catch { throw invalid(); }
+            try {
+              const chunks = []; let size = 0;
+              for await (const chunk of req) {
+                size += chunk.length; if (size > 32 * 1024) throw invalid();
+                chunks.push(chunk);
+              }
+              // This DTO is exactly two string pairs. Decode each JSON string
+              // before checking names, so escaped duplicates cannot be hidden
+              // by JSON.parse's last-member-wins object decoding.
+              const raw = Buffer.concat(chunks).toString('utf8'), pairs = [];
+              const token = /[ \t\r\n]*("(?:\\.|[^"\\])*"|[{}:,])/sy; let position = 0;
+              const take = expected => {
+                token.lastIndex = position;
+                const match = token.exec(raw);
+                if (!match || (expected && match[1] !== expected)) throw invalid();
+                position = token.lastIndex; return match[1];
+              };
+              take('{');
+              for (let index = 0; index < 2; index++) {
+                const name = JSON.parse(take()); take(':');
+                pairs.push([name, JSON.parse(take())]);
+                if (index === 0) take(',');
+              }
+              take('}');
+              if (!/^[ \t\r\n]*$/.test(raw.slice(position)) || pairs[0][0] === pairs[1][0]
+                || pairs.some(([name]) => !['deletionId', 'targetAccountId'].includes(name))) throw invalid();
+              intent = Object.fromEntries(pairs);
+            } catch { throw invalid(); }
           }
           accountDeletion ??= new AccountDeletion({ accountHistory, competitionEraser });
           if (req.method === 'GET') return json(res, 200, intent

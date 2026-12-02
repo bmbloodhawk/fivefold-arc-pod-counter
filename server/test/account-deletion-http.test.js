@@ -166,6 +166,57 @@ for (const contentType of [null, 'text/plain']) test(`HTTP DELETE requires JSON 
   assert.deepEqual(f.snapshot(), before); assert.deepEqual(f.calls.erased, []);
 });
 
+for (const field of ['deletionId', 'targetAccountId']) {
+  const encodedName = field === 'deletionId' ? '"\\u0064eletionId"' : '"target\\u0041ccountId"';
+  const duplicateCases = [
+    ['literal first', intent => `${JSON.stringify(field)}:"different"`, false, false],
+    ['escaped first, reversed order', () => `${encodedName}:"different"`, true, false],
+    ['escaped last', intent => `${JSON.stringify(field)}:"different"`, true, true],
+    ['same value', intent => `${JSON.stringify(field)}:${JSON.stringify(intent[field])}`, false, false],
+    ...[null, 0, true, [], {}, { nested: 'hidden value' }].map(value => [
+      `overwritten ${JSON.stringify(value)}`, () => `${encodedName}:${JSON.stringify(value)}`, false, false,
+    ]),
+  ];
+  for (const [label, firstPair, reverse, escapeLast] of duplicateCases) test(`raw DELETE duplicate ${field}: ${label}`, async t => {
+    const f = await fixture(t), a = await seed(f), intent = intentFor(a), before = f.snapshot();
+    const entries = Object.entries(intent); if (reverse) entries.reverse();
+    const pairs = entries.map(([key, value]) => `${escapeLast && key === field ? encodedName : JSON.stringify(key)}:${JSON.stringify(value)}`);
+    const rawBody = `{${firstPair(intent)},${pairs.join(',')}}`;
+    safeError(await f.request('/api/account', { method: 'DELETE', rawBody }), 400, 'ACCOUNT_DELETION_INPUT');
+    assert.deepEqual(f.snapshot(), before); assert.equal(await f.history.existingAccount(SUBJECT), a);
+    assert.equal(await f.store.read(journal(SUBJECT)), null); assert.deepEqual(f.calls.erased, []);
+    assert.equal(f.calls.ensure + f.calls.legacy, 0);
+  });
+}
+
+const unicodeString = value => '"' + [...value].map(char => '\\u' + char.charCodeAt(0).toString(16).padStart(4, '0')).join('') + '"';
+for (const form of ['escaped names and values', 'reversed order and whitespace', '32 KiB boundary']) test(`raw DELETE accepts unique ${form}`, async t => {
+  const f = await fixture(t), a = await seed(f), intent = intentFor(a);
+  let rawBody = form === 'escaped names and values'
+    ? `{${unicodeString('deletionId')}:${unicodeString(intent.deletionId)},${unicodeString('targetAccountId')}:${unicodeString(a)}}`
+    : ` \r\n{\t"targetAccountId" : ${JSON.stringify(a)} , "deletionId" : ${JSON.stringify(intent.deletionId)} }\n`;
+  if (form === '32 KiB boundary') rawBody += ' '.repeat(32 * 1024 - Buffer.byteLength(rawBody));
+  assert.equal((await f.request('/api/account', { method: 'DELETE', rawBody })).status, 204);
+  assert.deepEqual((await f.request(statusPath(intent))).data, { deletion: { ...intent, step: 5, status: 'complete' } });
+  assert.deepEqual(f.calls.erased, [a]);
+});
+
+for (const form of ['nested value', 'string punctuation', 'non-JSON whitespace', 'non-JSON trailing line separator', 'non-JSON trailing paragraph separator', 'invalid escape', 'unterminated escaped quotes', '32 KiB plus one byte']) test(`raw DELETE rejects ${form} before journal or effects`, async t => {
+  const f = await fixture(t), a = await seed(f), intent = intentFor(a), before = f.snapshot();
+  const valid = JSON.stringify(intent);
+  const rawBody = form === 'nested value' ? JSON.stringify({ ...intent, deletionId: { nested: intent.deletionId } })
+    : form === 'string punctuation' ? JSON.stringify({ ...intent, deletionId: '\",\"targetAccountId\":\"acct_hidden' })
+    : form === 'non-JSON whitespace' ? '\u00a0' + valid
+    : form === 'non-JSON trailing line separator' ? valid + '\u2028'
+    : form === 'non-JSON trailing paragraph separator' ? valid + '\u2029'
+    : form === 'invalid escape' ? valid.replace('deletionId', 'deletion\\x49d')
+    : form === 'unterminated escaped quotes' ? '"' + '\\"'.repeat(8_000)
+    : valid + ' '.repeat(32 * 1024 + 1 - Buffer.byteLength(valid));
+  safeError(await f.request('/api/account', { method: 'DELETE', rawBody }), 400, 'ACCOUNT_DELETION_INPUT');
+  assert.deepEqual(f.snapshot(), before); assert.deepEqual(f.calls.erased, []);
+  assert.equal(await f.store.read(journal(SUBJECT)), null);
+});
+
 test('HTTP DELETE uses only the verified subject and rejects foreign or nonexistent targets', async t => {
   const f = await fixture(t), a = await seed(f), b = await seed(f, OTHER, 'Other B'), before = f.snapshot();
   for (const [token, targetAccountId] of [['other-token', a], ['owner-token', b], ['owner-token', 'acct_missing']]) {
