@@ -2410,6 +2410,7 @@ async function refreshJoinSeats() {
   try {
     const { snapshot } = await transport.inspectRoom(code);
     if ($('#podCode').value.trim().toUpperCase() !== code) return;
+    if (uncertainJoinTables.has(code)) return false;
     const reclaimableSeats = snapshot.seats.filter(seat => seat.claimed && transport.hasStoredReclaimToken(code, seat.seatId));
     // A reclaim token is this phone's proof of ownership. Rejoining should not
     // look like a new setup: the server keeps the existing name and commander.
@@ -2433,6 +2434,7 @@ async function refreshJoinSeats() {
     return availableSeats.length > 0;
   } catch {
     if ($('#podCode').value.trim().toUpperCase() === code) {
+      if (uncertainJoinTables.has(code)) return false;
       dom.joinSeat.innerHTML = '<option value="">Table not available</option>';
       dom.joinSeat.disabled = true;
       dom.joinCodeStatus.textContent = attemptedSavedSeat ? 'Your saved seat could not be rejoined. Try again.' : 'Table not found. Check the code and try again.';

@@ -363,3 +363,35 @@ test('a presentation error after a confirmed response does not recreate claim un
   assert.equal(a.stats.inspectCalls, reads + 1); assert.equal(a.nodes.get('#joinSeatStatus').hidden, true);
   assert.equal(a.stats.claimCalls, 1); assert.equal(f.service.room(f.code).seats[1].name, 'A');
 });
+
+for (const outcome of ['success', 'saved-seat success', 'failure']) test(`a delayed Find ${outcome} cannot overwrite an uncertain claim or its draft`, async t => {
+  const f = await fixture(t), a = joiner(f, 'A'); a.navigate('join');
+  const inspect = a.transport.inspectRoom, gate = deferred(), entered = deferred(); let first = true;
+  t.after(() => gate.resolve());
+  a.transport.inspectRoom = async () => {
+    const result = await inspect();
+    if (first) {
+      first = false; entered.resolve(); await gate.promise;
+      if (outcome === 'failure') throw new Error('Delayed lookup failed');
+    }
+    return result;
+  };
+  const delayedFind = runInContext('refreshJoinSeats()', a.context); await entered.promise;
+  await a.prepare();
+  const claim = a.transport.claimRoom;
+  a.transport.claimRoom = async input => { await claim(input); throw new Error('Response lost'); };
+  await a.submit();
+  const pendingState = () => ({ draft: a.draft(), seat: a.dom.joinSeat.value, seatHtml: a.dom.joinSeat.html,
+    seatDisabled: a.dom.joinSeat.disabled, status: a.nodes.get('#joinSeatStatus').textContent,
+    codeStatus: a.dom.joinCodeStatus.textContent, deckLoads: a.stats.deckLoads });
+  const before = pendingState();
+  assert.equal(before.seatDisabled, true); assert.equal(before.seat, '');
+  assert.match(before.status, /could not.*confirm/i);
+  // Even a newly available saved credential must not turn this old lookup into reclaim.
+  if (outcome === 'saved-seat success') a.transport.hasStoredReclaimToken = (code, seatId) => seatId === 0;
+  gate.resolve(); await delayedFind;
+  assert.deepEqual(pendingState(), before, 'an old lookup must leave pending guidance and every setup field intact');
+  await a.submit();
+  assert.equal(a.stats.claimCalls, 1); assert.equal(a.shown.length, 0); assert.equal(a.errors.length, 0);
+  assert.equal(f.service.room(f.code).seats.filter(seat => seat.claimed).length, 2);
+});
