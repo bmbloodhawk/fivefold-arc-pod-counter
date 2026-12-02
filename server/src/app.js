@@ -2084,14 +2084,6 @@ export class RoomService {
     if (!record?.room || !tokenMatches(hostRecoveryKey, decodedHash(record.hostRecoveryKeyHash))) {
       throw Object.assign(new Error("The host recovery key did not match this room"), { status: 403, code: "HOST_RECOVERY_DENIED" });
     }
-    // Another request may have recovered or replaced this room during the read.
-    const current = this.rooms.get(code);
-    if (current) {
-      if (!tokenMatches(hostRecoveryKey, current.hostRecoveryKeyHash)) {
-        throw Object.assign(new Error("The host recovery key did not match this room"), { status: 403, code: "HOST_RECOVERY_DENIED" });
-      }
-      return { snapshot: this.snapshot(current), restored: false };
-    }
     const room = this.hydrateRecoveryRecord(code, record);
     room.version += 1;
     this.recordLedger(room, "room_restored", room.hostSeatId, { restoredAt: this.now() });
