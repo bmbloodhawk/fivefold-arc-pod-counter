@@ -228,3 +228,156 @@ test('UTF-8 aggregate byte guard rejects atomically before count cap and never e
   assert.ok(bytes <= TRACKER_SETUP_LIMITS.bytes);
   t.diagnostic(`${Object.keys(before.profiles).length} large definitions serialize to ${bytes} bytes; next denied at ${TRACKER_SETUP_LIMITS.bytes}-byte engineering guard.`);
 });
+test('setup account IDs accept the reviewed authority grammar including underscores', () => {
+  assert.equal(trackerSetupPath('acct_owner_1'), 'account-history/tracker-setups/acct_owner_1.json');
+  assert.doesNotThrow(() => trackerSetupPath('acct_' + 'x'.repeat(100)));
+  assert.throws(() => trackerSetupPath('acct_' + 'x'.repeat(101)));
+});
+
+test('terminal account purge bypasses ordinary approval and leaves only permanent metadata', async () => {
+  const { setups, storage } = await paidPair();
+  const terminal = fixture({ store: storage, authorize: async () => false, coordinateSelection: () => false,
+    eligibility: async () => { throw new Error('Terminal cleanup consulted paid access'); } }).setups;
+  const result = await terminal.eraseAccount(A);
+  assert.equal(result.closed, true); assert.equal(result.erased, true); assert.equal(result.freeDeckId, null);
+  assert.deepEqual(result.profiles, {}); assert.equal(result.revision, 4);
+  const raw = await storage.read(trackerSetupPath(A));
+  assert.equal(JSON.stringify(raw).includes('<Tally>'), false);
+  assert.equal(JSON.stringify(raw).includes('defaults'), false);
+  assert.equal((await terminal.eraseAccount(A)).revision, 4);
+  const fresh = fixture({ store: storage }).setups;
+  await assert.rejects(fresh.save(A, 'deck_new', { revision: 4, definition: definition() }), code('TRACKER_STORE_CLOSED'));
+});
+
+test('purge works after close and on an absent root without deleting its fence', async () => {
+  const { setups, storage } = fixture();
+  await setups.save(A, 'deck_a', { revision: 0, definition: definition('Private original') });
+  await setups.close(A, 1);
+  assert.equal((await setups.read(A)).profiles.deck_a.name, 'Private original');
+  const erased = await setups.eraseAccount(A);
+  assert.equal(erased.revision, 3); assert.equal(erased.erased, true); assert.deepEqual(erased.profiles, {});
+  const absent = await setups.eraseAccount(B);
+  assert.equal(absent.closed, true); assert.equal(absent.revision, 1); assert.deepEqual(absent.profiles, {});
+  assert.notEqual(await storage.read(trackerSetupPath(B)), null);
+  assert.equal((await setups.eraseAccount(B)).revision, 1);
+});
+
+test('source-deck purge retains other bodies, clears only affected selection and never promotes', async () => {
+  const { setups, storage } = await paidPair();
+  const erased = await setups.eraseDeck(A, 'deck_a');
+  assert.equal(erased.closed, false); assert.equal(erased.freeDeckId, null);
+  assert.equal(erased.closedDecks.deck_a, true); assert.equal(Object.hasOwn(erased.profiles, 'deck_a'), false);
+  assert.equal(erased.profiles.deck_b.name, 'B');
+  const raw = await storage.read(trackerSetupPath(A)); assert.equal(raw.profiles.deck_b.includes('B'), true);
+  assert.equal((await setups.eraseDeck(A, 'deck_a')).revision, erased.revision);
+  const fresh = fixture({ store: storage, eligibility: async () => ({ paidThrough: 5000 }), now: () => 1000 }).setups;
+  for (const operation of [
+    () => fresh.save(A, 'deck_a', { revision: erased.revision, definition: definition('Resurrect') }),
+    () => fresh.select(A, 'deck_a', erased.revision),
+    () => fresh.move(A, 'deck_b', 'deck_a', erased.revision),
+    () => fresh.move(A, 'deck_a', 'deck_new', erased.revision),
+    () => fresh.remove(A, 'deck_a', erased.revision),
+  ]) await assert.rejects(operation(), code('TRACKER_DECK_CLOSED'));
+});
+
+test('absent source-deck tombstone blocks first writes while ordinary setup removal permits recreation', async () => {
+  const { setups } = fixture(); const closed = await setups.eraseDeck(A, 'deck_gone');
+  assert.equal(closed.revision, 1); assert.deepEqual(closed.profiles, {}); assert.equal(closed.closedDecks.deck_gone, true);
+  await assert.rejects(setups.save(A, 'deck_gone', { revision: 1, definition: definition() }), code('TRACKER_DECK_CLOSED'));
+  await setups.save(A, 'deck_a', { revision: 1, definition: definition() }); await setups.remove(A, 'deck_a', 2);
+  await setups.save(A, 'deck_a', { revision: 3, definition: definition('Intentionally recreated') });
+  const result = await setups.read(A); assert.equal(result.profiles.deck_a.name, 'Intentionally recreated');
+  assert.equal(result.closedDecks.deck_gone, true); assert.equal(Object.hasOwn(result.closedDecks, 'deck_a'), false);
+});
+
+for (const action of ['save', 'move']) test(`real REST 412 rejects a delayed ${action} after source erasure`, async t => {
+  const entered = deferred(), release = deferred(); let hold = false;
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async () => { if (hold) { hold = false; entered.resolve(); await release.promise; } } });
+  t.after(() => rest.close());
+  const ledger = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  ledger.accessToken = async () => 'local-fixture-only'; const { setups } = fixture({ store: ledger });
+  await setups.save(A, 'deck_a', { revision: 0, definition: definition('ORIGINAL PRIVATE') });
+  await setups.select(A, 'deck_a', 1); hold = true;
+  const pending = action === 'save'
+    ? setups.save(A, 'deck_a', { revision: 2, definition: definition('DELAYED PRIVATE') })
+    : setups.move(A, 'deck_a', 'deck_new', 2);
+  await entered.promise;
+  const settled = pending.then(() => undefined, () => undefined);
+  try { await setups.eraseDeck(A, action === 'save' ? 'deck_a' : 'deck_new'); } finally { release.resolve(); await settled; }
+  await assert.rejects(pending, e => ['TRACKER_DECK_CLOSED', 'TRACKER_REVISION_CONFLICT'].includes(e.code));
+  assert.equal(rest.conflicts, 1); const current = await setups.read(A);
+  const removed = action === 'save' ? 'deck_a' : 'deck_new'; assert.equal(Object.hasOwn(current.profiles, removed), false);
+  assert.equal(current.closedDecks[removed], true);
+});
+
+test('lost purge acknowledgement is unresolved but fixed-target retry observes the same permanent result', async () => {
+  const memory = new MemoryAccountHistoryStore(); let lose = false;
+  const unknown = Object.assign(new Error('Purge acknowledgement unknown'), { code: 'ACK_UNKNOWN' });
+  const store = { read: p => memory.read(p), update: async (p, change) => {
+    const result = await memory.update(p, change); if (lose) { lose = false; throw unknown; } return result;
+  } };
+  const { setups } = fixture({ store }); await setups.save(A, 'deck_a', { revision: 0, definition: definition('Erase me') });
+  lose = true; await assert.rejects(setups.eraseAccount(A), e => e === unknown);
+  const fresh = fixture({ store }).setups; const observed = await fresh.read(A);
+  assert.equal(observed.erased, true); assert.deepEqual(observed.profiles, {});
+  const resumed = await fresh.eraseAccount(A); assert.equal(resumed.revision, observed.revision);
+});
+
+test('marker capacity reserves cleanup slots for admitted bodies without eviction', async () => {
+  const { setups, storage } = fixture({ eligibility: async () => ({ paidThrough: 5000 }), now: () => 1000 });
+  await setups.save(A, 'deck_a', { revision: 0, definition: definition() });
+  const raw = structuredClone(await storage.read(trackerSetupPath(A)));
+  raw.closedDecks = Object.fromEntries(Array.from({ length: TRACKER_SETUP_LIMITS.closedDecks - 1 }, (_, i) => ['deck_old-' + i, true]));
+  await storage.write(trackerSetupPath(A), raw);
+  await assert.rejects(setups.save(A, 'deck_new', { revision: 1, definition: definition() }), code('TRACKER_STORAGE_LIMIT'));
+  const purged = await setups.eraseDeck(A, 'deck_a');
+  assert.equal(Object.keys(purged.closedDecks).length, TRACKER_SETUP_LIMITS.closedDecks); assert.deepEqual(purged.profiles, {});
+  await assert.rejects(setups.eraseDeck(A, 'deck_never'), code('TRACKER_STORAGE_LIMIT'));
+  assert.deepEqual(await setups.read(A), purged);
+  const erased = await setups.eraseAccount(A); assert.equal(erased.erased, true);
+  assert.equal(Object.keys(erased.closedDecks).length, TRACKER_SETUP_LIMITS.closedDecks);
+});
+
+test('terminal erasure at the revision guard cannot roll over or leave bodies because ordinary writes are disabled', async () => {
+  const { setups, storage } = fixture(); await setups.save(A, 'deck_a', { revision: 0, definition: definition() });
+  const raw = structuredClone(await storage.read(trackerSetupPath(A))); raw.revision = Number.MAX_SAFE_INTEGER;
+  await storage.write(trackerSetupPath(A), raw);
+  const erased = await setups.eraseAccount(A); assert.equal(erased.revision, Number.MAX_SAFE_INTEGER);
+  assert.equal(erased.erased, true); assert.deepEqual(erased.profiles, {});
+});
+test('reserved marker bytes permit cleanup at the ordinary content budget without discarding prior fences', async t => {
+  const large = { name: '😀'.repeat(80), trackers: Array.from({ length: 64 }, (_, i) => ({
+    id: 't' + i.toString().padStart(46, '0'), kind: 'token', label: '😀'.repeat(60), splitTapped: true,
+    defaults: { ready: Number.MAX_SAFE_INTEGER, tapped: Number.MAX_SAFE_INTEGER },
+  })) };
+  const profiles = Object.fromEntries(Array.from({ length: 37 }, (_, i) => ['deck_live-' + i, JSON.stringify(large)]));
+  const closedDecks = Object.fromEntries(Array.from({ length: TRACKER_SETUP_LIMITS.closedDecks - 37 }, (_, i) =>
+    ['deck_' + 'm'.repeat(76) + i.toString().padStart(4, '0'), true]));
+  const { setups, storage } = fixture();
+  const raw = { schemaVersion: 1, accountId: A, revision: 50, closed: false, freeDeckId: 'deck_live-0', profiles, closedDecks };
+  const bytes = Buffer.byteLength(JSON.stringify(raw));
+  assert.ok(bytes > TRACKER_SETUP_LIMITS.bytes); assert.ok(bytes <= TRACKER_SETUP_LIMITS.bytes + TRACKER_SETUP_LIMITS.closureBytes);
+  await storage.write(trackerSetupPath(A), raw);
+  const erasedDeck = await setups.eraseDeck(A, 'deck_live-0');
+  assert.equal(erasedDeck.freeDeckId, null); assert.equal(Object.keys(erasedDeck.profiles).length, 36);
+  assert.equal(Object.keys(erasedDeck.closedDecks).length, Object.keys(closedDecks).length + 1);
+  for (const id of Object.keys(closedDecks)) assert.equal(erasedDeck.closedDecks[id], true);
+  const erasedAccount = await setups.eraseAccount(A);
+  assert.deepEqual(erasedAccount.profiles, {}); assert.equal(erasedAccount.erased, true);
+  assert.equal(Object.keys(erasedAccount.closedDecks).length, Object.keys(erasedDeck.closedDecks).length);
+  t.diagnostic(`Full content/marker fixture ${bytes} bytes; body guard ${TRACKER_SETUP_LIMITS.bytes}, permanent-marker reserve ${TRACKER_SETUP_LIMITS.closureBytes}. Cleanup preserved every prior fence.`);
+});
+test('malformed deck erasure cannot be interpreted as whole-account erasure', async () => {
+  const { setups } = await paidPair(); const before = await setups.read(A);
+  await assert.rejects(setups.eraseDeck(A, null), code('INVALID_TRACKER_REQUEST'));
+  assert.deepEqual(await setups.read(A), before);
+});
+for (const executable of ['getter', 'toJSON']) test(`corrupt profile-map ${executable} never executes during state validation`, async () => {
+  const { setups, storage } = fixture(); let calls = 0;
+  const profiles = executable === 'getter'
+    ? Object.defineProperty({}, 'deck_a', { enumerable: true, get() { calls++; return '{}'; } })
+    : { toJSON() { calls++; return {}; } };
+  await storage.write(trackerSetupPath(A), { schemaVersion: 1, accountId: A, revision: 1, closed: false, profiles });
+  await assert.rejects(setups.read(A), code('INVALID_TRACKER_STATE'));
+  assert.equal(calls, 0);
+});
