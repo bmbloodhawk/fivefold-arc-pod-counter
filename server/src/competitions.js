@@ -30,15 +30,22 @@ function normalizeScope(input) {
 export const scopePath = (kind, id) => `competitions/${kind === 'pod' ? 'pods' : 'tournaments'}/${id}.json`;
 const directoryPath = 'competitions/directory.json';
 const active = member => member?.status === 'active';
+const POD_CONTENT_ERASE_LIMIT = 20;
+const podDeletionUnavailable = () => competitionError('Pod deletion could not be confirmed. Try again.', 503, 'POD_DELETION_UNAVAILABLE');
+const deletionObject = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value))
+  && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
 
 // Numerical scope records never contain account IDs, names, or correction free
 // text. The optional identity store selects scoped storage during integration;
 // deployment keeps the legacy default until the compatible-writer rollout gate.
 export class Competitions {
   constructor({ store, now = () => Date.now(), createId = () => randomBytes(18).toString('base64url'), identityStore = null,
-    scopeStore = null, createPartitionedGroups = Boolean(scopeStore), podOwnershipEnabled = false } = {}) {
+    scopeStore = null, createPartitionedGroups = Boolean(scopeStore), podOwnershipEnabled = false, podContentEraser = null } = {}) {
     if (!store?.read || !store?.update) throw new TypeError('Competition storage requires conditional updates.');
     this.store = coordinateCompetitionWrites(store); this.now = now; this.createId = createId;
+    if (podContentEraser !== null && typeof podContentEraser?.erasePod !== 'function') throw new TypeError('Pod content cleanup requires an erasePod method.');
+    this.podContentEraser = podContentEraser;
     this.identityStore = identityStore;
     if (scopeStore && !identityStore) throw new TypeError('Partitioned group control requires scoped identities.');
     this.scopeStore = scopeStore;
@@ -320,20 +327,40 @@ export class Competitions {
     await this.#finishPodDeletion(id);
     return { deleted: true };
   }
+  async #erasePodContent(id) {
+    let erased;
+    try {
+      const marker = await this.store.read(scopePath('pod', id));
+      if (!deletionObject(marker, ['schemaVersion', 'id', 'kind', 'deleted', 'deletedAt'])
+        || marker.schemaVersion !== 1 || marker.id !== id || marker.kind !== 'pod' || marker.deleted !== true
+        || !Number.isSafeInteger(marker.deletedAt) || marker.deletedAt < 0) throw podDeletionUnavailable();
+      // One registry batch per repair call; its permanent fences/progress own resumption.
+      const result = await this.podContentEraser.erasePod(id, { limit: POD_CONTENT_ERASE_LIMIT });
+      if (!deletionObject(result, ['erased']) || typeof result.erased !== 'boolean') throw podDeletionUnavailable();
+      erased = result.erased;
+    } catch { throw podDeletionUnavailable(); }
+    if (!erased) throw competitionError('Pod deletion is still removing its content. Try again.', 409, 'POD_DELETION_PENDING');
+  }
   async #finishPodDeletion(id) {
-    // Called only after reading/writing a durable deletion marker. A later list
-    // read can finish this step if the process stopped between the two writes.
-    await this.store.update(directoryPath, current => {
-      if (current?.deletedScopes?.[id]) return current;
-      const directory = structuredClone(normalizeDirectory(current));
-      directory.deletedScopes[id] = true;
-      for (const key of Object.keys(directory.aliases)) if (key.startsWith(id + '_')) delete directory.aliases[key];
-      for (const memberships of Object.values(directory.scopes)) delete memberships[id];
-      for (const [key, binding] of Object.entries(directory.tables)) {
-        if (binding.kind === 'pod' && binding.id === id) delete directory.tables[key];
-      }
-      return directory;
-    });
+    // Supply cleanup on every deletion/repair instance before social exposure,
+    // independently of navigation/write flags. No seam preserves legacy behavior.
+    if (this.podContentEraser) await this.#erasePodContent(id);
+    try {
+      await this.store.update(directoryPath, current => {
+        if (current?.deletedScopes?.[id]) return current;
+        const directory = structuredClone(normalizeDirectory(current));
+        directory.deletedScopes[id] = true;
+        for (const key of Object.keys(directory.aliases)) if (key.startsWith(id + '_')) delete directory.aliases[key];
+        for (const memberships of Object.values(directory.scopes)) delete memberships[id];
+        for (const [key, binding] of Object.entries(directory.tables)) {
+          if (binding.kind === 'pod' && binding.id === id) delete directory.tables[key];
+        }
+        return directory;
+      });
+    } catch (error) {
+      if (this.podContentEraser) throw podDeletionUnavailable();
+      throw error;
+    }
   }
   async list(accountId) {
     // First-time account users have no memberships; reads never create an identity.
