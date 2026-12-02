@@ -20,7 +20,7 @@ for (const format of ['commander', 'casual', 'custom']) test(`${format} join off
 });
 for (const format of ['casual', 'custom']) test(`${format} claim does not submit stale hidden partner fields from a previous Commander Table`, async () => {
   let submit, claimed;
-  const context = createContext({ joinGameFormat: format, joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0,
+  const context = createContext({ joinGameFormat: format, joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0, uncertainJoinTables: new Map(),
     $: selector => selector === '#joinForm' ? { addEventListener(type, fn) { submit = fn; } } : { value: selector === '#podCode' ? 'ABC123' : 'P2' },
     FormData: class { get(key) { return key === 'joinCommanderCount' ? '2' : 'Player'; } },
     dom: { joinCommanderNames: {}, joinSeat: { value: 'P2' }, joinSeatView: { hidden: false }, joinSeatClaim: {} },

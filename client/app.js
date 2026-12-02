@@ -246,6 +246,7 @@ const unlockedAchievementsByGame = new Map();
 let resolvedRadiationTurnKey = null;
 let selectedDeckId = ''; let setupDecks = []; let commanderDecks = []; let joinGameFormat = 'commander'; let savedDecks = []; let editingDeckId = null; let deckCommanderColors = [];
 let joinSeatRecovery = null; let joinSubmitAttempt = null; let joinSetupRevision = 0;
+const uncertainJoinTables = new Map();
 let commanderSetupDraft = null; let pendingNextGameSetup = false;
 let nextGameConfirmation = null; let nextGameStarterPending = false; let nextGameStartPending = false;
 let gameStartRequest = null;
@@ -1393,7 +1394,7 @@ function syncGameWakeLock() {
 function showView(view) {
   if (view !== dom.joinSeatView) {
     joinSetupRevision++;
-    if (joinSubmitAttempt && !joinSubmitAttempt.sent) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; }
+    if (joinSubmitAttempt) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; }
   }
   if (pendingTableCreation) pendingTableCreation.foreground = false;
   if ([dom.game, dom.lobby, dom.intermission].includes(view)) backgroundTableEpoch = null;
@@ -2284,18 +2285,24 @@ function currentJoinAttempt(attempt) {
   return joinSubmitAttempt === attempt && joinSetupRevision === attempt.navigation
     && $('#podCode').value.trim().toUpperCase() === attempt.code && dom.joinSeatView?.hidden !== true;
 }
+function showUnconfirmedJoin(code) {
+  if ($('#podCode').value.trim().toUpperCase() !== code) return;
+  joinSeatRecovery = { code, reason: 'unconfirmed' };
+  const status = $('#joinSeatStatus');
+  status.hidden = false; $('#joinSeatRetryButton').hidden = true;
+  status.textContent = 'Your join could not yet be confirmed. Your details are kept. Check with the host before trying again.';
+  dom.joinSeat.innerHTML = '<option value="">Join confirmation pending</option>'; dom.joinSeat.disabled = true;
+  showJoinStep(2); showView(dom.joinSeatView); renderJoinSeatClaim(); status.focus();
+}
 async function recoverJoinSeatChoice(attempt, reason, takenSeat, snapshot) {
   if (!currentJoinAttempt(attempt)) return;
   joinSeatRecovery = { code: attempt.code, reason, takenSeat };
   const status = $('#joinSeatStatus'); const retry = $('#joinSeatRetryButton');
   const prefix = reason === 'taken' ? `${takenSeat} was taken. Your details are kept.` : 'Your details are kept.';
-  status.hidden = false; retry.hidden = reason === 'unconfirmed';
+  status.hidden = false; retry.hidden = false;
   dom.joinSeat.innerHTML = '<option value="">Choose another seat</option>'; dom.joinSeat.disabled = true;
-  status.textContent = reason === 'unconfirmed'
-    ? 'Your join could not be confirmed. Your details are kept. Check with the host before trying again.'
-    : `${prefix} Checking available seats…`;
+  status.textContent = `${prefix} Checking available seats…`;
   showJoinStep(2); renderJoinSeatClaim();
-  if (reason === 'unconfirmed') { status.focus(); return; }
   try {
     if (!snapshot) snapshot = (await transport.inspectRoom(attempt.code)).snapshot;
     if (!currentJoinAttempt(attempt)) return;
@@ -2325,7 +2332,7 @@ async function submitJoinForm(event) {
   if (joinSubmitAttempt) return;
   const code = $('#podCode').value.trim().toUpperCase(); const ownerPlayerId = dom.joinSeat.value;
   const replacingSeat = joinSeatRecovery?.code === code;
-  if (joinSeatRecovery?.code === code && joinSeatRecovery.reason === 'unconfirmed') return;
+  if (uncertainJoinTables.has(code)) { showUnconfirmedJoin(code); return; }
   if (!/^P[1-8]$/.test(ownerPlayerId) || dom.joinSeat.disabled) {
     if (joinSeatRecovery?.code === code) {
       if (!dom.joinSeat.disabled) $('#joinSeatStatus').textContent = 'Choose an available seat before confirming. Your details are kept.';
@@ -2353,17 +2360,26 @@ async function submitJoinForm(event) {
     }
     const accountToken = await currentAccountToken().catch(() => null);
     if (!currentJoinAttempt(attempt)) return;
+    if (uncertainJoinTables.has(code)) { showUnconfirmedJoin(code); return; }
     attempt.sent = true;
+    uncertainJoinTables.set(code, attempt);
     const result = await transport.claimRoom({ code, seatId, name: ownerName, commanderCount, commanderNames, commanderColors, accountToken, newSeatOnly: replacingSeat });
     if (result?.ignored) return;
     if (!result?.snapshot) throw new Error('Join response was not confirmed');
+    if (uncertainJoinTables.get(code) === attempt) uncertainJoinTables.delete(code);
+    attempt.sent = false;
     joinSeatRecovery = null; showSharedGame(result.snapshot);
     if (result.competitionWarning) showError(new Error(result.competitionWarning));
   } catch (error) {
+    // A definitive rejection resolves this Table's attempt even after navigation.
+    if (attempt.sent && error.status >= 400 && error.status < 500) {
+      if (uncertainJoinTables.get(code) === attempt) uncertainJoinTables.delete(code);
+      attempt.sent = false;
+    }
     if (!currentJoinAttempt(attempt)) return;
     if (error.status === 403 && error.code === 'SEAT_RESERVED') { attempt.sent = false; await recoverJoinSeatChoice(attempt, 'taken', ownerPlayerId); }
     else if (error.status === 409 && error.code === 'GAME_IN_PROGRESS') { attempt.sent = false; await recoverJoinSeatChoice(attempt, 'started', ownerPlayerId); }
-    else if (attempt.sent && (!error.status || error.status >= 500)) await recoverJoinSeatChoice(attempt, 'unconfirmed', ownerPlayerId);
+    else if (uncertainJoinTables.get(code) === attempt) showUnconfirmedJoin(code);
     else showError(error);
   } finally {
     if (joinSubmitAttempt === attempt) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; renderJoinSeatClaim(); }
@@ -2387,7 +2403,7 @@ async function refreshJoinSeats() {
     dom.joinCodeStatus.textContent = 'Enter the six-character table code.';
     return false;
   }
-  if (joinSeatRecovery?.code === code && joinSeatRecovery.reason === 'unconfirmed') { showJoinStep(2); showView(dom.joinSeatView); renderJoinSeatClaim(); return false; }
+  if (uncertainJoinTables.has(code)) { showUnconfirmedJoin(code); return false; }
   joinSeatRecovery = null; $('#joinSeatStatus').hidden = true; $('#joinSeatRetryButton').hidden = true;
   dom.joinCodeStatus.textContent = 'Checking table…';
   let attemptedSavedSeat = false;

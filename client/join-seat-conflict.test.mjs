@@ -65,7 +65,7 @@ function joiner(f, name, tokens = new Map()) {
     joinCommanderNames: { querySelector(selector) { return { dataset: { commanderColors: colors[Number(/commanderName(\d+)/.exec(selector)[1])] } }; } },
   };
   dom.views = [dom.joinSeatView, dom.join, dom.landing, dom.game, dom.lobby, dom.intermission];
-  const context = createContext({ $: node, $$: () => [], dom, transport, joinGameFormat: 'commander', joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0,
+  const context = createContext({ $: node, $$: () => [], dom, transport, joinGameFormat: 'commander', joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0, uncertainJoinTables: new Map(),
     selectedDeckId: '', state: null, pendingTableCreation: null, backgroundTableEpoch: null, activeTableRecoveryEpoch: null,
     competitionHub: { clearPending() {} }, window: { scrollTo() {} }, dialLayout: { update() {} }, syncGameWakeLock() {}, clearActiveTable() {}, cancelActiveTableRecovery() {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(key) { return this.fields[key]; } }, normaliseIdentity: values => values,
@@ -276,4 +276,90 @@ test('conflict status and manual refresh are available inside the visible seat s
   const step = page.slice(page.indexOf('<section class="join-step" data-join-step="2"'), page.indexOf('<section class="join-step" data-join-step="3"'));
   assert.match(step, /id="joinSeatStatus"[^>]*(?:role="status"|aria-live="polite")/);
   assert.match(step, /id="joinSeatRetryButton"[^>]*type="button"/);
+});
+
+test('same-table navigation while a sent claim is unresolved cannot produce a second claim', async t => {
+  const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
+  const claim = a.transport.claimRoom, gate = deferred(), entered = deferred(); let first = true;
+  t.after(() => gate.resolve());
+  a.transport.claimRoom = async input => {
+    const result = await claim(input);
+    if (first) { first = false; entered.resolve(); await gate.promise; throw new Error('Response lost'); }
+    return result;
+  };
+  const pending = a.submit(); await entered.promise;
+  a.navigate('join'); await a.prepare();
+  gate.resolve(); await pending; await a.submit();
+  assert.equal(f.service.room(f.code).seats.filter(seat => seat.claimed).length, 2);
+  assert.equal(a.stats.claimCalls, 1);
+});
+
+test('looking up another Table does not forget an unresolved claim for the first Table', async t => {
+  const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
+  const claim = a.transport.claimRoom; let first = true;
+  a.transport.claimRoom = async input => {
+    const result = await claim(input);
+    if (first) { first = false; throw new Error('Response lost'); }
+    return result;
+  };
+  await a.submit();
+  const host = (await f.call('/api/connections', { body: {} })).connectionId;
+  const next = await f.call('/api/rooms', { connectionId: host, body: { playerCount: 2, startingLife: 40 } });
+  a.navigate('join'); a.nodes.get('#podCode').value = next.snapshot.code; await a.prepare();
+  a.navigate('join'); a.nodes.get('#podCode').value = f.code; await a.prepare(); await a.submit();
+  assert.equal(f.service.room(f.code).seats.filter(seat => seat.claimed).length, 2);
+  assert.equal(a.stats.claimCalls, 1);
+});
+
+for (const outcome of ['lost', 'ignored']) test(`a different Table may be joined while the first sent response becomes ${outcome}`, async t => {
+  const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
+  const host = (await f.call('/api/connections', { body: {} })).connectionId;
+  const next = await f.call('/api/rooms', { connectionId: host, body: { playerCount: 2, startingLife: 40 } });
+  const claim = a.transport.claimRoom, gate = deferred(), entered = deferred(); let first = true;
+  t.after(() => gate.resolve());
+  a.transport.claimRoom = async input => {
+    const result = await claim(input);
+    if (first) {
+      first = false; entered.resolve(); await gate.promise;
+      if (outcome === 'ignored') return { ignored: true };
+      throw new Error('Response lost');
+    }
+    return result;
+  };
+  const pending = a.submit(); await entered.promise;
+  a.navigate('join'); a.nodes.get('#podCode').value = next.snapshot.code; await a.prepare(); await a.submit();
+  assert.equal(a.shown.length, 1, 'an uncertain sent claim must not lock unrelated Tables');
+  assert.equal(a.shown[0].code, next.snapshot.code);
+  gate.resolve(); await pending;
+  assert.equal(a.shown.length, 1); assert.equal(a.nodes.get('#joinSeatStatus').hidden, true, 'old failure must not alter the new view');
+  const reads = a.stats.inspectCalls;
+  a.navigate('join'); a.nodes.get('#podCode').value = f.code; await a.prepare(); await a.submit();
+  assert.equal(a.stats.inspectCalls, reads, 'uncertain same-Table lookup must stay blocked');
+  assert.equal(a.stats.claimCalls, 2);
+  assert.equal(f.service.room(f.code).seats.filter(seat => seat.claimed).length, 2);
+  assert.equal(f.service.room(next.snapshot.code).seats.filter(seat => seat.claimed).length, 2);
+});
+
+test('a definitive rejection after navigation releases the original Table guard', async t => {
+  const f = await fixture(t), a = joiner(f, 'A'), b = joiner(f, 'B'); await Promise.all([a.prepare(), b.prepare()]);
+  const claim = a.transport.claimRoom, gate = deferred(), entered = deferred(); let first = true;
+  t.after(() => gate.resolve());
+  a.transport.claimRoom = async input => {
+    if (!first) return claim(input);
+    first = false; await b.submit();
+    try { return await claim(input); } catch (error) { entered.resolve(); await gate.promise; throw error; }
+  };
+  const pending = a.submit(); await entered.promise; a.navigate('landing'); gate.resolve(); await pending;
+  a.navigate('join'); const reads = a.stats.inspectCalls; await a.prepare();
+  assert.equal(a.stats.inspectCalls, reads + 1); assert.equal(a.nodes.get('#joinSeat').value, 'P3');
+  await a.submit(); assert.equal(a.shown.length, 1); assert.equal(f.service.room(f.code).seats[2].name, 'A');
+});
+
+test('a presentation error after a confirmed response does not recreate claim uncertainty', async t => {
+  const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
+  a.context.showSharedGame = () => { throw new Error('Presentation failed'); };
+  await a.submit(); assert.equal(a.stats.claimCalls, 1);
+  a.navigate('join'); const reads = a.stats.inspectCalls; await a.prepare();
+  assert.equal(a.stats.inspectCalls, reads + 1); assert.equal(a.nodes.get('#joinSeatStatus').hidden, true);
+  assert.equal(a.stats.claimCalls, 1); assert.equal(f.service.room(f.code).seats[1].name, 'A');
 });
