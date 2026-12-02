@@ -227,6 +227,61 @@ test('lost publication ACK and exact retries recover one plan; edits and cancell
   assert.equal((await f.history('bob')).data.entries.length, 1);
 });
 
+test('an unpublished record cannot be revised after a lost stage ACK and exact create retry recovers it', async () => {
+  const f = await fixture(), create = { podId: f.pod.id, kind: 'meetup', createRequestId: 'staged_0001', content: meetup() };
+  const original = f.registry.stage.bind(f.registry); let lost = false, stagedId;
+  f.registry.stage = async (...args) => {
+    const staged = await original(...args); stagedId = staged.id;
+    if (!lost) { lost = true; throw new Error('PRIVATE_LOST_STAGE_ACK'); }
+    return staged;
+  };
+  await assert.rejects(f.service.create('alice', f.accounts.alice, create), unavailable);
+  const bodyPath = [...f.store.values.keys()].find(path => path.includes('/entries/') && path.includes(stagedId));
+  const staged = structuredClone(f.store.values.get(bodyPath));
+  assert.equal(staged.state, 'staged'); assert.equal(staged.revision, 1);
+  const edit = { podId: f.pod.id, kind: 'meetup', createRequestId: create.createRequestId,
+    requestId: 'staged_edit_0001', expectedRevision: 1, content: meetup('Saturday') };
+  await assert.rejects(f.service.reviseOwn('alice', f.accounts.alice, edit), { status: 404, code: 'GROUP_CONTENT_UNAVAILABLE' });
+  assert.deepEqual(f.store.values.get(bodyPath), staged, 'Rejected unpublished revision must not change the staged record.');
+  const published = await f.service.create('alice', f.accounts.alice, create);
+  assert.equal(published.data.entry.id, stagedId); assert.equal(published.data.entry.revision, 1);
+  assert.equal((await f.history('bob')).data.entries[0].id, stagedId);
+  const revised = await f.service.reviseOwn('alice', f.accounts.alice, edit);
+  assert.equal(revised.data.entry.id, stagedId); assert.equal(revised.data.entry.revision, 2);
+  assert.equal(revised.data.entry.content.title, 'Saturday');
+});
+
+test('own revision denies access changes during the published guard on success and failure paths', { timeout: 10000 }, async () => {
+  for (const change of ['leave', 'leave-private-failure', 'leave-falsy-failure', 'author-close', 'pod-close']) {
+    const f = await fixture(); const created = await f.create('bob');
+    const bodyPath = [...f.store.values.keys()].find(path => path.includes('/entries/') && path.includes(created.data.entry.id));
+    const before = structuredClone(f.store.values.get(bodyPath));
+    assert.equal(before.state, 'published'); assert.equal(before.revision, 1);
+    const original = f.registry.readPublished.bind(f.registry), entered = deferred(), release = deferred(); let held = false;
+    f.registry.readPublished = async (...args) => {
+      const result = await original(...args);
+      if (!held) {
+        held = true; entered.resolve(); await release.promise;
+        if (change === 'leave-private-failure') throw new Error('PRIVATE_PUBLISHED_GUARD');
+        if (change === 'leave-falsy-failure') throw false;
+      }
+      return result;
+    };
+    const running = f.service.reviseOwn('bob', f.accounts.bob, { ...input(f.pod.id),
+      requestId: 'guard_edit_0001', expectedRevision: 1, content: { text: 'Denied correction' } });
+    const rejected = assert.rejects(running, change.startsWith('leave') ? denied
+      : error => error.status === 409 && error.code === 'GROUP_REGISTRY_CLOSED');
+    await entered.promise;
+    try {
+      if (change.startsWith('leave')) await f.leave('bob');
+      else if (change === 'author-close') await f.registry.closeAuthor(f.accounts.bob);
+      else await f.registry.closePod(f.pod.id);
+    } finally { release.resolve(); }
+    await rejected;
+    assert.deepEqual(f.store.values.get(bodyPath), before, `${change} must preserve the published revision and retry evidence.`);
+  }
+});
+
 test('own scope always derives author from captured account and rejects caller owner or permission fields', async () => {
   const f = await fixture(); const alice = await f.create('alice');
   await assert.rejects(f.service.reviseOwn('bob', f.accounts.bob, { ...input(f.pod.id), requestId: 'revise_0001', expectedRevision: 1, content: { text: 'Stolen edit' } }), error => [404, 409].includes(error.status));

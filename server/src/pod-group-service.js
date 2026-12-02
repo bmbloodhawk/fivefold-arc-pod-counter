@@ -39,7 +39,7 @@ export class PodGroupService {
   constructor({ accountHistory, competitions, registry } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     if (['identity', 'readScope', 'member'].some(key => typeof competitions?.[key] !== 'function')
-      || ['history', 'stage', 'publish', 'revise'].some(key => typeof registry?.[key] !== 'function')) {
+      || ['history', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
       throw new TypeError('Group service requires current Pod authority and registered content.');
     }
     this.competitions = competitions; this.registry = registry;
@@ -108,8 +108,12 @@ export class PodGroupService {
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const { podId, kind, createRequestId, requestId, expectedRevision, content } = input;
     const captured = captureGroupChange({ podId, kind, createRequestId, ownerId: target }, { requestId, expectedRevision, content });
-    return this.#run(subject, target, podId, false,
-      accountId => this.registry.revise({ ...captured.scope, ownerId: accountId }, captured.change),
-      (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
+    return this.#run(subject, target, podId, false, async accountId => {
+      const scope = { ...captured.scope, ownerId: accountId };
+      // An uncertain create can leave a staged record. Keep its exact retry viable.
+      if (!await this.registry.readPublished(scope)) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+      await this.#member(accountId, podId);
+      return this.registry.revise(scope, captured.change);
+    }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
   }
 }
