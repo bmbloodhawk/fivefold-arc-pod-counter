@@ -1,0 +1,67 @@
+/* Explicitly loaded by a future host; no shared stylesheet or page mount. */
+.tracker-profile-editor,
+.tracker-profile-preview {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+  color: var(--ink, #f4ecd9);
+  background: var(--surface, #161616);
+  overflow-wrap: anywhere;
+  line-height: 1.5;
+}
+.tracker-profile-editor *,
+.tracker-profile-preview * { box-sizing: border-box; min-inline-size: 0; }
+.tracker-profile-editor form,
+.tracker-profile-editor .tracker-profile-field,
+.tracker-profile-editor .tracker-profile-row,
+.tracker-profile-preview { display: grid; gap: .75rem; }
+.tracker-profile-editor form { padding: 1rem; }
+.tracker-profile-editor fieldset,
+.tracker-profile-preview fieldset {
+  margin: 0;
+  padding: .75rem;
+  border: 1px solid var(--line, #403d38);
+  border-radius: 5px;
+}
+.tracker-profile-editor legend,
+.tracker-profile-preview legend { max-inline-size: 100%; padding-inline: .25rem; font-weight: 750; }
+.tracker-profile-editor label,
+.tracker-profile-preview label { display: block; font-weight: 600; }
+.tracker-profile-editor input,
+.tracker-profile-editor select,
+.tracker-profile-editor button,
+.tracker-profile-preview button {
+  min-block-size: 48px;
+  max-inline-size: 100%;
+  padding: .75rem;
+  border: 1px solid var(--muted, #afa590);
+  border-radius: 5px;
+  background: var(--surface-2, #202020);
+  color: var(--ink, #f4ecd9);
+  font: inherit;
+  font-size: max(1rem, 1em);
+}
+.tracker-profile-editor input,
+.tracker-profile-editor select { inline-size: 100%; }
+.tracker-profile-editor button,
+.tracker-profile-preview button { min-inline-size: 48px; white-space: normal; overflow-wrap: anywhere; cursor: pointer; }
+.tracker-profile-editor button[type="submit"] { border-color: var(--brass, #d8ae61); background: var(--brass, #d8ae61); color: #1a150c; font-weight: 750; }
+.tracker-profile-editor button:disabled,
+.tracker-profile-preview button:disabled { cursor: default; border-style: dashed; opacity: .65; }
+.tracker-profile-editor :is(input, select, button):focus-visible,
+.tracker-profile-preview button:focus-visible { outline: 3px solid var(--ink, #f4ecd9); outline-offset: 3px; }
+.tracker-profile-editor [aria-invalid="true"] { border: 2px solid var(--danger, #ed866f); }
+.tracker-profile-editor .tracker-profile-error { margin: 0; color: var(--danger, #ed866f); }
+.tracker-profile-editor .tracker-profile-notice { margin: 0; color: var(--muted, #afa590); }
+.tracker-profile-editor .tracker-profile-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.tracker-profile-editor .tracker-profile-actions > button { flex: 1 1 9rem; }
+.tracker-profile-editor .tracker-profile-amounts,
+.tracker-profile-preview .tracker-preview-amounts { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); gap: .75rem; }
+.tracker-profile-preview { margin-block-start: 1rem; padding: 1rem; border: 1px solid var(--brass-dark, #6e552a); }
+.tracker-profile-preview h3,
+.tracker-profile-preview p { margin: 0; }
+.tracker-profile-preview .tracker-preview-control { display: grid; grid-template-columns: 48px minmax(0, 1fr) 48px; gap: .25rem; align-items: center; }
+.tracker-profile-preview .tracker-preview-control label { grid-column: 1 / -1; }
+.tracker-profile-preview output { text-align: center; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.tracker-profile-preview fieldset > button { margin-block-start: .75rem; inline-size: 100%; }
+.tracker-profile-editor [hidden],
+.tracker-profile-preview [hidden] { display: none !important; }
