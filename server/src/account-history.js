@@ -386,6 +386,24 @@ export class AccountHistory {
     return mapping.accountId;
   }
 
+  async existingAccount(providerSubject) {
+    if (typeof providerSubject !== "string" || !providerSubject) throw new TypeError("Account subject is required");
+    return (await this.store.read(`account-history/subjects/${subjectKey(providerSubject)}.json`))?.accountId || null;
+  }
+
+  // Read-only availability: a new profile may have no progression yet. Reading
+  // this whole record must not initialize awards, migrate data or create a user.
+  async isAccountAvailable(accountId) {
+    if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)) return false;
+    const [account, progress] = await Promise.all([
+      this.store.read(accountPath(accountId)), this.store.read(progressPath(accountId)),
+    ]);
+    const plain = value => value && typeof value === 'object' && !Array.isArray(value)
+      && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+    return Boolean(plain(account) && account.accountId === accountId
+      && (progress == null || plain(progress) && (!Object.hasOwn(progress, 'closed') || progress.closed === false)));
+  }
+
   async skinAccess(accountId) {
     const account = (await this.store.read(accountPath(accountId))) || { accountId };
     const grants = Array.isArray(account.skinEntitlements) ? account.skinEntitlements : [];
