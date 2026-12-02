@@ -49,6 +49,8 @@ export class PodGroupService {
     const identityId = await this.competitions.identity(accountId);
     // Canonical readScope can complete existing deleted-Pod directory repair.
     const scope = await this.competitions.readScope('pod', podId);
+    // Scope I/O can outlive closure or replacement of the canonical identity.
+    if (await this.competitions.identity(accountId) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
     this.competitions.member(scope, identityId);
   }
 

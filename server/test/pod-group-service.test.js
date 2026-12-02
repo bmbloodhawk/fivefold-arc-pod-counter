@@ -208,6 +208,64 @@ test('final account loss takes precedence over source results and a later member
   }
 });
 
+test('a closed or changed competition identity during the final scope wait suppresses every source outcome', { timeout: 10000 }, async () => {
+  for (const variant of [
+    { outcome: 'success', erase: true },
+    { outcome: new Error('PRIVATE_SOURCE_FAILURE'), erase: true },
+    { outcome: false, erase: true },
+    { outcome: 'success', erase: false },
+  ]) {
+    const f = await fixture(); await f.create('alice', 'identity_0001', 'Retained member content');
+    const source = f.registry.history.bind(f.registry);
+    f.registry.history = async (...args) => {
+      const result = await source(...args);
+      if (variant.outcome !== 'success') throw variant.outcome;
+      return result;
+    };
+    const canonicalIdentity = f.competitions.identity.bind(f.competitions);
+    const replacement = await canonicalIdentity(f.accounts.alice); let changedIdentity = false;
+    f.competitions.identity = async accountId => {
+      const current = await canonicalIdentity(accountId);
+      return changedIdentity && accountId === f.accounts.bob ? replacement : current;
+    };
+    let scopes = 0;
+    const held = holdOnce(f.competitions, 'readScope', () => ++scopes === 3, true);
+    const running = f.history('bob');
+    const rejected = assert.rejects(running, error => { privateFree({ message: error?.message }); return denied(error); });
+    await held.entered;
+    try {
+      if (variant.erase) {
+        await f.competitions.eraseAccount(f.accounts.bob);
+        await assert.rejects(canonicalIdentity(f.accounts.bob), denied);
+      } else changedIdentity = true;
+      assert.equal(await f.accountHistory.isAccountAvailable(f.accounts.bob), true);
+    } finally { held.release(); }
+    await rejected;
+  }
+});
+
+test('competition identity closure between stage and publication prevents publish dispatch', { timeout: 5000 }, async () => {
+  const f = await fixture(); let scopes = 0, published = 0;
+  const held = holdOnce(f.competitions, 'readScope', () => ++scopes === 2, true);
+  const originalPublish = f.registry.publish.bind(f.registry);
+  f.registry.publish = async (...args) => { published++; return originalPublish(...args); };
+  const running = f.create('bob', 'identity_0001', 'Staged content stays recoverable');
+  const rejected = assert.rejects(running, denied);
+  await held.entered;
+  const bodyPath = [...f.store.values.keys()].find(path => path.includes('/entries/'));
+  const staged = structuredClone(f.store.values.get(bodyPath));
+  try {
+    assert.equal(staged.state, 'staged'); assert.equal(staged.revision, 1);
+    await f.competitions.eraseAccount(f.accounts.bob);
+    await assert.rejects(f.competitions.identity(f.accounts.bob), denied);
+    assert.equal(await f.accountHistory.isAccountAvailable(f.accounts.bob), true);
+  } finally { held.release(); }
+  await rejected;
+  assert.equal(published, 0, 'A post-scope identity check must deny before dispatching publication.');
+  assert.deepEqual(f.store.values.get(bodyPath), staged, 'Competition identity loss must not publish or erase the staged record.');
+  assert.equal(await f.point.readPublished(f.scope('bob', 'identity_0001')), null);
+});
+
 test('lost publication ACK and exact retries recover one plan; edits and cancellation keep its identity', async () => {
   const f = await fixture(), create = { podId: f.pod.id, kind: 'meetup', createRequestId: 'meetup_0001', content: meetup() };
   const original = f.registry.publish.bind(f.registry); let lost = false;
