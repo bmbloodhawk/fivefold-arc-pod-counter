@@ -1,6 +1,7 @@
 import { expireEliminationWindow } from '../test-support/expire-elimination-window.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { createRealtimeServer } from '../src/app.js';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
@@ -206,7 +207,10 @@ test('feature-disabled HTTP deletion erases native and legacy aliases while keep
   await f.identities.setAlias(legacyId, pod.id, 'guest_owned', 'Erase native attestation');
   const disabled = await f.open({ competitionEraser: f.domain });
   assert.equal((await disabled.ok('/api/competitions/config', { token: null })).enabled, false);
-  assert.equal((await disabled.request('/api/account', { method: 'DELETE', token: 'legacy-member' })).status, 204);
+  const targetAccountId = await f.history.existingAccount('legacy-member');
+  assert.match(targetAccountId, /^acct_/);
+  assert.equal((await disabled.request('/api/account', { method: 'DELETE', token: 'legacy-member',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   const current = await f.ok(`/api/competitions/pod/${pod.id}`);
   assert.ok(current.members.some(row => row.name === 'Deleted member'));
   const raw = JSON.stringify(f.database.read('qa.json'));
@@ -252,6 +256,8 @@ for (const native of [false, true]) {
       }
     } } });
     const pod = await f.ok('/api/competitions/pods', post({ name: 'Claim race', displayName: 'Host' }));
+    const targetAccountId = await f.history.existingAccount('host');
+    assert.match(targetAccountId, /^acct_/);
     const host = f.service.createConnection().connectionId;
     const code = f.service.createRoom(host, { playerCount: 2, startingLife: 40 }).snapshot.code;
     const erasureWriter = new FirebasePlaytestLedger({ databaseUrl: f.database.url, clientEmail: 'fixture', privateKey: 'fixture' });
@@ -262,7 +268,8 @@ for (const native of [false, true]) {
     pause = true;
     const binding = f.request('/api/competitions/tables/bind', post({ kind: 'pod', id: pod.id, code }, { connectionId: host }));
     await started;
-    assert.equal((await deletionApp.request('/api/account', { method: 'DELETE' })).status, 204);
+    assert.equal((await deletionApp.request('/api/account', { method: 'DELETE',
+      body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
     release(); assert.equal((await binding).status, 403);
     const key = digest(Buffer.from(f.service.room(code).hostRecoveryKeyHash).toString('base64'));
     assert.equal(await f.domain.tableBinding(key), null);
@@ -278,7 +285,10 @@ for (const native of [false, true]) {
     const code = f.service.createRoom(host, { playerCount: 2, startingLife: 40 }).snapshot.code;
     await f.ok('/api/competitions/tables/bind', post({ kind: 'pod', id: pod.id, code }, { connectionId: host }));
     await f.ok(`/api/rooms/${code}/claim`, post({ seatId: 1, name: 'Private member' }, { token: 'member', connectionId: second }));
-    assert.equal((await f.request('/api/account', { token: 'member', method: 'DELETE' })).status, 204);
+    const targetAccountId = await f.history.existingAccount('member');
+    assert.match(targetAccountId, /^acct_/);
+    assert.equal((await f.request('/api/account', { token: 'member', method: 'DELETE',
+      body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
     await f.ok(`/api/rooms/${code}/start-game`, post({ baseVersion: f.service.room(code).version }, { connectionId: host }));
     await f.ok(`/api/rooms/${code}/adjust`, post({ counter: 'life', delta: -40 }, { token: null, connectionId: second }));
     assert.equal(f.service.room(code).gameResult, null);

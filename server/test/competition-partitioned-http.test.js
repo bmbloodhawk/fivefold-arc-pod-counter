@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { createRealtimeServer } from '../src/app.js';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
@@ -34,7 +35,7 @@ async function fixture(t, databaseOptions) {
     const ok = async (...args) => { const result = await request(...args); assert.ok(result.status >= 200 && result.status < 300, JSON.stringify(result)); return result.data; };
     return { ...instance, domain, scopeStore, request, ok };
   }
-  return { ...await open(), database, open };
+  return { ...await open(), database, open, history };
 }
 const post = (body, extra = {}) => ({ method: 'POST', body, ...extra });
 const privateDto = value => assert.equal(/accountKey|identityId|ownerHash|guestAccessHash|secretHash|identity_/.test(JSON.stringify(value)), false);
@@ -194,6 +195,8 @@ test('stalled native recovery does not delay casual HTTP life changes or add com
 
 test('account deletion cancels an HTTP edit reserved before its account decision', { timeout: 20000 }, async t => {
   const f = await fixture(t), pod = await f.ok('/api/competitions/pods', post({ name: 'Before account deletion', displayName: 'Host' }));
+  const targetAccountId = await f.history.existingAccount('host');
+  assert.match(targetAccountId, /^acct_/);
   const other = await f.open(); let release, entered, held = false;
   const started = new Promise(resolve => { entered = resolve; }), gate = new Promise(resolve => { release = resolve; });
   t.after(() => release());
@@ -205,7 +208,8 @@ test('account deletion cancels an HTTP edit reserved before its account decision
   };
   const editing = f.request(`/api/competitions/pod/${pod.id}/members`, post({ action: 'rename', name: 'Unapproved late name' }));
   await started;
-  assert.equal((await other.request('/api/account', { method: 'DELETE' })).status, 204);
+  assert.equal((await other.request('/api/account', { method: 'DELETE',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   release(); const reply = await editing;
   assert.equal(reply.status, 403);
   const current = await other.domain.readScope('pod', pod.id);
@@ -225,10 +229,13 @@ test('account deletion fences an HTTP edit whose reservation PUT has not arrived
     if (!held && path === target) { held = true; entered(); await gate; }
   } });
   const pod = await f.ok('/api/competitions/pods', post({ name: 'Before delayed PUT', displayName: 'Host' }));
+  const targetAccountId = await f.history.existingAccount('host');
+  assert.match(targetAccountId, /^acct_/);
   const other = await f.open(); target = `/qa/competitions-v2/groups/${pod.id}/head.json`;
   const editing = f.request(`/api/competitions/pod/${pod.id}/members`, post({ action: 'rename', name: 'After deletion' }));
   await started;
-  assert.equal((await other.request('/api/account', { method: 'DELETE' })).status, 204);
+  assert.equal((await other.request('/api/account', { method: 'DELETE',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   release(); assert.equal((await editing).status, 403);
   const current = await other.domain.readScope('pod', pod.id);
   assert.equal(current.name, 'Before delayed PUT'); assert.equal(current.members[pod.me].status, 'erased');

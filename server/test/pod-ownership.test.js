@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { Competitions, scopePath } from '../src/competitions.js';
 import { MemoryAccountHistoryStore, AccountHistory } from '../src/account-history.js';
 import { createRealtimeServer } from '../src/app.js';
@@ -184,7 +185,10 @@ test('the separately configured staging privacy eraser permits only a surviving 
   const invite=await instance.competitions.invite(creator,'pod',pod.id);
   const other=await instance.competitions.joinPod(admin,invite.token,{displayName:'Admin'});
   await instance.competitions.podMemberAction(creator,pod.id,{action:'admin',targetId:other.me,enabled:true});
-  const response=await fetch(`http://127.0.0.1:${instance.server.address().port}/api/account`,{method:'DELETE',headers:{authorization:'Bearer creator'}});
+  const targetAccountId=await history.existingAccount('creator');
+  assert.match(targetAccountId,/^acct_/);
+  const response=await fetch(`http://127.0.0.1:${instance.server.address().port}/api/account`,{method:'DELETE',
+    headers:{authorization:'Bearer creator','content-type':'application/json'},body:JSON.stringify({deletionId:randomUUID(),targetAccountId})});
   assert.equal(response.status,204);
   assert.equal((await instance.competitions.getPod(admin,pod.id)).ownerId,other.me);
 });

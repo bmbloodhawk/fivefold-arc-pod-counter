@@ -1,14 +1,16 @@
 import { expireEliminationWindow } from '../test-support/expire-elimination-window.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { createRealtimeServer } from '../src/app.js';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { MemoryPlaytestLedger } from '../src/playtest-ledger.js';
 
 async function app(t) {
   const competitionStore = new MemoryAccountHistoryStore(); const profileStore = new MemoryAccountHistoryStore();
+  const history = new AccountHistory({ store: profileStore });
   const instance = createRealtimeServer({ appEnv: 'test', competitionStore,
-    accountHistory: new AccountHistory({ store: profileStore }), ledger: new MemoryPlaytestLedger(),
+    accountHistory: history, ledger: new MemoryPlaytestLedger(),
     accountVerifier: { verify: async token => { if (!token) throw Object.assign(new Error('Sign in'), { status: 401 }); return { providerSubject: token }; } } });
   await new Promise(resolve => instance.server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => instance.server.close(resolve)));
@@ -20,7 +22,7 @@ async function app(t) {
       ...(body ? { body: JSON.stringify(body) } : {}) });
     const data = response.status === 204 ? null : await response.json(); return { status: response.status, data };
   };
-  return { ...instance, request, profileStore, competitionStore };
+  return { ...instance, request, profileStore, competitionStore, history };
 }
 
 test('HTTP Pod opt-in/ACL/invite/revoke/leave and account erasure are enforced server-side', async t => {
@@ -38,7 +40,10 @@ test('HTTP Pod opt-in/ACL/invite/revoke/leave and account erasure are enforced s
   assert.equal((await f.request('/api/competitions/join', { token: null, method: 'POST', body: { token: invite.token, displayName: 'Guest' } })).status, 401);
   const joined = await f.request('/api/competitions/join', { token: 'member', method: 'POST', body: { token: invite.token, displayName: 'Member' } });
   assert.equal(joined.status, 200);
-  await f.request('/api/account', { token: 'member', method: 'DELETE' });
+  const targetAccountId = await f.history.existingAccount('member');
+  assert.match(targetAccountId, /^acct_/);
+  assert.equal((await f.request('/api/account', { token: 'member', method: 'DELETE',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   const current = (await f.request(`/api/competitions/pod/${id}`)).data;
   assert.ok(current.members.some(member => member.name === 'Deleted member'));
 });
@@ -54,7 +59,11 @@ test('account erasure still redacts existing groups while competition UI and rou
   t.after(() => new Promise(resolve => disabled.server.close(resolve)));
   const origin = `http://127.0.0.1:${disabled.server.address().port}`;
   assert.equal((await (await fetch(origin + '/api/competitions/config')).json()).enabled, false);
-  const erased = await fetch(origin + '/api/account', { method: 'DELETE', headers: { authorization: 'Bearer member' } });
+  const targetAccountId = await f.history.existingAccount('member');
+  assert.match(targetAccountId, /^acct_/);
+  const erased = await fetch(origin + '/api/account', { method: 'DELETE',
+    headers: { authorization: 'Bearer member', 'content-type': 'application/json' },
+    body: JSON.stringify({ deletionId: randomUUID(), targetAccountId }) });
   assert.equal(erased.status, 204);
   const current = (await f.request(`/api/competitions/pod/${pod.id}`)).data;
   assert.equal(current.members.some(row => row.name === 'Erase me'), false);

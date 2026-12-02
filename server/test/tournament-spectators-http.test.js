@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { randomUUID } from 'node:crypto';
 import { createRealtimeServer } from '../src/app.js';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { MemoryPlaytestLedger } from '../src/playtest-ledger.js';
@@ -8,8 +9,9 @@ async function fixture(t, { count = 4 } = {}) {
   let now = 1_800_000_000_000;
   const store = new MemoryAccountHistoryStore();
   const profileStore = new MemoryAccountHistoryStore();
+  const history = new AccountHistory({ store: profileStore });
   const app = createRealtimeServer({ appEnv: 'test', competitionStore: store, now: () => now,
-    accountHistory: new AccountHistory({ store: profileStore }), ledger: new MemoryPlaytestLedger(),
+    accountHistory: history, ledger: new MemoryPlaytestLedger(),
     accountVerifier: { verify: async token => ({ providerSubject: token }) } });
   await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
   t.after(() => new Promise(resolve => app.server.close(resolve)));
@@ -38,7 +40,7 @@ async function fixture(t, { count = 4 } = {}) {
     assert.equal(response.status, 200, JSON.stringify(response.data));
     return response.data;
   };
-  return { ...app, store, request, event, path, entrants, invite, createLink, advance: ms => { now += ms; }, now: () => now };
+  return { ...app, store, request, event, path, entrants, invite, createLink, history, advance: ms => { now += ms; }, now: () => now };
 }
 
 test('spectator links are admin-issued, single-use disclosures with one active 24-hour capability per event', async t => {
@@ -106,7 +108,10 @@ test('spectator expiry, revocation, organizer role and identity validity are rec
   assert.equal((await f.request(`${f.path}/spectator-links`, { method: 'POST', body: { action: 'create' } })).status, 403);
   await f.competitions.changeScope('tournament', f.event.id, scope => { scope.members[f.event.me].status = 'active'; });
   issued = await f.createLink();
-  await f.request('/api/account', { method: 'DELETE' });
+  const targetAccountId = await f.history.existingAccount('host');
+  assert.match(targetAccountId, /^acct_/);
+  assert.equal((await f.request('/api/account', { method: 'DELETE',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   assert.equal((await f.request(`${f.path}/spectator`, { account: null, viewerToken: issued.viewerToken })).status, 403);
 });
 
@@ -120,7 +125,10 @@ test('guest access never issues viewer links and erased entrant aliases are remo
     assert.equal((await f.request(`${f.path}/spectator-links`, { account: null, guestToken: guest.guestToken, method,
       ...(method === 'POST' ? { body: { action: 'create' } } : {}) })).status, 403);
   }
-  await f.request('/api/account', { account: 'player_0', method: 'DELETE' });
+  const targetAccountId = await f.history.existingAccount('player_0');
+  assert.match(targetAccountId, /^acct_/);
+  assert.equal((await f.request('/api/account', { account: 'player_0', method: 'DELETE',
+    body: { deletionId: randomUUID(), targetAccountId } })).status, 204);
   const board = (await f.request(`${f.path}/spectator`, { account: null, viewerToken: issued.viewerToken })).data;
   assert.ok(board.standings.some(row => row.alias === 'Guest Alias'));
   assert.ok(board.standings.some(row => row.alias === 'Deleted member'));
