@@ -8,6 +8,7 @@ import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
 import { accountDeckRoute } from './account-decks-http.js';
+import { AccountDeletion } from './account-deletion.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
 import { SKIN_ACHIEVEMENTS, SKIN_PREREQUISITES, isAchievementSkin, isInvitationSkin } from "./appearance-collection.js";
@@ -2238,6 +2239,7 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
+  let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
     const token = /^Bearer (.+)$/i.exec(String(req.headers.authorization || ""))?.[1];
@@ -2423,10 +2425,51 @@ export function createRealtimeServer(options = {}) {
         return json(res, 200, { preferences: await accountHistory.savePreferences(accountId, input) });
       }
       if (req.method === "GET" && url.pathname === "/api/account/export") { const accountId = await account(req); return json(res, 200, { export: await accountHistory.export(accountId) }); }
-      if (req.method === "DELETE" && url.pathname === "/api/account") {
-        const identity = await accountIdentity(req);
-        if (competitionEraser) await competitionEraser.eraseAccount(await accountHistory.ensureAccount(identity.providerSubject));
-        await accountHistory.deleteAccount(identity.providerSubject); return json(res, 204, {});
+      if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
+        || (req.method === 'DELETE' && url.pathname === '/api/account')) {
+        let subject;
+        try {
+          const identity = await accountIdentity(req);
+          if (typeof identity?.providerSubject !== 'string' || !identity.providerSubject) throw new Error('Missing verified subject');
+          subject = identity.providerSubject;
+        } catch (error) {
+          const unauthenticated = error?.status === 401;
+          return json(res, unauthenticated ? 401 : 503, errorBody(
+            unauthenticated ? 'ACCOUNT_AUTH_REQUIRED' : 'ACCOUNT_DELETION_UNAVAILABLE',
+            unauthenticated ? 'Sign in to manage account deletion.' : 'Account deletion could not be confirmed. Try again.'));
+        }
+        try {
+          const invalid = () => Object.assign(new Error('Invalid deletion input'), { code: 'ACCOUNT_DELETION_INPUT' });
+          let intent;
+          if (req.method === 'GET') {
+            const fields = [...url.searchParams];
+            if (fields.length && (fields.length !== 2 || url.searchParams.getAll('deletionId').length !== 1
+              || url.searchParams.getAll('targetAccountId').length !== 1)) throw invalid();
+            intent = fields.length ? Object.fromEntries(fields) : null;
+          } else {
+            if (String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase() !== 'application/json') throw invalid();
+            try { intent = await readJson(req); } catch { throw invalid(); }
+          }
+          accountDeletion ??= new AccountDeletion({ accountHistory, competitionEraser });
+          if (req.method === 'GET') return json(res, 200, intent
+            ? { deletion: await accountDeletion.inspect(subject, intent) }
+            : { context: await accountDeletion.context(subject) });
+          const receipt = await accountDeletion.delete(subject, intent);
+          if (receipt?.status !== 'complete' || receipt.step !== 5 || receipt.deletionId !== intent.deletionId
+            || receipt.targetAccountId !== intent.targetAccountId) throw new Error('Unconfirmed deletion receipt');
+          return json(res, 204, {});
+        } catch (error) {
+          // Rebuild this boundary's errors: dependency messages and snapshots
+          // must never reach the global handler's status-bearing error response.
+          const errors = new Map([
+            ['ACCOUNT_DELETION_INPUT', [400, 'Reopen account deletion before continuing.']],
+            ['ACCOUNT_DELETION_TARGET_CHANGED', [409, 'Your profile changed. Reopen account deletion.']],
+            ['ACCOUNT_DELETION_CONFLICT', [409, 'This deletion request belongs to a different profile.']],
+          ]);
+          const code = errors.has(error?.code) ? error.code : 'ACCOUNT_DELETION_UNAVAILABLE';
+          const [status, message] = errors.get(code) ?? [503, 'Account deletion could not be confirmed. Try again.'];
+          return json(res, status, errorBody(code, message));
+        }
       }
       if (req.method === "POST" && url.pathname === "/api/account/games") {
         const accountId = await account(req);
