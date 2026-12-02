@@ -1,6 +1,6 @@
 import { createHmac, randomBytes } from 'node:crypto';
 import { competitionError, cleanText, digest } from './competitions.js';
-import { gameWinIds, tournamentPoints, POINT_UNIT } from './competition-scoring.js';
+import { tournamentPoints, POINT_UNIT } from './competition-scoring.js';
 import { suggestSeating, validateSeating, SEATING_RULE_VERSION } from './tournament-seating.js';
 
 const RULES = 'Points: 3 × (table size − average finishing rank) ÷ (table size − 1). Ties share occupied placement points; equal final points share a placing. Timed rounds finish the current turn, then five additional turns total (including extra-turn effects). Surviving players then share the remaining top placement points after host confirmation. Tournament results never change Pod ratings.';
@@ -281,11 +281,10 @@ export class Tournaments {
     for (const game of Object.values(scope.games)) {
       if (!game.revisions.length) continue;
       const order = game.revisions.at(-1).order;
-      const winIds = gameWinIds({ ...game, order });
       for (const points of tournamentPoints(order, game.starterIds)) {
         const row = standings[points.id] ??= { pointsUnits: 0, points: 0, gamesPlayed: 0, wins: 0 };
         row.pointsUnits += points.pointsUnits; row.points = row.pointsUnits / POINT_UNIT; row.gamesPlayed++;
-        if (winIds.includes(points.id)) row.wins++;
+        if (order[0].length === 1 && order[0][0] === points.id) row.wins++;
       }
     }
     scope.standings = standings;
