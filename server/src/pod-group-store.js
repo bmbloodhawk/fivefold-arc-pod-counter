@@ -1,0 +1,252 @@
+import { createHash } from 'node:crypto';
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const plain = value => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const exact = (value, fields) => plain(value) && Object.keys(value).length === fields.length && fields.every(field => Object.hasOwn(value, field));
+const requestKey = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
+const podKey = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
+const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+const text = (value, bytes, multiline = false) => typeof value === 'string' && value.trim().length > 0
+  && Buffer.byteLength(value, 'utf8') <= bytes && !(multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/).test(value);
+class GroupError extends Error {
+  constructor(code, status, message) { super(message); this.code = `GROUP_CONTENT_${code}`; this.status = status; }
+}
+const invalid = () => new GroupError('INPUT', 400, 'Invalid group content input.');
+const conflict = () => new GroupError('CONFLICT', 409, 'That group content operation conflicts with the saved revision.');
+const erased = () => new GroupError('ERASED', 409, 'That group content was removed.');
+const unavailable = () => new GroupError('UNAVAILABLE', 404, 'That group content is unavailable.');
+const corrupt = () => new GroupError('STORAGE', 503, 'Group content could not be saved or read safely.');
+const full = () => new GroupError('LIMIT', 409, 'That group content reached its revision storage limit.');
+const io = async operation => { try { return await operation(); } catch (error) { throw error instanceof GroupError ? error : corrupt(); } };
+const tombstone = () => ({ schemaVersion: 1, state: 'erased' });
+
+function checkedScope(input) {
+  if (!exact(input, ['podId', 'ownerId', 'createRequestId', 'kind'])) throw invalid();
+  const { podId, ownerId, createRequestId, kind } = input;
+  if (!podKey(podId) || typeof ownerId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(ownerId)
+    || !requestKey(createRequestId) || !['message', 'meetup'].includes(kind)) throw invalid();
+  return { podId, ownerId, createRequestId, kind };
+}
+const idFor = scope => `${scope.kind === 'meetup' ? 'plan' : 'message'}_${hash(scope)}`;
+const root = podId => `pod-group-v1/${podId}`;
+const locatorPath = scope => `${root(scope.podId)}/locators/${idFor(scope)}.json`;
+const bodyPath = (podId, key) => `${root(podId)}/entries/${key}.json`;
+function parsedKey(key) {
+  const match = typeof key === 'string' && /^i_(\d{16})_((?:message|plan)_[a-f0-9]{64})$/.exec(key);
+  return match && time(Number(match[1])) ? { createdAt: Number(match[1]), id: match[2] } : null;
+}
+function placement(value, expectedId) {
+  if (!exact(value, ['schemaVersion', 'state', 'key']) || value.schemaVersion !== 1
+    || !['open', 'erased'].includes(value.state)) throw corrupt();
+  if (value.state === 'erased' && value.key === '') return { schemaVersion: 1, state: value.state, key: value.key };
+  if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
+  return { schemaVersion: 1, state: value.state, key: value.key };
+}
+function content(kind, input) {
+  if (kind === 'message') {
+    if (!exact(input, ['text'])) throw invalid();
+    const { text: body } = input;
+    if (!text(body, 8192, true)) throw invalid();
+    return { text: body };
+  }
+  if (!exact(input, ['title', 'startsAt', 'timeZone', 'place', 'status'])) throw invalid();
+  const { title, startsAt, timeZone, place, status } = input;
+  if (!text(title, 160) || !time(startsAt) || !text(timeZone, 100) || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(timeZone) || !exact(place, ['kind', 'label'])
+    || !['public-venue', 'private-area', 'remote'].includes(place.kind) || !text(place.label, 320)
+    || !['scheduled', 'cancelled'].includes(status)) throw invalid();
+  try { new Intl.DateTimeFormat('en', { timeZone }); } catch { throw invalid(); }
+  return { title, startsAt, timeZone, place: { kind: place.kind, label: place.label }, status };
+}
+function record(raw, podId, key) {
+  if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'erased') return tombstone();
+  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest'];
+  if (!exact(raw, fields) || raw.schemaVersion !== 1 || !['staged', 'published'].includes(raw.state)) throw corrupt();
+  try {
+    const scope = checkedScope({ podId, ownerId: raw.ownerId, createRequestId: raw.createRequestId, kind: raw.kind });
+    const ordered = parsedKey(key);
+    if (!ordered || raw.id !== idFor(scope) || ordered.id !== raw.id || ordered.createdAt !== raw.createdAt
+      || !time(raw.updatedAt) || raw.updatedAt < raw.createdAt || !Number.isInteger(raw.revision) || raw.revision < 1 || raw.revision > 128
+      || !requestKey(raw.lastRequestId) || !plain(raw.requests) || Object.keys(raw.requests).length !== raw.revision
+      || Object.entries(raw.requests).some(([request, present]) => !request.startsWith('r_') || !requestKey(request.slice(2)) || present !== true)
+      || raw.requests[`r_${scope.createRequestId}`] !== true || raw.requests[`r_${raw.lastRequestId}`] !== true) throw corrupt();
+    const canonical = { schemaVersion: 1, state: raw.state, id: raw.id, ownerId: scope.ownerId,
+      createRequestId: scope.createRequestId, kind: scope.kind, createdAt: raw.createdAt, updatedAt: raw.updatedAt,
+      revision: raw.revision, lastRequestId: raw.lastRequestId,
+      requests: Object.fromEntries(Object.keys(raw.requests).sort().map(request => [request, true])), content: content(scope.kind, raw.content) };
+    if (raw.bodyDigest !== bodyDigest(canonical, podId)) throw corrupt();
+    return { ...canonical, bodyDigest: raw.bodyDigest };
+  } catch { throw corrupt(); }
+}
+function bodyDigest(value, podId) {
+  const { state, bodyDigest: ignored, ...body } = value;
+  return hash({ podId, ...body, requests: Object.fromEntries(Object.keys(body.requests).sort().map(key => [key, true])) });
+}
+const sealed = (value, podId) => ({ ...value, bodyDigest: bodyDigest(value, podId) });
+const view = value => ({ id: value.id, kind: value.kind, ownerId: value.ownerId, createdAt: value.createdAt,
+  updatedAt: value.updatedAt, revision: value.revision, content: structuredClone(value.content) });
+const sameContent = (left, right) => JSON.stringify(left) === JSON.stringify(right);
+function pageOptions(podId, input) {
+  if (!podKey(podId) || !plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'direction'].includes(key))) throw invalid();
+  const { limit = 20, cursor = null, direction = 'asc' } = input;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20 || !['asc', 'desc'].includes(direction)) throw invalid();
+  let key = null;
+  if (cursor !== null) {
+    if (typeof cursor !== 'string' || cursor.length > 512 || !/^pg1\.[A-Za-z0-9_-]+$/.test(cursor)) throw invalid();
+    let value;
+    try { value = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
+    if (!exact(value, ['podId', 'direction', 'key']) || value.podId !== podId || value.direction !== direction
+      || !parsedKey(value.key) || encodeCursor(podId, direction, value.key) !== cursor) throw invalid();
+    key = value.key;
+  }
+  return { limit, cursor: key, direction };
+}
+const encodeCursor = (podId, direction, key) => 'pg1.' + Buffer.from(JSON.stringify({ podId, direction, key })).toString('base64url');
+
+// Trusted internal persistence only. Account/membership admission, whole-scope
+// closure/discovery, lifecycle/export and caller response filtering are separate.
+export class PodGroupStore {
+  constructor({ store, now = Date.now } = {}) {
+    if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function' || typeof now !== 'function') {
+      throw new TypeError('Group content requires conditional read/update, bounded key pages and a clock.');
+    }
+    this.store = store; this.now = now;
+  }
+  async #change(path, change, check) {
+    let expected;
+    const raw = await io(() => this.store.update(path, current => {
+      const next = change(current);
+      // Freeze the exact final CAS candidate, including no-op retries. A shaped
+      // but different ACK must not redirect creation or discard an erase witness.
+      expected = JSON.stringify(check(next));
+      return next;
+    }));
+    const saved = check(raw);
+    if (expected === undefined || JSON.stringify(saved) !== expected) throw corrupt();
+    return saved;
+  }
+  async #open(scope) {
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) throw unavailable();
+    const found = placement(raw, idFor(scope));
+    if (found.state === 'erased') throw erased();
+    return found;
+  }
+  async #stillOpen(scope, key) {
+    if ((await this.#open(scope)).key !== key) throw corrupt();
+  }
+  async stage(input, body) {
+    const scope = checkedScope(input), savedContent = content(scope.kind, body), id = idFor(scope), createdAt = this.now();
+    if (!time(createdAt)) throw corrupt();
+    const reserved = await this.#change(locatorPath(scope), current => {
+      if (current !== null) return current;
+      return { schemaVersion: 1, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}` };
+    }, value => placement(value, id));
+    if (reserved.state === 'erased') throw erased();
+    const firstTime = parsedKey(reserved.key).createdAt;
+    const raw = await this.#change(bodyPath(scope.podId, reserved.key), current => {
+      if (current !== null) {
+        const existing = record(current, scope.podId, reserved.key);
+        if (existing.state === 'erased') throw erased();
+        if (existing.revision !== 1 || !sameContent(existing.content, savedContent)) throw conflict();
+        return current;
+      }
+      return sealed({ schemaVersion: 1, state: 'staged', id, ownerId: scope.ownerId, createRequestId: scope.createRequestId,
+        kind: scope.kind, createdAt: firstTime, updatedAt: firstTime, revision: 1, lastRequestId: scope.createRequestId,
+        requests: { [`r_${scope.createRequestId}`]: true }, content: savedContent }, scope.podId);
+    }, value => record(value, scope.podId, reserved.key));
+    const saved = record(raw, scope.podId, reserved.key);
+    if (saved.state === 'erased' || saved.revision !== 1 || !sameContent(saved.content, savedContent)) throw corrupt();
+    await this.#stillOpen(scope, reserved.key);
+    return view(saved);
+  }
+  async publish(input, expectedRevision) {
+    const scope = checkedScope(input);
+    if (!Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+    const found = await this.#open(scope);
+    const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
+      if (current === null) throw unavailable();
+      const saved = record(current, scope.podId, found.key);
+      if (saved.state === 'erased') throw erased();
+      if (saved.revision !== expectedRevision) throw conflict();
+      return saved.state === 'published' ? current : { ...saved, state: 'published' };
+    }, value => record(value, scope.podId, found.key));
+    const saved = record(raw, scope.podId, found.key);
+    if (saved.state !== 'published' || saved.revision !== expectedRevision) throw corrupt();
+    await this.#stillOpen(scope, found.key); return view(saved);
+  }
+  async revise(input, change) {
+    const scope = checkedScope(input);
+    if (!exact(change, ['requestId', 'expectedRevision', 'content'])) throw invalid();
+    const { requestId, expectedRevision, content: next } = change;
+    const savedContent = content(scope.kind, next), updatedAt = this.now();
+    if (!requestKey(requestId) || !Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+    if (!time(updatedAt)) throw corrupt();
+    const found = await this.#open(scope);
+    const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
+      if (current === null) throw unavailable();
+      const saved = record(current, scope.podId, found.key);
+      if (saved.state === 'erased') throw erased();
+      if (saved.requests[`r_${requestId}`]) {
+        if (saved.lastRequestId !== requestId || saved.revision !== expectedRevision + 1 || !sameContent(saved.content, savedContent)) throw conflict();
+        return current;
+      }
+      if (saved.revision !== expectedRevision) throw conflict();
+      if (saved.revision === 128) throw full();
+      return sealed({ ...saved, content: savedContent, revision: saved.revision + 1, lastRequestId: requestId,
+        requests: { ...saved.requests, [`r_${requestId}`]: true }, updatedAt: Math.max(saved.updatedAt, updatedAt) }, scope.podId);
+    }, value => record(value, scope.podId, found.key));
+    const saved = record(raw, scope.podId, found.key);
+    if (saved.state === 'erased' || saved.lastRequestId !== requestId || saved.revision !== expectedRevision + 1 || !sameContent(saved.content, savedContent)) throw corrupt();
+    await this.#stillOpen(scope, found.key); return view(saved);
+  }
+  async readPublished(input) {
+    const scope = checkedScope(input), raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) return null;
+    const found = placement(raw, idFor(scope)); if (found.state === 'erased') return null;
+    const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
+    const saved = body === null ? null : record(body, scope.podId, found.key);
+    try { await this.#stillOpen(scope, found.key); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
+    return saved?.state === 'published' ? view(saved) : null;
+  }
+  async erase(input) {
+    const scope = checkedScope(input), id = idFor(scope);
+    // Close the locator before deleting body fields. The retained key is a
+    // non-content cleanup witness, including after interruption or corruption.
+    const closed = await this.#change(locatorPath(scope), current => {
+      const found = current === null ? { key: '' } : placement(current, id);
+      return { schemaVersion: 1, state: 'erased', key: found.key };
+    }, value => placement(value, id));
+    if (closed.state !== 'erased') throw corrupt();
+    if (closed.key) {
+      const saved = await this.#change(bodyPath(scope.podId, closed.key), () => tombstone(), value => {
+        if (!exact(value, ['schemaVersion', 'state']) || value.schemaVersion !== 1 || value.state !== 'erased') throw corrupt();
+        return tombstone();
+      });
+      if (!exact(saved, ['schemaVersion', 'state']) || saved.schemaVersion !== 1 || saved.state !== 'erased') throw corrupt();
+    }
+    return { erased: true };
+  }
+  async history(podId, input = {}) {
+    const options = pageOptions(podId, input);
+    const page = await io(() => this.store.page(`${root(podId)}/entries.json`, options));
+    if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
+      || page.nextCursor !== null && (!parsedKey(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+    const entries = []; let previous = options.cursor;
+    for (const row of page.items) {
+      if (!exact(row, ['key', 'value']) || !parsedKey(row.key) || previous !== null
+        && (options.direction === 'asc' ? row.key <= previous : row.key >= previous)) throw corrupt();
+      previous = row.key;
+      const saved = record(row.value, podId, row.key);
+      if (saved.state !== 'published') continue;
+      const scope = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind });
+      const raw = await io(() => this.store.read(locatorPath(scope)));
+      if (raw === null) throw corrupt();
+      const found = placement(raw, saved.id);
+      if (found.state === 'erased') continue;
+      if (found.key !== row.key) throw corrupt();
+      entries.push(view(saved));
+    }
+    return { entries, nextCursor: page.nextCursor === null ? null : encodeCursor(podId, options.direction, page.nextCursor) };
+  }
+}
