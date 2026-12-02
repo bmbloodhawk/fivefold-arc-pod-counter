@@ -5,7 +5,18 @@ const sameScope = (a, b) => !!a && !!b && a.accountId === b.accountId && a.deckI
 const opaque = prefix => `${prefix}-${crypto.randomUUID()}`;
 const emptyDraft = () => ({ name: '', trackers: [] });
 const rawDraft = profile => profile ? { name: profile.name, trackers: profile.trackers.map(row => ({ ...copy(row), defaults: Object.fromEntries(Object.entries(row.defaults).map(([key, value]) => [key, String(value)])) })) } : emptyDraft();
-const equalDefinition = (a, b) => JSON.stringify(normalizeTrackerDefinition(a)) === JSON.stringify(normalizeTrackerDefinition(b));
+const equalDefinition = (a, b) => a === null || b === null ? a === b
+  : JSON.stringify(normalizeTrackerDefinition(a)) === JSON.stringify(normalizeTrackerDefinition(b));
+function dataRecord(value, required = null, optional = []) {
+  if (!value || typeof value !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(value))) throw new TypeError('Expected a plain data record.');
+  const keys = Reflect.ownKeys(value);
+  if (keys.some(key => typeof key !== 'string') || required && (required.some(key => !keys.includes(key)) || keys.some(key => !required.includes(key) && !optional.includes(key)))) throw new TypeError('Unexpected callback fields.');
+  return Object.fromEntries(keys.map(key => {
+    const descriptor = Object.getOwnPropertyDescriptor(value, key);
+    if (!descriptor || !Object.hasOwn(descriptor, 'value')) throw new TypeError('Callback accessors are not data.');
+    return [key, descriptor.value];
+  }));
+}
 
 /** UNUSED fixture. The host owns verified identity, acknowledgements and transport.
  * writeBarrier is REQUIRED for saving: get(scope) -> 'ready'|'unconfirmed',
@@ -49,8 +60,11 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     listen(node, 'click', callback); parent.append(node); return node;
   }
   function barrierState() {
-    if (!scope || !writeBarrier || !['get', 'begin', 'release'].every(key => typeof writeBarrier[key] === 'function')) return 'unavailable';
-    try { const state = writeBarrier.get(copy(scope)); return ['ready', 'unconfirmed'].includes(state) ? state : 'unavailable'; } catch { return 'unavailable'; }
+    try {
+      if (!scope || !writeBarrier || !['get', 'begin', 'release'].every(key => typeof writeBarrier[key] === 'function')) return 'unavailable';
+      const state = writeBarrier.get(copy(scope));
+      return ['ready', 'unconfirmed'].includes(state) ? state : 'unavailable';
+    } catch { return 'unavailable'; }
   }
   const blocked = () => barrierState() !== 'ready' || acknowledged?.writeState === 'unconfirmed';
   const canSave = () => !!scope && !!acknowledged && typeof saveSetup === 'function' && barrierState() !== 'unavailable';
@@ -169,8 +183,30 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     previewView.apply(definition); announce('Local preview updated.'); return true;
   }
   function normalizeSnapshot(value) {
+    value = dataRecord(value, ['accountId', 'deckId', 'revision', 'definition', 'writeState']);
     if (!value || value.accountId !== scope.accountId || value.deckId !== scope.deckId || !Number.isSafeInteger(value.revision) || value.revision < 0 || !['ready', 'unconfirmed'].includes(value.writeState)) throw Error('Invalid fixture snapshot');
     return { accountId: value.accountId, deckId: value.deckId, revision: value.revision, definition: value.definition === null ? null : normalizeTrackerDefinition(value.definition), writeState: value.writeState };
+  }
+  function monotonicSnapshot(next) {
+    return !acknowledged || next.revision > acknowledged.revision
+      || next.revision === acknowledged.revision && equalDefinition(next.definition, acknowledged.definition);
+  }
+  function callbackOutcome(value, reconciling = false) {
+    // Inspect descriptors before reading any callback-controlled value.
+    const envelope = dataRecord(value);
+    const required = envelope.kind === 'acknowledged' && !reconciling ? ['kind', 'scope', 'requestToken', 'snapshot']
+      : envelope.kind === 'resolved' && reconciling ? ['kind', 'scope', 'requestToken', 'attemptToken', 'resolution', 'snapshot']
+        : (reconciling ? ['still-unknown'] : ['invalid', 'denied', 'conflict', 'unknown']).includes(envelope.kind) ? ['kind'] : null;
+    if (!required) throw new TypeError('Unrecognized callback outcome.');
+    const result = dataRecord(value, required, ['fieldErrors', 'message']);
+    if (Object.hasOwn(result, 'message') && typeof result.message !== 'string') throw new TypeError('Invalid callback message.');
+    if (Object.hasOwn(result, 'fieldErrors')) {
+      result.fieldErrors = dataRecord(result.fieldErrors);
+      if (Object.values(result.fieldErrors).some(message => typeof message !== 'string' || !message || message.length > 500)) throw new TypeError('Invalid field errors.');
+    }
+    if (Object.hasOwn(result, 'scope')) result.scope = dataRecord(result.scope, ['accountId', 'deckId', 'openGeneration']);
+    if (Object.hasOwn(result, 'snapshot')) result.snapshot = normalizeSnapshot(result.snapshot);
+    return result;
   }
   function clearPrivate() {
     if (pending) pending.definition = null; if (uncertain) uncertain.definition = null;
@@ -197,8 +233,10 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
       const result = await loadSetup({ scope: copy(requestScope), requestToken: token });
       if (!sameScope(scope, requestScope) || loadToken !== token) return false;
       const next = normalizeSnapshot(result);
+      if (!monotonicSnapshot(next)) { announce('Loaded state was older or inconsistent. Your known setup and draft are kept.'); return false; }
       if (draftGeneration !== version || dirty || pending) { announce('Loaded setup was not applied because your draft changed. Close and explicitly discard to review it.'); return false; }
-      acknowledged = next; draft = rawDraft(next.definition); render(); announce(blocked() ? 'An earlier save is unconfirmed. Saving remains blocked.' : canSave() ? 'Setup ready.' : 'Preview only — saving unavailable');
+      if (acknowledged?.writeState === 'unconfirmed') next.writeState = 'unconfirmed';
+      previewView?.markStale(); acknowledged = next; draft = rawDraft(next.definition); render(); announce(blocked() ? 'An earlier save is unconfirmed. Saving remains blocked.' : canSave() ? 'Setup ready.' : 'Preview only — saving unavailable');
     } catch { if (sameScope(scope, requestScope) && loadToken === token) announce('Setup could not be read. Your draft is kept.'); }
     return true;
   }
@@ -219,6 +257,7 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     pending = attempt; loadToken = null; announce('Saving setup…'); let result;
     try { result = await saveSetup({ scope: copy(attempt.scope), requestToken: attempt.requestToken, revision: attempt.revision, definition: copy(attempt.definition) }); } catch { result = null; }
     if (!current(attempt)) return false;
+    try { result = callbackOutcome(result); } catch { result = null; }
     const next = validAck(result, attempt);
     if (next && release(attempt)) { acknowledged = next; dirty = draftGeneration !== attempt.draftGeneration; pending = null; uncertain = null; announce(dirty ? 'Setup saved. Newer unsaved changes remain.' : 'Setup saved.'); return true; }
     if (result && ['invalid', 'denied', 'conflict'].includes(result.kind) && release(attempt)) {
@@ -237,8 +276,9 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
     // Only a trusted exact-attempt resolution/fence can release this barrier.
     try { result = await reconcileSave({ scope: copy(requestScope), requestToken, submitted: { scope: copy(attempt.scope), requestToken: attempt.requestToken, revision: attempt.revision, definition: copy(attempt.definition) } }); } catch { result = null; }
     if (!current(attempt) || !sameScope(scope, requestScope)) return false;
+    try { result = callbackOutcome(result, true); } catch { result = null; }
     let next = null;
-    try { if (result?.kind === 'resolved' && result.requestToken === requestToken && sameScope(result.scope, requestScope) && result.attemptToken === attempt.requestToken && ['acknowledged', 'write-fenced'].includes(result.resolution)) { next = normalizeSnapshot(result.snapshot); if (next.writeState !== 'ready' || result.resolution === 'acknowledged' && (next.revision <= attempt.revision || !equalDefinition(next.definition, attempt.definition))) next = null; } } catch { next = null; }
+    try { if (result?.kind === 'resolved' && result.requestToken === requestToken && sameScope(result.scope, requestScope) && result.attemptToken === attempt.requestToken && ['acknowledged', 'write-fenced'].includes(result.resolution)) { next = normalizeSnapshot(result.snapshot); if (!monotonicSnapshot(next) || next.revision < attempt.revision || next.writeState !== 'ready' || result.resolution === 'acknowledged' && (next.revision <= attempt.revision || !equalDefinition(next.definition, attempt.definition))) next = null; } } catch { next = null; }
     pending = null;
     if (!next || !release(attempt)) { announce('Save outcome is still unconfirmed. Saving remains blocked.'); return false; }
     acknowledged = next; uncertain = null;

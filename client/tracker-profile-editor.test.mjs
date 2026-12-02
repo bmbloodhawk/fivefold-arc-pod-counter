@@ -288,3 +288,72 @@ test('preview cannot underflow tokens/Mana, overflow safe counts or affect anoth
   assert.equal(preview.adjust('r-token', 'unknown', 1), false); assert.equal(preview.adjust('other', 'count', 1), false);
   assert.deepEqual(preview.getState().values, trackerDefaults(value));
 });
+
+test('callback envelopes reject arrays/accessors/extra fields safely and retain the barrier', async () => {
+  const malformed = [() => Object.assign([], { kind: 'invalid' }), () => Object.defineProperty({}, 'kind', { get() { throw Error('kind getter'); } }),
+    () => ({ kind: 'invalid', fieldErrors: Object.defineProperty({}, 'name', { get() { throw Error('field getter'); } }) }),
+    request => ({ ...acknowledged(request), scope: Object.assign([], request.scope) }), request => ({ ...acknowledged(request), snapshot: Object.assign([], acknowledged(request).snapshot) }),
+    request => ({ ...acknowledged(request), extra: 'malformed' })];
+  for (const make of malformed) {
+    const { editor } = await fixture({ saveSetup: async request => make(request) }); await assert.doesNotReject(editor.save());
+    assert.equal(editor.getState().pending, false); assert.equal(editor.getState().blocked, true); assert.equal(editor.getState().acknowledged.revision, 4);
+  }
+});
+test('a throwing barrier method accessor is unavailable without dispatch', async () => {
+  let calls = 0; const host = Object.defineProperty({}, 'get', { get() { throw Error('get accessor'); } });
+  const { editor } = await fixture({ writeBarrier: host, saveSetup: async () => { calls++; } }); await assert.doesNotReject(editor.save());
+  assert.equal(calls, 0); assert.match(editor.getState().status, /unavailable/i);
+});
+test('clean delayed load never downgrades known revision or changes data at the same revision', async () => {
+  const { createTrackerProfileEditor } = await import('./tracker-profile-editor.js');
+  for (const revision of [3, 4]) {
+    const load = deferred(), editor = createTrackerProfileEditor({ container: container(), loadSetup: () => load.promise });
+    const opening = editor.open({ accountId: 'A', deckId: 'deck', snapshot: snapshot(profile('known latest'), 4) });
+    load.resolve(snapshot(profile('old observed state'), revision)); await opening;
+    assert.equal(editor.getState().acknowledged.revision, 4); assert.equal(editor.getState().draft.name, 'known latest');
+  }
+});
+test('clean delayed load marks retained preview as an earlier draft without resetting its values', async () => {
+  const load = deferred(); const { createTrackerProfileEditor } = await import('./tracker-profile-editor.js'); const root = container();
+  const editor = createTrackerProfileEditor({ container: root, loadSetup: () => load.promise });
+  const opening = editor.open({ accountId: 'A', deckId: 'deck', snapshot: snapshot(profile('before')) }); editor.preview();
+  all(root).find(n => n.getAttribute('aria-label') === 'Increase Myr: Count').fire('click');
+  load.resolve(snapshot(profile('after'), 5)); await opening;
+  assert.equal(editor.getState().draft.name, 'after'); assert.equal(editor.getState().preview.definition.name, 'before'); assert.equal(editor.getState().preview.values['r-token'].count, 4); assert.equal(editor.getState().preview.stale, true);
+});
+test('vetted write-fence resolution cannot downgrade the known baseline', async () => {
+  const response = deferred(); let request;
+  const { editor } = await fixture({ saveSetup: async () => null, reconcileSave: value => { request = value; return response.promise; } });
+  editor.setDraft(profile('pending')); await editor.save(); const checking = editor.reconcile();
+  response.resolve({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken, resolution: 'write-fenced', snapshot: snapshot(profile('old'), 3) }); await checking;
+  assert.equal(editor.getState().acknowledged.revision, 4); assert.equal(editor.getState().blocked, true);
+});
+
+test('stale reconciliation after reopen cannot release the previous barrier or mutate current state', async () => {
+  const response = deferred(); let request;
+  const { editor } = await fixture({ saveSetup: async () => null, reconcileSave: value => { request = value; return response.promise; } });
+  editor.setDraft(profile('old')); await editor.save(); const checking = editor.reconcile();
+  editor.close({ discard: true }); await editor.open({ accountId: 'A', deckId: 'deck', snapshot: snapshot(profile('current')) });
+  response.resolve({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken, resolution: 'acknowledged', snapshot: snapshot(request.submitted.definition, 5) }); await checking;
+  assert.equal(editor.getState().draft.name, 'current'); assert.equal(editor.getState().blocked, true); assert.equal(editor.getState().acknowledged.revision, 4);
+});
+test('a vetted write fence releases only its exact attempt and preserves unsaved text', async () => {
+  const { editor } = await fixture({ saveSetup: async () => null, reconcileSave: async request => ({ kind: 'resolved', scope: request.scope, requestToken: request.requestToken, attemptToken: request.submitted.requestToken, resolution: 'write-fenced', snapshot: snapshot() }) });
+  editor.setDraft(profile('keep me')); await editor.save(); await editor.reconcile();
+  assert.equal(editor.getState().blocked, false); assert.equal(editor.getState().dirty, true); assert.equal(editor.getState().draft.name, 'keep me'); assert.doesNotMatch(editor.getState().status, /setup saved|cancelled/i);
+});
+test('malformed reconciliation and ordinary ready load never erase an unconfirmed write', async () => {
+  const { editor } = await fixture({ saveSetup: async () => false, reconcileSave: async () => Object.defineProperty({}, 'kind', { get() { throw Error('kind'); } }) });
+  await editor.save(); await assert.doesNotReject(editor.reconcile()); assert.equal(editor.getState().pending, false); assert.equal(editor.getState().blocked, true);
+  const load = deferred(), { createTrackerProfileEditor } = await import('./tracker-profile-editor.js');
+  const other = createTrackerProfileEditor({ container: container(), writeBarrier: barrier(), saveSetup: async request => acknowledged(request), loadSetup: () => load.promise });
+  const opening = other.open({ accountId: 'A', deckId: 'deck', snapshot: { ...snapshot(), writeState: 'unconfirmed' } });
+  load.resolve(snapshot()); await opening; assert.equal(other.getState().blocked, true);
+});
+test('matching ACK compares maps semantically while preserving tracker array order', async () => {
+  const { editor } = await fixture({ saveSetup: async request => {
+    const result = acknowledged(request); result.snapshot.definition = Object.fromEntries(Object.entries(result.snapshot.definition).reverse());
+    result.snapshot.definition.trackers = result.snapshot.definition.trackers.map(row => ({ ...row, defaults: Object.fromEntries(Object.entries(row.defaults).reverse()) })); return result;
+  } });
+  await editor.save(); assert.equal(editor.getState().blocked, false); assert.equal(editor.getState().acknowledged.revision, 5);
+});
