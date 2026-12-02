@@ -121,14 +121,15 @@ export class RealtimeAdapter extends EventTarget {
     return resume;
   }
 
-  async claimRoom({ code, seatId, name, commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), accountToken = null, reclaimOnly = false }) {
+  async claimRoom({ code, seatId, name, commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), accountToken = null, reclaimOnly = false, newSeatOnly = false }) {
     const epoch = this.#beginSession();
     try {
       const normalizedCode = code.toUpperCase();
       const recoveryToken = reclaimOnly ? this.#storedToken(normalizedCode, seatId) : null;
       if (reclaimOnly && !recoveryToken) throw Object.assign(new Error('This phone no longer has the saved seat credential.'), { code: 'RECLAIM_UNAVAILABLE' });
       if (!await this.#startConnection(epoch)) return { ignored: true };
-      const savedToken = recoveryToken || this.#storedToken(normalizedCode, seatId);
+      // An explicitly chosen replacement needs fresh ownership, not an obsolete token for a reopened seat.
+      const savedToken = recoveryToken || (newSeatOnly ? null : this.#storedToken(normalizedCode, seatId));
       const action = reclaimOnly ? 'reclaim' : 'claim';
       const result = await this.#request(`/api/rooms/${encodeURIComponent(normalizedCode)}/${action}`, {
         method: 'POST', authenticated: true, accountToken, body: { seatId, ...(savedToken ? { reclaimToken: savedToken } : { name, commanderCount, commanderNames, commanderColors }) }

@@ -245,6 +245,7 @@ let pendingSignInReturn = null;
 const unlockedAchievementsByGame = new Map();
 let resolvedRadiationTurnKey = null;
 let selectedDeckId = ''; let setupDecks = []; let commanderDecks = []; let joinGameFormat = 'commander'; let savedDecks = []; let editingDeckId = null; let deckCommanderColors = [];
+let joinSeatRecovery = null; let joinSubmitAttempt = null; let joinSetupRevision = 0;
 let commanderSetupDraft = null; let pendingNextGameSetup = false;
 let nextGameConfirmation = null; let nextGameStarterPending = false; let nextGameStartPending = false;
 let gameStartRequest = null;
@@ -1390,6 +1391,10 @@ function syncGameWakeLock() {
   void gameWakeLock.sync({ active, enabled: keepScreenAwake });
 }
 function showView(view) {
+  if (view !== dom.joinSeatView) {
+    joinSetupRevision++;
+    if (joinSubmitAttempt && !joinSubmitAttempt.sent) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; }
+  }
   if (pendingTableCreation) pendingTableCreation.foreground = false;
   if ([dom.game, dom.lobby, dom.intermission].includes(view)) backgroundTableEpoch = null;
   if (view === dom.create || view === dom.join
@@ -2275,12 +2280,105 @@ async function openPlaytestNotes() { try { const { notes } = await transport.lis
 async function openPlaytestRecap() { try { const { recap } = await transport.getPlaytestRecap(); const winner = recap.tie ? `${recap.tie.winnerSeatIds?.length ? 'Shared win' : 'Agreed tie'} · ${recap.tie.seatIds.map(id => displayName(state.players.find(player => player.id === `P${id + 1}`) || { id: `P${id + 1}` })).join(' and ')}` : recap.winner ? displayName(state.players[recap.winner.seatId]) : 'Not recorded yet'; const players = recap.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); dom.playtestRecapContent.innerHTML = `<p><strong>Duration:</strong> ${Math.round(recap.durationMs / 60000)} min</p><p><strong>Result:</strong> ${escapeHtml(winner)}</p><p><strong>Players:</strong><br>${players || 'No claimed players'}</p><p><strong>Notes:</strong> ${recap.notes.length}</p>`; dom.gameMenu.hidden = true; dom.playtestRecapDialog.showModal(); } catch (error) { showError(error); } }
 async function openSavedPlaytests() { try { const { playtests } = await transport.getSavedPlaytests(); dom.savedPlaytestsContent.innerHTML = playtests.length ? playtests.map(item => { const players = item.players.map(player => `${escapeHtml(player.name)}${player.commanders.length ? ` · ${player.commanders.map(escapeHtml).join(' / ')}` : ''}`).join('<br>'); const winner = item.tie ? `${item.tie.winnerSeatIds?.length ? 'Shared win' : 'Agreed tie'} · ${item.tie.seatIds.map(id => escapeHtml(item.players.find(player => player.seatId === id)?.name || `P${id + 1}`)).join(' and ')}` : item.winner ? escapeHtml(item.players.find(player => player.seatId === item.winner.seatId)?.name || 'Recorded winner') : 'Interrupted'; return `<section class="playtest-notes-list"><p><strong>${winner}</strong> · ${Math.round(item.durationMs / 60000)} min</p><p>${players}</p><p>${item.notes?.length || 0} note(s)</p></section>`; }).join('') : '<p>No completed or interrupted playtests are saved for this table yet.</p>'; dom.gameMenu.hidden = true; dom.savedPlaytestsDialog.showModal(); } catch (error) { showError(error); } }
 function canReturnToSetup() { return Boolean(state?.localSimulation || transport.seatId === state?.hostSeatId); }
+function currentJoinAttempt(attempt) {
+  return joinSubmitAttempt === attempt && joinSetupRevision === attempt.navigation
+    && $('#podCode').value.trim().toUpperCase() === attempt.code && dom.joinSeatView?.hidden !== true;
+}
+async function recoverJoinSeatChoice(attempt, reason, takenSeat, snapshot) {
+  if (!currentJoinAttempt(attempt)) return;
+  joinSeatRecovery = { code: attempt.code, reason, takenSeat };
+  const status = $('#joinSeatStatus'); const retry = $('#joinSeatRetryButton');
+  const prefix = reason === 'taken' ? `${takenSeat} was taken. Your details are kept.` : 'Your details are kept.';
+  status.hidden = false; retry.hidden = reason === 'unconfirmed';
+  dom.joinSeat.innerHTML = '<option value="">Choose another seat</option>'; dom.joinSeat.disabled = true;
+  status.textContent = reason === 'unconfirmed'
+    ? 'Your join could not be confirmed. Your details are kept. Check with the host before trying again.'
+    : `${prefix} Checking available seats…`;
+  showJoinStep(2); renderJoinSeatClaim();
+  if (reason === 'unconfirmed') { status.focus(); return; }
+  try {
+    if (!snapshot) snapshot = (await transport.inspectRoom(attempt.code)).snapshot;
+    if (!currentJoinAttempt(attempt)) return;
+    const started = ['playing', 'complete'].includes(snapshot.lifecycle?.status) || (!snapshot.lifecycle && snapshot.turn?.gameStarted);
+    const available = started ? [] : snapshot.seats.filter(seat => !seat.claimed);
+    dom.joinSeat.innerHTML = '<option value="">Choose another seat</option>' + available.map(seat => `<option value="P${seat.seatId + 1}">P${seat.seatId + 1}</option>`).join('');
+    dom.joinSeat.disabled = available.length === 0;
+    status.textContent = started ? `${prefix} This game has started. Wait for the next-game setup.`
+      : available.length ? `${prefix} Choose an open seat, then confirm to join with these details.`
+        : `${prefix} This table is full. Ask the host before joining.`;
+    renderJoinSeatClaim();
+    (available.length ? dom.joinSeat : status).focus();
+  } catch {
+    if (currentJoinAttempt(attempt)) { status.textContent = `${prefix} Could not refresh available seats. Try Refresh seats.`; status.focus(); }
+  }
+}
+async function retryJoinSeatChoice() {
+  const recovery = joinSeatRecovery;
+  if (!recovery || recovery.reason === 'unconfirmed' || joinSubmitAttempt
+      || recovery.code !== $('#podCode').value.trim().toUpperCase() || dom.joinSeatView.hidden) return;
+  const attempt = { code: recovery.code, navigation: joinSetupRevision, sent: false }; joinSubmitAttempt = attempt;
+  try { await recoverJoinSeatChoice(attempt, recovery.reason, recovery.takenSeat); }
+  finally { if (joinSubmitAttempt === attempt) { joinSubmitAttempt = null; renderJoinSeatClaim(); } }
+}
+async function submitJoinForm(event) {
+  event.preventDefault();
+  if (joinSubmitAttempt) return;
+  const code = $('#podCode').value.trim().toUpperCase(); const ownerPlayerId = dom.joinSeat.value;
+  const replacingSeat = joinSeatRecovery?.code === code;
+  if (joinSeatRecovery?.code === code && joinSeatRecovery.reason === 'unconfirmed') return;
+  if (!/^P[1-8]$/.test(ownerPlayerId) || dom.joinSeat.disabled) {
+    if (joinSeatRecovery?.code === code) {
+      if (!dom.joinSeat.disabled) $('#joinSeatStatus').textContent = 'Choose an available seat before confirming. Your details are kept.';
+      (dom.joinSeat.disabled ? $('#joinSeatStatus') : dom.joinSeat).focus();
+    }
+    else showError(new Error('Wait for this table’s open seats to load, then choose one.'));
+    return;
+  }
+  const form = new FormData(event.currentTarget); const seatId = Number(ownerPlayerId.slice(1)) - 1;
+  const commanderCount = joinGameFormat === 'commander' ? Number(form.get('joinCommanderCount')) : 1;
+  const commanderNames = joinGameFormat === 'commander' ? commanderNamesFromForm(form, commanderCount) : [''];
+  const commanderColors = joinGameFormat === 'commander' ? commanderColorsFromFields(dom.joinCommanderNames, commanderCount) : [[]];
+  const ownerName = String(form.get('name') || '').trim() || ownerPlayerId;
+  const attempt = { code, navigation: joinSetupRevision, sent: false }; joinSubmitAttempt = attempt;
+  $('#joinForm button[type="submit"]').disabled = true; renderJoinSeatClaim();
+  try {
+    const { snapshot } = await transport.inspectRoom(code);
+    if (!currentJoinAttempt(attempt)) return;
+    const reclaim = !replacingSeat && snapshot.seats[seatId]?.claimed && transport.hasStoredReclaimToken(code, seatId);
+    if (!reclaim && (['playing', 'complete'].includes(snapshot.lifecycle?.status) || (!snapshot.lifecycle && snapshot.turn?.gameStarted))) {
+      await recoverJoinSeatChoice(attempt, 'started', ownerPlayerId, snapshot); return;
+    }
+    if (!snapshot.seats[seatId] || (snapshot.seats[seatId].claimed && !reclaim)) {
+      await recoverJoinSeatChoice(attempt, 'taken', ownerPlayerId, snapshot); return;
+    }
+    const accountToken = await currentAccountToken().catch(() => null);
+    if (!currentJoinAttempt(attempt)) return;
+    attempt.sent = true;
+    const result = await transport.claimRoom({ code, seatId, name: ownerName, commanderCount, commanderNames, commanderColors, accountToken, newSeatOnly: replacingSeat });
+    if (result?.ignored) return;
+    if (!result?.snapshot) throw new Error('Join response was not confirmed');
+    joinSeatRecovery = null; showSharedGame(result.snapshot);
+    if (result.competitionWarning) showError(new Error(result.competitionWarning));
+  } catch (error) {
+    if (!currentJoinAttempt(attempt)) return;
+    if (error.status === 403 && error.code === 'SEAT_RESERVED') { attempt.sent = false; await recoverJoinSeatChoice(attempt, 'taken', ownerPlayerId); }
+    else if (error.status === 409 && error.code === 'GAME_IN_PROGRESS') { attempt.sent = false; await recoverJoinSeatChoice(attempt, 'started', ownerPlayerId); }
+    else if (attempt.sent && (!error.status || error.status >= 500)) await recoverJoinSeatChoice(attempt, 'unconfirmed', ownerPlayerId);
+    else showError(error);
+  } finally {
+    if (joinSubmitAttempt === attempt) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; renderJoinSeatClaim(); }
+  }
+}
 function renderJoinSeatClaim() {
   if (!dom.joinSeatClaim) return;
   const seat = dom.joinSeat.value;
   dom.joinSeatClaim.textContent = /^P[1-8]$/.test(seat)
     ? `This phone will control only ${seat}. Everyone else can view its confirmed state, but cannot change its counters.`
     : 'Choose an open seat to see what this phone will control.';
+  const recovering = joinSeatRecovery?.code === $('#podCode').value.trim().toUpperCase();
+  $('#joinStepTwoNext').textContent = recovering ? 'Join this seat' : 'Next: your name';
+  $('#joinStepTwoNext').disabled = Boolean(joinSubmitAttempt) || Boolean(recovering && (dom.joinSeat.disabled || !/^P[1-8]$/.test(seat)));
+  $('#joinSeatRetryButton').disabled = Boolean(joinSubmitAttempt);
 }
 async function refreshJoinSeats() {
   competitionHub.clearPending();
@@ -2289,6 +2387,8 @@ async function refreshJoinSeats() {
     dom.joinCodeStatus.textContent = 'Enter the six-character table code.';
     return false;
   }
+  if (joinSeatRecovery?.code === code && joinSeatRecovery.reason === 'unconfirmed') { showJoinStep(2); showView(dom.joinSeatView); renderJoinSeatClaim(); return false; }
+  joinSeatRecovery = null; $('#joinSeatStatus').hidden = true; $('#joinSeatRetryButton').hidden = true;
   dom.joinCodeStatus.textContent = 'Checking table…';
   let attemptedSavedSeat = false;
   try {
@@ -3107,7 +3207,8 @@ $('#createStepTwoNext').addEventListener('click', () => showCreateStep(selectedG
 $('#createStepThreeSkip').addEventListener('click', skipCreateCommanders);
 $('#createStepThreeNext').addEventListener('click', async () => { const { unresolved } = await confirmUnresolvedCommanderDetails(dom.createCommanderNames, selectedCommanderCount('commanderCount')); if (!unresolved.length) showCreateStep(4); });
 $$('[data-create-back]').forEach(button => button.addEventListener('click', () => showCreateStep(createStep === 4 && selectedGameFormat() !== 'commander' ? 2 : Math.max(1, createStep - 1))));
-$('#joinStepTwoNext').addEventListener('click', () => { if (/^P[1-8]$/.test(dom.joinSeat.value)) showJoinStep(3); }); $('#joinStepThreeNext').addEventListener('click', () => { if (joinGameFormat === 'commander') showJoinStep(4); else $('#joinForm').requestSubmit(); }); $$('[data-join-back]').forEach(button => button.addEventListener('click', () => showJoinStep(Math.max(2, joinStep - 1))));
+$('#joinStepTwoNext').addEventListener('click', () => { if (/^P[1-8]$/.test(dom.joinSeat.value) && !dom.joinSeat.disabled) { if (joinSeatRecovery?.code === $('#podCode').value.trim().toUpperCase()) return $('#joinForm').requestSubmit(); showJoinStep(3); } }); $('#joinStepThreeNext').addEventListener('click', () => { if (joinGameFormat === 'commander') showJoinStep(4); else $('#joinForm').requestSubmit(); }); $$('[data-join-back]').forEach(button => button.addEventListener('click', () => showJoinStep(Math.max(2, joinStep - 1))));
+$('#joinSeatRetryButton').addEventListener('click', retryJoinSeatChoice);
 signInButton.addEventListener('click', () => openSignIn());
 homeSignOutButton.addEventListener('click', () => void signOut());
 clearPastTablesButton.addEventListener('click', () => {
@@ -3204,7 +3305,7 @@ $('#createForm').addEventListener('submit', async event => {
   else { backgroundTableEpoch = transport.sessionEpoch; state = stateFromSnapshot(result.snapshot); saveTable(); clearActiveTable({ code: state.podCode, seatId: transport.seatId }); renderSavedTables(); render(); }
   try { await competitionHub.tableCreated(result.snapshot.code); } catch (error) { if (creation.foreground) showError(error); }
 });
-$('#joinForm').addEventListener('submit', async event => { event.preventDefault(); const form = new FormData(event.currentTarget); const code = $('#podCode').value.trim().toUpperCase(); const ownerPlayerId = $('#joinSeat').value; if (!/^P[1-8]$/.test(ownerPlayerId)) return showError(new Error('Wait for this table’s open seats to load, then choose one.')); const seatId = Number(ownerPlayerId.slice(1)) - 1; const commanderCount = joinGameFormat === 'commander' ? Number(form.get('joinCommanderCount')) : 1; const commanderNames = joinGameFormat === 'commander' ? commanderNamesFromForm(form, commanderCount) : ['']; const commanderColors = joinGameFormat === 'commander' ? commanderColorsFromFields(dom.joinCommanderNames, commanderCount) : [[]]; const ownerName = String(form.get('name') || '').trim() || ownerPlayerId; try { const room = await transport.inspectRoom(code); if (!room.snapshot.seats[seatId] || (room.snapshot.seats[seatId].claimed && !transport.hasStoredReclaimToken(code, seatId))) throw new Error('That seat is no longer open. Choose one of the available seats.'); const accountToken = await currentAccountToken().catch(() => null); const result = await transport.claimRoom({ code, seatId, name: ownerName, commanderCount, commanderNames, commanderColors, accountToken }); showSharedGame(result.snapshot); if (result.competitionWarning) showError(new Error(result.competitionWarning)); } catch (error) { showError(error); } });
+$('#joinForm').addEventListener('submit', submitJoinForm);
 $('#recoverPodButton').addEventListener('click', async () => { const code = latestRecoverableHostTable()?.code; if (!code) return showError(new Error('This phone does not have a saved host table to recover.')); try { const { snapshot } = await transport.restoreRoom(code); const host = snapshot.seats[snapshot.hostSeatId]; const result = await transport.claimRoom({ code, seatId: snapshot.hostSeatId, name: host.name, commanderCount: host.commanderCount, commanderNames: host.commanderNames, commanderColors: host.commanderColors }); showSharedGame(result.snapshot); } catch (error) { showError(error); } });
 dom.showJoinQrButton.addEventListener('click', openJoinQr); dom.showJoinQrMenuButton.addEventListener('click', () => { dom.gameMenu.hidden = true; openJoinQr(); }); dom.showIntermissionJoinQrButton.addEventListener('click', openJoinQr);
 dom.shareJoinLinkButton.addEventListener('click', async () => { try { if (!navigator.share) throw new Error('Sharing is not available on this phone.'); await navigator.share({ title: 'Join my Fivefold Arc table', text: `Join pod ${state.podCode}`, url: joinLink() }); } catch (error) { if (error.name !== 'AbortError') showError(error); } });

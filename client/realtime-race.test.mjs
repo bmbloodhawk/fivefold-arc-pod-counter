@@ -61,6 +61,36 @@ test('automatic return uses the strict endpoint and preserves account authentica
   }
 });
 
+for (const newSeatOnly of [true, false]) test(`${newSeatOnly ? 'explicit new seat' : 'ordinary claim'} ${newSeatOnly ? 'ignores' : 'retains'} the stored reclaim credential`, async () => {
+  const originals = Object.fromEntries(['fetch', 'EventSource', 'document', 'localStorage'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  const stored = new Map([['fivefold-arc:reclaim:POD123:2', 'obsolete-seat-credential']]);
+  let adapter, claimed;
+  const snapshot = { code: 'POD123', version: 2 };
+  try {
+    globalThis.document = { visibilityState: 'visible' };
+    globalThis.EventSource = FakeEventSource;
+    globalThis.localStorage = { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, value) };
+    globalThis.fetch = async (url, options = {}) => {
+      const path = new URL(url).pathname;
+      if (path === '/api/connections') return response({ connectionId: 'connection-1' });
+      if (path === '/api/rooms/POD123') return response({ snapshot });
+      assert.equal(path, '/api/rooms/POD123/claim'); claimed = JSON.parse(options.body);
+      return response({ snapshot, seatId: 2, reclaimToken: 'fresh-seat-credential' });
+    };
+    const { RealtimeAdapter } = await import('./realtime.js');
+    adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
+    await adapter.claimRoom({ code: 'POD123', seatId: 2, name: 'Player', commanderCount: 1, commanderNames: ['Alpha'], commanderColors: [['R']], newSeatOnly });
+    assert.deepEqual(claimed, newSeatOnly ? { seatId: 2, name: 'Player', commanderCount: 1, commanderNames: ['Alpha'], commanderColors: [['R']] } : { seatId: 2, reclaimToken: 'obsolete-seat-credential' });
+    assert.equal(adapter.reclaimToken, 'fresh-seat-credential');
+    assert.equal(stored.get('fivefold-arc:reclaim:POD123:2'), 'fresh-seat-credential');
+  } finally {
+    adapter?.clearSession();
+    for (const [key, descriptor] of Object.entries(originals)) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor); else delete globalThis[key];
+    }
+  }
+});
+
 test('a failed room confirmation pauses writes until reconnect, without replaying failed input', async () => {
   const keys = ['fetch', 'EventSource', 'document', 'localStorage', 'setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'];
   const originals = Object.fromEntries(keys.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));

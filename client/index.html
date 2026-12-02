@@ -209,12 +209,14 @@
         <section class="join-step" data-join-step="2">
           <p class="eyebrow">STEP 2 OF 4</p>
           <label class="select-field">Open seat
-            <select id="joinSeat" disabled>
+            <select id="joinSeat" aria-describedby="joinSeatClaim joinSeatStatus" disabled>
               <option value="">Enter a table code first</option>
             </select>
             <small>Only open seats are shown. A saved seat on this phone rejoins automatically.</small>
           </label>
           <p id="joinSeatClaim" class="seat-claim-note" aria-live="polite">Choose an open seat to see what this phone will control.</p>
+          <p id="joinSeatStatus" class="field-help" role="status" tabindex="-1" hidden></p>
+          <button id="joinSeatRetryButton" class="secondary-action" type="button" hidden>Refresh seats</button>
           <button id="joinStepTwoNext" class="primary-action" type="button">Next: your name</button>
         </section>
         <section class="join-step" data-join-step="3" hidden>

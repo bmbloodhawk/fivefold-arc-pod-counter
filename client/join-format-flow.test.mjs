@@ -20,15 +20,17 @@ for (const format of ['commander', 'casual', 'custom']) test(`${format} join off
 });
 for (const format of ['casual', 'custom']) test(`${format} claim does not submit stale hidden partner fields from a previous Commander Table`, async () => {
   let submit, claimed;
-  const context = createContext({ joinGameFormat: format,
+  const context = createContext({ joinGameFormat: format, joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0,
     $: selector => selector === '#joinForm' ? { addEventListener(type, fn) { submit = fn; } } : { value: selector === '#podCode' ? 'ABC123' : 'P2' },
     FormData: class { get(key) { return key === 'joinCommanderCount' ? '2' : 'Player'; } },
-    dom: { joinCommanderNames: {} },
+    dom: { joinCommanderNames: {}, joinSeat: { value: 'P2' }, joinSeatView: { hidden: false }, joinSeatClaim: {} },
     commanderNamesFromForm: () => ['STALE_A', 'STALE_B'], commanderColorsFromFields: () => [['R'], ['G']],
     currentAccountToken: async () => null, showError(error) { throw error; }, showSharedGame() {},
     transport: { inspectRoom: async () => ({ snapshot: { seats: [{ claimed: true }, { claimed: false }] } }),
       async claimRoom(request) { claimed = request; return { snapshot: {} }; } },
   });
+  const joinStart = app.indexOf('function currentJoinAttempt(');
+  runInContext(app.slice(joinStart, app.indexOf('function renderCommanderTaxDialog()', joinStart)), context);
   runInContext(app.match(/^\$\('#joinForm'\).*$/m)?.[0], context);
   await submit({ preventDefault() {}, currentTarget: {} });
   assert.equal(claimed.commanderCount, 1); assert.deepEqual([...claimed.commanderNames], ['']);
