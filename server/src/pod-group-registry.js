@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication } from './pod-group-store.js';
+import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory } from './pod-group-store.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -148,6 +148,37 @@ export class PodGroupRegistry {
   async publish(input, revision) { const { scope: value } = captureGroupPublication(input, revision); return this.#withBoth(value, () => this.#point.publish(value, revision)); }
   async revise(input, change) { const { scope: value, change: edit } = captureGroupChange(input, change); return this.#withBoth(value, () => this.#point.revise(value, edit)); }
   async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
+  async #historyEntry(value) {
+    try { return await this.readPublished(value); }
+    catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') return null; throw error; }
+  }
+  async history(id, input = {}) {
+    const key = pod(id), options = captureGroupHistory(key, input);
+    await this.#available(key);
+    let result, failure, failed = false;
+    try {
+      const { candidates, nextCursor } = await this.#point.historyCandidates(key, options), eligible = [];
+      for (const candidate of candidates) {
+        if (await this.#historyEntry(candidate.scope)) eligible.push(candidate.scope);
+      }
+      // Re-read after candidate resolution: an earlier author or point may have
+      // closed while a later candidate awaited its source. Never refill a page.
+      const resolved = [];
+      for (const value of eligible) {
+        const entry = await this.#historyEntry(value);
+        if (entry) resolved.push({ scope: value, entry });
+      }
+      const entries = [];
+      for (const candidate of resolved) {
+        try { await this.#assertBoth(candidate.scope); entries.push(candidate.entry); }
+        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      result = { entries, nextCursor };
+    } catch (error) { failure = error; failed = true; }
+    await this.#available(key);
+    if (failed) throw failure;
+    return result;
+  }
 
   async #close(key) {
     return this.#change(headPath(key), current => {

@@ -1,0 +1,115 @@
+import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { captureGroupHistory, captureGroupStage, captureGroupChange } from './pod-group-store.js';
+
+const plain = value => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const statusByCode = {
+  ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
+  COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
+  GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503,
+  GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_CONFLICT: 409, GROUP_CONTENT_ERASED: 409,
+  GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_STORAGE: 503, GROUP_CONTENT_LIMIT: 409,
+  GROUP_REGISTRY_INPUT: 400, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503, GROUP_REGISTRY_LIMIT: 409,
+};
+const messages = {
+  400: 'Invalid group request.', 403: 'You do not have access to this Pod.',
+  404: 'That Pod or group content is unavailable.',
+  409: 'Group access or content changed. Reopen the group before continuing.',
+  503: 'Group access is unavailable. Try again later.',
+};
+function safeFailure(error) {
+  let code;
+  try { code = error?.code; } catch { /* Dependency errors are not response data. */ }
+  if (typeof code !== 'string' || !Object.hasOwn(statusByCode, code)) code = 'GROUP_SERVICE_UNAVAILABLE';
+  const status = statusByCode[code];
+  return Object.assign(new Error(messages[status]), { status, code });
+}
+const invalid = () => safeFailure({ code: 'GROUP_SERVICE_INPUT' });
+function fields(input, required, optional = []) {
+  if (!plain(input) || required.some(key => !Object.hasOwn(input, key))
+    || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key))) throw invalid();
+  return input;
+}
+const row = (entry, accountId) => ({ id: entry.id, kind: entry.kind, isMine: entry.ownerId === accountId,
+  createdAt: entry.createdAt, updatedAt: entry.updatedAt, revision: entry.revision, content: structuredClone(entry.content) });
+
+// Unused internal boundary. The caller supplies a VERIFIED provider subject.
+// These are finite source observations, not an atomic permission/storage commit.
+export class PodGroupService {
+  constructor({ accountHistory, competitions, registry } = {}) {
+    this.authority = new ExistingAccountAuthority({ accountHistory });
+    if (['identity', 'readScope', 'member'].some(key => typeof competitions?.[key] !== 'function')
+      || ['history', 'stage', 'publish', 'revise'].some(key => typeof registry?.[key] !== 'function')) {
+      throw new TypeError('Group service requires current Pod authority and registered content.');
+    }
+    this.competitions = competitions; this.registry = registry;
+  }
+
+  async #member(accountId, podId) {
+    const identityId = await this.competitions.identity(accountId);
+    // Canonical readScope can complete existing deleted-Pod directory repair.
+    const scope = await this.competitions.readScope('pod', podId);
+    this.competitions.member(scope, identityId);
+  }
+
+  async #run(subject, target, podId, capture, operation, format) {
+    let accountId, result, failure, failed = false;
+    try {
+      const completed = await this.authority.run(subject, target, { capture }, async current => {
+        accountId = current;
+        await this.#member(current, podId);
+        let data, sourceFailure, sourceFailed = false;
+        try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
+        // Access loss supersedes both stale payloads and source errors, even falsy ones.
+        await this.#member(current, podId);
+        if (sourceFailed) throw sourceFailure;
+        return data;
+      });
+      result = completed.data;
+    } catch (error) { failure = safeFailure(error); failed = true; }
+    if (accountId !== undefined) {
+      try {
+        // AccountHistory final observations also await. Recheck membership after them.
+        await this.#member(accountId, podId);
+      } catch (error) {
+        if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = safeFailure(error); failed = true; }
+      }
+    }
+    if (failed) throw failure;
+    // No awaited enrichment after the final gates; raw author/scope data stays internal.
+    return { targetAccountId: accountId, data: format(result, accountId) };
+  }
+
+  async #history(subject, target, input, capture) {
+    fields(input, ['podId'], ['limit', 'cursor', 'direction']);
+    const { podId, ...page } = input;
+    const options = captureGroupHistory(podId, page);
+    return this.#run(subject, target, podId, capture, () => this.registry.history(podId, options),
+      (saved, accountId) => ({ podId, entries: saved.entries.map(entry => row(entry, accountId)), nextCursor: saved.nextCursor }));
+  }
+  async open(subject, input) { return this.#history(subject, undefined, input, true); }
+  async history(subject, target, input) { return this.#history(subject, target, input, false); }
+
+  async create(subject, target, input) {
+    fields(input, ['podId', 'kind', 'createRequestId', 'content']);
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    const { podId, kind, createRequestId, content } = input;
+    const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target }, content);
+    return this.#run(subject, target, podId, false, async accountId => {
+      const scope = { ...captured.scope, ownerId: accountId };
+      const staged = await this.registry.stage(scope, captured.content);
+      await this.#member(accountId, podId);
+      return this.registry.publish(scope, staged.revision);
+    }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
+  }
+
+  async reviseOwn(subject, target, input) {
+    fields(input, ['podId', 'kind', 'createRequestId', 'requestId', 'expectedRevision', 'content']);
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    const { podId, kind, createRequestId, requestId, expectedRevision, content } = input;
+    const captured = captureGroupChange({ podId, kind, createRequestId, ownerId: target }, { requestId, expectedRevision, content });
+    return this.#run(subject, target, podId, false,
+      accountId => this.registry.revise({ ...captured.scope, ownerId: accountId }, captured.change),
+      (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
+  }
+}

@@ -119,6 +119,11 @@ function pageOptions(podId, input) {
   return { limit, cursor: key, direction };
 }
 const encodeCursor = (podId, direction, key) => 'pg1.' + Buffer.from(JSON.stringify({ podId, direction, key })).toString('base64url');
+export function captureGroupHistory(podId, input = {}) {
+  if (!plain(input)) throw invalid();
+  const captured = { ...input }, options = pageOptions(podId, captured);
+  return { limit: options.limit, cursor: captured.cursor ?? null, direction: options.direction };
+}
 
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
@@ -239,12 +244,13 @@ export class PodGroupStore {
     }
     return { erased: true };
   }
-  async history(podId, input = {}) {
+  // Exact scopes stay inside trusted composition; member DTOs use history().
+  async historyCandidates(podId, input = {}) {
     const options = pageOptions(podId, input);
     const page = await io(() => this.store.page(`${root(podId)}/entries.json`, options));
     if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
       || page.nextCursor !== null && (!parsedKey(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
-    const entries = []; let previous = options.cursor;
+    const candidates = []; let previous = options.cursor;
     for (const row of page.items) {
       if (!exact(row, ['key', 'value']) || !parsedKey(row.key) || previous !== null
         && (options.direction === 'asc' ? row.key <= previous : row.key >= previous)) throw corrupt();
@@ -257,8 +263,12 @@ export class PodGroupStore {
       const found = placement(raw, saved.id);
       if (found.state === 'erased') continue;
       if (found.key !== row.key) throw corrupt();
-      entries.push(view(saved));
+      candidates.push({ scope, entry: view(saved) });
     }
-    return { entries, nextCursor: page.nextCursor === null ? null : encodeCursor(podId, options.direction, page.nextCursor) };
+    return { candidates, nextCursor: page.nextCursor === null ? null : encodeCursor(podId, options.direction, page.nextCursor) };
+  }
+  async history(podId, input = {}) {
+    const { candidates, nextCursor } = await this.historyCandidates(podId, input);
+    return { entries: candidates.map(candidate => candidate.entry), nextCursor };
   }
 }
