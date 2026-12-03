@@ -87,6 +87,7 @@ const view = value => ({ id: value.id, kind: value.kind, ownerId: value.ownerId,
   updatedAt: value.updatedAt, revision: value.revision, content: structuredClone(value.content) });
 const sameContent = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 export const captureGroupScope = input => checkedScope(input);
+export const groupIdForScope = input => idFor(checkedScope(input));
 export function captureGroupStage(input, body) {
   const scope = checkedScope(input);
   return { scope, content: content(scope.kind, body) };

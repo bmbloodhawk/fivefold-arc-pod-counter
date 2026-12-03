@@ -383,3 +383,109 @@ test('conversation HTTP rejects a mutation receipt for another frozen account af
   const retained = await f.history('bob'); assert.equal(retained.status, 200); assert.equal(retained.data.data.entries.length, 1);
   assert.equal(retained.data.targetAccountId, f.accounts.bob);
 });
+
+function unknownReceipt(result) {
+  assert.equal(result.status, 503);
+  noStore(result);
+  safeError(result);
+  assert.equal(result.data.error.code, 'GROUP_SERVICE_UNAVAILABLE');
+  assert.match(result.data.error.message, /may have applied/i);
+}
+
+for (const difference of ['entry ID', 'revision', 'message text']) {
+  test(`mutation receipt rejects a created row with the wrong ${difference}`, async t => {
+    const f = await httpFixture(t);
+    const previous = await f.create('bob', 'other_creation', 'Same text');
+    assert.equal(previous.status, 201);
+    const create = f.service.create.bind(f.service);
+    f.service.create = async (subject, target, input) => {
+      const result = await create(subject, target, input);
+      const entry = result.data.entry;
+      if (difference === 'entry ID') {
+        input.createRequestId = 'other_creation';
+        entry.id = previous.data.data.entry.id;
+      } else if (difference === 'revision') {
+        entry.revision = 2;
+      } else {
+        input.content.text = 'PRIVATE_WRONG_TEXT';
+        entry.content = input.content;
+      }
+      return result;
+    };
+    unknownReceipt(await f.create('bob', 'expected_creation', 'Same text'));
+    assert.equal(f.events.service.filter(call => call.name === 'create').length, 2);
+    const page = await f.history('bob');
+    assert.deepEqual(page.data.data.entries.map(entry => entry.content.text), ['Same text', 'Same text']);
+  });
+}
+
+for (const [operation, difference] of [
+  ['edit', 'revision'], ['edit', 'nested place'], ['cancel', 'revision'], ['cancel', 'scheduled status'],
+]) {
+  test(`mutation receipt rejects ${operation} with the wrong ${difference}`, async t => {
+    const f = await httpFixture(t);
+    const targetAccountId = f.accounts.bob;
+    const plan = await f.request(f.base + '/entries', { token: 'bob', body: {
+      targetAccountId, createRequestId: 'meetup_for_receipt', kind: 'meetup', content: meeting(),
+    } });
+    assert.equal(plan.status, 201);
+    const id = plan.data.data.entry.id;
+    const cancel = operation === 'cancel';
+    const method = cancel ? 'cancelOwnById' : 'reviseOwnById';
+    const original = f.service[method].bind(f.service);
+    f.service[method] = async (subject, target, input) => {
+      const result = await original(subject, target, input);
+      const entry = result.data.entry;
+      if (difference === 'revision') {
+        entry.revision = input.expectedRevision;
+      } else if (cancel) {
+        entry.content.status = 'scheduled';
+      } else {
+        input.content.place.label = 'PRIVATE_DIFFERENT_PLACE';
+        entry.content = input.content;
+      }
+      return result;
+    };
+    const change = { targetAccountId, requestId: 'plan_receipt_change', expectedRevision: 1 };
+    if (!cancel) change.content = meeting('Later meetup');
+    const path = f.base + '/entries/' + id + (cancel ? '/cancel' : '');
+    unknownReceipt(await f.request(path, { method: cancel ? 'POST' : 'PATCH', token: 'bob', body: change }));
+    assert.equal(f.events.service.filter(call => call.name === method).length, 1);
+    const saved = (await f.history('bob')).data.data.entries[0];
+    assert.equal(saved.revision, 2);
+    assert.deepEqual(saved.content, cancel ? { ...meeting(), status: 'cancelled' } : change.content);
+  });
+}
+
+test('mutation receipt accepts equal meetup fields in a different order and an exact cancel retry', async t => {
+  const f = await httpFixture(t);
+  for (const method of ['create', 'reviseOwnById']) {
+    const original = f.service[method].bind(f.service);
+    f.service[method] = async (...args) => {
+      const result = await original(...args);
+      const entry = result.data.entry;
+      const { title, startsAt, timeZone, place, status } = entry.content;
+      entry.content = { status, place: { label: place.label, kind: place.kind }, timeZone, startsAt: Math.abs(startsAt), title };
+      return result;
+    };
+  }
+  const targetAccountId = f.accounts.bob;
+  // A JSON store serializes the accepted numeric timestamp -0 as 0.
+  const rawBody = JSON.stringify({ targetAccountId, createRequestId: 'ordered_creation', kind: 'meetup',
+    content: { ...meeting(), startsAt: 0 } }).replace('"startsAt":0', '"startsAt":-0');
+  const created = await f.request(f.base + '/entries', { token: 'bob', rawBody });
+  assert.equal(created.status, 201);
+  const path = f.base + '/entries/' + created.data.data.entry.id;
+  const edited = await f.request(path, { method: 'PATCH', token: 'bob', body: {
+    targetAccountId, requestId: 'ordered_edit', expectedRevision: 1, content: meeting('Updated title'),
+  } });
+  assert.equal(edited.status, 200);
+  const cancel = { token: 'bob', body: { targetAccountId, requestId: 'ordered_cancel', expectedRevision: 2 } };
+  const first = await f.request(path + '/cancel', cancel);
+  const repeat = await f.request(path + '/cancel', cancel);
+  assert.equal(first.status, 200);
+  assert.equal(repeat.status, 200);
+  assert.deepEqual(repeat.data, first.data);
+  assert.equal(repeat.data.data.entry.revision, 3);
+  assert.deepEqual(repeat.data.data.entry.content, { ...meeting('Updated title'), status: 'cancelled' });
+});

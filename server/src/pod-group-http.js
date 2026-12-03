@@ -1,4 +1,4 @@
-import { captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage } from './pod-group-store.js';
+import { captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, groupIdForScope } from './pod-group-store.js';
 import { cleanText } from './competition-values.js';
 
 const prefix = /^\/api\/competitions\/pods\/([^/]*)\/conversation(?:\/|$)/;
@@ -73,14 +73,17 @@ function capture(route, podId, id, body) {
   if (route === create) {
     const { scope, content } = captureGroupStage({ podId, ownerId: target, kind: input.kind,
       createRequestId: input.createRequestId }, input.content);
-    return { target, input: { podId, kind: scope.kind, createRequestId: scope.createRequestId, content } };
+    return { target, input: { podId, kind: scope.kind, createRequestId: scope.createRequestId, content },
+      expectedEntry: { id: groupIdForScope(scope), revision: 1, content: structuredClone(content) } };
   }
   if (route === remove) {
     captureGroupId({ podId, id });
     return { target, input: { podId, id } };
   }
   const { change } = captureGroupIdChange({ podId, id }, input, route === cancel);
-  return { target, input: { podId, id, ...change } };
+  const expectedEntry = { id, revision: change.expectedRevision + 1 };
+  if (route === edit) expectedEntry.content = structuredClone(change.content);
+  return { target, input: { podId, id, ...change }, expectedEntry };
 }
 
 // The member service owns content validation and authority. Check the public
@@ -100,7 +103,14 @@ function memberRow(podId, entry) {
     && typeof body.place.label === 'string' && ['scheduled', 'cancelled'].includes(body.status);
 }
 
-function publicResult(route, { target, podId, id, kind, limit, direction }, value) {
+function matchesContent(entry, expected) {
+  const body = entry.content;
+  if (entry.kind === 'message') return body.text === expected.text;
+  return body.title === expected.title && body.startsAt === expected.startsAt && body.timeZone === expected.timeZone
+    && body.place.kind === expected.place.kind && body.place.label === expected.place.label && body.status === expected.status;
+}
+
+function publicResult(route, { target, podId, id, expectedEntry, limit, direction }, value) {
   // Detach the JSON result before inspecting it. A later change to a source
   // object cannot add fields between validation and HTTP serialization.
   const result = structuredClone(value);
@@ -115,8 +125,10 @@ function publicResult(route, { target, podId, id, kind, limit, direction }, valu
   } else if (route === remove) {
     if (!fields(data, ['podId', 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
   } else {
-    if (!fields(data, ['podId', 'entry']) || !memberRow(podId, data.entry) || !data.entry.isMine
-      || (route === create ? data.entry.kind !== kind : data.entry.id !== id)) throw new TypeError();
+    const entry = data.entry;
+    if (!fields(data, ['podId', 'entry']) || !memberRow(podId, entry) || !entry.isMine
+      || entry.id !== expectedEntry.id || entry.revision !== expectedEntry.revision
+      || (route === cancel ? entry.content.status !== 'cancelled' : !matchesContent(entry, expectedEntry.content))) throw new TypeError();
   }
   return result;
 }
@@ -163,8 +175,8 @@ export async function podGroupRoute({ req, url, enabled, verifySubject, readBody
   let captured;
   try { captured = capture(route, podId, parts[1], body); }
   catch { return invalid(); }
-  // Keep receipt checks bound to the caller's primitives across service I/O.
-  const context = { target: captured.target, podId, id: parts[1], kind: captured.input.kind,
+  // Receipt expectations are private to the router across service I/O.
+  const context = { target: captured.target, podId, id: parts[1], expectedEntry: captured.expectedEntry,
     limit: captured.input.limit, direction: captured.input.direction };
   const mutation = route !== open && route !== history;
   let value;
