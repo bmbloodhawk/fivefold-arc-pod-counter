@@ -1,0 +1,118 @@
+import { captureGroupId, captureGroupIdChange } from './pod-group-store.js';
+
+const path = '/api/account/export/pod-content';
+const bodyLimit = 32 * 1024;
+const pageLimit = 20;
+const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
+const validTarget = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+const fields = (value, required, optional = []) => value !== null && typeof value === 'object'
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value))
+  && required.every(key => Object.hasOwn(value, key))
+  && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+const response = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
+const error = (status, code, message) => response(status, { error: { code, message } });
+const invalid = () => error(400, 'GROUP_EXPORT_HTTP_INPUT', 'Invalid owned Pod content export request.');
+const unavailable = () => error(503, 'GROUP_EXPORT_UNAVAILABLE', 'Owned Pod content export is unavailable. Try again later.');
+const unauthenticated = () => error(401, 'GROUP_EXPORT_AUTH_REQUIRED', 'Sign in to export your Pod content.');
+const tooLarge = () => error(413, 'GROUP_EXPORT_HTTP_BODY_TOO_LARGE', 'The export request is too large.');
+
+const serviceStatus = {
+  ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
+  GROUP_EXPORT_INPUT: 400, GROUP_EXPORT_UNAVAILABLE: 503,
+  GROUP_REGISTRY_INPUT: 400, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503,
+  GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_ERASED: 409, GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_STORAGE: 503,
+};
+const serviceMessages = {
+  400: 'Invalid owned Pod content export request.', 404: 'Owned Pod content is unavailable.',
+  409: 'Account access or owned Pod content changed. Reopen the export.',
+  503: 'Owned Pod content export is unavailable. Try again later.',
+};
+function failureField(cause, key) {
+  try { return cause?.[key]; } catch { return undefined; }
+}
+function serviceFailure(cause) {
+  const code = failureField(cause, 'code');
+  if (typeof code !== 'string' || !Object.hasOwn(serviceStatus, code)) return unavailable();
+  const status = serviceStatus[code];
+  return error(status, code, serviceMessages[status]);
+}
+
+// Check the public position without exposing or accepting an internal registry cursor.
+function cursorPosition(cursor, target) {
+  if (cursor === null) return null;
+  if (typeof cursor !== 'string' || cursor.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(cursor)) throw new TypeError();
+  const position = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8'));
+  if (!fields(position, ['version', 'targetAccountId', 'bucket', 'after'])) throw new TypeError();
+  const { version, targetAccountId, bucket, after } = position;
+  if (version !== 1 || targetAccountId !== target || typeof bucket !== 'string' || !/^b_[a-f0-9]{2}$/.test(bucket)
+    || after !== null && (typeof after !== 'string' || !/^ref_[a-f0-9]{64}$/.test(after)
+      || after.slice(4, 6) !== bucket.slice(2))
+    || cursor !== 'oe1.' + Buffer.from(JSON.stringify({ version, targetAccountId, bucket, after })).toString('base64url')) throw new TypeError();
+  return { bucket, after };
+}
+
+function validEntry(entry) {
+  const identity = ['id', 'podId', 'kind'];
+  if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content'])) return false;
+  const { id, podId, kind, createdAt, updatedAt, revision, content, state } = entry;
+  if (captureGroupId({ podId, id }).kind !== kind) return false;
+  if (state === 'body-unobserved') return fields(entry, [...identity, 'state']);
+  if (Object.hasOwn(entry, 'state') && state !== 'staged') return false;
+  if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state'])
+    || !time(createdAt) || !time(updatedAt) || updatedAt < createdAt) return false;
+  // Reuse the point schema for content and revision bounds without dispatching a change.
+  captureGroupIdChange({ podId, id }, { requestId: 'export_receipt', expectedRevision: revision, content });
+  return true;
+}
+
+function publicReceipt(value, target, limit, previous) {
+  if (!Array.isArray(value?.data?.entries) || value.data.entries.length > limit) throw new TypeError();
+  const result = structuredClone(value);
+  if (!fields(result, ['targetAccountId', 'data']) || result.targetAccountId !== target
+    || !fields(result.data, ['entries', 'nextCursor'])) throw new TypeError();
+  const { entries, nextCursor } = result.data;
+  if (!Array.isArray(entries) || entries.length > limit
+    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.id)).size !== entries.length) throw new TypeError();
+  const next = cursorPosition(nextCursor, target);
+  if (next && previous && (next.bucket < previous.bucket || next.bucket === previous.bucket
+    && (next.after === null || previous.after !== null && next.after <= previous.after))) throw new TypeError();
+  return result;
+}
+
+// Unmounted. The caller supplies a fresh verified subject and the normal bounded JSON reader.
+export async function podGroupExportRoute({ req, url, verifySubject, readBody, service }) {
+  if (url.pathname !== path) return null;
+  if (url.search || req.url !== undefined && req.url !== path) return invalid();
+  if (req.method !== 'POST') return error(405, 'GROUP_EXPORT_HTTP_METHOD', 'Use POST to request a page of Pod content.');
+  if (typeof verifySubject !== 'function' || typeof readBody !== 'function'
+    || typeof service?.exportPage !== 'function') return unavailable();
+  if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) {
+    return error(415, 'GROUP_EXPORT_HTTP_MEDIA_TYPE', 'Send the export request as JSON.');
+  }
+  let subject;
+  try { subject = await verifySubject(req); }
+  catch (cause) { return failureField(cause, 'status') === 401 ? unauthenticated() : unavailable(); }
+  if (typeof subject !== 'string' || !subject.trim()) return unauthenticated();
+  if (Number(req.headers['content-length']) > bodyLimit) return tooLarge();
+  let body;
+  try { body = await readBody(bodyLimit); }
+  catch (cause) {
+    const status = failureField(cause, 'status'), code = failureField(cause, 'code');
+    if (status === 413 || code === 'BODY_TOO_LARGE') return tooLarge();
+    return status === 400 || code === 'INVALID_JSON' ? invalid() : unavailable();
+  }
+  let target, limit, cursor, previous;
+  try {
+    if (!fields(body, ['targetAccountId'], ['limit', 'cursor'])) return invalid();
+    ({ targetAccountId: target, limit = pageLimit, cursor = null } = body);
+    if (!validTarget(target) || !Number.isInteger(limit) || limit < 1 || limit > pageLimit) return invalid();
+    previous = cursorPosition(cursor, target);
+  } catch { return invalid(); }
+
+  let value;
+  try { value = await service.exportPage(subject, target, { limit, cursor }); }
+  catch (cause) { return serviceFailure(cause); }
+  try { return response(200, publicReceipt(value, target, limit, previous)); }
+  catch { return unavailable(); }
+}
