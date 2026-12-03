@@ -148,6 +148,18 @@ export class AccountDeletion {
     return acknowledged;
   }
 
+  // Capture configuration outside the retryable callback. A competing writer may already have
+  // completed this exact intent, so evaluate readiness against the row the CAS actually observes.
+  async #bindOrPromote(path, intent, records, initial) {
+    const hasCleanup = !this.#requireCleanup || cleanupNames.every(name => typeof this.#participants?.[name] === 'function');
+    const hasCompetition = !this.#requireCleanup || typeof this.eraser?.eraseAccount === 'function';
+    return this.#update(path, intent, records, existing => {
+      const next = existing ?? initial;
+      if ((!hasCleanup || (next.step < 2 && !hasCompetition)) && receipt(next, true).status === 'pending') throw unavailable();
+      return next;
+    });
+  }
+
   async delete(providerSubject, value) {
     const intent = input(value), path = journalPath(providerSubject);
     let records = await this.#read(path), row = bound(records, intent);
@@ -165,13 +177,13 @@ export class AccountDeletion {
         // This owned-target observation may precede a mapping change. The durable
         // intent still binds A only; it never recaptures a later replacement B.
         const createdAt = this.now(); if (!timestamp(createdAt)) throw unavailable();
-        records = await this.#update(path, intent, records, existing => existing || { ...intent, step: 0, createdAt });
+        records = await this.#bindOrPromote(path, intent, records, { ...intent, step: 0, createdAt });
         row = bound(records, intent);
       }
     }
     // Explicit recovery fences v1 writers before invoking any new participant, even on legacy step 5.
     if (this.#requireCleanup && records.schemaVersion === 1) {
-      records = await this.#update(path, intent, records, existing => existing);
+      records = await this.#bindOrPromote(path, intent, records);
       row = bound(records, intent);
     }
     const currentReceipt = receipt(row, this.#requireCleanup);

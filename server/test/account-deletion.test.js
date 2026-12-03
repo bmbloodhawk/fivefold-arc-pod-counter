@@ -338,6 +338,87 @@ const participantsOpen = (f, cleanupParticipants, options = {}) => new AccountDe
   requireCleanupParticipants: true, cleanupParticipants, now: () => 100, ...options,
 });
 
+function readinessWatch(f) {
+  const key = journal(f.subject), initial = f.store.values.get(key), hadRoot = f.store.values.has(key);
+  const bytes = JSON.stringify([...f.store.values]), writes = [], set = f.store.values.set.bind(f.store.values);
+  f.store.values.set = (path, value) => { writes.push(path); return set(path, value); };
+  return () => {
+    assert.deepEqual(writes, [], 'Unavailable adapters must refuse before any actual storage mutation');
+    assert.equal(f.store.values.has(key), hadRoot); assert.equal(f.store.values.get(key), initial, 'Journal persistence identity must be retained');
+    assert.equal(JSON.stringify([...f.store.values]), bytes, 'Every original row and field must remain byte-identical');
+  };
+}
+
+for (const seed of ['missing-root', 'unrelated-v1']) for (const missing of ['authorContent', 'trackerAccount', 'competition']) {
+  if (seed === 'missing-root' && missing === 'competition') continue; // Existing outstanding-competition control covers this case.
+  test(`readiness ${missing} with ${seed} cannot persist a new operation or promote unrelated rows`, async () => {
+    const f = await fixture(), calls = [];
+    if (seed === 'unrelated-v1') {
+      const other = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
+      await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [other.deletionId]: participantsRow(other, 5) } });
+    }
+    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].filter(name => name !== missing)
+      .map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+    const service = participantsOpen(f, cleanup, missing === 'competition' ? { competitionEraser: null } : {}), unchanged = readinessWatch(f);
+    for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Unready construction reached ' + method);
+    await assert.rejects(service.delete(f.subject, f.intent), unavailable);
+    assert.deepEqual(calls, []); assert.deepEqual(f.erased, []); unchanged();
+  });
+}
+
+for (const step of [0, 1]) test(`readiness outstanding competition at bound v1 phase ${step} cannot promote journal`, async () => {
+  const f = await fixture(), other = { deletionId: randomUUID(), targetAccountId: 'acct_other' }, calls = [];
+  await f.store.write(journal(f.subject), { schemaVersion: 1, operations: {
+    [f.intent.deletionId]: participantsRow(f.intent, step), [other.deletionId]: participantsRow(other, 5),
+  } });
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const service = participantsOpen(f, cleanup, { competitionEraser: null }), unchanged = readinessWatch(f);
+  for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Missing competition reached ' + method);
+  await assert.rejects(service.delete(f.subject, f.intent), unavailable);
+  assert.deepEqual(calls, []); assert.deepEqual(f.erased, []); unchanged();
+});
+
+test('readiness exact completed v2 replay and read-only projections need no adapters or journal mutation', async () => {
+  const f = await fixture(), pending = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
+  await f.store.write(journal(f.subject), { schemaVersion: 2, operations: {
+    [f.intent.deletionId]: participantsRow(f.intent, 5, { participants: {
+      authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent),
+    } }), [pending.deletionId]: participantsRow(pending, 5),
+  } });
+  const service = participantsOpen(f, undefined, { competitionEraser: null }), unchanged = readinessWatch(f);
+  assert.deepEqual(await service.inspect(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  const context = await service.context(f.subject);
+  assert.equal(context.targetAccountId, f.a); assert.equal(context.available, true);
+  assert.deepEqual(context.pendingDeletions, [{ ...pending, step: 4, status: 'pending' }]);
+  for (const method of ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Complete replay used ' + method);
+  assert.deepEqual(await service.delete(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' }); unchanged();
+});
+
+for (const at of ['mapping reread', 'binding CAS']) test(`readiness ${at} accepts a raced complete binding without adapters or recapturing B`, async () => {
+  const f = await fixture(), entered = Promise.withResolvers(), release = Promise.withResolvers(), calls = [];
+  const service = participantsOpen(f, undefined, { competitionEraser: null });
+  if (at === 'mapping reread') {
+    const lookup = service.history.existingAccount.bind(service.history);
+    service.history.existingAccount = async subject => { entered.resolve(); await release.promise; return lookup(subject); };
+  } else {
+    const available = service.history.isAccountAvailable.bind(service.history);
+    service.history.isAccountAvailable = async accountId => {
+      const original = await available(accountId);
+      entered.resolve(); await release.promise; return original;
+    };
+  }
+  const outcome = service.delete(f.subject, f.intent).then(value => ({ value }), error => ({ error }));
+  assert.equal(await Promise.race([entered.promise.then(() => true), outcome.then(() => false)]), true);
+  try {
+    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push({ name, ...intent }); return participantsReceipt(name, intent); }]));
+    await participantsOpen(f, cleanup).delete(f.subject, f.intent); const b = await freshB(f), unchanged = readinessWatch(f);
+    release.resolve(); const result = await outcome;
+    assert.equal(result.error, undefined); assert.deepEqual(result.value, { ...f.intent, step: 5, status: 'complete' });
+    assert.deepEqual(calls.map(item => item.name), ['authorContent', 'trackerAccount']);
+    assert.ok(calls.every(item => item.targetAccountId === f.a)); unchanged(); await preserved(f, b);
+  } finally { release.resolve(); await outcome; }
+});
+
 test('participants opted legacy step5 inspection projects pending without writing or consulting current mapping', async () => {
   const f = await fixture(), legacy = { schemaVersion: 1, operations: { [f.intent.deletionId]: participantsRow(f.intent, 5) } };
   await f.store.write(journal(f.subject), legacy);
@@ -469,24 +550,29 @@ test('participants no client fields wrong subject or reused target can grant cle
 
 for (const step of [0, 2, 5]) for (const missing of ['authorContent', 'trackerAccount']) test(`participants missing ${missing} at old phase ${step} blocks every pending effect`, async () => {
   const f = await fixture(), calls = [], original = participantsRow(f.intent, step);
-  await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [f.intent.deletionId]: original } });
+  const other = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
+  await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [f.intent.deletionId]: original, [other.deletionId]: participantsRow(other, 5) } });
   const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].filter(name => name !== missing).map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup), personal = structuredClone([...f.store.values].filter(([key]) => key !== journal(f.subject)));
+  const unchanged = readinessWatch(f);
   for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Missing participant allowed ' + method);
   await assert.rejects(service.delete(f.subject, f.intent), unavailable);
   assert.deepEqual(calls, []); assert.deepEqual(f.erased, []);
   assert.deepEqual([...f.store.values].filter(([key]) => key !== journal(f.subject)), personal);
   const row = (await f.store.read(journal(f.subject))).operations[f.intent.deletionId];
   for (const key of Object.keys(original)) assert.deepEqual(row[key], original[key]);
+  unchanged();
 });
 
 test('participants outstanding competition adapter is required before either cleanup effect', async () => {
   const f = await fixture(), calls = [];
   const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup, { competitionEraser: null });
+  const unchanged = readinessWatch(f);
   service.history.closeDeletionTarget = () => assert.fail('Missing outstanding legacy adapter allowed lease closure');
   await assert.rejects(service.delete(f.subject, f.intent), unavailable);
   assert.deepEqual(calls, []); assert.equal(await f.history.isAccountAvailable(f.a), true);
+  unchanged();
 });
 
 for (const participant of ['authorContent', 'trackerAccount']) test(`participants ${participant} rejects every incomplete foreign falsy or extra receipt before advancing`, async () => {
