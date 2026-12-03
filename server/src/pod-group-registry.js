@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory } from './pod-group-store.js';
+import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId } from './pod-group-store.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -179,8 +179,25 @@ export class PodGroupRegistry {
     return this.#withBoth(value, () => this.#point.stage(value, body));
   }
   async publish(input, revision) { const { scope: value } = captureGroupPublication(input, revision); return this.#withBoth(value, () => this.#point.publish(value, revision)); }
-  async revise(input, change) { const { scope: value, change: edit } = captureGroupChange(input, change); return this.#withBoth(value, () => this.#point.revise(value, edit)); }
+  async revise(input, change, original) { const { scope: value, change: edit, placement } = captureGroupChange(input, change, original); return this.#withBoth(value, () => this.#point.revise(value, edit, placement)); }
   async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
+  async resolvePublished(id, recordId) {
+    const value = captureGroupId({ podId: id, id: recordId }), key = pod(value.podId);
+    await this.#available(key);
+    let result, failure, failed = false;
+    try {
+      result = await this.#point.resolvePublished(key, value.id);
+      if (result) {
+        if (result.scope.podId !== key || result.entry.id !== value.id || result.entry.kind !== value.kind) throw corrupt();
+        await this.#assertBoth(result.scope);
+        if (!await io(() => this.#point.isRetained(result.scope, result.placement))) result = null;
+        else await this.#assertBoth(result.scope);
+      }
+    } catch (error) { failure = error; failed = true; }
+    await this.#available(key);
+    if (failed) throw failure;
+    return result;
+  }
   async #historyEntry(value) {
     try { return await this.readPublished(value); }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') return null; throw error; }

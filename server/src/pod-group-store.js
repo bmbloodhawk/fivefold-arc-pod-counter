@@ -96,12 +96,31 @@ export function captureGroupPublication(input, revision) {
   if (!Number.isInteger(revision) || revision < 1 || revision > 128) throw invalid();
   return { scope, revision };
 }
-export function captureGroupChange(input, change) {
+export function captureGroupId(input) {
+  if (!exact(input, ['podId', 'id'])) throw invalid();
+  const { podId, id } = input;
+  if (!podKey(podId) || typeof id !== 'string' || !/^(?:message|plan)_[a-f0-9]{64}$/.test(id)) throw invalid();
+  return { podId, id, kind: id.startsWith('plan_') ? 'meetup' : 'message' };
+}
+export function captureGroupIdChange(input, change, cancel = false) {
+  const value = captureGroupId(input);
+  if (typeof cancel !== 'boolean' || cancel && value.kind !== 'meetup'
+    || !exact(change, cancel ? ['requestId', 'expectedRevision'] : ['requestId', 'expectedRevision', 'content'])) throw invalid();
+  const { requestId, expectedRevision } = change;
+  if (!requestKey(requestId) || !Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
+  return { ...value, change: { requestId, expectedRevision, ...(cancel ? {} : { content: content(value.kind, change.content) }) } };
+}
+export function captureGroupChange(input, change, original) {
   const scope = checkedScope(input);
   if (!exact(change, ['requestId', 'expectedRevision', 'content'])) throw invalid();
   const { requestId: id, expectedRevision, content: body } = change;
   if (!requestKey(id) || !Number.isInteger(expectedRevision) || expectedRevision < 1 || expectedRevision > 128) throw invalid();
-  return { scope, change: { requestId: id, expectedRevision, content: content(scope.kind, body) } };
+  const captured = { scope, change: { requestId: id, expectedRevision, content: content(scope.kind, body) } };
+  if (original !== undefined) {
+    if (!exact(original, ['id', 'key']) || original.id !== idFor(scope) || parsedKey(original.key)?.id !== original.id) throw invalid();
+    captured.placement = { id: original.id, key: original.key };
+  }
+  return captured;
 }
 function pageOptions(podId, input) {
   if (!podKey(podId) || !plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'direction'].includes(key))) throw invalid();
@@ -196,14 +215,16 @@ export class PodGroupStore {
     if (saved.state !== 'published' || saved.revision !== expectedRevision) throw corrupt();
     await this.#stillOpen(scope, found.key); return view(saved);
   }
-  async revise(input, change) {
-    const { scope, change: { requestId, expectedRevision, content: savedContent } } = captureGroupChange(input, change), updatedAt = this.now();
+  async revise(input, change, original) {
+    const { scope, change: { requestId, expectedRevision, content: savedContent }, placement: originalPlacement } = captureGroupChange(input, change, original), updatedAt = this.now();
     if (!time(updatedAt)) throw corrupt();
     const found = await this.#open(scope);
+    if (originalPlacement && found.key !== originalPlacement.key) throw corrupt();
     const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
       if (current === null) throw unavailable();
       const saved = record(current, scope.podId, found.key);
       if (saved.state === 'erased') throw erased();
+      if (originalPlacement && saved.state !== 'published') throw unavailable();
       if (saved.requests[`r_${requestId}`]) {
         if (saved.lastRequestId !== requestId || saved.revision !== expectedRevision + 1 || !sameContent(saved.content, savedContent)) throw conflict();
         return current;
@@ -225,6 +246,25 @@ export class PodGroupStore {
     const saved = body === null ? null : record(body, scope.podId, found.key);
     try { await this.#stillOpen(scope, found.key); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
     return saved?.state === 'published' ? view(saved) : null;
+  }
+  // Known-ID resolution is trusted internal composition, not a user DTO.
+  async resolvePublished(podId, id) {
+    const value = captureGroupId({ podId, id }), path = `${root(value.podId)}/locators/${value.id}.json`;
+    const raw = await io(() => this.store.read(path));
+    if (raw === null) return null;
+    const found = placement(raw, value.id);
+    if (found.state === 'erased') return null;
+    const body = await io(() => this.store.read(bodyPath(value.podId, found.key)));
+    const saved = body === null ? null : record(body, value.podId, found.key);
+    const afterRaw = await io(() => this.store.read(path));
+    if (afterRaw === null) throw corrupt();
+    const after = placement(afterRaw, value.id);
+    if (after.state === 'erased') return null;
+    if (after.key !== found.key) throw corrupt();
+    if (saved?.state !== 'published') return null;
+    const resolved = checkedScope({ podId: value.podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind });
+    if (saved.id !== value.id || saved.kind !== value.kind) throw corrupt();
+    return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key } };
   }
   // Revalidate a previously observed published placement without fetching body data.
   async isRetained(input, original) {

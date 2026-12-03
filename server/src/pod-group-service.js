@@ -1,5 +1,5 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { captureGroupHistory, captureGroupStage, captureGroupChange } from './pod-group-store.js';
+import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange } from './pod-group-store.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -40,7 +40,7 @@ export class PodGroupService {
   constructor({ accountHistory, competitions, registry } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     if (['identity', 'readScope', 'member'].some(key => typeof competitions?.[key] !== 'function')
-      || ['prepareMemberHistory', 'prepareMemberMutation', 'finalizeMemberResponse', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
+      || ['prepareMemberHistory', 'prepareMemberMutation', 'finalizeMemberResponse', 'resolvePublished', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
       throw new TypeError('Group service requires current Pod authority and registered content.');
     }
     this.competitions = competitions; this.registry = registry;
@@ -111,6 +111,34 @@ export class PodGroupService {
     }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
   }
 
+  async #reviseById(subject, target, input, cancel) {
+    fields(input, ['podId', 'id', 'requestId', 'expectedRevision'], cancel ? [] : ['content']);
+    if (!cancel && !Object.hasOwn(input, 'content')) throw invalid();
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    const { podId, id, requestId, expectedRevision } = input;
+    const captured = captureGroupIdChange({ podId, id }, { requestId, expectedRevision, ...(cancel ? {} : { content: input.content }) }, cancel);
+    return this.#run(subject, target, captured.podId, false, 'revise', async accountId => {
+      const found = await this.registry.resolvePublished(captured.podId, captured.id);
+      if (!found) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+      if (found.scope.podId !== captured.podId || found.entry.id !== captured.id
+        || found.scope.kind !== captured.kind || found.entry.kind !== captured.kind) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+      if (found.scope.ownerId !== accountId || found.entry.ownerId !== accountId) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+      // Cancellation derives fields from this exact revision. Never apply an older
+      // snapshot to a caller's future revision; +1 only permits an exact retry,
+      // whose request/revision/content proof remains owned by the point store.
+      if (cancel && found.entry.revision !== captured.change.expectedRevision
+        && found.entry.revision !== captured.change.expectedRevision + 1) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
+      const change = { ...captured.change, ...(cancel ? { content: { ...found.entry.content, status: 'cancelled' } } : {}) };
+      let operation;
+      try { operation = captureGroupChange(found.scope, change, found.placement); }
+      catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
+      await this.#member(accountId, captured.podId);
+      const revised = await this.registry.revise(operation.scope, operation.change, operation.placement);
+      return this.registry.prepareMemberMutation(accountId, 'revise', operation.scope, revised);
+    }, (saved, accountId) => ({ podId: captured.podId, entry: row(saved, accountId) }));
+  }
+  async reviseOwnById(subject, target, input) { return this.#reviseById(subject, target, input, false); }
+  async cancelOwnById(subject, target, input) { return this.#reviseById(subject, target, input, true); }
   async reviseOwn(subject, target, input) {
     fields(input, ['podId', 'kind', 'createRequestId', 'requestId', 'expectedRevision', 'content']);
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });

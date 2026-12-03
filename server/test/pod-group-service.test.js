@@ -695,3 +695,242 @@ test('late response requester author closure filters only its rows while another
   try { await f.registry.closeAuthor(f.accounts.bob); } finally { held.release(); }
   const result = await running; assert.deepEqual(result.data.entries.map(entry => entry.content.text), ['Independent author survives']); privateFree(result);
 });
+
+test('ID controls fresh session edits and cancels one canonical meetup without its create request', async () => {
+  const f = await fixture(), created = await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'meetup',
+    createRequestId: 'id_fresh_create', content: meetup('Original meeting') });
+  const { PodGroupService } = await import('../src/pod-group-service.js');
+  const fresh = new PodGroupService({ accountHistory: new AccountHistory({ store: f.store }),
+    competitions: new Competitions({ store: f.store }), registry: new PodGroupRegistry({ store: f.store }) });
+  const opened = await fresh.open('alice', { podId: f.pod.id }), id = opened.data.entries[0].id;
+  assert.equal(id, created.data.entry.id); assert.deepEqual(Object.keys(opened.data.entries[0]).sort(), keys);
+  const locatorPath = [...f.store.values.keys()].find(path => path.includes('/locators/') && path.endsWith(`/${id}.json`));
+  const placement = structuredClone(f.store.values.get(locatorPath));
+  const edited = await fresh.reviseOwnById('alice', opened.targetAccountId, { podId: f.pod.id, id,
+    requestId: 'id_fresh_edit', expectedRevision: 1, content: meetup('Corrected meeting') });
+  const cancelled = await fresh.cancelOwnById('alice', opened.targetAccountId, { podId: f.pod.id, id,
+    requestId: 'id_fresh_cancel', expectedRevision: 2 });
+  assert.equal(edited.data.entry.id, id); assert.equal(edited.data.entry.revision, 2);
+  assert.equal(cancelled.data.entry.id, id); assert.equal(cancelled.data.entry.revision, 3);
+  assert.deepEqual(cancelled.data.entry.content, { ...meetup('Corrected meeting'), status: 'cancelled' });
+  assert.deepEqual(f.store.values.get(locatorPath), placement);
+  assert.equal((await fresh.history('bob', f.accounts.bob, { podId: f.pod.id })).data.entries[0].revision, 3);
+});
+
+const idSafe = statuses => error => statuses.includes(error?.status) && !String(error.message).includes('PRIVATE');
+const idArgs = (f, id, extra = {}) => ({ podId: f.pod.id, id, requestId: 'id_control_0001', expectedRevision: 1, ...extra });
+async function idMeetup(f, subject = 'bob', request = 'id_meetup_create') {
+  return (await f.service.create(subject, f.accounts[subject], { podId: f.pod.id, kind: 'meetup', createRequestId: request, content: meetup('Owned meeting') })).data.entry;
+}
+
+test('ID controls edit message text but reject cancelling a message without writes', async () => {
+  const f = await fixture(), created = await f.create('bob', 'id_message_create', 'Original message');
+  const edited = await f.service.reviseOwnById('bob', f.accounts.bob, idArgs(f, created.data.entry.id, { content: { text: 'Corrected message' } }));
+  assert.equal(edited.data.entry.revision, 2); assert.equal(edited.data.entry.content.text, 'Corrected message');
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, created.data.entry.id, { expectedRevision: 2 })), idSafe([400]));
+  assert.deepEqual(f.store.values, before);
+});
+
+test('ID controls recover lost edit and cancel results with exact retries and reject changed or older requests', async () => {
+  const f = await fixture(), entry = await idMeetup(f), revise = f.registry.revise.bind(f.registry); let lose = true;
+  f.registry.revise = async (...args) => { const result = await revise(...args); if (lose) { lose = false; throw new Error('PRIVATE_LOST_RESULT'); } return result; };
+  const edit = idArgs(f, entry.id, { content: meetup('Edited meeting') });
+  await assert.rejects(f.service.reviseOwnById('bob', f.accounts.bob, edit), idSafe([503]));
+  const recovered = await f.service.reviseOwnById('bob', f.accounts.bob, edit); assert.equal(recovered.data.entry.revision, 2);
+  await assert.rejects(f.service.reviseOwnById('bob', f.accounts.bob, { ...edit, content: meetup('Changed retry') }), idSafe([409]));
+  lose = true; const cancel = idArgs(f, entry.id, { requestId: 'id_cancel_retry', expectedRevision: 2 });
+  await assert.rejects(f.service.cancelOwnById('bob', f.accounts.bob, cancel), idSafe([503]));
+  const cancelled = await f.service.cancelOwnById('bob', f.accounts.bob, cancel); assert.equal(cancelled.data.entry.revision, 3);
+  assert.deepEqual(cancelled.data.entry.content, { ...meetup('Edited meeting'), status: 'cancelled' });
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.service.reviseOwnById('bob', f.accounts.bob, edit), idSafe([409])); assert.deepEqual(f.store.values, before);
+});
+
+test('ID controls preserve the caller revision while a held lookup loses to another correction', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = await idMeetup(f), held = holdOnce(f.registry, 'resolvePublished', () => true, true);
+  t.after(() => { held.release(); held.restore(); });
+  const running = f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id)); const rejected = assert.rejects(running, idSafe([409])); await held.entered;
+  try { await new PodGroupRegistry({ store: f.store }).revise(f.scope('bob', 'id_meetup_create', 'meetup'),
+    { requestId: 'id_concurrent_edit', expectedRevision: 1, content: meetup('Concurrent correction') }); } finally { held.release(); }
+  await rejected; const saved = await f.point.readPublished(f.scope('bob', 'id_meetup_create', 'meetup'));
+  assert.equal(saved.revision, 2); assert.deepEqual(saved.content, meetup('Concurrent correction'));
+});
+
+test('ID controls deny other members and Pod admins editing or cancelling another author', async () => {
+  const f = await fixture(), entry = await idMeetup(f), before = structuredClone(f.store.values);
+  for (const subject of ['alice', 'carol']) {
+    await assert.rejects(f.service.reviseOwnById(subject, f.accounts[subject], idArgs(f, entry.id, { content: meetup('PRIVATE_FOREIGN_EDIT') })), idSafe([404]));
+    await assert.rejects(f.service.cancelOwnById(subject, f.accounts[subject], idArgs(f, entry.id)), idSafe([404]));
+  }
+  assert.deepEqual(f.store.values, before);
+});
+
+test('ID controls require captured accounts and retain canonical account and membership denial', async () => {
+  for (const reason of ['missing-target', 'recreated', 'left', 'identity-closed', 'author-closed', 'Pod-closed']) {
+    const f = await fixture(), entry = await idMeetup(f); let target = f.accounts.bob;
+    if (reason === 'missing-target') target = undefined;
+    if (reason === 'recreated') { await f.accountHistory.deleteAccount('bob'); await f.accountHistory.ensureAccount('bob'); }
+    if (reason === 'left') await f.leave('bob');
+    if (reason === 'identity-closed') await f.competitions.eraseAccount(f.accounts.bob);
+    if (reason === 'author-closed') await f.registry.closeAuthor(f.accounts.bob);
+    if (reason === 'Pod-closed') await f.registry.closePod(f.pod.id);
+    const before = structuredClone(f.store.values);
+    for (const method of ['reviseOwnById', 'cancelOwnById']) await assert.rejects(f.service[method]('bob', target,
+      idArgs(f, entry.id, method === 'reviseOwnById' ? { content: meetup('PRIVATE_DENIED') } : {})), idSafe(reason === 'left' || reason === 'identity-closed' ? [403] : [409]));
+    assert.deepEqual(f.store.values, before);
+  }
+});
+
+test('ID controls reject private scope fields malformed IDs and missing revisions before account reads', async () => {
+  const f = await fixture(), entry = await idMeetup(f); f.accountHistory.existingAccount = () => assert.fail('Invalid ID shape reached account reads.');
+  for (const method of ['reviseOwnById', 'cancelOwnById']) {
+    const base = idArgs(f, entry.id, method === 'reviseOwnById' ? { content: meetup('Valid shape') } : {});
+    for (const extra of [{ id: '../PRIVATE' }, { id: 'plan_bad' }, { podId: 'invalid' }, { expectedRevision: 0 }, { expectedRevision: undefined },
+      { createRequestId: 'PRIVATE_CREATE' }, { kind: 'meetup' }, { ownerId: f.accounts.bob }, { requestId: 'short' }]) {
+      await assert.rejects(f.service[method]('bob', f.accounts.bob, { ...base, ...extra }), idSafe([400]));
+    }
+  }
+});
+
+test('ID controls detach nested content and all request fields before the first account await', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = await idMeetup(f), edit = idArgs(f, entry.id, { content: meetup('Captured correction') });
+  const held = holdOnce(f.accountHistory, 'existingAccount'); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.reviseOwnById('bob', f.accounts.bob, edit); await held.entered;
+  edit.id = 'plan_' + '0'.repeat(64); edit.podId = 'pod_changed'; edit.requestId = 'changed_request'; edit.expectedRevision = 99;
+  edit.content.title = 'PRIVATE_CHANGED'; edit.content.place.label = 'PRIVATE_CHANGED'; held.release();
+  const result = await running; assert.equal(result.data.entry.id, entry.id); assert.deepEqual(result.data.entry.content, meetup('Captured correction'));
+});
+
+test('ID resolver reads one known locator and body without list pages and returns bound detached metadata', async () => {
+  const f = await fixture(), entry = await idMeetup(f), locatorPath = [...f.store.values.keys()].find(path => path.includes('/locators/') && path.endsWith(`/${entry.id}.json`));
+  const placement = structuredClone(f.store.values.get(locatorPath)), read = f.store.read.bind(f.store), paths = [];
+  f.store.page = () => assert.fail('Known ID resolution scanned a page.'); f.store.read = async path => { paths.push(path); return read(path); };
+  const resolved = await f.point.resolvePublished(f.pod.id, entry.id);
+  assert.deepEqual(resolved.scope, f.scope('bob', 'id_meetup_create', 'meetup'));
+  assert.deepEqual(resolved.placement, { id: entry.id, key: placement.key });
+  assert.ok(paths.every(path => path === locatorPath || path === `pod-group-v1/${f.pod.id}/entries/${placement.key}.json`));
+  resolved.scope.ownerId = f.accounts.alice; resolved.entry.content.title = 'PRIVATE_CHANGED';
+  const result = await f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id));
+  assert.equal(result.data.entry.content.title, 'Owned meeting'); assert.equal(result.data.entry.content.status, 'cancelled');
+});
+
+test('ID controls reject unknown wrong-Pod erased and corrupted locators without writes', async () => {
+  for (const damage of ['unknown', 'wrong-Pod', 'erased', 'corrupt-locator']) {
+    const f = await fixture(), entry = await idMeetup(f); let id = entry.id, podId = f.pod.id;
+    if (damage === 'unknown') id = 'plan_' + '0'.repeat(64);
+    if (damage === 'wrong-Pod') podId = (await f.competitions.createPod(f.accounts.bob, { name: 'Other Pod', displayName: 'Bob' })).id;
+    if (damage === 'erased') await f.point.erase(f.scope('bob', 'id_meetup_create', 'meetup'));
+    if (damage === 'corrupt-locator') { const path = [...f.store.values.keys()].find(path => path.includes('/locators/')); f.store.values.set(path, { schemaVersion: 1, state: 'open', key: `i_0000000000001000_plan_${'0'.repeat(64)}` }); }
+    const before = structuredClone(f.store.values);
+    await assert.rejects(f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, id, { podId })), idSafe(damage === 'corrupt-locator' ? [503] : [404]));
+    assert.deepEqual(f.store.values, before);
+  }
+});
+
+test('ID controls reject resolver ID Pod and original placement substitution before writing', async () => {
+  for (const field of ['id', 'Pod', 'placement']) {
+    const f = await fixture(), entry = await idMeetup(f), resolve = f.registry.resolvePublished.bind(f.registry);
+    f.registry.resolvePublished = async (...args) => { const value = await resolve(...args);
+      if (field === 'id') value.entry.id = 'plan_' + '0'.repeat(64);
+      if (field === 'Pod') value.scope.podId = 'pod_substituted';
+      if (field === 'placement') value.placement.key = `i_0000000000001001_${entry.id}`;
+      return value; };
+    const before = structuredClone(f.store.values);
+    await assert.rejects(f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id)), idSafe([503])); assert.deepEqual(f.store.values, before);
+  }
+});
+
+test('ID controls exclude an uncertain staged create without damaging its original exact retry', async () => {
+  const f = await fixture(), body = { podId: f.pod.id, kind: 'meetup', createRequestId: 'id_staged_create', content: meetup('Staged meeting') };
+  const stage = f.registry.stage.bind(f.registry); let staged, lose = true;
+  f.registry.stage = async (...args) => { staged = await stage(...args); if (lose) { lose = false; throw new Error('PRIVATE_STAGE_ACK'); } return staged; };
+  await assert.rejects(f.service.create('bob', f.accounts.bob, body), idSafe([503])); const before = structuredClone(f.store.values);
+  await assert.rejects(f.service.reviseOwnById('bob', f.accounts.bob, idArgs(f, staged.id, { content: meetup('Not admitted') })), idSafe([404]));
+  await assert.rejects(f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, staged.id)), idSafe([404])); assert.deepEqual(f.store.values, before);
+  const recovered = await f.service.create('bob', f.accounts.bob, body); assert.equal(recovered.data.entry.id, staged.id); assert.equal(recovered.data.entry.revision, 1);
+});
+
+test('ID controls retain private and falsy resolver failures and account or member denial precedence', { timeout: 10000 }, async t => {
+  for (const outcome of ['stable', 'account', 'member']) for (const failure of [new Error('PRIVATE_RESOLVER'), false]) {
+    const f = await fixture(), entry = await idMeetup(f), resolve = f.registry.resolvePublished.bind(f.registry), entered = deferred(), gate = deferred();
+    t.after(() => gate.resolve()); f.registry.resolvePublished = async (...args) => { await resolve(...args); entered.resolve(); await gate.promise; throw failure; };
+    const running = f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id));
+    const rejected = assert.rejects(running, outcome === 'account' ? changed : outcome === 'member' ? denied : idSafe([503])); await entered.promise;
+    try { if (outcome === 'account') { await f.accountHistory.deleteAccount('bob'); await f.accountHistory.ensureAccount('bob'); } if (outcome === 'member') await f.leave('bob'); }
+    finally { gate.resolve(); } await rejected;
+  }
+});
+
+test('ID controls keep final response erasure guards and never fetch a body after final account waits', { timeout: 10000 }, async t => {
+  for (const method of ['reviseOwnById', 'cancelOwnById']) for (const erased of [false, true]) {
+    const f = await fixture(), entry = await idMeetup(f), held = lateResponseGate(t, f, 'account');
+    const running = f.service[method]('bob', f.accounts.bob, idArgs(f, entry.id, method === 'reviseOwnById' ? { content: meetup('Final correction') } : {}));
+    const rejected = erased ? assert.rejects(running, lateResponseUnavailable) : null; await held.entered;
+    try { if (erased) await f.point.erase(f.scope('bob', 'id_meetup_create', 'meetup'));
+      else { const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'ID control fetched new payload after final account waits.'); return read(path); }; }
+    } finally { held.release(); }
+    if (erased) await rejected; else assert.equal((await running).data.entry.revision, 2);
+  }
+});
+
+test('ID controls native edit and cancel with the same revision have exactly one conditional winner', { timeout: 15000 }, async t => {
+  const { PodGroupService } = await import('../src/pod-group-service.js'); let armed = false, puts = 0; const gate = deferred(); t.after(() => gate.resolve());
+  const database = await startCompetitionRestFixture({ beforeConditionalPut: async ({ path }) => { if (armed && path.includes('/entries/') && ++puts <= 2) { if (puts === 2) gate.resolve(); await gate.promise; } } });
+  t.after(() => database.close()); const writer = () => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only'; return store; };
+  const leftStore = writer(), rightStore = writer(); let sequence = 0;
+  const history = new AccountHistory({ store: leftStore, createId: () => `id_native${++sequence}` }), account = await history.ensureAccount('owner');
+  const domain = new Competitions({ store: leftStore, createId: () => `id_pod${++sequence}` }), pod = await domain.createPod(account, { name: 'ID race Pod', displayName: 'Owner' });
+  const service = (store, accounts) => new PodGroupService({ accountHistory: accounts, competitions: new Competitions({ store }), registry: new PodGroupRegistry({ store, now: () => 1000 }) });
+  const left = service(leftStore, history), right = service(rightStore, new AccountHistory({ store: rightStore }));
+  const created = await left.create('owner', account, { podId: pod.id, kind: 'meetup', createRequestId: 'id_native_create', content: meetup('Native meeting') }); armed = true;
+  const common = { podId: pod.id, id: created.data.entry.id, expectedRevision: 1 };
+  const results = await Promise.allSettled([left.reviseOwnById('owner', account, { ...common, requestId: 'id_native_edit', content: meetup('Native correction') }),
+    right.cancelOwnById('owner', account, { ...common, requestId: 'id_native_cancel' })]);
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1); assert.equal(results.find(result => result.status === 'rejected').reason.status, 409);
+  const resolved = await new PodGroupStore({ store: writer() }).resolvePublished(pod.id, common.id); assert.equal(resolved.entry.revision, 2); assert.ok(database.conflicts > 0);
+});
+
+
+test('ID controls future revision cancellation rejects an older lookup snapshot after a concurrent correction', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = await idMeetup(f), held = holdOnce(f.registry, 'resolvePublished', () => true, true);
+  t.after(() => { held.release(); held.restore(); });
+  const running = f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id, { expectedRevision: 2 }));
+  const rejected = assert.rejects(running, idSafe([409])); await held.entered;
+  const correction = { ...meetup('Concurrent newer fields'), startsAt: 1_900_003_600_000, timeZone: 'UTC', place: { kind: 'remote', label: 'Another service' } };
+  try { await new PodGroupRegistry({ store: f.store }).revise(f.scope('bob', 'id_meetup_create', 'meetup'),
+    { requestId: 'id_future_correction', expectedRevision: 1, content: correction }); } finally { held.release(); }
+  await rejected; const saved = await f.point.readPublished(f.scope('bob', 'id_meetup_create', 'meetup'));
+  assert.equal(saved.revision, 2); assert.deepEqual(saved.content, correction);
+});
+
+test('ID controls pin the lookup placement across a held canonical member check before revision', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = await idMeetup(f), resolve = f.registry.resolvePublished.bind(f.registry); let resolved = false;
+  f.registry.resolvePublished = async (...args) => { const result = await resolve(...args); resolved = true; return result; };
+  const held = holdOnce(f.competitions, 'readScope', () => resolved, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.reviseOwnById('bob', f.accounts.bob, idArgs(f, entry.id, { content: meetup('PRIVATE_REDIRECTED_EDIT') }));
+  const rejected = assert.rejects(running, idSafe([503])); await held.entered;
+  const locatorPath = [...f.store.values.keys()].find(path => path.includes('/locators/') && path.endsWith(`/${entry.id}.json`));
+  const original = f.store.values.get(locatorPath), newKey = `i_0000000000001001_${entry.id}`;
+  const record = structuredClone(f.store.values.get(`pod-group-v1/${f.pod.id}/entries/${original.key}.json`));
+  record.createdAt = 1001; record.updatedAt = 1001;
+  const { state, bodyDigest: ignored, ...body } = record; const { createHash } = await import('node:crypto');
+  record.bodyDigest = createHash('sha256').update(JSON.stringify({ podId: f.pod.id, ...body,
+    requests: Object.fromEntries(Object.keys(body.requests).sort().map(request => [request, true])) })).digest('hex');
+  f.store.values.set(`pod-group-v1/${f.pod.id}/entries/${newKey}.json`, record);
+  f.store.values.set(locatorPath, { ...original, key: newKey }); const before = structuredClone(f.store.values);
+  held.release(); await rejected; assert.deepEqual(f.store.values, before);
+});
+
+test('ID controls reject an unpublished state at revision CAS after a published lookup', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = await idMeetup(f), resolve = f.registry.resolvePublished.bind(f.registry); let resolved = false;
+  f.registry.resolvePublished = async (...args) => { const result = await resolve(...args); resolved = true; return result; };
+  const held = holdOnce(f.competitions, 'readScope', () => resolved, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, entry.id));
+  const rejected = assert.rejects(running, idSafe([404])); await held.entered;
+  // The existing validator permits staged records. Source replacement must not
+  // turn an ID revision into an unpublished-content editor at its write boundary.
+  const path = [...f.store.values.keys()].find(path => path.includes('/entries/') && path.includes(entry.id));
+  f.store.values.get(path).state = 'staged'; const before = structuredClone(f.store.values);
+  held.release(); await rejected; assert.deepEqual(f.store.values, before);
+});
