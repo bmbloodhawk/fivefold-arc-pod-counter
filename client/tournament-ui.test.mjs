@@ -6,6 +6,8 @@ import { createContext, runInContext } from 'node:vm';
 import { finishedTableTransition, finishingChoices, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey } from './competition-model.mjs';
 import { createTournamentRefresh } from './tournament-refresh.mjs';
 import * as spectator from './tournament-spectator.mjs';
+import { mountPodGroupView } from './pod-group-view.mjs';
+import { createPodGroupRequest } from './pod-group-request.mjs';
 
 const source = (await readFile(new URL('./competition-ui.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 function extract(from, to) {
@@ -61,9 +63,12 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext } = {}) {
-  const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map();
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation } = {}) {
+  const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
+  const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
+  const removeEvent = (events, type, listener) => events.get(type)?.delete(listener);
+  const emit = (events, type) => { for (const listener of [...events.get(type) ?? []]) listener(); };
   let accountToken = tokenProvider || (() => assert.fail('Viewer must not get an account token'));
   let access = accountAccess;
   class ViewerDate extends Date { static now() { return now; } }
@@ -96,6 +101,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     }
     querySelectorAll(selector) {
       if (selector === '[data-watch-round]') return [...this.nodes.values()].filter(node => node.dataset.watchRound);
+      if (selector === '[data-open]') return [...this.nodes.values()].filter(node => node.dataset.open);
       return [];
     }
     addEventListener(type, listener) { this.listeners.set(type, listener); }
@@ -107,7 +113,9 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   }
   const elements = new Map();
   for (const id of ['competitionDialog', 'competitionContent', 'competitionTitle', 'competitionStatus', 'competitionBack', 'competitionClose', 'competitionContextButton', 'competitionSetupStatus', 'competitionIntermissionButton', 'competitionLobbyButton', 'myPodsButton', 'tournamentsButton']) elements.set(`#${id}`, new Element());
-  const document = { hidden: false, activeElement: null, querySelector: selector => elements.get(selector), addEventListener: (type, listener) => documentEvents.set(type, listener) };
+  const browserWindow = { addEventListener: (type, listener) => addEvent(windowEvents, type, listener), removeEventListener: (type, listener) => removeEvent(windowEvents, type, listener) };
+  const document = { hidden: false, activeElement: null, defaultView: browserWindow, querySelector: selector => elements.get(selector),
+    addEventListener: (type, listener) => addEvent(documentEvents, type, listener), removeEventListener: (type, listener) => removeEvent(documentEvents, type, listener) };
   const board = { name: 'Private Friday', status: 'playing', roundNumber: 1, plannedRounds: 2, serverNow: Date.now(), expiresAt: Date.now() + 86400000,
     timing: {}, resultCounts: {}, standings: [], rounds: [{ number: 1, status: 'playing', assignments: [{ tableNumber: 2, status: 'playing', participants: ['Private Alice', 'Bob'] }] }] };
   const table = { ...board, tableNumber: 2, hasLiveTotals: true, seats: [{ seatNumber: 1, alias: 'Private Alice', counters: { life: 37 }, commanders: [], commanderDamageReceived: [] }],
@@ -120,7 +128,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     setItem(key, value) { if (!accountAccess && !pendingLink && !Object.keys(guestAccess).length) assert.fail('Viewer does not store capabilities'); stored.set(key, value); },
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
-  const context = createContext({ document, window: { addEventListener() {} }, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
+  const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
     ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
@@ -146,10 +154,10 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease),
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
-  return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored,
+  return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
     setAccess(value) { access = value; },
     setTokenProvider(value) { accountToken = value; },
     advance(milliseconds) { now += milliseconds; for (const tick of intervals.values()) tick(); },
@@ -157,7 +165,8 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     navigateToTournaments(tokenProvider) { accountToken = tokenProvider; elements.get('#tournamentsButton').click(); },
     async watch() { content.querySelectorAll('[data-watch-round]')[0]?.click(); await settle(); },
     async poll() { const [id, timeout] = [...timeouts][0]; timeouts.delete(id); await timeout.fn(); await settle(); },
-    hidden(value) { document.hidden = value; documentEvents.get('visibilitychange')(); },
+    hidden(value) { document.hidden = value; emit(documentEvents, 'visibilitychange'); },
+    pagehide() { emit(windowEvents, 'pagehide'); },
   };
 }
 
@@ -663,4 +672,216 @@ test('actual replaced Table screen keeps tournament navigation and hides guest s
   await screen();
   assert.match(html, /id="openTableScope"/); assert.match(html, /cannot start a game/);
   assert.doesNotMatch(html, /id="attestEventGuest"/);
+});
+
+
+const conversationPod = (id = 'pod_conversation') => ({ id, name: 'Friday Pod', kind: 'pod', me: 'member_alice', role: 'member', pendingGames: 0,
+  members: [{ id: 'member_alice', name: 'Alice', status: 'active', provisional: true, ratedGames: 0, gamesPlayed: 0, wins: 0, rating: 1000 }] });
+async function conversationHub({ flag, mount, responseFor, seat = { code: null } } = {}) {
+  const pods = [conversationPod(), conversationPod('pod_other')], lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const f = privateViewerHarness({ accountAccess: lease, tokenProvider: async () => 'account-token', currentSession: seat, mountPodConversation: mount,
+    responseFor: async (url, options) => {
+      const result = await responseFor?.(url, options); if (result) return result;
+      if (url === '/api/competitions/config') return recoveryResponse({ enabled: true, ...(flag === undefined ? {} : { podConversationEnabled: flag }) });
+      if (url === '/api/competitions/mine') return recoveryResponse({ pods, tournaments: [] });
+      const pod = pods.find(pod => url === `/api/competitions/pod/${pod.id}`); return pod ? recoveryResponse(pod) : null;
+    } });
+  await f.hub.init(); f.lease = lease;
+  f.openPod = async (index = 0) => { f.elements.get('#myPodsButton').click(); await f.settle();
+    const node = f.content.querySelectorAll('[data-open]')[index]; assert.ok(node); node.click(); await f.settle(); };
+  await f.openPod(); return f;
+}
+
+for (const flag of [undefined, false, true, 'true']) {
+  for (const callback of [false, true]) {
+    test(`actual Pod conversation entry requires literal config flag=${JSON.stringify(flag)} and callback=${callback}`, async () => {
+      let mounted = 0; const f = await conversationHub({ flag, mount: callback ? () => { mounted++; return { close() {} }; } : undefined });
+      assert.equal(Boolean(f.content.querySelector('#podConversation')), flag === true && callback);
+      assert.ok(f.content.querySelector('#podPlay')); assert.ok(f.content.querySelector('#podHistory'));
+      assert.equal(f.requests.filter(row => row.url === '/api/competitions/config').length, 1);
+      assert.equal(mounted, 0); assert.equal(f.requests.some(row => row.url.includes('/conversation')), false);
+      f.content.querySelector('#podPlay').click(); await f.settle();
+      assert.ok(f.content.querySelector('#podCreateTable')); assert.ok(f.content.querySelector('#podJoinTable'));
+      assert.equal(mounted, 0); assert.equal(f.requests.some(row => row.url.includes('/conversation')), false);
+    });
+  }
+}
+
+test('actual Pod conversation uses only its mount callback despite an active gameplay seat and restores existing hub Back', async () => {
+  const mounts = []; const f = await conversationHub({ flag: true, seat: recoverySession(), mount: args => { const entry = { ...args, closes: 0 }; mounts.push(entry); return { close() { entry.closes++; } }; } });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  assert.equal(mounts.length, 1); assert.equal(mounts[0].root, f.content); assert.equal(mounts[0].podId, 'pod_conversation');
+  assert.equal(f.requests.some(row => row.url.includes('tables/context')), false); assert.equal(f.requests.some(row => row.url.includes('/conversation')), false);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  mounts[0].onBack(); await f.settle(); assert.equal(mounts[0].closes, 1); assert.ok(f.content.querySelector('#podPlay'));
+  assert.equal(f.elements.get('#competitionBack').hidden, false);
+  f.content.querySelector('#podConversation').click(); await f.settle(); assert.equal(mounts.length, 2);
+  mounts[1].onBack(); await f.settle(); assert.equal(mounts[1].closes, 1); assert.ok(f.content.querySelector('#podPlay'));
+});
+
+for (const departure of ['close', 'cancel', 'hidden', 'pagehide', 'account', 'Pod switch']) {
+  test(`actual Pod conversation closes its exact mount on ${departure} and ignores its stale Back callback`, async () => {
+    const mounts = []; const f = await conversationHub({ flag: true, mount: args => { const entry = { ...args, closes: 0 }; mounts.push(entry); return { close() { entry.closes++; } }; } });
+    f.content.querySelector('#podConversation').click(); await f.settle();
+    if (departure === 'close') f.elements.get('#competitionClose').click();
+    if (departure === 'cancel') f.elements.get('#competitionDialog').listeners.get('cancel')();
+    if (departure === 'hidden') f.hidden(true);
+    if (departure === 'pagehide') f.pagehide();
+    if (departure === 'account') f.hub.authChanged(false);
+    if (departure === 'Pod switch') { await f.openPod(1); f.content.querySelector('#podConversation').click(); await f.settle(); }
+    await f.settle(); assert.equal(mounts[0].closes, 1);
+    const requests = f.requests.length; mounts[0].onBack(); await f.settle(); assert.equal(f.requests.length, requests);
+    if (departure === 'Pod switch') { assert.equal(mounts[1].podId, 'pod_other'); assert.equal(mounts[1].closes, 0); }
+    f.elements.get('#competitionClose').click();
+  });
+}
+
+test('actual Pod conversation synchronous Back during mount closes only the stale returned controller', async () => {
+  let closes = 0; const f = await conversationHub({ flag: true, mount: args => { args.onBack(); return { close() { closes++; } }; } });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  assert.equal(closes, 1); assert.ok(f.content.querySelector('#podPlay'));
+  f.elements.get('#competitionClose').click(); assert.equal(closes, 1);
+});
+
+test('actual Pod conversation callback Back cannot reopen its Pod after a newer mount takes ownership', async () => {
+  const mounts = [], gate = deferredRecovery(); let hold = false;
+  const f = await conversationHub({ flag: true, mount: args => { const entry = { ...args, closes: 0 }; mounts.push(entry); return { close() { entry.closes++; } }; },
+    responseFor: async url => { if (hold && url === '/api/competitions/pod/pod_conversation') { await gate.promise; return recoveryResponse(conversationPod()); } return null; } });
+  f.content.querySelector('#podConversation').click(); await f.settle(); hold = true;
+  mounts[0].onBack(); await f.settle(); await f.openPod(1); f.content.querySelector('#podConversation').click(); await f.settle();
+  gate.resolve(); await f.settle(); assert.equal(mounts[1].closes, 0); assert.equal(mounts[1].podId, 'pod_other');
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  f.elements.get('#competitionClose').click(); assert.equal(mounts[1].closes, 1);
+});
+
+
+// The existing hub harness models native nodes here only for the injected view.
+function conversationDOM(root, document) {
+  class Node {
+    constructor(tag) { this.tagName = tag.toUpperCase(); this.ownerDocument = document; this.children = []; this.attributes = new Map(); this.listeners = new Map(); this.dataset = {}; this.value = ''; this.hidden = false; this.disabled = false; this._text = ''; }
+    set textContent(value) { this._text = String(value); this.replaceChildren(); }
+    get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
+    append(...children) { for (const child of children) { child.remove(); child.parentNode = this; this.children.push(child); } }
+    replaceChildren(...children) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...children); }
+    remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; }
+    contains(child) { return child === this || this.children.some(node => node.contains(child)); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
+    addEventListener(type, listener) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(listener); }
+    click() { if (!this.disabled && !this.hidden) for (const listener of this.listeners.get('click') ?? []) listener({ currentTarget: this }); }
+    focus() { document.activeElement = this; }
+  }
+  document.createElement = tag => new Node(tag);
+  root.ownerDocument = document; root.children = []; root.append = Node.prototype.append;
+  const descendants = node => (node.children ?? []).flatMap(child => [child, ...descendants(child)]);
+  return { descendants: () => descendants(root) };
+}
+
+test('actual Pod hub callback mounts the real conversation view with the captured client and returns through its own Back', async () => {
+  let f, rendered, handle, tree; const requests = [], timers = new Map(); let nextTimer = 0;
+  const client = createPodGroupRequest({ getAccountAccess: () => f.lease, isAccountAccessCurrent: lease => lease === f.lease,
+    getAccountToken: async lease => { assert.equal(lease, f.lease); return 'captured-token'; }, fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return { status: 200, ok: true, text: async () => JSON.stringify({ targetAccountId: 'acct_alice', data: { podId: 'pod_conversation', nextCursor: null,
+        entries: [{ id: 'message_' + 'a'.repeat(64), kind: 'message', isMine: false, createdAt: 1000, updatedAt: 1000, revision: 1,
+          content: { text: 'Actual mounted conversation' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false } }] } }) };
+    } });
+  f = await conversationHub({ flag: true, mount: args => {
+    tree = conversationDOM(args.root, f.document); handle = client.open(args.podId);
+    rendered = mountPodGroupView({ ...args, handle, timer: { setTimeout(callback) { const id = ++nextTimer; timers.set(id, callback); return id; }, clearTimeout(id) { timers.delete(id); } } });
+    return rendered;
+  } });
+  f.content.querySelector('#podConversation').click(); await f.settle(); await rendered.ready;
+  assert.equal(handle.isCurrent(), true); assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, '/api/competitions/pods/pod_conversation/conversation/open');
+  assert.equal(requests[0].options.headers.authorization, 'Bearer captured-token');
+  const nodes = tree.descendants(); assert.ok(nodes.some(node => node.tagName === 'P' && node.textContent === 'Actual mounted conversation'));
+  assert.equal(nodes.filter(node => node.tagName === 'H2' && node.textContent === 'Conversation').length, 1);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  assert.equal(nodes.filter(node => node.tagName === 'FORM').length, 2); assert.equal(timers.size, 1);
+  const back = nodes.find(node => node.tagName === 'BUTTON' && node.textContent === 'Back'); assert.ok(back); back.click(); await f.settle();
+  assert.equal(handle.isCurrent(), false); assert.equal(timers.size, 0); assert.ok(f.content.querySelector('#podPlay'));
+  assert.equal(f.elements.get('#competitionBack').hidden, false); assert.equal(requests.length, 1);
+});
+
+for (const result of [null, {}, 'async-controller']) test(`actual Pod conversation malformed mount ${String(result)} leaves a safe way back`, async () => {
+  let staleBack; const f = await conversationHub({ flag: true, mount: args => { staleBack = args.onBack; args.root.innerHTML = '<p>PRIVATE_PARTIAL_MOUNT</p>'; if (result === 'async-controller') throw new Error('PRIVATE_MOUNT_ERROR'); return result; } });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  assert.match(f.elements.get('#competitionStatus').textContent, /could not open/i); assert.doesNotMatch(f.elements.get('#competitionStatus').textContent, /PRIVATE/);
+  assert.equal(f.elements.get('#competitionBack').hidden, false); assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed');
+  assert.doesNotMatch(f.content.innerHTML, /PRIVATE/); const requests = f.requests.length;
+  staleBack(); await f.settle(); assert.equal(f.requests.length, requests);
+  f.elements.get('#competitionBack').click(); await f.settle(); assert.ok(f.content.querySelector('#podPlay'));
+});
+
+
+for (const interruption of ['pagehide', 'restored auth']) test(`actual Pod conversation provisional owner retires during synchronous mount ${interruption}`, async () => {
+  let f, closes = 0, staleBack;
+  f = await conversationHub({ flag: true, mount: args => {
+    staleBack = args.onBack; args.root.innerHTML = '<p>PRIVATE_BEFORE_INTERRUPTION</p>';
+    if (interruption === 'pagehide') f.pagehide(); else f.hub.authChanged(true, { restored: true });
+    args.root.innerHTML = '<p>PRIVATE_AFTER_INTERRUPTION</p>';
+    return { close() { closes++; } };
+  } });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  assert.equal(closes, 1); assert.doesNotMatch(f.content.innerHTML, /PRIVATE/);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed'); assert.equal(f.elements.get('#competitionBack').hidden, false);
+  const requests = f.requests.length; staleBack(); await f.settle(); assert.equal(f.requests.length, requests);
+  f.elements.get('#competitionBack').click(); await f.settle(); assert.ok(f.content.querySelector('#podPlay')); assert.equal(closes, 1);
+});
+
+
+test('actual Pod hub superseded header Back releases its control after another Pod navigation wins', async () => {
+  const gate = deferredRecovery(); let armed = false, mineReads = 0;
+  const f = await conversationHub({ flag: true, mount: () => ({ close() {} }), responseFor: async url => {
+    if (armed && url === '/api/competitions/mine' && ++mineReads === 1) await gate.promise;
+    return null;
+  } });
+  const back = f.elements.get('#competitionBack'); armed = true; back.click(); await f.settle(); assert.equal(back.disabled, true);
+  await f.openPod(1); gate.resolve(); await f.settle();
+  assert.equal(back.disabled, false); assert.ok(f.content.querySelector('#podPlay'));
+  back.click(); await f.settle(); assert.equal(f.content.querySelectorAll('[data-open]').length, 2);
+});
+
+test('actual Pod conversation failed old mount cannot overwrite a reentrant private viewer screen', async () => {
+  let f, opening;
+  f = await conversationHub({ flag: true, mount: () => { opening = f.hub.openSpectator({ eventId: 'event_one', viewerToken: 'viewer_secret' }); throw new Error('PRIVATE_OLD_MOUNT'); } });
+  f.content.querySelector('#podConversation').click(); await f.settle(); await opening;
+  assert.match(f.content.innerHTML, /Private event board/); assert.doesNotMatch(f.elements.get('#competitionStatus').textContent, /Conversation could not open/);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Private Friday'); f.elements.get('#competitionClose').click();
+});
+
+
+for (const failure of [403, 503]) test(`actual Pod hub real captured open failure ${failure} restores safe navigation without another read`, async () => {
+  let f, rendered, args, handle; const requests = [];
+  const client = createPodGroupRequest({ getAccountAccess: () => f.lease, isAccountAccessCurrent: lease => lease === f.lease,
+    getAccountToken: async () => 'captured-token', fetchImpl: async (url, options) => {
+      requests.push({ url, options }); return { status: failure, ok: false, text: async () => JSON.stringify({ error: {
+        code: failure === 403 ? 'COMPETITION_ACCESS' : 'GROUP_SERVICE_UNAVAILABLE', message: 'PRIVATE_INITIAL_OPEN_FAILURE' } }) };
+    } });
+  f = await conversationHub({ flag: true, mount: captured => {
+    args = captured; conversationDOM(args.root, f.document); handle = client.open(args.podId);
+    rendered = mountPodGroupView({ ...args, handle }); return rendered;
+  } });
+  const before = f.requests.length; f.content.querySelector('#podConversation').click(); await f.settle(); await rendered.ready;
+  assert.equal(handle.isCurrent(), false); assert.equal(requests.length, 1); assert.equal(f.requests.length, before);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed'); assert.equal(f.elements.get('#competitionBack').hidden, false);
+  assert.match(f.elements.get('#competitionStatus').textContent, /unavailable|closed/i); assert.doesNotMatch(f.elements.get('#competitionStatus').textContent, /PRIVATE/);
+  await f.openPod(1); const title = f.elements.get('#competitionTitle').textContent, status = f.elements.get('#competitionStatus').textContent;
+  args.onUnavailable(); await f.settle(); assert.equal(f.elements.get('#competitionTitle').textContent, title); assert.equal(f.elements.get('#competitionStatus').textContent, status);
+  assert.ok(f.content.querySelector('#podPlay')); assert.equal(requests.length, 1);
+});
+
+test('actual Pod hub handles synchronous invalid view setup once and leaves its own Back usable', async () => {
+  let f, rendered, signals = 0, closes = 0;
+  f = await conversationHub({ flag: true, mount: args => {
+    conversationDOM(args.root, f.document);
+    rendered = mountPodGroupView({ ...args, onUnavailable: () => { signals++; args.onUnavailable(); }, handle: {
+      isCurrent: () => false, close() { closes++; }, opened: Promise.resolve({ data: { entries: [], nextCursor: null } }) } });
+    return rendered;
+  } });
+  f.content.querySelector('#podConversation').click(); await f.settle(); await rendered.ready;
+  assert.equal(signals, 1); assert.equal(closes, 1); assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed');
+  assert.equal(f.elements.get('#competitionBack').hidden, false); f.elements.get('#competitionBack').click(); await f.settle(); assert.ok(f.content.querySelector('#podPlay'));
 });

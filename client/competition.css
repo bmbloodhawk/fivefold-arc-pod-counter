@@ -87,3 +87,19 @@
 #competitionSetupStatus { margin: 8px 0; padding: 10px; border: 1px solid var(--muted); border-radius: 8px; line-height: 1.4; font-size: .9rem; }
 @media (max-width: 359px) { .competition-content { padding-inline: 12px; } .competition-ranks li { gap: 8px; grid-template-columns: 1.5rem minmax(0, 1fr) auto; } .competition-header { padding-inline: 8px; } .competition-form-grid { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .competition-dialog * { scroll-behavior: auto; } }
+
+/* Pod conversation stays inside the existing scrollable hub. */
+.pod-group-view, .pod-group-history, .pod-group-view article, .pod-group-editor { min-width: 0; }
+.pod-group-view { display: grid; gap: 16px; padding-block: 8px 16px; }
+.pod-group-view [hidden] { display: none; }
+.pod-group-view h2, .pod-group-view h3, .pod-group-view p { margin-block: 0 8px; overflow-wrap: anywhere; }
+.pod-group-history { display: grid; gap: 12px; }
+.pod-group-history article { border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 10px; padding: 12px; background: var(--surface); }
+.pod-group-history strong, .pod-group-history time, .pod-group-place { display: block; overflow-wrap: anywhere; line-height: 1.5; }
+.pod-group-text { white-space: pre-wrap; }
+.pod-group-actions, .pod-group-pagination { display: flex; flex-wrap: wrap; gap: 8px; }
+.pod-group-actions > button, .pod-group-pagination > button { flex: 1 1 96px; min-width: 0; }
+.pod-group-view form { margin: 0; padding: 12px; border: 1px solid var(--muted); border-radius: 10px; }
+.pod-group-view label { display: grid; gap: 6px; min-width: 0; }
+.pod-group-view textarea { min-height: 7rem; resize: vertical; }
+.pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
