@@ -1,0 +1,296 @@
+const messages = {
+  POD_GROUP_AUTH: 'Sign in with an existing account to open the conversation.',
+  POD_GROUP_STALE: 'This conversation has closed. Open it again to continue.',
+  POD_GROUP_BUSY: 'Finish or check the current conversation request first.',
+  POD_GROUP_INPUT: 'Check the conversation request.',
+  POD_GROUP_UNAVAILABLE: 'Conversation access is unavailable.',
+  POD_GROUP_UNKNOWN: 'The change may have applied. Check the conversation before retrying the same request.',
+};
+class RequestError extends Error {
+  constructor(code, message = messages[code]) { super(message); this.code = code; }
+}
+const invalid = () => new RequestError('POD_GROUP_INPUT');
+const plain = value => value !== null && typeof value === 'object'
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+function fields(value, required, optional = []) {
+  return plain(value) && required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+}
+const podKey = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
+const targetKey = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const entryKey = value => typeof value === 'string' && /^(?:message|plan)_[a-f0-9]{64}$/.test(value);
+const requestKey = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
+const revision = value => Number.isInteger(value) && value >= 1 && value <= 128;
+const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+const bytes = new TextEncoder();
+function text(value, max, multiline = false) {
+  return typeof value === 'string' && value.length <= max && value.trim().length > 0 && bytes.encode(value).length <= max
+    && !(multiline ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/).test(value);
+}
+function content(kind, value) {
+  if (kind === 'message' && fields(value, ['text']) && text(value.text, 8192, true)) return { text: value.text };
+  if (kind !== 'meetup' || !fields(value, ['title', 'startsAt', 'timeZone', 'place', 'status'])
+    || !text(value.title, 160) || !time(value.startsAt) || !text(value.timeZone, 100)
+    || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value.timeZone) || !fields(value.place, ['kind', 'label'])
+    || !['public-venue', 'private-area', 'remote'].includes(value.place.kind) || !text(value.place.label, 320)
+    || !['scheduled', 'cancelled'].includes(value.status)) throw invalid();
+  new Intl.DateTimeFormat('en', { timeZone: value.timeZone });
+  return { title: value.title, startsAt: value.startsAt, timeZone: value.timeZone,
+    place: { kind: value.place.kind, label: value.place.label }, status: value.status };
+}
+
+function validCursor(value, podId, direction) {
+  if (value === null) return true;
+  if (typeof value !== 'string' || value.length > 512 || !/^pg1\.[A-Za-z0-9_-]+$/.test(value)) return false;
+  try {
+    const decoded = JSON.parse(atob(value.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
+    if (!fields(decoded, ['podId', 'direction', 'key']) || decoded.podId !== podId || decoded.direction !== direction
+      || typeof decoded.key !== 'string' || !/^i_\d{16}_(message|plan)_[a-f0-9]{64}$/.test(decoded.key)
+      || !time(Number(decoded.key.slice(2, 18)))) return false;
+    const canonical = btoa(JSON.stringify({ podId, direction, key: decoded.key })).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+    return value === 'pg1.' + canonical;
+  } catch { return false; }
+}
+function pageInput(podId, value, open) {
+  if (!fields(value, [], open ? ['limit'] : ['limit', 'cursor', 'direction'])) throw invalid();
+  const { limit = 20, cursor = null, direction = 'asc' } = value;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20 || !['asc', 'desc'].includes(direction)
+    || !validCursor(cursor, podId, direction) || Object.values(value).includes(undefined)) throw invalid();
+  return { ...value };
+}
+function capture(podId, target, operation, id, input) {
+  if (!podKey(podId)) throw invalid();
+  const base = '/api/competitions/pods/' + podId + '/conversation';
+  let path, payload, method = 'POST';
+  if (operation === 'open' || operation === 'history') {
+    path = '/' + operation;
+    payload = pageInput(podId, input, operation === 'open');
+  } else if (operation === 'create') {
+    if (!fields(input, ['kind', 'createRequestId', 'content']) || !requestKey(input.createRequestId)) throw invalid();
+    path = '/entries';
+    payload = { kind: input.kind, createRequestId: input.createRequestId, content: content(input.kind, input.content) };
+  } else {
+    if (!entryKey(id)) throw invalid();
+    const kind = id.startsWith('plan_') ? 'meetup' : 'message';
+    path = '/entries/' + id;
+    if (operation === 'remove') {
+      if (!fields(input, [])) throw invalid();
+      method = 'DELETE'; payload = {};
+    } else {
+      const cancel = operation === 'cancel';
+      if (!fields(input, cancel ? ['requestId', 'expectedRevision'] : ['requestId', 'expectedRevision', 'content'])
+        || !requestKey(input.requestId) || !revision(input.expectedRevision) || cancel && kind !== 'meetup') throw invalid();
+      payload = { requestId: input.requestId, expectedRevision: input.expectedRevision };
+      if (cancel) path += '/cancel';
+      else { method = 'PATCH'; payload.content = content(kind, input.content); }
+    }
+  }
+  const body = JSON.stringify(operation === 'open' ? payload : { targetAccountId: target, ...payload });
+  return { operation, id, path: base + path, method, payload, body };
+}
+
+function memberRow(row) {
+  if (!fields(row, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions'])
+    || !entryKey(row.id) || row.kind !== (row.id.startsWith('plan_') ? 'meetup' : 'message')
+    || typeof row.isMine !== 'boolean' || !time(row.createdAt) || !time(row.updatedAt) || row.updatedAt < row.createdAt
+    || !revision(row.revision) || !fields(row.author, ['label']) || !fields(row.actions, ['edit', 'cancel', 'remove'])
+    || Object.values(row.actions).some(value => typeof value !== 'boolean')) throw invalid();
+  const label = row.author.label;
+  if (typeof label !== 'string' || !label || [...label].length > 80 || /[\p{Cc}\p{Cf}<>]/u.test(label)
+    || label !== label.normalize('NFC').trim().replace(/\s+/gu, ' ')) throw invalid();
+  // Canonical field order also permits semantic comparisons on mutation receipts.
+  row.content = content(row.kind, row.content);
+  return row;
+}
+function receipt(state, call, status, value) {
+  const { operation, payload, id } = call;
+  if (status !== (operation === 'create' ? 201 : 200) || !fields(value, ['targetAccountId', 'data'])
+    || value.targetAccountId !== state.target || value.data?.podId !== state.podId) throw invalid();
+  const data = value.data;
+  if (operation === 'open' || operation === 'history') {
+    if (!fields(data, ['podId', 'entries', 'nextCursor']) || !Array.isArray(data.entries)
+      || data.entries.length > (payload.limit ?? 20) || !validCursor(data.nextCursor, state.podId, payload.direction ?? 'asc')) throw invalid();
+    for (const row of data.entries) memberRow(row);
+  } else if (operation === 'remove') {
+    if (!fields(data, ['podId', 'id', 'removed']) || data.id !== id || data.removed !== true) throw invalid();
+  } else {
+    if (!fields(data, ['podId', 'entry'])) throw invalid();
+    const entry = memberRow(data.entry);
+    if (!entry.isMine || (operation === 'create' ? entry.kind !== payload.kind : entry.id !== id)
+      || entry.revision !== (operation === 'create' ? 1 : payload.expectedRevision + 1)
+      || (operation === 'cancel' ? entry.content.status !== 'cancelled'
+        : JSON.stringify(entry.content) !== JSON.stringify(payload.content))) throw invalid();
+  }
+  return value;
+}
+
+// Only known status/code pairs are meaningful. Dependency messages and private
+// details never become client error text.
+const codesByStatus = {
+  400: ['GROUP_HTTP_INPUT', 'ACCOUNT_INPUT', 'GROUP_SERVICE_INPUT', 'GROUP_CONTENT_INPUT', 'GROUP_REGISTRY_INPUT'],
+  401: ['GROUP_AUTH_REQUIRED'], 403: ['COMPETITION_ACCESS', 'IDENTITY_CLOSED'],
+  404: ['GROUP_ROUTE_UNAVAILABLE', 'COMPETITION_NOT_FOUND', 'POD_DELETED', 'GROUP_CONTENT_UNAVAILABLE'],
+  405: ['GROUP_HTTP_METHOD'], 409: ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'GROUP_RESPONSE_UNAVAILABLE',
+    'GROUP_CONTENT_CONFLICT', 'GROUP_CONTENT_ERASED', 'GROUP_CONTENT_LIMIT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT'],
+  413: ['GROUP_HTTP_BODY_TOO_LARGE'], 415: ['GROUP_HTTP_MEDIA_TYPE'], 429: ['GROUP_HTTP_RATE_LIMIT'],
+  503: ['GROUP_HTTP_UNAVAILABLE', 'GROUP_SERVICE_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE', 'GROUP_CONTENT_STORAGE', 'GROUP_REGISTRY_STORAGE'],
+};
+const lostAccess = new Set(['GROUP_AUTH_REQUIRED', 'COMPETITION_ACCESS', 'IDENTITY_CLOSED', 'POD_DELETED',
+  'COMPETITION_NOT_FOUND', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'GROUP_REGISTRY_CLOSED']);
+function responseError(status, value) {
+  if (!Number.isInteger(status) || !fields(value, ['error']) || !fields(value.error, ['code', 'message'])
+    || !codesByStatus[status]?.includes(value.error.code) || !text(value.error.message, 512)) return null;
+  const code = value.error.code;
+  const message = lostAccess.has(code) ? 'Conversation access changed. Open the Pod again to check access.'
+    : status === 429 ? 'Too many requests. Try again later.'
+      : status === 409 || status === 404 ? 'Check the current conversation before making another change.'
+        : status === 503 ? messages.POD_GROUP_UNAVAILABLE : messages.POD_GROUP_INPUT;
+  return new RequestError(code, message);
+}
+
+// The host supplies its existing paired account access reader, token getter and
+// exact lease guard. Each open owns one view and at most one unresolved mutation.
+export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl } = {}) {
+  if ([getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl].some(fn => typeof fn !== 'function')) {
+    throw new RequestError('POD_GROUP_UNAVAILABLE');
+  }
+  let active;
+  function retire(state) {
+    if (active === state) active = undefined;
+    if (state) { state.ready = false; state.attempt = null; state.lease = null; }
+  }
+  function current(state) {
+    const lease = state.lease;
+    if (active !== state || !lease) return false;
+    try {
+      return isAccountAccessCurrent(lease) === true && lease.status === 'authorized'
+        && lease.uid === state.uid && lease.targetAccountId === state.target
+        && lease.sessionKey === state.sessionKey && lease.hostEpoch === state.hostEpoch
+        && lease.profileEpoch === state.profileEpoch && lease.viewGeneration === state.viewGeneration
+        && active === state && state.lease === lease;
+    } catch { return false; }
+  }
+  function requireCurrent(state) {
+    if (!current(state)) { retire(state); throw new RequestError('POD_GROUP_STALE'); }
+  }
+  async function send(state, call, attempt) {
+    let dispatched = false, failure, terminal = false;
+    try {
+      requireCurrent(state);
+      let token;
+      try { token = await getAccountToken(state.lease); }
+      catch (cause) {
+        requireCurrent(state);
+        if (['ACCOUNT_RECOVERY_STALE', 'ACCOUNT_SESSION_CHANGED', 'ACCOUNT_SESSION_DISPOSED'].includes(cause?.code)) {
+          failure = new RequestError('POD_GROUP_STALE'); terminal = true;
+        } else if (cause?.status === 401 || cause?.code === 'ACCOUNT_RECOVERY_BLOCKED') {
+          failure = new RequestError('POD_GROUP_AUTH'); terminal = true;
+        }
+        throw cause;
+      }
+      requireCurrent(state);
+      if (typeof token !== 'string' || !token.trim()) {
+        terminal = true; failure = new RequestError('POD_GROUP_AUTH'); throw failure;
+      }
+      const options = { method: call.method, cache: 'no-store', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: call.body };
+      requireCurrent(state);
+      dispatched = true;
+      const response = await fetchImpl(call.path, options);
+      requireCurrent(state);
+      const raw = await response.text();
+      requireCurrent(state);
+      // 20 maximal canonical rows, including JSON escaping, fit below this cap.
+      if (typeof raw !== 'string' || raw.length > 512 * 1024) throw invalid();
+      const value = JSON.parse(raw);
+      requireCurrent(state);
+      const status = response.status;
+      if (status !== 200 && status !== 201) {
+        const known = responseError(status, value);
+        if (known && !(attempt && status === 503)) {
+          failure = known.code === 'GROUP_AUTH_REQUIRED' ? new RequestError('POD_GROUP_AUTH') : known;
+          terminal = lostAccess.has(known.code);
+        }
+        throw invalid();
+      }
+      const data = receipt(state, call, status, value);
+      requireCurrent(state);
+      if (attempt) state.attempt = null;
+      if (call.operation === 'open') state.ready = true;
+      return data;
+    } catch {
+      requireCurrent(state);
+      const unknown = Boolean(attempt && dispatched && !failure);
+      if (terminal || call.operation === 'open') retire(state);
+      else if (attempt) {
+        // A token or HTTP admission denial cannot settle a previous ambiguous write.
+        attempt.inFlight = false;
+        if (unknown) attempt.unknown = true;
+        else if (!attempt.unknown || (dispatched && !failure?.code.startsWith('GROUP_HTTP_')
+          && failure?.code !== 'GROUP_ROUTE_UNAVAILABLE')) state.attempt = null;
+      }
+      throw failure ?? new RequestError(unknown ? 'POD_GROUP_UNKNOWN' : 'POD_GROUP_UNAVAILABLE');
+    }
+  }
+  function prepare(state, operation, id, input) {
+    try { return capture(state.podId, state.target, operation, id, structuredClone(input)); }
+    catch { throw invalid(); }
+  }
+  async function start(state, operation, id, input) {
+    requireCurrent(state);
+    if (!state.ready) throw new RequestError('POD_GROUP_BUSY');
+    let call;
+    try { call = prepare(state, operation, id, input); } finally { requireCurrent(state); }
+    if (operation === 'history') return send(state, call);
+    if (state.attempt) throw new RequestError('POD_GROUP_BUSY');
+    const attempt = { call, inFlight: true, unknown: false };
+    state.attempt = attempt;
+    return send(state, call, attempt);
+  }
+  async function retry(state) {
+    requireCurrent(state);
+    const attempt = state.attempt;
+    if (!attempt) throw new RequestError('POD_GROUP_BUSY', 'There is no saved request to retry in this conversation.');
+    if (attempt.inFlight || !attempt.unknown) throw new RequestError('POD_GROUP_BUSY');
+    attempt.inFlight = true;
+    return send(state, attempt.call, attempt);
+  }
+  async function begin(state, options) {
+    try {
+      const lease = getAccountAccess();
+      if (active !== state) throw new RequestError('POD_GROUP_STALE');
+      if (lease?.status !== 'authorized' || !targetKey(lease.targetAccountId)
+        || typeof lease.uid !== 'string' || !lease.uid || !lease.sessionKey || typeof lease.sessionKey !== 'object'
+        || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(Number.isSafeInteger)) throw new RequestError('POD_GROUP_AUTH');
+      Object.assign(state, { lease, target: lease.targetAccountId, uid: lease.uid, sessionKey: lease.sessionKey,
+        hostEpoch: lease.hostEpoch, profileEpoch: lease.profileEpoch, viewGeneration: lease.viewGeneration });
+      let call;
+      try { call = prepare(state, 'open', undefined, options); } finally { requireCurrent(state); }
+      return send(state, call);
+    } catch (cause) {
+      const stale = active !== state;
+      retire(state);
+      throw stale ? new RequestError('POD_GROUP_STALE') : cause instanceof RequestError ? cause : new RequestError('POD_GROUP_UNAVAILABLE');
+    }
+  }
+  return { open(podId, options = {}) {
+    retire(active);
+    const state = { podId, ready: false, attempt: null };
+    active = state;
+    return Object.freeze({
+      opened: begin(state, options),
+      history: (page = {}) => start(state, 'history', undefined, page),
+      create: input => start(state, 'create', undefined, input),
+      edit: (id, input) => start(state, 'edit', id, input),
+      cancel: (id, input) => start(state, 'cancel', id, input),
+      remove: (id, input = {}) => start(state, 'remove', id, input),
+      retry: () => retry(state),
+      isCurrent() {
+        if (current(state)) return true;
+        retire(state);
+        return false;
+      },
+      close: () => retire(state),
+    });
+  } };
+}
