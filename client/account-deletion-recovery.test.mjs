@@ -431,15 +431,24 @@ test('actual HTTP lost completion response reload inspects complete A while pres
 
 for (const replacement of [false, true]) test(`actual HTTP pending A resumes after ${replacement ? 'B recreation' : 'mapping loss'}`, async t => {
   const f = await actual(t), a = await f.history.ensureAccount('real-owner'), first = await f.open();
-  await f.history.createDeck(a, { commanderName: 'A' }); const write = f.store.write.bind(f.store); let failed = false;
-  f.store.write = async (path, value) => { if (!failed && path === `account-history/decks/${a}.json` && value === null) { failed = true; throw new Error('failed purge'); } return write(path, value); };
+  await f.history.createDeck(a, { commanderName: 'A' });
+  const decksPath = `account-history/decks/${a}.json`;
+  const update = f.store.update.bind(f.store);
+  let failed = false;
+  f.store.update = (path, change) => path === decksPath ? update(path, current => {
+    const next = change(current);
+    if (!failed && next === null) { failed = true; throw new Error('failed purge'); }
+    return next;
+  }) : update(path, change);
   const handle = await first.controller.prepareDeletion(); assert.equal((await first.controller.confirmDeletion(handle)).status, 'unknown');
+  assert.equal(failed, true, 'The first account deletion must reach the pre-commit deck purge failure.');
   const intent = JSON.parse([...f.storage.values.values()][0]); await f.history.detachDeletionTarget('real-owner', a);
   const b = replacement ? await f.history.ensureAccount('real-owner') : null;
   if (b) { assert.notEqual(b, a); await f.history.savePreferences(b, { preferredName: 'B retained' }); }
   first.controller.retire(); f.storage.values.clear(); const fresh = await f.open(); await fresh.controller.reconcile();
   assert.equal(fresh.controller.state().operations[0].status, 'pending'); assert.equal(f.storage.values.size, 0);
   assert.equal((await fresh.controller.resumeDeletion(intent)).status, 'complete');
+  assert.equal(await f.store.read(decksPath), null);
   assert.equal(await f.history.existingAccount('real-owner'), b);
   if (b) assert.equal((await f.history.preferences(b)).preferredName, 'B retained');
   assert.deepEqual(f.requests.filter(row => row.method === 'DELETE').map(row => JSON.parse(row.body)), [intent, intent]);
