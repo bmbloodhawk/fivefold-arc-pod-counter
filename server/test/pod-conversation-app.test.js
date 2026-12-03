@@ -8,6 +8,7 @@ import { Competitions, competitionStoreForEnvironment } from '../src/competition
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { createPodGroupRequest } from '../../client/pod-group-request.mjs';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 
 const config = '/api/competitions/config';
@@ -45,7 +46,7 @@ async function fixture(t) {
     await once(server, 'listening');
     t.after(() => new Promise(resolve => server.close(resolve)));
     const origin = `http://127.0.0.1:${server.address().port}`;
-    return async (path, { method = 'GET', token = 'alice', input, headers } = {}) => {
+    const request = async (path, { method = 'GET', token = 'alice', input, headers } = {}) => {
       const response = await fetch(origin + path, { method, headers: {
         ...(token ? { authorization: `Bearer ${token}` } : {}),
         ...(input === undefined ? {} : { 'content-type': 'application/json' }), ...headers,
@@ -53,6 +54,7 @@ async function fixture(t) {
       const body = await response.text();
       return { status: response.status, cache: response.headers.get('cache-control'), data: body ? JSON.parse(body) : null };
     };
+    return Object.assign(request, { origin });
   }
   return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id };
 }
@@ -138,4 +140,28 @@ test('Conversation limits private writes by verified account and resets the wind
   assert.deepEqual(read.data.data.entries, []);
   now += 60_000;
   assert.equal((await request(entries, { method: 'POST', input: message(f.alice, 'ready again') })).status, 201);
+});
+
+test('Two actual Conversation clients post and read a meetup through the mounted app', async t => {
+  const f = await fixture(t);
+  const { origin } = await f.open();
+  const client = (uid, targetAccountId) => {
+    const lease = { status: 'authorized', uid, targetAccountId, sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+    return createPodGroupRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease,
+      getAccountToken: async () => uid, fetchImpl: (path, init) => fetch(origin + path, init) });
+  };
+  const author = client('alice', f.alice).open(f.pod);
+  assert.equal((await author.opened).targetAccountId, f.alice);
+  const entry = await author.create({ kind: 'meetup', createRequestId: randomUUID(), content: {
+    title: 'Saturday Commander', startsAt: 1_900_000_000_000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'public-venue', label: 'Local game shop' }, status: 'scheduled',
+  } });
+  const viewer = client('bob', f.bob).open(f.pod);
+  const history = await viewer.opened;
+  assert.equal(history.data.entries[0].id, entry.data.entry.id);
+  assert.equal(history.data.entries[0].content.title, 'Saturday Commander');
+  assert.equal(history.data.entries[0].actions.edit, false);
+  await author.cancel(entry.data.entry.id, { requestId: randomUUID(), expectedRevision: 1 });
+  assert.equal((await viewer.history()).data.entries[0].content.status, 'cancelled');
+  author.close(); viewer.close();
 });
