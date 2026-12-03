@@ -39,11 +39,6 @@ export function createCompetitionHub(adapter) {
   let refreshDrawing = false, viewClock = null, viewClockTick = null, viewer = null, viewStamp = 0, hostViewerLink = null;
   let viewerRequestController = null;
   let conversation = null;
-  let podFeed = null;
-  const stopPodFeed = () => {
-    const owner = podFeed; podFeed = null;
-    try { owner?.close(); } catch { /* Its captured screen owner remains retired. */ }
-  };
   const stopConversation = () => {
     const current = conversation; conversation = null;
     try { current?.close(); } catch { /* Retire this owner even if its cleanup fails. */ }
@@ -58,7 +53,7 @@ export function createCompetitionHub(adapter) {
   };
   const refresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden });
   const tableRefresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden, interval: 2000, minimumInterval: 2000 });
-  const stopView = () => { stopPodFeed(); stopConversation(); refresh.stop(); tableRefresh.stop(); viewerRequestController?.abort(); viewerRequestController = null; clearInterval(viewClock); viewClock = null; viewClockTick = null; };
+  const stopView = () => { stopConversation(); refresh.stop(); tableRefresh.stop(); viewerRequestController?.abort(); viewerRequestController = null; clearInterval(viewClock); viewClock = null; viewClockTick = null; };
   const startViewClock = tick => { clearInterval(viewClock); viewClockTick = tick; tick(); viewClock = !document.hidden && dialog.open && viewClockTick === tick ? setInterval(tick, 1000) : null; };
   const roomScopes = new Map(Object.entries(readLocal(roomScopesKey, sessionStorage) || {}));
   const rememberRoom = (code, scopeId) => { roomScopes.set(code, scopeId); writeLocal(roomScopesKey, Object.fromEntries(roomScopes), sessionStorage); };
@@ -345,9 +340,8 @@ export function createCompetitionHub(adapter) {
     const pod = await request(route('pod', id));
     if (navigation !== navigationEpoch) return;
     const ranked = pod.members.filter(row => row.status === 'active');
-    draw(pod.name, `<div class="competition-actions">${button('podPlay', 'Play', true)}${podConversationEnabled && typeof adapter.mountPodConversation === 'function' ? button('podConversation', 'Conversation') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
-      <div class="competition-actions">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
-      ${podFeedEnabled && typeof adapter.mountPodFeed === 'function' ? '<div id="podFeed"></div>' : ''}
+    draw(pod.name, `<div class="competition-actions pod-overview-actions">${button('podPlay', 'Play', true)}${(podConversationEnabled && typeof adapter.mountPodConversation === 'function') || (podFeedEnabled && typeof adapter.mountPodFeed === 'function') ? button('podConversation', 'Conversation') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
+      <div class="competition-actions pod-overview-secondary">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
       ${ranked.length === 1 ? '<p class="competition-help">Invite your group, then create a Table or join your host’s Table by code. Guests can also play.</p>' : ''}
       <ol class="competition-ranks">${ranked.map((row, i) => `<li><span class="competition-rank">${i + 1}</span><span><strong>${escape(row.name)}${row.id === pod.me ? ' · You' : ''}</strong><small>${row.provisional ? `Provisional · ${row.ratedGames}/10 rated games` : `${row.gamesPlayed} games · ${row.wins} wins`}</small></span><b>${Math.round(row.rating)}</b></li>`).join('')}</ol>
       ${pod.pendingGames ? `<button type="button" id="podPending" class="text-action">${pod.pendingGames} result${pod.pendingGames === 1 ? '' : 's'} awaiting confirmation</button>` : ''}
@@ -356,56 +350,56 @@ export function createCompetitionHub(adapter) {
     bind('#podInviteMember', () => inviteScreen('pod', id));
     bind('#podActivity', () => activityScreen(pod));
     bind('#podHistory', () => historyScreen('pod', id)); bind('#podPending', () => pendingScreen('pod', id)); bind('#podManage', () => podMenu(pod));
-    mountFeed(pod);
   }
-  function mountFeed(pod) {
-    if (!podFeedEnabled || typeof adapter.mountPodFeed !== 'function') return;
-    const root = content.querySelector('#podFeed'); if (!root) return;
-    const navigation = navigationEpoch, stamp = viewStamp;
-    let retired = false, disposed = false, mounted;
-    const current = () => !retired && podFeed === owner && navigation === navigationEpoch && stamp === viewStamp && dialog.open && !document.hidden;
-    const dispose = () => { retired = true; if (!disposed && typeof mounted?.close === 'function') { disposed = true; try { mounted.close(); } catch { /* Retire despite cleanup errors. */ } } };
-    const owner = { close: dispose }; podFeed = owner;
-    try {
-      mounted = adapter.mountPodFeed({ root, podId: pod.id, isForeground: current,
-        onUnavailable: () => { if (current()) { stopPodFeed(); message('Feed closed. Reopen this Pod to continue.'); } } });
-      if (typeof mounted?.close !== 'function') throw new TypeError();
-    } catch {
-      if (current()) { stopPodFeed(); root.textContent = 'Feed is unavailable. Reopen this Pod to try again.'; }
-    }
-    if (!current()) dispose();
-  }
-  function conversationScreen(pod) {
-    if (!podConversationEnabled || typeof adapter.mountPodConversation !== 'function') return;
-    // The mounted view owns its Conversation heading and Back control.
-    draw(pod.name, '');
+  function conversationScreen(pod, selection) {
+    const feedAvailable = podFeedEnabled && typeof adapter.mountPodFeed === 'function';
+    const messagesAvailable = podConversationEnabled && typeof adapter.mountPodConversation === 'function';
+    if (!feedAvailable && !messagesAvailable) return;
+    const selected = selection === 'messages' && messagesAvailable ? 'messages' : feedAvailable ? 'feed' : 'messages';
+    const returnToPod = async () => {
+      const navigation = navigationEpoch;
+      await podScreen(pod.id);
+      if (navigation === navigationEpoch && dialog.open && !document.hidden) content.querySelector('#podConversation')?.focus();
+    };
+    const choice = (id, label, value) => `<button type="button" id="${id}" class="secondary-action pod-discussion-choice" aria-pressed="${selected === value}">${label}</button>`;
+    draw(pod.name, `<section class="pod-discussion">
+      ${feedAvailable && messagesAvailable ? `<div class="pod-discussion-switch" role="group" aria-label="Conversation views">${choice('podConversationFeed', 'Feed', 'feed')}${choice('podConversationMessages', 'Messages', 'messages')}</div>` : ''}
+      <div id="podConversationSurface" class="pod-discussion-surface" data-surface="${selected}"></div></section>`, returnToPod);
+    const root = content.querySelector('#podConversationSurface');
     const navigation = navigationEpoch, stamp = viewStamp;
     let retired = false, disposed = false, mounted;
     const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
-    const returnToPod = () => podScreen(pod.id);
     const dispose = () => {
       retired = true;
       if (!disposed && typeof mounted?.close === 'function') {
         disposed = true;
         try { mounted.close(); } catch { /* The captured owner still retires. */ }
       }
+      root.innerHTML = '';
       if (isScreenCurrent() && (conversation === owner || conversation === null)) {
         content.innerHTML = ''; heading.textContent = 'Conversation closed';
       }
     };
-    const owner = { close: dispose, back: returnToPod, isScreenCurrent };
-    const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden;
-    // A synchronous mount can trigger pagehide, account changes or Back itself.
+    const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected };
+    const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden
+      && content.querySelector('#podConversationSurface') === root;
+    const onBack = () => { if (current()) void run(returnToPod); };
+    const onUnavailable = () => {
+      if (!retired && conversation === owner && isScreenCurrent()) {
+        retireConversation();
+        if (isScreenCurrent() && conversation === null) message('Conversation is unavailable. Use Back to open it again.');
+      }
+    };
+    // Install ownership before calling an adapter that may retire or navigate synchronously.
     conversation = owner;
+    for (const [id, value] of [['podConversationFeed', 'feed'], ['podConversationMessages', 'messages']]) {
+      content.querySelector('#' + id)?.addEventListener('click', event => {
+        if (current() && selected !== value) void run(() => conversationScreen(pod, value), event.currentTarget);
+      });
+    }
     try {
-      mounted = adapter.mountPodConversation({ root: content, podId: pod.id,
-        onBack: () => { if (current()) void run(returnToPod); },
-        onUnavailable: () => {
-          if (!retired && conversation === owner && isScreenCurrent()) {
-            retireConversation();
-            if (isScreenCurrent() && conversation === null) message('Conversation is unavailable. Use Back to open it again.');
-          }
-        } });
+      const options = { root, podId: pod.id, showBack: false, isForeground: current, onBack, onUnavailable };
+      mounted = selected === 'feed' ? adapter.mountPodFeed(options) : adapter.mountPodConversation(options);
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch {
       if (conversation === owner) conversation = null;
@@ -414,6 +408,7 @@ export function createCompetitionHub(adapter) {
       throw new Error('Conversation could not open. Use Back and try again.');
     }
     if (!current()) dispose();
+    else if (feedAvailable && messagesAvailable) content.querySelector(selected === 'feed' ? '#podConversationFeed' : '#podConversationMessages')?.focus();
   }
   async function activityScreen(pod) {
     const activity = await request(route('pod', pod.id, 'activity'));
@@ -1072,7 +1067,6 @@ export function createCompetitionHub(adapter) {
     refresh.visibilityChanged(); tableRefresh.visibilityChanged(); clearInterval(viewClock); viewClock = null;
     if (!document.hidden && viewClockTick && dialog.open) { viewClockTick(); if (viewClockTick) viewClock = setInterval(viewClockTick, 1000); }
     if(!document.hidden)return;
-    stopPodFeed();
     retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
@@ -1121,8 +1115,8 @@ export function createCompetitionHub(adapter) {
   });
   return {
     init, isOpen: () => dialog.open, openSpectator,
-    retirePodConversation: retireConversation,
-    retirePodFeed: stopPodFeed,
+    retirePodConversation: () => { if (conversation?.surface === 'messages') retireConversation(); },
+    retirePodFeed: () => { if (conversation?.surface === 'feed') retireConversation(); },
     async returnToTournament() { if (context?.linked && context.canAccess && context.kind === 'tournament') await run(() => eventScreen(context.id)); },
     async openTournamentClock() { if (context?.linked && context.canAccess && context.kind === 'tournament' && context.assignmentId) await run(() => clockScreen(context.id, context.assignmentId)); },
     observeTable(snapshot) {
@@ -1180,7 +1174,7 @@ export function createCompetitionHub(adapter) {
     },
     clearPending() { setPending(null); },
     authChanged(signedIn, { restored = false } = {}) {
-      stopPodFeed(); retireConversation(); stopInviteScanner();
+      retireConversation(); stopInviteScanner();
       if (!restored) authEpoch++;
       if (!restored) hostViewerLink = null;
       observation = null; contextAttempt = null; context = null; clearTimeout(retrySetup);

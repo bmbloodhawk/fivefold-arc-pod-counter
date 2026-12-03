@@ -73,12 +73,17 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   let access = accountAccess;
   class ViewerDate extends Date { static now() { return now; } }
   class Element {
-    constructor() { this.open = false; this.hidden = false; this.scrollTop = 0; this.textContent = ''; this.listeners = new Map(); this.nodes = new Map(); this.names = new Map(); this.dataset = {}; this.isConnected = true; }
+    constructor() { this.open = false; this.hidden = false; this.scrollTop = 0; this.textContent = ''; this.listeners = new Map(); this.nodes = new Map(); this.names = new Map(); this.dataset = {}; this.isConnected = true; this.attributes = new Map(); }
     set innerHTML(html) {
+      for (const previous of this.nodes.values()) previous.isConnected = false;
       this.html = html; this.nodes = new Map();
-      if (html.includes('<div id="podFeed"></div>')) { const feed = new Element(); feed.id = 'podFeed'; feed.tagName = 'DIV'; this.nodes.set('podFeed', feed); }
+      const attributes = (node, source) => { for (const [, name, value] of source.matchAll(/([\w-]+)="([^"]*)"/g)) node.setAttribute(name, value); node.ownerDocument = document; };
+      for (const match of html.matchAll(/<(div|section)\b([^>]*)>/g)) {
+        const id = /\bid="([^"]+)"/.exec(match[2])?.[1];
+        if (id) { const node = new Element(); attributes(node, match[2]); node.tagName = match[1].toUpperCase(); this.nodes.set(id, node); }
+      }
       for (const match of html.matchAll(/<(button|p|details|summary)\b([^>]*)>([\s\S]*?)<\/\1>/g)) {
-        const node = new Element(); node.textContent = match[3];
+        const node = new Element(); node.textContent = match[3]; attributes(node, match[2]);
         node.id = /\bid="([^"]+)"/.exec(match[2])?.[1]; node.tagName = match[1].toUpperCase();
         for (const data of match[2].matchAll(/data-([\w-]+)="([^"]*)"/g)) node.dataset[data[1].replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = data[2];
         this.nodes.set(node.id || `node${this.nodes.size}`, node);
@@ -107,7 +112,11 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     }
     addEventListener(type, listener) { this.listeners.set(type, listener); }
     click() { this.listeners.get('click')?.({ currentTarget: this }); }
-    focus() {} contains() { return false; } setAttribute() {} removeAttribute() {}
+    focus() { document.activeElement = this; }
+    contains(node) { return node === this || [...this.nodes.values()].some(child => child === node || child.contains(node)); }
+    setAttribute(name, value) { this.attributes.set(name, String(value)); if (name === 'id') this.id = String(value); if (name === 'class') this.className = String(value); }
+    getAttribute(name) { return this.attributes.get(name) ?? null; }
+    removeAttribute(name) { this.attributes.delete(name); }
     insertAdjacentHTML(position, html) { this.innerHTML += html; }
     showModal() { this.open = true; }
     close() { this.open = false; this.listeners.get('close')?.(); }
@@ -711,9 +720,9 @@ for (const flag of [undefined, false, true, 'true']) {
 test('actual Pod conversation uses only its mount callback despite an active gameplay seat and restores existing hub Back', async () => {
   const mounts = []; const f = await conversationHub({ flag: true, seat: recoverySession(), mount: args => { const entry = { ...args, closes: 0 }; mounts.push(entry); return { close() { entry.closes++; } }; } });
   f.content.querySelector('#podConversation').click(); await f.settle();
-  assert.equal(mounts.length, 1); assert.equal(mounts[0].root, f.content); assert.equal(mounts[0].podId, 'pod_conversation');
+  assert.equal(mounts.length, 1); assert.equal(mounts[0].root, f.content.querySelector('#podConversationSurface')); assert.equal(mounts[0].podId, 'pod_conversation');
   assert.equal(f.requests.some(row => row.url.includes('tables/context')), false); assert.equal(f.requests.some(row => row.url.includes('/conversation')), false);
-  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, false);
   mounts[0].onBack(); await f.settle(); assert.equal(mounts[0].closes, 1); assert.ok(f.content.querySelector('#podPlay'));
   assert.equal(f.elements.get('#competitionBack').hidden, false);
   f.content.querySelector('#podConversation').click(); await f.settle(); assert.equal(mounts.length, 2);
@@ -751,7 +760,7 @@ test('actual Pod conversation callback Back cannot reopen its Pod after a newer 
   f.content.querySelector('#podConversation').click(); await f.settle(); hold = true;
   mounts[0].onBack(); await f.settle(); await f.openPod(1); f.content.querySelector('#podConversation').click(); await f.settle();
   gate.resolve(); await f.settle(); assert.equal(mounts[1].closes, 0); assert.equal(mounts[1].podId, 'pod_other');
-  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, false);
   f.elements.get('#competitionClose').click(); assert.equal(mounts[1].closes, 1);
 });
 
@@ -779,7 +788,7 @@ function conversationDOM(root, document) {
   return { descendants: () => descendants(root) };
 }
 
-test('actual Pod hub callback mounts the real conversation view with the captured client and returns through its own Back', async t => {
+test('actual Pod hub callback mounts the real message view with the captured client and returns through header Back', async t => {
   let f, rendered, handle, tree; const requests = [];
   t.after(() => handle?.close());
   const client = createPodGroupRequest({ getAccountAccess: () => f.lease, isAccountAccessCurrent: lease => lease === f.lease,
@@ -808,20 +817,21 @@ test('actual Pod hub callback mounts the real conversation view with the capture
   assert.equal(requests[1].options.signal.aborted, false);
   assert.equal(requests[0].options.headers.authorization, 'Bearer captured-token');
   const nodes = tree.descendants(); assert.ok(nodes.some(node => node.tagName === 'P' && node.textContent === 'Actual mounted conversation'));
-  assert.equal(nodes.filter(node => node.tagName === 'H2' && node.textContent === 'Conversation').length, 1);
-  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, true);
+  assert.equal(nodes.filter(node => node.tagName === 'H3' && node.textContent === 'Messages').length, 1);
+  assert.equal(f.elements.get('#competitionTitle').textContent, 'Friday Pod'); assert.equal(f.elements.get('#competitionBack').hidden, false);
   assert.equal(nodes.filter(node => node.tagName === 'FORM').length, 2);
-  const back = nodes.find(node => node.tagName === 'BUTTON' && node.textContent === 'Back'); assert.ok(back); back.click(); await f.settle();
+  assert.equal(nodes.some(node => node.tagName === 'BUTTON' && node.textContent === 'Back'), false);
+  f.elements.get('#competitionBack').click(); await f.settle();
   assert.equal(handle.isCurrent(), false); assert.equal(requests[1].options.signal.aborted, true); assert.ok(f.content.querySelector('#podPlay'));
   assert.equal(f.elements.get('#competitionBack').hidden, false); assert.equal(requests.length, 2);
 });
 
 for (const result of [null, {}, 'async-controller']) test(`actual Pod conversation malformed mount ${String(result)} leaves a safe way back`, async () => {
-  let staleBack; const f = await conversationHub({ flag: true, mount: args => { staleBack = args.onBack; args.root.innerHTML = '<p>PRIVATE_PARTIAL_MOUNT</p>'; if (result === 'async-controller') throw new Error('PRIVATE_MOUNT_ERROR'); return result; } });
+  let staleBack, partialRoot; const f = await conversationHub({ flag: true, mount: args => { staleBack = args.onBack; partialRoot = args.root; args.root.innerHTML = '<p>PRIVATE_PARTIAL_MOUNT</p>'; if (result === 'async-controller') throw new Error('PRIVATE_MOUNT_ERROR'); return result; } });
   f.content.querySelector('#podConversation').click(); await f.settle();
   assert.match(f.elements.get('#competitionStatus').textContent, /could not open/i); assert.doesNotMatch(f.elements.get('#competitionStatus').textContent, /PRIVATE/);
   assert.equal(f.elements.get('#competitionBack').hidden, false); assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed');
-  assert.doesNotMatch(f.content.innerHTML, /PRIVATE/); const requests = f.requests.length;
+  assert.doesNotMatch(f.content.innerHTML, /PRIVATE/); assert.equal(partialRoot.innerHTML, ''); const requests = f.requests.length;
   staleBack(); await f.settle(); assert.equal(f.requests.length, requests);
   f.elements.get('#competitionBack').click(); await f.settle(); assert.ok(f.content.querySelector('#podPlay'));
 });
@@ -897,20 +907,83 @@ test('actual Pod hub handles synchronous invalid view setup once and leaves its 
   assert.equal(f.elements.get('#competitionBack').hidden, false); f.elements.get('#competitionBack').click(); await f.settle(); assert.ok(f.content.querySelector('#podPlay'));
 });
 
-for(const flag of [undefined,false,true,'true'])for(const callback of [false,true])test(`actual inline Feed needs its independent literal flag=${String(flag)} and callback=${callback}`,async()=>{
+for(const flag of [undefined,false,true,'true'])for(const callback of [false,true])test(`actual deliberate Feed needs its independent literal flag=${JSON.stringify(flag)} and callback=${callback}`,async()=>{
   const mounts=[];const f=await conversationHub({flag:true,mount:()=>({close(){}}),feedFlag:flag,feedMount:callback?args=>{const item={...args,closed:0};mounts.push(item);return{close(){item.closed++;}};}:undefined});
-  assert.equal(Boolean(f.content.querySelector('#podFeed')),flag===true&&callback);assert.equal(mounts.length,flag===true&&callback?1:0);
+  assert.equal(f.content.querySelector('#podFeed'),null);assert.equal(mounts.length,0);
   assert.ok(f.content.querySelector('#podPlay'));assert.ok(f.content.querySelector('#podConversation'));assert.ok(f.content.querySelector('#podHistory'));
-  f.content.querySelector('#podPlay').click();await f.settle();if(mounts.length)assert.equal(mounts[0].closed,1);assert.ok(f.content.querySelector('#podCreateTable'));
+  f.content.querySelector('#podConversation').click();await f.settle();assert.equal(mounts.length,flag===true&&callback?1:0);
+  if(mounts.length)assert.equal(mounts[0].root,f.content.querySelector('#podConversationSurface'));
+  f.elements.get('#competitionBack').click();await f.settle();if(mounts.length)assert.equal(mounts[0].closed,1);
+  f.content.querySelector('#podPlay').click();await f.settle();assert.ok(f.content.querySelector('#podCreateTable'));
   f.elements.get('#competitionClose').click();
 });
-for(const departure of ['close','cancel','hidden','pagehide','account','Pod switch'])test(`actual inline Feed releases its exact owner on ${departure}`,async()=>{
+for(const departure of ['close','cancel','hidden','pagehide','account','Pod switch'])test(`actual deliberate Feed releases its exact owner on ${departure}`,async()=>{
   const mounts=[];const f=await conversationHub({feedFlag:true,feedMount:args=>{const item={...args,closed:0};mounts.push(item);return{close(){item.closed++;}};}});
+  assert.equal(mounts.length,0);assert.ok(f.content.querySelector('#podConversation'));f.content.querySelector('#podConversation').click();await f.settle();
   assert.equal(mounts.length,1);assert.equal(mounts[0].podId,'pod_conversation');
-  if(departure==='close')f.elements.get('#competitionClose').click();if(departure==='cancel')f.elements.get('#competitionDialog').listeners.get('cancel')();if(departure==='hidden')f.hidden(true);if(departure==='pagehide')f.pagehide();if(departure==='account')f.hub.authChanged(false);if(departure==='Pod switch')await f.openPod(1);
-  await f.settle();assert.equal(mounts[0].closed,1);const requests=f.requests.length;mounts[0].onUnavailable();await f.settle();assert.equal(f.requests.length,requests);
+  if(departure==='close')f.elements.get('#competitionClose').click();if(departure==='cancel')f.elements.get('#competitionDialog').listeners.get('cancel')();if(departure==='hidden')f.hidden(true);if(departure==='pagehide')f.pagehide();if(departure==='account')f.hub.authChanged(false);if(departure==='Pod switch'){await f.openPod(1);assert.equal(mounts.length,1);f.content.querySelector('#podConversation').click();await f.settle();}
+  await f.settle();assert.equal(mounts[0].closed,1);const requests=f.requests.length;mounts[0].onUnavailable();mounts[0].onBack();await f.settle();assert.equal(f.requests.length,requests);
   if(departure==='Pod switch'){assert.equal(mounts[1].podId,'pod_other');assert.equal(mounts[1].closed,0);}f.elements.get('#competitionClose').click();
 });
+
 test('actual app opens Feed with five rows and preserves the separate Conversation mount',async()=>{
   const app=await readFile(new URL('./app.js',import.meta.url),'utf8');assert.match(app,/handle:\s*podFeedRequests\.open\(podId,\s*\{\s*limit:\s*5\s*\}\)/);assert.match(app,/mountPodConversation:/);assert.match(app,/mountPodFeed:/);
+});
+
+test('Pod discussion navigation defers Feed until Conversation and switches a single owner with scoped focus', async () => {
+  const mounts = [], mount = kind => args => { const item = { kind, ...args, closed: 0 }; mounts.push(item); return { close() { item.closed++; } }; };
+  const f = await conversationHub({ flag: true, mount: mount('messages'), feedFlag: true, feedMount: mount('feed') });
+  assert.equal(mounts.length, 0); assert.equal(f.content.querySelector('#podFeed'), null);
+  const trigger = f.content.querySelector('#podConversation'); assert.ok(trigger); assert.ok(f.content.querySelector('#podPlay'));
+  trigger.click(); await f.settle(); assert.deepEqual(mounts.map(item => item.kind), ['feed']);
+  assert.equal(mounts[0].root, f.content.querySelector('#podConversationSurface')); assert.equal(f.elements.get('#competitionBack').hidden, false);
+  assert.equal(f.content.querySelector('#podConversationFeed').getAttribute('aria-pressed'), 'true');
+  assert.equal(f.content.querySelector('#podConversationMessages').getAttribute('aria-pressed'), 'false');
+  assert.equal(f.document.activeElement, f.content.querySelector('#podConversationFeed'));
+  const retiredFeed = mounts[0]; f.content.querySelector('#podConversationMessages').click(); await f.settle();
+  assert.equal(retiredFeed.closed, 1); assert.deepEqual(mounts.map(item => item.kind), ['feed', 'messages']);
+  assert.equal(mounts[1].showBack, false); assert.equal(mounts[1].isForeground(), true);
+  assert.equal(f.document.activeElement, f.content.querySelector('#podConversationMessages'));
+  assert.equal(f.content.querySelector('#podConversationMessages').getAttribute('aria-pressed'), 'true');
+  retiredFeed.onUnavailable(); retiredFeed.onBack?.(); await f.settle(); assert.equal(mounts[1].closed, 0);
+  f.content.querySelector('#podConversationMessages').click(); await f.settle(); assert.equal(mounts.length, 2);
+  f.content.querySelector('#podConversationFeed').click(); await f.settle(); assert.equal(mounts[1].closed, 1); assert.equal(mounts.length, 3);
+  f.elements.get('#competitionBack').click(); await f.settle(); assert.equal(mounts[2].closed, 1); assert.ok(f.content.querySelector('#podPlay'));
+  assert.equal(f.document.activeElement, f.content.querySelector('#podConversation')); assert.equal(mounts.length, 3); f.elements.get('#competitionClose').click();
+});
+
+for (const eligible of ['feed', 'messages']) test(`Pod discussion navigation enters its only eligible ${eligible} surface directly`, async () => {
+  const mounts = []; const mount = args => { mounts.push(args); return { close() {} }; };
+  const f = await conversationHub({ flag: eligible === 'messages', mount, feedFlag: eligible === 'feed', feedMount: mount });
+  assert.equal(mounts.length, 0); f.content.querySelector('#podConversation').click(); await f.settle(); assert.equal(mounts.length, 1);
+  assert.equal(f.content.querySelector('#podConversationFeed'), null); assert.equal(f.content.querySelector('#podConversationMessages'), null);
+  assert.equal(mounts[0].root, f.content.querySelector('#podConversationSurface')); assert.equal(f.elements.get('#competitionBack').hidden, false);
+  f.elements.get('#competitionBack').click(); await f.settle(); assert.equal(f.document.activeElement, f.content.querySelector('#podConversation')); f.elements.get('#competitionClose').click();
+});
+
+
+test('Pod discussion targeted retirement hooks leave the other selected surface alive', async () => {
+  for (const selected of ['feed', 'messages']) {
+    const mounts = [], mount = args => { const item = { ...args, closed: 0 }; mounts.push(item); return { close() { item.closed++; } }; };
+    const f = await conversationHub({ flag: true, mount, feedFlag: true, feedMount: mount });
+    f.content.querySelector('#podConversation').click(); await f.settle();
+    if (selected === 'messages') { f.content.querySelector('#podConversationMessages').click(); await f.settle(); }
+    const active = mounts.at(-1), requests = f.requests.length;
+    if (selected === 'feed') f.hub.retirePodConversation(); else f.hub.retirePodFeed();
+    assert.equal(active.closed, 0); assert.equal(active.isForeground(), true); assert.ok(f.content.querySelector('#podConversationSurface'));
+    if (selected === 'feed') f.hub.retirePodFeed(); else f.hub.retirePodConversation();
+    assert.equal(active.closed, 1); assert.equal(f.elements.get('#competitionTitle').textContent, 'Conversation closed');
+    assert.equal(f.elements.get('#competitionBack').hidden, false); assert.equal(f.requests.length, requests); f.elements.get('#competitionClose').click();
+  }
+});
+
+
+test('Pod discussion delayed Back cannot move focus from a newer Pod overview', async () => {
+  const gate = deferredRecovery(), mounts = []; let held = false;
+  const f = await conversationHub({ flag: true, mount: args => { mounts.push(args); return { close() {} }; },
+    responseFor: async url => { if (held && url === '/api/competitions/pod/pod_conversation') { await gate.promise; return recoveryResponse(conversationPod()); } return null; } });
+  f.content.querySelector('#podConversation').click(); await f.settle(); held = true; mounts[0].onBack(); await f.settle();
+  await f.openPod(1); const play = f.content.querySelector('#podPlay'); play.focus(); gate.resolve(); await f.settle();
+  assert.equal(f.document.activeElement, play); assert.equal(f.content.querySelector('#podPlay'), play); assert.ok(f.content.querySelector('#podConversation'));
+  f.elements.get('#competitionClose').click();
 });

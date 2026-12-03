@@ -55,7 +55,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
   return fold === 'later' ? matches.at(-1) : matches[0];
 }
 
-export function mountPodGroupView({ root, handle, onBack, onUnavailable, createId = () => globalThis.crypto.randomUUID(),
+export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
   onAuthChange, isForeground = () => true } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -164,7 +164,6 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     }
   }
   function visibility() { live(); }
-  const back = button('Back', () => { close(); onBack?.(); });
   const refresh = button('Refresh', () => load(trail));
   const older = button('Older', () => { if (nextCursor) load([...trail, nextCursor]); });
   const newer = button('Newer', () => { if (trail.length > 1) load(trail.slice(0, -1)); });
@@ -408,7 +407,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
   pagination.append(newer, refresh, older);
-  section.append(back, node('h2', 'Conversation'), status, streamNotice, delivery, retry, pagination, list, editor,
+  if (showBack) section.append(button('Back', () => { close(); onBack?.(); }));
+  const heading = showBack ? node('h2', 'Conversation') : node('h3', 'Messages');
+  section.append(heading, status, streamNotice, delivery, retry, pagination, list, editor,
     makeForm('message').form, makeForm('meetup').form);
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);

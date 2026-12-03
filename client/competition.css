@@ -88,9 +88,29 @@
 @media (max-width: 359px) { .competition-content { padding-inline: 12px; } .competition-ranks li { gap: 8px; grid-template-columns: 1.5rem minmax(0, 1fr) auto; } .competition-header { padding-inline: 8px; } .competition-form-grid { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .competition-dialog * { scroll-behavior: auto; } }
 
+/* Pod navigation follows content width, preserving DOM and keyboard order. */
+.pod-overview-actions, .pod-overview-secondary { container: pod-overview / inline-size; }
+.pod-overview-actions > button { flex: 1 1 6rem; min-inline-size: 0; max-inline-size: 100%; }
+.pod-overview-actions > #podPlay { flex-basis: 100%; min-block-size: 56px; font-size: 1.125rem; font-weight: 800; }
+.pod-overview-actions > #podConversation { flex: 1 1 100%; }
+.pod-overview-secondary > button { flex: 1 1 8rem; min-inline-size: 0; max-inline-size: 100%; }
+/* Compact once there is room for a 12rem action, two 6rem actions and gaps. */
+@container pod-overview (min-width: 26rem) {
+  .pod-overview-actions > #podConversation { flex: 2 1 12rem; }
+  .pod-overview-secondary > button { flex: 0 1 auto; inline-size: fit-content; }
+}
+.pod-discussion, .pod-discussion-surface { min-inline-size: 0; }
+.pod-discussion { display: grid; gap: 16px; padding-block: 8px 16px; }
+.pod-discussion-switch { display: flex; flex-wrap: wrap; gap: 8px; padding: 4px; border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 10px; background: var(--surface); }
+.pod-discussion-switch > .pod-discussion-choice { flex: 1 1 8rem; inline-size: auto; min-inline-size: 0; min-block-size: 48px; padding: 10px 12px; white-space: normal; overflow-wrap: anywhere; }
+.pod-discussion-choice[aria-pressed=true] { border-color: var(--brass); background: color-mix(in srgb, var(--brass) 16%, var(--surface)); color: var(--ink); box-shadow: inset 0 -3px 0 var(--brass); font-weight: 800; }
+.pod-discussion :focus-visible, .pod-overview-actions :focus-visible, .pod-overview-secondary :focus-visible { outline: 3px solid var(--brass); outline-offset: 3px; }
+@media (hover: hover) { .pod-discussion-choice:not(:disabled):hover { border-color: var(--brass); } }
+@media (forced-colors: active) { .pod-discussion-choice[aria-pressed=true] { border-color: Highlight; text-decoration: underline; text-underline-offset: .2em; } }
+
 /* Pod conversation stays inside the existing scrollable hub. */
-.pod-group-view, .pod-group-history, .pod-group-view article, .pod-group-editor { min-width: 0; }
-.pod-group-view { display: grid; gap: 16px; padding-block: 8px 16px; }
+.pod-group-view, .pod-group-history, .pod-group-view article, .pod-group-editor { min-inline-size: 0; }
+.pod-group-view { display: grid; gap: 16px; padding-block: 8px 16px; overflow-wrap: anywhere; }
 .pod-group-view [hidden] { display: none; }
 .pod-group-view h2, .pod-group-view h3, .pod-group-view p { margin-block: 0 8px; overflow-wrap: anywhere; }
 .pod-group-history { display: grid; gap: 12px; }
@@ -98,18 +118,30 @@
 .pod-group-history strong, .pod-group-history time, .pod-group-place { display: block; overflow-wrap: anywhere; line-height: 1.5; }
 .pod-group-text { white-space: pre-wrap; }
 .pod-group-actions, .pod-group-pagination { display: flex; flex-wrap: wrap; gap: 8px; }
-.pod-group-actions > button, .pod-group-pagination > button { flex: 1 1 96px; min-width: 0; }
-.pod-group-view form { margin: 0; padding: 12px; border: 1px solid var(--muted); border-radius: 10px; }
+.pod-group-actions > button { flex: 1 1 96px; min-width: 0; }
+.pod-group-view .pod-group-pagination > button { flex: 0 1 auto; inline-size: fit-content; min-inline-size: min(100%, 5rem); }
+.pod-group-view form { display: grid; gap: 12px; min-inline-size: 0; margin: 0; padding: 12px; border: 1px solid var(--muted); border-radius: 10px; }
 .pod-group-view label { display: grid; gap: 6px; min-width: 0; }
 .pod-group-view textarea { min-height: 7rem; resize: vertical; }
 .pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
 
-/* Inline Pod feed uses the existing hub surfaces and native touch controls. */
-.pod-feed-view, .pod-feed-card, .pod-feed-thread { min-width: 0; }
-.pod-feed-view { display: grid; gap: 12px; margin-block: 16px 24px; }
+/* Pod Feed shares the discussion surface and native touch controls. */
+.pod-feed-view, .pod-feed-list, .pod-feed-list > li, .pod-feed-card, .pod-feed-thread, .pod-feed-editor, .pod-feed-form { min-inline-size: 0; }
+.pod-feed-view { display: grid; gap: 12px; margin-block: 16px 24px; overflow-wrap: anywhere; }
+.pod-discussion-surface > .pod-feed-view { margin-block-start: 0; }
+.pod-discussion-surface > .pod-group-view { padding-block-start: 0; }
+:is(.pod-group-view, .pod-feed-view) :is(button, input, select, textarea) { box-sizing: border-box; min-inline-size: 0; max-inline-size: 100%; min-block-size: 48px; font: inherit; font-size: max(1rem, 1em); }
+:is(.pod-group-view, .pod-feed-view) button { padding: 8px 12px; white-space: normal; overflow-wrap: anywhere; }
+:is(.pod-group-view, .pod-feed-view) :is(input, select, textarea) { inline-size: 100%; }
+:is(.pod-group-view, .pod-feed-view) :focus-visible { outline: 3px solid var(--brass); outline-offset: 3px; }
+.pod-group-view button { border: 1px solid var(--line); border-radius: var(--radius-control, 5px); background: var(--surface-2); color: var(--ink); font-weight: 700; }
+.pod-group-view button[type=submit] { border-color: var(--brass); background: var(--brass); color: #1a150c; }
+.pod-group-view button:is(:disabled, [aria-disabled=true]) { opacity: .5; cursor: not-allowed; }
+.pod-group-view button:not(:disabled):not([aria-disabled=true]):active { filter: brightness(.9); }
+@media (hover: hover) { .pod-group-view button:not(:disabled):not([aria-disabled=true]):hover { border-color: var(--brass); } }
 .pod-feed-view [hidden] { display: none; }
 .pod-feed-view h3, .pod-feed-view p { margin-block: 0 8px; overflow-wrap: anywhere; }
-.pod-feed-view > button { width: 100%; text-align: start; }
+.pod-feed-view > button { inline-size: fit-content; justify-self: start; text-align: start; }
 .pod-feed-view button, .pod-feed-view textarea { font: inherit; font-size: max(1rem, 1em); min-height: 48px; }
 .pod-feed-view button { padding: 8px 12px; }
 .pod-feed-list { display: grid; gap: 12px; list-style: none; padding: 0; margin: 0; }
@@ -124,14 +156,16 @@
 .pod-feed-form { display: grid; gap: 8px; margin-block: 12px; }
 .pod-feed-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 5rem; resize: vertical; }
 .pod-feed-form label { display: block; }
-.pod-feed-form button[type=submit] { justify-self: end; min-width: 96px; }
-.pod-feed-view [role=status] { min-height: 1.5rem; line-height: 1.5; }.pod-feed-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.pod-feed-heading h3 { margin: 0; }
+.pod-feed-form button[type=submit] { justify-self: end; inline-size: fit-content; min-inline-size: min(100%, 6rem); }
+.pod-feed-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; min-inline-size: 0; }
+.pod-feed-heading h3 { flex: 1 1 6rem; min-inline-size: 0; margin: 0; }
+.pod-feed-heading > .pod-feed-pager { flex: 0 1 auto; min-inline-size: 0; max-inline-size: 100%; }
 .pod-feed-pager { justify-content: flex-end; }
-.pod-feed-pager > button { flex: 0 0 auto; }
+.pod-feed-pager > button { flex: 0 1 auto; inline-size: auto; min-inline-size: 0; }
 .pod-feed-view > .secondary-action { border-color: var(--brass); color: var(--brass); background: var(--surface); }
-.pod-feed-view button:focus-visible, .pod-feed-view textarea:focus-visible { outline: 2px solid var(--brass); outline-offset: 3px; }
-.pod-feed-view [role=status] { min-height: 0; margin: 0; }
-.pod-feed-view [role=status]:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
-.pod-feed-pending:empty, .pod-feed-editor:empty { display: none; }.pod-feed-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-block-end: 8px; }
-.pod-feed-meta time { color: var(--muted); font-size: .8rem; }
+.pod-feed-view [role=status] { min-height: 0; margin: 0; line-height: 1.5; }
+:is(.pod-group-view, .pod-feed-view) [role=status]:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.pod-feed-pending:empty, .pod-feed-editor:empty { display: none; }
+.pod-feed-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-block-end: 8px; }
+.pod-feed-meta strong { flex: 1 1 8rem; min-inline-size: 0; overflow-wrap: anywhere; }
+.pod-feed-meta time { min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: .8rem; }

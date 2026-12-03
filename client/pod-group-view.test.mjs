@@ -134,6 +134,17 @@ test('meetup time rejects invalid dates clock values and zones instead of normal
     ['2026-12-02', '12:00', 'PRIVATE/Invalid']]) assert.throws(() => resolveMeetupTime(date, time, zone), `${date} ${time} ${zone}`);
 });
 
+test('Messages inside the Pod discussion leaves Back to its host and names the selected surface', async () => {
+  const f = viewFixture(), mounted = f.mount({ showBack: false });
+  try {
+    await mounted.ready;
+    const nodes = descendants(f.root);
+    assert.equal(nodes.some(el => el.tagName === 'BUTTON' && el.textContent === 'Back'), false);
+    assert.ok(nodes.some(el => /^H[1-6]$/.test(el.tagName) && el.textContent === 'Messages'));
+    assert.ok(viewButton(f.root, 'Post meetup'));
+  } finally { mounted.close(); }
+});
+
 test('conversation view renders literal text native composers and only permitted row controls', async () => {
   const f = viewFixture([viewEntry('a', '<img src=x onerror=PRIVATE()>'), viewEntry('b', 'Other author', { isMine: false, actions: { edit: false, cancel: false, remove: true } }),
     viewEntry('d', 'Own meeting', { kind: 'meetup' }), viewEntry('e', 'No edit', { revision: 128, actions: { edit: false, cancel: false, remove: true } })]), mounted = f.mount(); await mounted.ready;

@@ -12,9 +12,9 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=14';
+import { createCompetitionHub } from './competition-ui.js?v=15';
 import { createPodGroupRequest, createPodFeedRequest } from './pod-group-request.mjs?v=3';
-import { mountPodGroupView } from './pod-group-view.mjs?v=3';
+import { mountPodGroupView } from './pod-group-view.mjs?v=4';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=2';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
@@ -89,8 +89,8 @@ const competitionHub = createCompetitionHub({
   getAccountToken: personalAccountToken,
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
-  mountPodConversation: ({ root, podId, onBack, onUnavailable }) => mountPodGroupView({
-    root, handle: podConversationRequests.open(podId), onBack, onUnavailable,
+  mountPodConversation: ({ root, podId, onBack, onUnavailable, isForeground, showBack }) => mountPodGroupView({
+    root, handle: podConversationRequests.open(podId), onBack, onUnavailable, isForeground, showBack,
   }),
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: 5 }), onUnavailable, isForeground,
