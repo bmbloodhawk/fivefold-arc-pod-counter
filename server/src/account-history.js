@@ -1,3 +1,4 @@
+import { accountDeckPath, classifyAccountDeckRoot, detachAccountDeckData } from './account-deck-store.js';
 import { recordedAward, studioRewardStatus } from './studio-reward-evidence.js';
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from 'node:util';
@@ -8,7 +9,7 @@ import { EXPLORATION_COMMISSION, beginExplorationCommission, advanceExplorationC
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
-const decksPath = (accountId) => `account-history/decks/${encodeURIComponent(accountId)}.json`;
+const decksPath = accountDeckPath;
 const progressPath = (accountId) => `account-history/verified-progress/${encodeURIComponent(accountId)}.json`;
 const explorationEnrollmentPath = accountId => `account-history/exploration-enrollments/${encodeURIComponent(accountId)}.json`;
 const completionClaimPath = (key) => `account-history/completion-claims/${key}.json`;
@@ -379,6 +380,32 @@ export class AccountHistory {
     this.store = store; this.now = now; this.createId = createId;
   }
 
+  async #deckRows(accountId) {
+    return classifyAccountDeckRoot(await this.store.read(decksPath(accountId)), accountId).decks;
+  }
+
+  async #legacyDeckChange(accountId, change) {
+    const path = decksPath(accountId); let computed = false, expected;
+    const result = await this.store.update(path, raw => {
+      const current = classifyAccountDeckRoot(raw, accountId);
+      if (current.format !== 'legacy') throw Object.assign(new Error('Envelope deck mutations are not enabled.'),
+        { code: 'DECK_ENVELOPE_WRITE_UNAVAILABLE', status: 503 });
+      const next = change(current.decks);
+      const candidate = next === false ? raw : next;
+      // Validate/detach the exact candidate before storage or ACK comparison can touch it.
+      expected = candidate === null ? null : classifyAccountDeckRoot(candidate, accountId);
+      computed = true;
+      return candidate;
+    });
+    // The existing native adapter returns its acknowledged candidate, including null for purge.
+    // Undefined/false, a normal read, or an empty map in place of null are not operation receipts.
+    let acknowledged;
+    try { acknowledged = result === null ? null : classifyAccountDeckRoot(result, accountId); } catch { /* unconfirmed below */ }
+    if (!computed || !isDeepStrictEqual(acknowledged, expected)) {
+      throw Object.assign(new Error('The deck metadata operation was not confirmed.'), { code: 'DECK_METADATA_UNCONFIRMED', status: 503 });
+    }
+  }
+
   async ensureAccount(providerSubject) {
     if (typeof providerSubject !== "string" || !providerSubject) throw new TypeError("Account subject is required");
     const key = subjectKey(providerSubject); const mappingPath = `account-history/subjects/${key}.json`;
@@ -446,7 +473,7 @@ export class AccountHistory {
       || id === NIGHT_WATCH_REWARD.id || id === DEEP_NIGHT_ACHIEVEMENT.id)) {
       // Pre-ledger achievements used saved games and the decks actually attached to them.
       const [games, decks] = await Promise.all([
-        this.store.read(gamesPath(accountId)), this.store.read(decksPath(accountId)),
+        this.store.read(gamesPath(accountId)), this.#deckRows(accountId),
       ]);
       progress = initialProgress(Object.values(games || {}), Object.values(decks || {}), this.now());
     }
@@ -476,7 +503,7 @@ export class AccountHistory {
     const needsLegacy = !stored || (releases.some(release => release.rewardHistory.length) &&
       Object.values(stored.awards || {}).some(award => award?.historical === true));
     const [records, deckRecords] = needsLegacy ? await Promise.all([
-      this.store.read(gamesPath(accountId)), this.store.read(decksPath(accountId)),
+      this.store.read(gamesPath(accountId)), this.#deckRows(accountId),
     ]) : [{}, {}];
     const games = Object.values(records || {}), decks = Object.values(deckRecords || {});
     const now = this.now(), dates = new Map();
@@ -517,7 +544,7 @@ export class AccountHistory {
     if (!/^acct_[A-Za-z0-9-]{1,120}$/.test(accountId || '') || !/^[a-z0-9-]{1,80}$/.test(runId || '')
       || !Array.isArray(completionProofs) || !Array.isArray(appearanceAchievementIds)) throw new TypeError('Appearance recovery is invalid');
     const [account, records, deckRecords] = await Promise.all([
-      this.store.read(accountPath(accountId)), this.store.read(gamesPath(accountId)), this.store.read(decksPath(accountId)),
+      this.store.read(accountPath(accountId)), this.store.read(gamesPath(accountId)), this.#deckRows(accountId),
     ]);
     const unavailable = () => Object.assign(new Error('This profile is unavailable'), { status: 409, code: 'PROFILE_UNAVAILABLE' });
     if (!account) throw unavailable();
@@ -596,7 +623,7 @@ export class AccountHistory {
     const [account, legacyRecords, deckRecords, enrollment] = await Promise.all([
       this.store.read(accountPath(accountId)),
       this.store.read(gamesPath(accountId)),
-      this.store.read(decksPath(accountId)),
+      this.#deckRows(accountId),
       this.store.read(explorationEnrollmentPath(accountId)),
     ]);
     if (!account) throw Object.assign(new Error("This profile is unavailable"), { status: 409, code: "PROFILE_UNAVAILABLE" });
@@ -733,7 +760,7 @@ export class AccountHistory {
 
   async preserveLegacyAwards(accountId) {
     const [current, legacyRecords, deckRecords, account] = await Promise.all([
-      this.store.read(progressPath(accountId)), this.store.read(gamesPath(accountId)), this.store.read(decksPath(accountId)), this.store.read(accountPath(accountId)),
+      this.store.read(progressPath(accountId)), this.store.read(gamesPath(accountId)), this.#deckRows(accountId), this.store.read(accountPath(accountId)),
     ]);
     if (current || !account || !Object.keys(legacyRecords || {}).length) return;
     const initial = initialProgress(Object.values(legacyRecords), Object.values(deckRecords || {}), this.now());
@@ -748,7 +775,7 @@ export class AccountHistory {
     const place = input.place == null ? null : Number(input.place);
     if (!Number.isInteger(tableSize) || tableSize < 2 || tableSize > 8) throw new TypeError("Table size is invalid");
     if (place !== null && (!Number.isInteger(place) || place < 1 || place > tableSize)) throw new TypeError("Place is invalid");
-    if (input.deckId && !(await this.store.read(decksPath(accountId)))?.[input.deckId]) throw new TypeError("Deck is invalid");
+    if (input.deckId && !(await this.#deckRows(accountId))?.[input.deckId]) throw new TypeError("Deck is invalid");
     const games = (await this.store.read(gamesPath(accountId))) || {};
     const sourceGameId = text(input.sourceGameId, 120);
     if (sourceGameId) {
@@ -781,6 +808,7 @@ export class AccountHistory {
   }
 
   async createDeck(accountId, input = {}) {
+    decksPath(accountId); input = detachAccountDeckData(input);
     const extra = Object.keys(input).find((key) => !["commanderName", "commanderNames", "commanderColors", "name", "colors", "notes", "favorite"].includes(key));
     if (extra) throw new TypeError(`Deck field is not allowed: ${extra}`);
     const rawNames = input.commanderNames ?? [input.commanderName];
@@ -792,18 +820,24 @@ export class AccountHistory {
     const colors = Array.isArray(input.colors) ? [...new Set(input.colors)] : [];
     if (colors.some((color) => !["W", "U", "B", "R", "G"].includes(color))) throw new TypeError("Deck colors are invalid");
     if (input.favorite != null && typeof input.favorite !== "boolean") throw new TypeError("Favorite is invalid");
-    const decks = (await this.store.read(decksPath(accountId))) || {}; const deckId = `deck_${this.createId()}`;
+    const deckId = `deck_${this.createId()}`;
     const deck = { deckId, commanderName, commanderNames, commanderColors, name: text(input.name, 120), colors, notes: text(input.notes, 500), favorite: input.favorite === true, createdAt: this.now(), updatedAt: this.now() };
-    await this.store.write(decksPath(accountId), { ...decks, [deckId]: deck }); return deck;
+    await this.#legacyDeckChange(accountId, decks => {
+      if (Object.hasOwn(decks, deckId)) throw Object.assign(new Error('Deck already exists.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
+      return { ...decks, [deckId]: deck };
+    });
+    return deck;
   }
 
   async decks(accountId, { includeArchived = false } = {}) {
-    return Object.values((await this.store.read(decksPath(accountId))) || {}).filter(deck => includeArchived || !deck.archived).sort((a, b) => Number(b.favorite) - Number(a.favorite) || b.updatedAt - a.updatedAt);
+    return Object.values((await this.#deckRows(accountId)) || {}).filter(deck => includeArchived || !deck.archived).sort((a, b) => Number(b.favorite) - Number(a.favorite) || b.updatedAt - a.updatedAt);
   }
 
   async updateDeck(accountId, deckId, input = {}) {
-    if (!/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId || "")) throw new TypeError("Deck is invalid");
-    const decks = (await this.store.read(decksPath(accountId))) || {}; const deck = decks[deckId]; if (!deck) throw new TypeError("Deck is invalid");
+    decksPath(accountId); input = detachAccountDeckData(input);
+    if (typeof deckId !== "string" || !/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId)) throw new TypeError("Deck is invalid");
+    const updatedAt = this.now();
+    const decks = await this.#deckRows(accountId); const deck = decks[deckId]; if (!deck) throw new TypeError("Deck is invalid");
     const extra = Object.keys(input).find(key => !["favorite", "archived", "commanderNames", "commanderColors", "name", "colors", "notes"].includes(key)); if (extra) throw new TypeError(`Deck field is not allowed: ${extra}`);
     if (input.favorite != null && typeof input.favorite !== "boolean" || input.archived != null && typeof input.archived !== "boolean") throw new TypeError("Deck update is invalid");
     const commanderNames = input.commanderNames === undefined ? deck.commanderNames : input.commanderNames.map(value => text(value, 120));
@@ -812,7 +846,12 @@ export class AccountHistory {
     const colors = input.colors === undefined ? deck.colors : [...new Set(input.colors)];
     if (!Array.isArray(colors) || colors.some(color => !["W", "U", "B", "R", "G"].includes(color))) throw new TypeError("Deck colors are invalid");
     if (input.colors !== undefined) await this.preserveLegacyAwards(accountId);
-    const updated = { ...deck, ...input, commanderNames, commanderColors, commanderName: commanderNames.join(" / "), colors, ...(input.name !== undefined ? { name: text(input.name, 120) } : {}), ...(input.notes !== undefined ? { notes: text(input.notes, 500) } : {}), updatedAt: this.now() }; await this.store.write(decksPath(accountId), { ...decks, [deckId]: updated }); return updated;
+    const updated = { ...deck, ...input, commanderNames, commanderColors, commanderName: commanderNames.join(" / "), colors, ...(input.name !== undefined ? { name: text(input.name, 120) } : {}), ...(input.notes !== undefined ? { notes: text(input.notes, 500) } : {}), updatedAt };
+    await this.#legacyDeckChange(accountId, latest => {
+      if (!isDeepStrictEqual(latest[deckId], deck)) throw Object.assign(new Error('Deck changed; review the original target.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
+      return { ...latest, [deckId]: updated };
+    });
+    return updated;
   }
 
   async preferences(accountId) { return (await this.store.read(accountPath(accountId)))?.preferences || { preferredName: null, defaultPlayerCount: 4, defaultRoundLimitMinutes: null, interfaceStyle: "dial", personalSkinId: null, usePersonalSkin: false }; }
@@ -865,11 +904,15 @@ export class AccountHistory {
   }
 
   async removeDeck(accountId, deckId) {
-    if (!/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId || "")) throw new TypeError("Deck is invalid");
-    const decks = (await this.store.read(decksPath(accountId))) || {}; if (!decks[deckId]) return false;
-    await this.preserveLegacyAwards(accountId);
-    const remaining = { ...decks };
-    delete remaining[deckId]; await this.store.write(decksPath(accountId), remaining); return true;
+    if (typeof deckId !== "string" || !/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId)) throw new TypeError("Deck is invalid");
+    const decks = await this.#deckRows(accountId), captured = decks[deckId];
+    if (captured) await this.preserveLegacyAwards(accountId);
+    await this.#legacyDeckChange(accountId, latest => {
+      if (!captured) return false; // Missing/foreign original target: no initialization or fence.
+      if (!isDeepStrictEqual(latest[deckId], captured)) throw Object.assign(new Error('Deck changed; review the original target.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
+      const remaining = { ...latest }; delete remaining[deckId]; return remaining;
+    });
+    return Boolean(captured);
   }
 
   async markAchievementRarityViewed(accountId, rarity) {
@@ -885,7 +928,7 @@ export class AccountHistory {
   async summary(accountId) {
     const [record, legacyRecords, deckRecords, progress, enrollment] = await Promise.all([
       this.store.read(accountPath(accountId)), this.store.read(gamesPath(accountId)),
-      this.store.read(decksPath(accountId)), this.store.read(progressPath(accountId)),
+      this.#deckRows(accountId), this.store.read(progressPath(accountId)),
       this.store.read(explorationEnrollmentPath(accountId)),
     ]);
     const account = record || { accountId };
@@ -938,7 +981,8 @@ export class AccountHistory {
 
   async purgeDeletionTarget(accountId) {
     deletionTarget(accountId);
-    await Promise.all([gamesPath(accountId), decksPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
+    await this.#legacyDeckChange(accountId, () => null);
+    await Promise.all([gamesPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
     return { targetAccountId: accountId, purged: true };
   }
 
@@ -959,14 +1003,15 @@ export class AccountHistory {
     if (typeof providerSubject !== "string" || !providerSubject) throw new TypeError("Account subject is required");
     const mappingPath = `account-history/subjects/${subjectKey(providerSubject)}.json`;
     const mapping = await this.store.read(mappingPath);
-    if (!mapping?.accountId) return false;
+    const accountId = mapping?.accountId; if (!accountId) return false;
+    decksPath(accountId);
     // Close the progression record first so an in-flight save cannot recreate it.
-    await this.store.update(progressPath(mapping.accountId), () => ({ closed: true }));
-    await this.store.update(explorationEnrollmentPath(mapping.accountId), () => ({ closed: true }));
+    await this.store.update(progressPath(accountId), () => ({ closed: true }));
+    await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
+    await this.#legacyDeckChange(accountId, () => null);
     await Promise.all([
-      this.store.write(gamesPath(mapping.accountId), null),
-      this.store.write(decksPath(mapping.accountId), null),
-      this.store.write(accountPath(mapping.accountId), null),
+      this.store.write(gamesPath(accountId), null),
+      this.store.write(accountPath(accountId), null),
       this.store.write(mappingPath, null),
     ]);
     return true;

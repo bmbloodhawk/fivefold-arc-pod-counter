@@ -49,9 +49,14 @@ test('durable original binding is confirmed before any destructive effect', asyn
 
 test('partial purge resumes original A after mapping loss, preserving all B data', async () => {
   const f = await fixture(); await f.history.createDeck(f.a, { commanderName: 'A' });
-  const write = f.store.write.bind(f.store); let failed = false;
-  f.store.write = async (key, value) => { if (!failed && key === path('decks', f.a) && value === null) { failed = true; throw new Error('Synthetic purge failure'); } return write(key, value); };
+  const update = f.store.update.bind(f.store); let failed = false;
+  f.store.update = async (key, change) => update(key, current => {
+    const next = change(current);
+    if (!failed && key === path('decks', f.a) && next === null) { failed = true; throw new Error('Synthetic purge failure'); }
+    return next;
+  });
   await assert.rejects(f.open().delete(f.subject, f.intent), unavailable);
+  assert.equal(failed, true);
   await f.history.detachDeletionTarget(f.subject, f.a); const b = await freshB(f);
   assert.equal((await f.open().delete(f.subject, f.intent)).status, 'complete');
   await preserved(f, b); assert.equal(await f.store.read(path('decks', f.a)), null);
@@ -224,9 +229,14 @@ test('real competition erasure closes only original A and preserves B identity',
   const f = await fixture(), competitionStore = new MemoryAccountHistoryStore();
   const domain = new Competitions({ store: competitionStore });
   await domain.identity(f.a, 'Synthetic A');
-  const write = f.store.write.bind(f.store); let failed = false;
-  f.store.write = async (key, value) => { if (!failed && key === path('decks', f.a) && value === null) { failed = true; throw new Error('Synthetic failure'); } return write(key, value); };
+  const update = f.store.update.bind(f.store); let failed = false;
+  f.store.update = async (key, change) => update(key, current => {
+    const next = change(current);
+    if (!failed && key === path('decks', f.a) && next === null) { failed = true; throw new Error('Synthetic failure'); }
+    return next;
+  });
   await assert.rejects(f.open(domain).delete(f.subject, f.intent), unavailable);
+  assert.equal(failed, true);
   await f.history.detachDeletionTarget(f.subject, f.a); const b = await freshB(f), identityB = await domain.identity(b.b, 'Synthetic B');
   await f.open(domain).delete(f.subject, f.intent); await preserved(f, b);
   const directory = await domain.directory(); assert.equal(directory.closed[hash(f.a)], true);

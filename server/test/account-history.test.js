@@ -350,3 +350,413 @@ test('fixed-target unlink rejects a valid-shaped acknowledgement that differs fr
   store.update = async (path, change) => { await update(path, change); return { accountId: 'acct_other' }; };
   await assert.rejects(history.detachDeletionTarget('subject', a), { code: 'ACCOUNT_DELETION_UNAVAILABLE' });
 });
+
+// FFA-SUB-006d: canonical deck reads and legacy-only conditional preparation.
+// Seed envelopes through the accepted domain; no normal AccountHistory envelope mutation is enabled.
+import { AccountDeckStore, accountDeckPath } from '../src/account-deck-store.js';
+import { firebaseShape, startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
+import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
+import { createHash as n1Hash } from 'node:crypto';
+import { describeStudioRewards } from '../src/studio-reward-rules.js';
+
+const n1Path = (kind, accountId) => `account-history/${kind}/${accountId}.json`;
+const n1Row = (deckId, changes = {}) => ({ deckId, commanderName: 'Éowyn', commanderNames: ['Éowyn'],
+  commanderColors: [['W', 'U', 'B', 'R', 'G']], colors: ['W', 'U', 'B', 'R', 'G'],
+  name: 'Visible café <literal>', notes: 'Literal & private preparation', favorite: true,
+  createdAt: 1, updatedAt: 30, ...changes });
+const n1Release = describeStudioRewards([{ skin: { id: 'skin-n1-color', name: 'Color evidence' },
+  rewardRule: { allOf: ['color-wheel'] }, activatedAt: 1 }]);
+function n1Completion() {
+  return { sessionKind: 'standard', gameId: 'n1-verified-result', seatId: 0, tableIdentity: 'n1-table',
+    startedAt: 10, completedAt: 20, moments: [], game: { gameFormat: 'commander', tableSize: 4,
+      won: false, achievementFacts: {}, counterTotals: {} } };
+}
+async function n1Fixture({ envelope = true, liveColors = ['W', 'U', 'B', 'R', 'G'], closed = false } = {}) {
+  let serial = 0;
+  const store = new MemoryAccountHistoryStore();
+  const history = new AccountHistory({ store, now: () => 100, createId: () => 'n1-' + ++serial });
+  const accountId = await history.ensureAccount('n1-subject');
+  const live = n1Row('deck_live', { colors: liveColors, commanderColors: [liveColors] });
+  const archived = n1Row('deck_archived', { name: 'Archived Ω', archived: true, favorite: false, updatedAt: 10 });
+  const hidden = n1Row('deck_hidden', { name: 'HIDDEN PRIVATE BODY', notes: 'HIDDEN RECONSTRUCTIVE NOTES', updatedAt: 40 });
+  const path = accountDeckPath(accountId);
+  if (envelope) {
+    await store.write(path, { schemaVersion: 1, accountId, revision: 0, closed: false, decks: {}, closedDecks: {} });
+    const domain = new AccountDeckStore({ store });
+    for (const [revision, row] of [live, archived, hidden].entries()) await domain.create(accountId, row.deckId, { revision, metadata: row });
+    await domain.closeDeck(accountId, hidden.deckId, 3);
+    if (closed) await domain.closeAccount(accountId, 4);
+  } else await store.write(path, { [live.deckId]: live, [archived.deckId]: archived });
+  await store.write(n1Path('games', accountId), { game_legacy: { gameId: 'game_legacy', savedAt: 15,
+    tableSize: 4, won: false, deckId: live.deckId, commanderName: live.commanderName, counterTotals: {}, achievementFacts: {} } });
+  const events = [], write = store.write.bind(store), update = store.update.bind(store);
+  store.write = async (target, value) => { events.push({ method: 'write', path: target }); return write(target, value); };
+  store.update = async (target, change) => { events.push({ method: 'update', path: target }); return update(target, change); };
+  return { store, history, accountId, path, live, archived, hidden, events };
+}
+const n1ReaderCalls = {
+  earnedSkinAwards: f => f.history.earnedSkinAwards(f.accountId, ['color-wheel']),
+  studioSkinChoices: f => f.history.studioSkinChoices(f.accountId, n1Release),
+  recoverAppearanceHistory: f => f.history.recoverAppearanceHistory(f.accountId,
+    { completionProofs: [], appearanceAchievementIds: [], runId: 'n1-recovery', apply: true }),
+  saveCompletedGame: f => f.history.saveCompletedGame(f.accountId, n1Completion()),
+  preserveLegacyAwards: f => f.history.preserveLegacyAwards(f.accountId),
+  saveGame: f => f.history.saveGame(f.accountId, { tableSize: 4, won: false, deckId: f.live.deckId }),
+  decks: f => f.history.decks(f.accountId, { includeArchived: true }),
+  summary: f => f.history.summary(f.accountId),
+  export: f => f.history.export(f.accountId),
+  removeGame: f => f.history.removeGame(f.accountId, 'game_legacy'),
+  markAchievementRarityViewed: f => f.history.markAchievementRarityViewed(f.accountId, 'legendary'),
+};
+
+test('N1 reader decks and archived export expose exact live metadata without envelope headers or hidden bodies', async () => {
+  const f = await n1Fixture();
+  assert.deepEqual(await f.history.decks(f.accountId), [f.live]);
+  assert.deepEqual(await f.history.decks(f.accountId, { includeArchived: true }), [f.live, f.archived]);
+  const exported = await f.history.export(f.accountId);
+  assert.equal(exported.schemaVersion, 1); assert.equal(exported.exportedAt, 100);
+  assert.deepEqual(exported.decks, [f.live, f.archived]);
+  assert.deepEqual(exported.history.deckStats.map(row => row.deckId), [f.live.deckId, f.archived.deckId]);
+  assert.equal(exported.history.gamesPlayed, 1);
+  assert.equal(exported.history.achievements.some(award => award.id === 'color-wheel'), true);
+  const text = JSON.stringify(exported);
+  for (const privatePart of ['HIDDEN PRIVATE BODY', 'HIDDEN RECONSTRUCTIVE NOTES', 'closedDecks', '"revision"']) assert.equal(text.includes(privatePart), false);
+});
+
+test('N1 reader account closure hides every retained deck body from lists summary and export', async () => {
+  const f = await n1Fixture({ closed: true });
+  assert.deepEqual(await f.history.decks(f.accountId, { includeArchived: true }), []);
+  assert.deepEqual((await f.history.summary(f.accountId)).deckStats, []);
+  assert.deepEqual((await f.history.export(f.accountId)).decks, []);
+  assert.equal((await f.store.read(f.path)).closed, true);
+});
+
+test('N1 reader saveGame accepts decoded live envelope membership and rejects a closed source without effects', async () => {
+  const f = await n1Fixture();
+  const saved = await f.history.saveGame(f.accountId, { tableSize: 4, won: false, deckId: f.live.deckId });
+  assert.equal(saved.deckId, f.live.deckId);
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.history.saveGame(f.accountId, { tableSize: 4, won: false, deckId: f.hidden.deckId }), /Deck is invalid/);
+  assert.deepEqual(f.store.values, before);
+});
+
+for (const reader of ['earnedSkinAwards', 'studioSkinChoices', 'recoverAppearanceHistory', 'saveCompletedGame', 'preserveLegacyAwards']) {
+  test(`N1 reader ${reader} retains decoded live legacy color evidence`, async () => {
+    const f = await n1Fixture();
+    const result = await n1ReaderCalls[reader](f);
+    if (reader === 'earnedSkinAwards') assert.deepEqual(result, { 'color-wheel': 'new' });
+    else if (reader === 'studioSkinChoices') {
+      assert.equal(result[0].state, 'new'); assert.equal(result[0].progress[0].earned, true);
+    } else {
+      const progress = await f.store.read(n1Path('verified-progress', f.accountId));
+      assert.deepEqual(progress.legacyColors, f.live.colors);
+      assert.equal(progress.awards['color-wheel'].historical, true);
+      if (reader === 'saveCompletedGame') assert.equal(result.game.completionVerified, true);
+      if (reader === 'recoverAppearanceHistory') assert.equal(result.applied, true);
+    }
+  });
+}
+
+test('N1 reader hidden closed colors never become legacy awards through ordinary views', async () => {
+  const f = await n1Fixture({ liveColors: ['G'] });
+  await f.store.update(n1Path('games', f.accountId), games => ({ ...games, game_hidden: { gameId: 'game_hidden', savedAt: 16, tableSize: 4, won: false, deckId: f.hidden.deckId } }));
+  assert.deepEqual(await f.history.earnedSkinAwards(f.accountId, ['color-wheel']), {});
+  assert.equal((await f.history.studioSkinChoices(f.accountId, n1Release))[0].state, 'locked');
+  await f.history.preserveLegacyAwards(f.accountId);
+  const progress = await f.store.read(n1Path('verified-progress', f.accountId));
+  assert.deepEqual(progress.legacyColors, ['G']);
+  assert.equal(Object.hasOwn(progress.awards, 'color-wheel'), false);
+});
+
+test('N1 reader indirect removeGame and rarity viewing retain decoded award and history effects', async () => {
+  const remove = await n1Fixture();
+  assert.equal(await remove.history.removeGame(remove.accountId, 'game_legacy'), true);
+  assert.deepEqual((await remove.store.read(n1Path('verified-progress', remove.accountId))).legacyColors, remove.live.colors);
+  assert.equal((await remove.history.summary(remove.accountId)).gamesPlayed, 0);
+  const view = await n1Fixture();
+  const result = await view.history.markAchievementRarityViewed(view.accountId, 'legendary');
+  assert.equal(result.seenAchievementIds.includes('color-wheel'), true);
+});
+
+for (const [reader, call] of Object.entries(n1ReaderCalls)) {
+  test(`N1 reader ${reader} rejects corrupt and foreign metadata before acting on it`, async () => {
+    for (const foreign of [false, true]) {
+      const f = await n1Fixture();
+      const bad = foreign ? { ...(await f.store.read(f.path)), accountId: 'acct_other' } : { schemaVersion: 99 };
+      await f.store.write(f.path, bad);
+      const before = structuredClone(f.store.values);
+      await assert.rejects(call(f), { code: 'INVALID_DECK_STATE' });
+      assert.deepEqual(f.store.values, before);
+    }
+  });
+}
+
+test('N1 reader legacy null flags optional text paired positions and sorting remain lossless', async () => {
+  const f = await n1Fixture({ envelope: false });
+  const pairs = [[[], ['R']], [['R'], []], [[], []]];
+  const rows = Object.fromEntries(pairs.map((commanderColors, index) => {
+    const deckId = 'deck_pair-' + index;
+    return [deckId, n1Row(deckId, { commanderName: 'A / B', commanderNames: ['A', 'B'], commanderColors,
+      favorite: null, archived: null, colors: [], name: null, notes: null, updatedAt: 20 + index })];
+  }));
+  const fallback = n1Row('deck_fallback', { favorite: false, name: 'Literal Ω & <text>', notes: 'Keep original text', updatedAt: 25 });
+  delete fallback.commanderNames; delete fallback.commanderColors;
+  rows[fallback.deckId] = fallback;
+  rows[f.live.deckId] = f.live; rows[f.archived.deckId] = f.archived;
+  const raw = firebaseShape(rows);
+  await f.store.write(f.path, raw);
+  const before = structuredClone(raw), expected = [raw[f.live.deckId], raw[fallback.deckId], raw['deck_pair-2'], raw['deck_pair-1'], raw['deck_pair-0'], raw[f.archived.deckId]];
+  assert.deepEqual(await f.history.decks(f.accountId, { includeArchived: true }), expected);
+  assert.deepEqual((await f.history.export(f.accountId)).decks, expected);
+  assert.deepEqual(raw['deck_pair-0'].commanderColors, [null, ['R']]);
+  assert.deepEqual(raw['deck_pair-1'].commanderColors, [['R']]);
+  assert.equal(Object.hasOwn(raw['deck_pair-2'], 'commanderColors'), false);
+  assert.equal(Object.hasOwn(raw['deck_pair-0'], 'favorite'), false);
+  assert.equal(Object.hasOwn(raw['deck_pair-0'], 'archived'), false);
+  assert.deepEqual(await f.store.read(f.path), before);
+  assert.equal((await f.history.summary(f.accountId)).achievements.some(award => award.id === 'color-wheel'), true);
+});
+
+const n1WriterCalls = {
+  createDeck: f => f.history.createDeck(f.accountId, { commanderName: 'New commander', name: 'New deck' }),
+  updateDeck: f => f.history.updateDeck(f.accountId, f.live.deckId, { name: 'Edited' }),
+  removeDeck: f => f.history.removeDeck(f.accountId, f.live.deckId),
+  purgeDeletionTarget: f => f.history.purgeDeletionTarget(f.accountId),
+  deleteAccount: f => f.history.deleteAccount('n1-subject'),
+};
+for (const [writer, call] of Object.entries(n1WriterCalls)) {
+  test(`N1 writer ${writer} refuses envelope corrupt and foreign roots without raw metadata writes`, async () => {
+    for (const kind of ['envelope', 'corrupt', 'foreign']) {
+      const f = await n1Fixture();
+      const raw = kind === 'corrupt' ? { schemaVersion: 99 } : kind === 'foreign' ? { ...(await f.store.read(f.path)), accountId: 'acct_other' } : await f.store.read(f.path);
+      await f.store.write(f.path, raw); f.events.length = 0;
+      const preserved = new Map([...f.store.values].filter(([path]) => !path.includes('/verified-progress/') && !path.includes('/exploration-enrollments/')));
+      await assert.rejects(call(f), error => typeof error.code === 'string');
+      for (const [path, value] of preserved) assert.deepEqual(await f.store.read(path), value, `${writer} preserved ${path}`);
+      assert.equal(f.events.some(event => event.method === 'write' && event.path === f.path), false);
+    }
+  });
+}
+
+test('N1 writer valid legacy CRUD preserves normalization nullable flags and uses only conditional metadata writes', async () => {
+  const f = await n1Fixture({ envelope: false });
+  const created = await f.history.createDeck(f.accountId, { commanderName: '  Café   captain ', colors: ['R', 'R'], notes: '  Keep  land ', favorite: false });
+  assert.equal(created.commanderName, 'Café captain'); assert.deepEqual(created.colors, ['R']); assert.equal(created.notes, 'Keep land');
+  const updated = await f.history.updateDeck(f.accountId, created.deckId, { favorite: null, archived: null, name: ' Nullable flags ' });
+  assert.equal(updated.favorite, null); assert.equal(updated.archived, null); assert.equal(updated.name, 'Nullable flags');
+  assert.equal(await f.history.removeDeck(f.accountId, created.deckId), true);
+  assert.equal(await f.history.removeDeck(f.accountId, 'deck_foreign'), false);
+  assert.deepEqual((await f.history.decks(f.accountId, { includeArchived: true })).map(row => row.deckId), [f.live.deckId, f.archived.deckId]);
+  assert.equal(Object.hasOwn(await f.store.read(f.path), 'schemaVersion'), false);
+  assert.equal(f.events.filter(event => event.path === f.path && event.method === 'write').length, 0);
+  assert.equal(f.events.filter(event => event.path === f.path && event.method === 'update').length >= 3, true);
+});
+
+for (const purger of ['purgeDeletionTarget', 'deleteAccount']) {
+  test(`N1 purge ${purger} checks the exact metadata ACK before subsequent local purge writes`, async () => {
+    for (const ack of ['lost', 'falsy', 'stale', 'malformed']) {
+      const f = await n1Fixture({ envelope: false }), original = structuredClone(await f.store.read(f.path));
+      const update = f.store.update.bind(f.store);
+      f.store.update = async (path, change) => {
+        if (path !== f.path) return update(path, change);
+        await update(path, change);
+        if (ack === 'lost') throw new Error('lost metadata ACK');
+        if (ack === 'falsy') return false;
+        if (ack === 'stale') return original;
+        return { schemaVersion: 99 };
+      };
+      const protectedRows = new Map([...f.store.values].filter(([path]) => path.includes('/games/') || path.includes('/accounts/') || path.includes('/subjects/')));
+      await assert.rejects(n1WriterCalls[purger](f));
+      for (const [path, value] of protectedRows) assert.deepEqual(await f.store.read(path), value, `${ack} must not purge ${path}`);
+      assert.equal(f.events.some(event => event.method === 'write' && event.path === f.path), false);
+    }
+  });
+  test(`N1 purge ${purger} conditionally removes legacy metadata before its remaining local writes`, async () => {
+    const f = await n1Fixture({ envelope: false }); f.events.length = 0;
+    const result = await n1WriterCalls[purger](f);
+    assert.deepEqual(result, purger === 'deleteAccount' ? true : { targetAccountId: f.accountId, purged: true });
+    assert.equal(await f.store.read(f.path), null);
+    assert.equal(await f.store.read(n1Path('games', f.accountId)), null);
+    assert.equal(await f.store.read(n1Path('accounts', f.accountId)), null);
+    const metadataAt = f.events.findIndex(event => event.method === 'update' && event.path === f.path);
+    assert.notEqual(metadataAt, -1);
+    assert.equal(f.events.some(event => event.method === 'write' && event.path === f.path), false);
+    for (const [index, event] of f.events.entries()) {
+      if (event.method === 'write' && /\/(games|accounts|subjects)\//.test(event.path)) assert.equal(index > metadataAt, true);
+    }
+  });
+}
+
+
+const n1Deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+async function n1NativeRace(t, slow, winner) {
+  const entered = n1Deferred(), release = n1Deferred(); let hold = false;
+  const accountId = 'acct_n1-rest', path = accountDeckPath(accountId), subject = 'n1-native-subject';
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async request => {
+    if (hold && request.path === '/' + path) { hold = false; entered.resolve(); await release.promise; }
+  } });
+  t.after(async () => { release.resolve(); await rest.close(); });
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  store.accessToken = async () => 'local-fixture-only';
+  const left = n1Row('deck_left'), right = n1Row('deck_right');
+  await store.write(path, { [left.deckId]: left, [right.deckId]: right });
+  await store.write(n1Path('accounts', accountId), { accountId, createdAt: 1 });
+  await store.write(`account-history/subjects/${n1Hash('sha256').update(subject).digest('hex')}.json`, { accountId });
+  await store.write(n1Path('games', accountId), { game_saved: { gameId: 'game_saved', tableSize: 4, won: false, savedAt: 2 } });
+  let ids = 0, ticks = 0; const writes = [], originalWrite = store.write.bind(store);
+  store.write = async (target, body) => {
+    writes.push(target);
+    if (target === path) throw Object.assign(new Error('Legacy metadata attempted an unconditional PUT'), { code: 'RAW_METADATA_PUT' });
+    return originalWrite(target, body);
+  };
+  const history = new AccountHistory({ store, createId: () => 'new-' + ++ids, now: () => 100 + ++ticks });
+  const f = { accountId, path, subject, store, history, rest, left, right, originalWrite, writes, ids: () => ids, ticks: () => ticks };
+  hold = true; const pending = slow(f).then(value => ({ value }), error => ({ error }));
+  const conditional = await Promise.race([entered.promise.then(() => true), pending.then(() => false)]);
+  assert.equal(conditional, true, 'Existing callable path must reach a held native conditional metadata PUT');
+  try { await winner(f); } finally { release.resolve(); }
+  const result = await pending; assert.equal(rest.conflicts, 1); return { ...f, result };
+}
+test('N1 native412 create preserves stable ID/time and merges unrelated latest edits/removal', { timeout: 5000 }, async t => {
+  const f = await n1NativeRace(t, f => f.history.createDeck(f.accountId, { commanderName: 'New', name: 'Stable' }), async f => {
+    await f.history.updateDeck(f.accountId, f.right.deckId, { notes: 'ACKNOWLEDGED' });
+    await f.history.removeDeck(f.accountId, f.left.deckId);
+  });
+  assert.equal(f.result.error, undefined); assert.equal(f.result.value.deckId, 'deck_new-1'); assert.equal(f.ids(), 1);
+  assert.equal(f.result.value.createdAt, 101); assert.equal(f.result.value.updatedAt, 102);
+  const observed = await f.history.decks(f.accountId, { includeArchived: true });
+  assert.equal(observed.some(row => row.deckId === f.left.deckId), false);
+  assert.equal(observed.find(row => row.deckId === f.right.deckId).notes, 'ACKNOWLEDGED');
+});
+for (const mode of ['unrelated', 'changed-target']) test(`N1 native412 patch ${mode} retains captured target and latest rows`, { timeout: 5000 }, async t => {
+  const f = await n1NativeRace(t, f => f.history.updateDeck(f.accountId, f.right.deckId, { notes: 'CAPTURED' }), async f => {
+    if (mode === 'changed-target') await f.history.updateDeck(f.accountId, f.right.deckId, { notes: 'WINNER' });
+    else await f.history.removeDeck(f.accountId, f.left.deckId);
+  });
+  const rows = await f.history.decks(f.accountId, { includeArchived: true });
+  if (mode === 'changed-target') { assert.equal(f.result.error?.code, 'DECK_REVISION_CONFLICT'); assert.equal(rows.find(row => row.deckId === f.right.deckId).notes, 'WINNER'); }
+  else { assert.equal(f.result.error, undefined); assert.equal(f.result.value.updatedAt, 101); assert.equal(rows.some(row => row.deckId === f.left.deckId), false); }
+});
+for (const mode of ['unrelated', 'changed-target']) test(`N1 native412 remove ${mode} never restores unrelated or refreshed target`, { timeout: 5000 }, async t => {
+  const f = await n1NativeRace(t, f => f.history.removeDeck(f.accountId, f.right.deckId), async f => {
+    if (mode === 'changed-target') await f.history.updateDeck(f.accountId, f.right.deckId, { notes: 'WINNER' });
+    else await f.history.removeDeck(f.accountId, f.left.deckId);
+  });
+  const rows = await f.history.decks(f.accountId, { includeArchived: true });
+  if (mode === 'changed-target') { assert.equal(f.result.error?.code, 'DECK_REVISION_CONFLICT'); assert.equal(rows.find(row => row.deckId === f.right.deckId).notes, 'WINNER'); }
+  else { assert.equal(f.result.value, true); assert.deepEqual(rows, []); }
+});
+for (const operation of ['createDeck', 'updateDeck', 'removeDeck', 'purgeDeletionTarget', 'deleteAccount']) {
+  test(`N1 native412 ${operation} refuses an envelope appearing after capture`, { timeout: 5000 }, async t => {
+    let installed;
+    const f = await n1NativeRace(t, f => operation === 'createDeck' ? f.history.createDeck(f.accountId, { commanderName: 'New' })
+      : operation === 'updateDeck' ? f.history.updateDeck(f.accountId, f.right.deckId, { notes: 'late' })
+        : operation === 'removeDeck' ? f.history.removeDeck(f.accountId, f.right.deckId)
+          : operation === 'deleteAccount' ? f.history.deleteAccount(f.subject) : f.history.purgeDeletionTarget(f.accountId), async f => {
+      installed = { schemaVersion: 1, accountId: f.accountId, revision: 9, closed: true,
+        decks: { [f.right.deckId]: JSON.stringify(f.right) }, closedDecks: { [f.left.deckId]: true } };
+      await f.originalWrite(f.path, installed);
+    });
+    assert.equal(f.result.error?.code, 'DECK_ENVELOPE_WRITE_UNAVAILABLE'); assert.deepEqual(f.rest.read(f.path), installed);
+    assert.equal(f.rest.read(n1Path('accounts', f.accountId)).accountId, f.accountId);
+    assert.equal(f.rest.read(n1Path('games', f.accountId)).game_saved.gameId, 'game_saved');
+    assert.equal(f.writes.includes(f.path), false);
+  });
+}
+test('N1 capture create input generated ID and times before its first storage await', async () => {
+  const store = new MemoryAccountHistoryStore(), entered = n1Deferred(), release = n1Deferred();
+  const accountId = 'acct_capture', path = accountDeckPath(accountId); let clock = 10, ids = 0, gated = false;
+  for (const method of ['read', 'update']) {
+    const original = store[method].bind(store);
+    store[method] = async (target, ...args) => { if (!gated && target === path) { gated = true; entered.resolve(); await release.promise; } return original(target, ...args); };
+  }
+  const history = new AccountHistory({ store, createId: () => 'capture-' + ++ids, now: () => clock });
+  const input = { commanderName: 'Captain', name: 'ORIGINAL', notes: 'CAPTURED', colors: ['R'] };
+  const pending = history.createDeck(accountId, input); await entered.promise;
+  input.name = 'MUTATED'; input.notes = 'MUTATED'; input.colors.push('G'); clock = 99;
+  release.resolve(); const created = await pending;
+  assert.equal(created.deckId, 'deck_capture-1'); assert.equal(ids, 1); assert.equal(created.createdAt, 10); assert.equal(created.updatedAt, 10);
+  assert.equal(created.name, 'ORIGINAL'); assert.equal(created.notes, 'CAPTURED'); assert.deepEqual(created.colors, ['R']);
+});
+test('N1 capture patch input survives award awaits while a changed original target conflicts', async () => {
+  for (const changed of [false, true]) {
+    const f = await n1Fixture({ envelope: false }), entered = n1Deferred(), release = n1Deferred();
+    f.history.preserveLegacyAwards = async () => { entered.resolve(); await release.promise; };
+    const input = { colors: ['G'], notes: 'CAPTURED', favorite: false };
+    const pending = f.history.updateDeck(f.accountId, f.live.deckId, input).then(value => ({ value }), error => ({ error }));
+    await entered.promise; input.notes = 'MUTATED'; input.favorite = true; input.colors.push('R');
+    await f.store.update(f.path, rows => ({ ...rows, [f.archived.deckId]: { ...rows[f.archived.deckId], notes: 'OTHER ACK' },
+      ...(changed ? { [f.live.deckId]: { ...rows[f.live.deckId], notes: 'WINNER' } } : {}) }));
+    release.resolve(); const result = await pending;
+    if (changed) assert.equal(result.error?.code, 'DECK_REVISION_CONFLICT');
+    else { assert.equal(result.error, undefined); assert.equal(result.value.notes, 'CAPTURED'); assert.equal(result.value.favorite, false); assert.deepEqual(result.value.colors, ['G']); }
+    assert.equal((await f.store.read(f.path))[f.archived.deckId].notes, 'OTHER ACK');
+  }
+});
+test('N1 absent foreign removal performs no write and never initializes a root or fence', async () => {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store }); let mutations = 0;
+  const update = store.update.bind(store), write = store.write.bind(store);
+  store.update = async (path, change) => update(path, current => { const next = change(current); if (next !== current) mutations++; return next; });
+  store.write = async (...args) => { mutations++; return write(...args); };
+  assert.equal(await history.removeDeck('acct_absent', 'deck_foreign'), false);
+  assert.equal(await store.read(accountDeckPath('acct_absent')), null); assert.equal(mutations, 0);
+});
+
+
+for (const operation of ['createDeck', 'updateDeck', 'removeDeck']) {
+  for (const ack of ['undefined', 'falsy', 'null', 'stale', 'wrong-body', 'malformed']) {
+    test(`N1 ACK ${operation} ${ack} cannot confirm a metadata operation`, async () => {
+      const f = await n1Fixture({ envelope: false }), original = structuredClone(await f.store.read(f.path));
+      const update = f.store.update.bind(f.store); let calls = 0;
+      f.store.update = async (path, change) => {
+        if (path !== f.path) return update(path, change);
+        calls++; const next = await update(path, change);
+        if (ack === 'undefined') return undefined; if (ack === 'falsy') return false; if (ack === 'null') return null;
+        if (ack === 'stale') return original; if (ack === 'malformed') return { schemaVersion: 99 };
+        return { ...next, [f.archived.deckId]: { ...next[f.archived.deckId], notes: 'WRONG ACK BODY' } };
+      };
+      await assert.rejects(n1WriterCalls[operation](f), { code: 'DECK_METADATA_UNCONFIRMED' });
+      assert.equal(calls, 1); assert.equal(f.events.some(event => event.method === 'write' && event.path === f.path), false);
+    });
+  }
+}
+
+
+test('N1 capture patch timestamp before its initial metadata read await', async () => {
+  const f = await n1Fixture({ envelope: false }), entered = n1Deferred(), release = n1Deferred(); let clock = 10, gated = false;
+  f.history.now = () => clock;
+  const read = f.store.read.bind(f.store);
+  f.store.read = async path => { if (!gated && path === f.path) { gated = true; entered.resolve(); await release.promise; } return read(path); };
+  const pending = f.history.updateDeck(f.accountId, f.live.deckId, { notes: 'captured' });
+  await entered.promise; clock = 99; release.resolve(); assert.equal((await pending).updatedAt, 10);
+});
+
+
+for (const operation of Object.keys(n1WriterCalls)) test(`N1 ACK ${operation} requires its callback to compute the receipt`, async () => {
+  const f = await n1Fixture({ envelope: false }); const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change) => path === f.path ? (operation.includes('purge') || operation === 'deleteAccount' ? null : f.store.read(path)) : update(path, change);
+  await assert.rejects(n1WriterCalls[operation](f), { code: 'DECK_METADATA_UNCONFIRMED' });
+});
+for (const operation of ['purgeDeletionTarget', 'deleteAccount']) test(`N1 ACK ${operation} rejects a valid unrelated metadata body before personal purge`, async () => {
+  const f = await n1Fixture({ envelope: false }), update = f.store.update.bind(f.store);
+  const protectedRows = structuredClone(f.store.values);
+  f.store.update = async (path, change) => { const result = await update(path, change); return path === f.path ? { deck_other: n1Row('deck_other') } : result; };
+  await assert.rejects(n1WriterCalls[operation](f), { code: 'DECK_METADATA_UNCONFIRMED' });
+  for (const [path, value] of protectedRows) if (/\/(games|accounts|subjects)\//.test(path)) assert.deepEqual(await f.store.read(path), value);
+});
+test('N1 ACK semantic maps may reorder keys but ordered arrays and literal row fields remain meaningful', async () => {
+  const f = await n1Fixture({ envelope: false }), update = f.store.update.bind(f.store);
+  f.store.update = async (path, change) => { const result = await update(path, change); return path === f.path
+    ? Object.fromEntries(Object.entries(result).reverse().map(([key, value]) => [key, Object.fromEntries(Object.entries(value).reverse())])) : result; };
+  const saved = await f.history.updateDeck(f.accountId, f.live.deckId, { notes: 'literal' }); assert.equal(saved.notes, 'literal');
+});
+
+
+for (const operation of ['updateDeck', 'removeDeck']) test(`N1 capture ${operation} rejects mutable nonstring targets before I/O or coercion`, async () => {
+  const f = await n1Fixture({ envelope: false }); let coercions = 0, reads = 0;
+  const read = f.store.read.bind(f.store); f.store.read = async path => { if (path === f.path) reads++; return read(path); };
+  const target = { [Symbol.toPrimitive]() { coercions++; return f.live.deckId; } };
+  await assert.rejects(operation === 'updateDeck' ? f.history.updateDeck(f.accountId, target, { notes: 'wrong' })
+    : f.history.removeDeck(f.accountId, target), /Deck is invalid/);
+  assert.equal(coercions, 0); assert.equal(reads, 0);
+});

@@ -275,11 +275,12 @@ test('only a recorded skin entitlement preserves old ownership without the full 
   for (const token of ['old-deck-earner', 'old-unplayed-deck']) {
     const id = await legacyAccount(f, token);
     await f.store.write('account-history/decks/' + id + '.json', {
-      a: { deckId: 'a', colors: ['W', 'U', 'B', 'R'] }, b: { deckId: 'b', colors: ['G'] },
+      deck_a: { deckId: 'deck_a', commanderName: 'Synthetic legacy A', colors: ['W', 'U', 'B', 'R'], createdAt: f.clock(), updatedAt: f.clock() },
+      deck_b: { deckId: 'deck_b', commanderName: 'Synthetic legacy B', colors: ['G'], createdAt: f.clock(), updatedAt: f.clock() },
     });
     const played = token === 'old-deck-earner' ? ['a', 'b'] : ['a'];
     await f.store.write('account-history/games/' + id + '.json', Object.fromEntries(
-      played.map(deckId => [deckId, { deckId, gameId: deckId, savedAt: f.clock() }])
+      played.map(gameId => [gameId, { deckId: `deck_${gameId}`, gameId, savedAt: f.clock() }])
     ));
   }
   const marked = await legacyAccount(f, 'old-inferred-marker');
@@ -339,13 +340,13 @@ test('pre-ledger games retroactively complete the five-achievement path without 
   const f = await fixture(t, [confluence]);
   const token = 'legacy-full-path';
   const id = await legacyAccount(f, token);
-  const decks = { a: ['W', 'U', 'B'], b: ['R'], c: ['G'] };
+  const decks = { deck_a: ['W', 'U', 'B'], deck_b: ['R'], deck_c: ['G'] };
   await f.store.write('account-history/decks/' + id + '.json', Object.fromEntries(
-    Object.entries(decks).map(([deckId, colors]) => [deckId, { deckId, colors }])
+    Object.entries(decks).map(([deckId, colors]) => [deckId, { deckId, commanderName: 'Synthetic legacy commander', colors, createdAt: f.clock(), updatedAt: f.clock() }])
   ));
   const games = Array.from({ length: 25 }, (_, i) => {
     const gameId = 'old_' + i;
-    const deckId = i < 2 ? ['b', 'c'][i] : 'a';
+    const deckId = i < 2 ? ['deck_b', 'deck_c'][i] : 'deck_a';
     return [gameId, { gameId, deckId, won: i < 10, tableSize: 4, savedAt: f.clock() + i }];
   });
   await f.store.write('account-history/games/' + id + '.json', Object.fromEntries(games));

@@ -196,12 +196,13 @@ test('the outer handler retains CORS preflight and masks unexpected storage erro
   assert.match(preflight.response.headers.get('access-control-allow-methods'), /PATCH/);
   assert.match(preflight.response.headers.get('access-control-allow-headers'), /authorization/);
   assert.deepEqual(f.verified, []);
-  const actualWrite = f.store.write.bind(f.store);
-  f.store.write = async (path, value) => {
-    if (path.startsWith('account-history/decks/')) throw new Error('Synthetic private storage detail');
-    return actualWrite(path, value);
+  const actualUpdate = f.store.update.bind(f.store); let faultReached = false;
+  f.store.update = async (path, change) => {
+    if (path.startsWith('account-history/decks/')) { faultReached = true; throw new Error('Synthetic private storage detail'); }
+    return actualUpdate(path, change);
   };
   const failed = await f.request(PATH, { method: 'POST', body: paired });
+  assert.equal(faultReached, true);
   assert.equal(failed.status, 500);
   assert.deepEqual(failed.data, { error: { code: 'INTERNAL_ERROR', message: 'Internal server error' } });
   assert.ok(failed.response.headers.get('x-request-id'));

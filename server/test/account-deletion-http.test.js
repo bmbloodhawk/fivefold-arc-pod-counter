@@ -245,12 +245,14 @@ test('HTTP complete receipts and subject-owned exact status preserve replacement
 });
 
 for (const replacement of [false, true]) test(`HTTP partial purge resumes A across ${replacement ? 'replacement B' : 'missing mapping'} in a fresh app`, async t => {
-  const f = await fixture(t), a = await seed(f), intent = intentFor(a), write = f.store.write.bind(f.store); let failed = false;
-  f.store.write = async (key, value) => {
-    if (!failed && key === rowPath('decks', a) && value === null) { failed = true; throw privateError(); }
-    return write(key, value);
-  };
+  const f = await fixture(t), a = await seed(f), intent = intentFor(a), update = f.store.update.bind(f.store); let failed = false;
+  f.store.update = async (key, change) => update(key, current => {
+    const next = change(current);
+    if (!failed && key === rowPath('decks', a) && next === null) { failed = true; throw privateError(); }
+    return next;
+  });
   safeError(await f.request('/api/account', { method: 'DELETE', body: intent }), 503, 'ACCOUNT_DELETION_UNAVAILABLE');
+  assert.equal(failed, true);
   assert.equal((await f.request(statusPath(intent))).data.deletion.step, 2);
   await f.history.detachDeletionTarget(SUBJECT, a);
   const b = replacement ? await seed(f, SUBJECT, 'Replacement B') : null, rows = b && await privateRows(f, b);

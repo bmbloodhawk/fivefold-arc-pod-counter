@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountDeckStore, accountDeckPath, ACCOUNT_DECK_LIMITS } from '../src/account-deck-store.js';
+import * as accountDeckStorage from '../src/account-deck-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { AccountHistory } from '../src/account-history.js';
 import { firebaseShape, startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
@@ -403,3 +404,28 @@ for (const flags of [{ favorite: null }, { favorite: false, archived: null }, {}
     await assert.rejects(stored.decks.closeDeck(A, X, 4), code('INVALID_DECK_STATE')); assert.equal(stored.writes(), 0);
   });
 }
+
+
+// N1 exposes the same pure ordinary view used by canonical reads and native CAS callbacks.
+test('N1 pure classified ordinary view retains literal legacy and hides envelope closing bodies', async () => {
+  assert.equal(typeof accountDeckStorage.classifyAccountDeckRoot, 'function');
+  const classify = accountDeckStorage.classifyAccountDeckRoot;
+  const legacy = { [X]: row(X, { favorite: null, archived: null, commanderName: 'A / B', commanderNames: ['A', 'B'], commanderColors: [null, ['R']] }) };
+  assert.deepEqual(classify(legacy, A).decks, legacy); assert.equal(classify(legacy, A).revision, null);
+  const raw = envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } });
+  assert.deepEqual(classify(raw, A), await fixture(raw).decks.read(A));
+  assert.deepEqual(Object.keys(classify(raw, A).decks), [Y]);
+  assert.deepEqual(classify(envelope({ [X]: row() }, { closed: true }), A).decks, {});
+  const observed = classify(legacy, A); observed.decks[X].commanderColors[1].push('G');
+  assert.deepEqual(legacy[X].commanderColors, [null, ['R']]);
+});
+test('N1 pure classified view rejects own accessors, foreign scope and raw capacity without side effects', () => {
+  assert.equal(typeof accountDeckStorage.classifyAccountDeckRoot, 'function');
+  let executed = 0; const raw = envelope();
+  Object.defineProperty(raw.decks, X, { enumerable: true, get() { executed++; return '{}'; } });
+  assert.throws(() => accountDeckStorage.classifyAccountDeckRoot(raw, A), code('INVALID_DECK_STATE'));
+  assert.throws(() => accountDeckStorage.classifyAccountDeckRoot(envelope({}, { accountId: B }), A), code('INVALID_DECK_STATE'));
+  const oversized = envelope({ [X]: row() }); oversized.decks[X] = ' '.repeat(ACCOUNT_DECK_LIMITS.bytes) + oversized.decks[X];
+  assert.throws(() => accountDeckStorage.classifyAccountDeckRoot(oversized, A), code('INVALID_DECK_STATE'));
+  assert.equal(executed, 0);
+});

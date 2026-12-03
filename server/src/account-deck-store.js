@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 
-// UNUSED domain. No authority, paid policy, setup hook, migration or canonical-route mount.
+// Envelope mutations remain an UNUSED domain. The pure ordinary view also serves canonical legacy preparation.
+// No authority, paid policy, setup hook, initialization or conversion is supplied here.
 // All legacy raw writers/readers/null purgers must retire together BEFORE converting this path.
 // Provisional engineering guards; no tier limit, truncation, eviction or marker expiry.
 export const ACCOUNT_DECK_LIMITS = Object.freeze({ ids: 1024, bytes: 1024 * 1024, closureBytes: 128 * 1024 });
@@ -44,6 +45,9 @@ function detached(value, seen = new Set(), depth = 0) {
   seen.delete(value);
   return result;
 }
+// Shared structural detachment only; business normalization stays with AccountHistory.
+export const detachAccountDeckData = value => detached(value);
+
 function fields(value, required, optional = []) {
   if (!plain(value) || required.some(key => !Object.hasOwn(value, key))
     || Object.keys(value).some(key => !required.includes(key) && !optional.includes(key))) throw invalid();
@@ -123,6 +127,11 @@ function encoded(current) {
 function visible(current) {
   return { ...current, decks: Object.fromEntries(Object.entries(current.decks).filter(([key]) => !current.closed && !Object.hasOwn(current.closedDecks, key))) };
 }
+// Pure ordinary view for both reads and synchronous native CAS callbacks. Never exposes closing bodies.
+export function classifyAccountDeckRoot(raw, accountId) {
+  accountDeckPath(accountId);
+  return visible(decode(raw, accountId));
+}
 const closed = (current, target) => current.closed || Object.hasOwn(current.closedDecks, target);
 const conflict = () => error('DECK_REVISION_CONFLICT', 'Decks changed; review the current revision.');
 const notClosed = () => error('DECK_NOT_CLOSED', 'Only a permanently closed target can be purged.');
@@ -132,7 +141,7 @@ export class AccountDeckStore {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function') throw invalid();
     this.store = store;
   }
-  async read(accountId) { return visible(decode(await this.store.read(accountDeckPath(accountId)), accountId)); }
+  async read(accountId) { return classifyAccountDeckRoot(await this.store.read(accountDeckPath(accountId)), accountId); }
 
   // TRUSTED INTERNAL closing-body access only. Ordinary reads hide terminal content immediately.
   async readClosingDeck(accountId, target) {

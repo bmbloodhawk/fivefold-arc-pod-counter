@@ -46,7 +46,7 @@ async function fixture(count, { verified = 0, progress = true } = {}) {
   }
   await store.write(path('games', accountId), legacy);
   await store.write(path('decks', accountId), {
-    deck_fixture: { deckId: 'deck_fixture', commanderName: 'Historical Commander', colors: ['G'] },
+    deck_fixture: { deckId: 'deck_fixture', commanderName: 'Historical Commander', colors: ['G'], createdAt: START, updatedAt: START },
   });
   if (progress) await store.write(path('verified-progress', accountId), {
     games, awards: { 'first-chronicle': { historical: true } }, legacyColors: ['G'],
