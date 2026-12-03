@@ -934,3 +934,26 @@ test('ID controls reject an unpublished state at revision CAS after a published 
   f.store.values.get(path).state = 'staged'; const before = structuredClone(f.store.values);
   held.release(); await rejected; assert.deepEqual(f.store.values, before);
 });
+
+for (const method of ['reviseOwnById', 'cancelOwnById']) for (const witness of ['omitted', 'undefined']) {
+  test(`ID controls placement witness ${method} ${witness} rejects before revising an actual staged replacement`, async () => {
+    const f = await fixture(), stage = f.registry.stage.bind(f.registry); let staged, path;
+    f.registry.stage = async (...args) => {
+      const result = await stage(...args); path = [...f.store.values.keys()].find(key => key.includes('/entries/') && key.includes(result.id));
+      staged = structuredClone(f.store.values.get(path)); return result;
+    };
+    const entry = await idMeetup(f); assert.equal(staged.state, 'staged'); assert.equal(staged.revision, 1);
+    assert.equal(staged.requests.r_id_meetup_create, true);
+    const resolve = f.registry.resolvePublished.bind(f.registry), revise = f.registry.revise.bind(f.registry); let before, dispatches = 0;
+    f.registry.resolvePublished = async (...args) => {
+      const found = await resolve(...args); f.store.values.set(path, structuredClone(staged)); before = structuredClone(f.store.values);
+      if (witness === 'omitted') delete found.placement; else found.placement = undefined;
+      return found;
+    };
+    f.registry.revise = async (...args) => { dispatches++; return revise(...args); };
+    await assert.rejects(f.service[method]('bob', f.accounts.bob, idArgs(f, entry.id,
+      method === 'reviseOwnById' ? { content: meetup('PRIVATE_UNPINNED_EDIT') } : {})), idSafe([503]));
+    assert.equal(dispatches, 0); assert.deepEqual(f.store.values, before);
+    assert.deepEqual(f.store.values.get(path), staged); assert.equal(f.store.values.get(path).requests.r_id_meetup_create, true);
+  });
+}

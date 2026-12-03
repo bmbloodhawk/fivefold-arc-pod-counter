@@ -130,7 +130,11 @@ export class PodGroupService {
         && found.entry.revision !== captured.change.expectedRevision + 1) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
       const change = { ...captured.change, ...(cancel ? { content: { ...found.entry.content, status: 'cancelled' } } : {}) };
       let operation;
-      try { operation = captureGroupChange(found.scope, change, found.placement); }
+      try {
+        operation = captureGroupChange(found.scope, change, found.placement);
+        // ID controls must not opt into the compatible raw-scope fallback.
+        if (!operation.placement) throw new TypeError('ID revision requires placement evidence.');
+      }
       catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
       await this.#member(accountId, captured.podId);
       const revised = await this.registry.revise(operation.scope, operation.change, operation.placement);
