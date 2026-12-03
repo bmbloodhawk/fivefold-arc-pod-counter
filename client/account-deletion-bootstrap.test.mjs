@@ -373,13 +373,17 @@ for (const outcome of ['failure', 'success']) test(`mounted Sign out ${outcome} 
 for (const result of ['complete', 'unknown']) test(`mounted Resume of A with available B repaints only its exact ${result} operation`, async t => {
   const f = await mounted(t, { confirm: true }), a = await f.history.ensureAccount('owner');
   await f.history.createDeck(a, { commanderName: 'A' });
-  let failPurge = true;
-  const write = f.store.write.bind(f.store);
-  f.store.write = async (path, value) => {
-    if (failPurge && path === `account-history/decks/${a}.json` && value === null) throw new Error('temporarily unavailable');
-    return write(path, value);
-  };
-  await f.context.deleteAccountData(); const intent = JSON.parse([...f.storage.values.values()][0]);
+  const decksPath = `account-history/decks/${a}.json`;
+  const update = f.store.update.bind(f.store);
+  let failPurge = true, purgeFailures = 0;
+  f.store.update = (path, change) => path === decksPath ? update(path, current => {
+    const next = change(current);
+    if (failPurge && next === null) { purgeFailures++; throw new Error('temporarily unavailable'); }
+    return next;
+  }) : update(path, change);
+  await f.context.deleteAccountData();
+  assert.equal(purgeFailures, 1);
+  const intent = JSON.parse([...f.storage.values.values()][0]);
   await f.history.detachDeletionTarget('owner', a); const b = await f.history.ensureAccount('owner');
   const ops = f.context.$('#accountRecoveryOperations');
   ops.children = []; ops.replaceChildren = () => { ops.children = []; }; ops.append = node => ops.children.push(node);
@@ -393,6 +397,7 @@ for (const result of ['complete', 'unknown']) test(`mounted Resume of A with ava
   const resume = f.context.resumeAccountDeletion; let settled;
   f.context.resumeAccountDeletion = (...args) => (settled = resume(...args));
   oldButton.click(); await settled.catch(() => {}); await turn();
+  assert.equal(purgeFailures, result === 'complete' ? 1 : 2);
   assert.equal(ops.children.length, result === 'complete' ? 0 : 1);
   assert.equal(f.context.$('#accountRecoveryPanel').hidden, result === 'complete');
   assert.equal(runInContext('accountDeleteView', f.context), null);
@@ -677,9 +682,16 @@ test('actual lost response keeps the pair and reload inspects completion without
 test('server-only pending deletion resumes explicitly with its original pair after reload', async t => {
   const f = await mounted(t, { confirm: true }), a = await f.history.ensureAccount('owner');
   await f.history.createDeck(a, { commanderName: 'A' });
-  const write = f.store.write.bind(f.store); let failed = false;
-  f.store.write = async (path, value) => { if (!failed && path === `account-history/decks/${a}.json` && value === null) { failed = true; throw new Error('temporary purge failure'); } return write(path, value); };
+  const decksPath = `account-history/decks/${a}.json`;
+  const update = f.store.update.bind(f.store);
+  let failed = false;
+  f.store.update = (path, change) => path === decksPath ? update(path, current => {
+    const next = change(current);
+    if (!failed && next === null) { failed = true; throw new Error('temporary purge failure'); }
+    return next;
+  }) : update(path, change);
   await f.context.deleteAccountData();
+  assert.equal(failed, true);
   const intent = JSON.parse([...f.storage.values.values()][0]); f.storage.values.clear();
   const reloaded = await mounted(t, { store: f.store, storage: f.storage });
   const state = await reloaded.context.discoverPersonalAccount({ restore: true });
