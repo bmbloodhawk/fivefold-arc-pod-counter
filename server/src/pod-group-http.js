@@ -1,0 +1,177 @@
+import { captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage } from './pod-group-store.js';
+import { cleanText } from './competition-values.js';
+
+const prefix = /^\/api\/competitions\/pods\/([^/]*)\/conversation(?:\/|$)/;
+const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
+const bodyLimit = 32 * 1024;
+const accountId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const plain = value => value !== null && typeof value === 'object'
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+function fields(value, required, optional = []) {
+  return plain(value) && required.every(key => Object.hasOwn(value, key))
+    && Object.keys(value).every(key => required.includes(key) || optional.includes(key));
+}
+const response = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
+const error = (status, code, message) => response(status, { error: { code, message } });
+const invalid = () => error(400, 'GROUP_HTTP_INPUT', 'Invalid conversation request.');
+const unavailable = () => error(503, 'GROUP_HTTP_UNAVAILABLE', 'Conversation access is unavailable.');
+const unauthenticated = () => error(401, 'GROUP_AUTH_REQUIRED', 'Sign in to open this conversation.');
+const missing = () => error(404, 'GROUP_ROUTE_UNAVAILABLE', 'That conversation route is unavailable.');
+const serviceStatus = {
+  ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
+  COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
+  GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503, GROUP_RESPONSE_UNAVAILABLE: 409,
+  GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_CONFLICT: 409, GROUP_CONTENT_ERASED: 409,
+  GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_STORAGE: 503, GROUP_CONTENT_LIMIT: 409,
+  GROUP_REGISTRY_INPUT: 400, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503, GROUP_REGISTRY_LIMIT: 409,
+};
+const serviceMessages = {
+  400: 'Invalid conversation request.', 403: 'You do not have access to this Pod.',
+  404: 'That Pod or entry is unavailable.', 409: 'Account access or conversation content changed.',
+  503: 'Conversation access is unavailable.',
+};
+function failureField(cause, key) {
+  try { return cause?.[key]; } catch { return undefined; }
+}
+function serviceFailure(cause, mutation) {
+  let code = failureField(cause, 'code');
+  if (typeof code !== 'string' || !Object.hasOwn(serviceStatus, code)) code = 'GROUP_SERVICE_UNAVAILABLE';
+  const status = serviceStatus[code];
+  return error(status, code, serviceMessages[status] + (mutation
+    ? ' The change may have applied. Check the same account and entry before retrying the original request.' : ''));
+}
+
+const open = { operation: 'open', method: 'POST', serviceMethod: 'open', required: [], optional: ['limit'] };
+const history = { operation: 'history', method: 'POST', serviceMethod: 'history',
+  required: ['targetAccountId'], optional: ['limit', 'cursor', 'direction'] };
+const create = { operation: 'create', method: 'POST', serviceMethod: 'create', required: ['targetAccountId', 'kind', 'createRequestId', 'content'] };
+const edit = { operation: 'edit', method: 'PATCH', serviceMethod: 'reviseOwnById', required: ['targetAccountId', 'requestId', 'expectedRevision', 'content'] };
+const cancel = { operation: 'cancel', method: 'POST', serviceMethod: 'cancelOwnById', required: ['targetAccountId', 'requestId', 'expectedRevision'] };
+const remove = { operation: 'remove', method: 'DELETE', serviceMethod: 'remove', required: ['targetAccountId'] };
+
+function match(parts, method) {
+  if (parts.length === 1) {
+    if (parts[0] === 'open') return open;
+    if (parts[0] === 'history') return history;
+    if (parts[0] === 'entries') return create;
+  }
+  if (parts[0] === 'entries' && parts[1]) {
+    if (parts.length === 2) return method === 'DELETE' ? remove : edit;
+    if (parts.length === 3 && parts[2] === 'cancel') return cancel;
+  }
+  return null;
+}
+
+function capture(route, podId, id, body) {
+  if (!fields(body, route.required, route.optional)) throw new TypeError();
+  const { targetAccountId: target, ...input } = body;
+  if (route !== open && !accountId(target)) throw new TypeError();
+  if (route === open || route === history) {
+    captureGroupHistory(podId, input);
+    return { target, input: { podId, ...input } };
+  }
+  if (route === create) {
+    const { scope, content } = captureGroupStage({ podId, ownerId: target, kind: input.kind,
+      createRequestId: input.createRequestId }, input.content);
+    return { target, input: { podId, kind: scope.kind, createRequestId: scope.createRequestId, content } };
+  }
+  if (route === remove) {
+    captureGroupId({ podId, id });
+    return { target, input: { podId, id } };
+  }
+  const { change } = captureGroupIdChange({ podId, id }, input, route === cancel);
+  return { target, input: { podId, id, ...change } };
+}
+
+// The member service owns content validation and authority. Check the public
+// result envelope and nested shapes before handing a receipt to the transport.
+function memberRow(podId, entry) {
+  if (!fields(entry, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions'])
+    || captureGroupId({ podId, id: entry.id }).kind !== entry.kind || typeof entry.isMine !== 'boolean'
+    || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || !Number.isSafeInteger(entry.updatedAt)
+    || entry.updatedAt < entry.createdAt || !Number.isInteger(entry.revision) || entry.revision < 1 || entry.revision > 128
+    || !fields(entry.author, ['label']) || cleanText(entry.author.label, 'Author label') !== entry.author.label
+    || !fields(entry.actions, ['edit', 'cancel', 'remove']) || Object.values(entry.actions).some(v => typeof v !== 'boolean')) return false;
+  const body = entry.content;
+  if (entry.kind === 'message') return fields(body, ['text']) && typeof body.text === 'string';
+  return fields(body, ['title', 'startsAt', 'timeZone', 'place', 'status'])
+    && typeof body.title === 'string' && Number.isSafeInteger(body.startsAt) && typeof body.timeZone === 'string'
+    && fields(body.place, ['kind', 'label']) && ['public-venue', 'private-area', 'remote'].includes(body.place.kind)
+    && typeof body.place.label === 'string' && ['scheduled', 'cancelled'].includes(body.status);
+}
+
+function publicResult(route, { target, podId, id, kind, limit, direction }, value) {
+  // Detach the JSON result before inspecting it. A later change to a source
+  // object cannot add fields between validation and HTTP serialization.
+  const result = structuredClone(value);
+  if (!fields(result, ['targetAccountId', 'data']) || !accountId(result.targetAccountId)
+    || route !== open && result.targetAccountId !== target || result.data?.podId !== podId) throw new TypeError();
+  const { data } = result;
+  if (route === open || route === history) {
+    if (!fields(data, ['podId', 'entries', 'nextCursor']) || !Array.isArray(data.entries)
+      || data.entries.length > (limit ?? 20) || (data.nextCursor !== null && typeof data.nextCursor !== 'string')
+      || !Array.from(data.entries).every(entry => memberRow(podId, entry))) throw new TypeError();
+    captureGroupHistory(podId, { cursor: data.nextCursor, direction });
+  } else if (route === remove) {
+    if (!fields(data, ['podId', 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
+  } else {
+    if (!fields(data, ['podId', 'entry']) || !memberRow(podId, data.entry) || !data.entry.isMine
+      || (route === create ? data.entry.kind !== kind : data.entry.id !== id)) throw new TypeError();
+  }
+  return result;
+}
+
+// Unmounted router. The composition supplies a fresh subject verifier, a
+// byte-bounded JSON reader and admission policy for each claimed request.
+export async function podGroupRoute({ req, url, enabled, verifySubject, readBody, admit, service }) {
+  const path = prefix.exec(url.pathname);
+  if (!path && !prefix.test(req.url ?? '')) return null;
+  if (enabled !== true) return missing();
+  if (!path || (req.url !== undefined && req.url !== url.pathname) || url.search || url.pathname.includes('%')) return invalid();
+  const podId = path[1], parts = url.pathname.slice(path[0].length).split('/');
+  if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
+  const route = match(parts, req.method);
+  if (!route) return missing();
+  if (route.method !== req.method) return error(405, 'GROUP_HTTP_METHOD', 'Unsupported conversation method.');
+  if (typeof verifySubject !== 'function' || typeof readBody !== 'function' || typeof admit !== 'function'
+    || typeof service?.[route.serviceMethod] !== 'function') return unavailable();
+  if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) {
+    return error(415, 'GROUP_HTTP_MEDIA_TYPE', 'Send the conversation request as JSON.');
+  }
+  let subject;
+  try { subject = await verifySubject(req); }
+  catch (cause) { return failureField(cause, 'status') === 401 ? unauthenticated() : unavailable(); }
+  if (typeof subject !== 'string' || !subject.trim()) return unauthenticated();
+  let allowed;
+  try { allowed = await admit({ req, subject, podId, operation: route.operation }); }
+  catch { return unavailable(); }
+  if (allowed === false) return error(429, 'GROUP_HTTP_RATE_LIMIT', 'Too many conversation requests.');
+  if (allowed !== true) return unavailable();
+
+  let body;
+  const tooLarge = () => error(413, 'GROUP_HTTP_BODY_TOO_LARGE', 'Conversation request is too large.');
+  if (Number(req.headers['content-length']) > bodyLimit) return tooLarge();
+  try { body = await readBody(bodyLimit); }
+  catch (cause) {
+    const code = failureField(cause, 'code'), status = failureField(cause, 'status');
+    if (code === 'BODY_TOO_LARGE' || status === 413) return tooLarge();
+    return code === 'INVALID_JSON' || status === 400 ? invalid() : unavailable();
+  }
+  // The shared JSON reader yields {} for zero bytes. An explicit open must
+  // carry a JSON object even when its only optional field is omitted.
+  if (req.readableDidRead === false || req.headers['content-length'] === '0') return invalid();
+  let captured;
+  try { captured = capture(route, podId, parts[1], body); }
+  catch { return invalid(); }
+  // Keep receipt checks bound to the caller's primitives across service I/O.
+  const context = { target: captured.target, podId, id: parts[1], kind: captured.input.kind,
+    limit: captured.input.limit, direction: captured.input.direction };
+  const mutation = route !== open && route !== history;
+  let value;
+  try {
+    value = route === open ? await service.open(subject, captured.input)
+      : await service[route.serviceMethod](subject, captured.target, captured.input);
+  } catch (cause) { return serviceFailure(cause, mutation); }
+  try { return response(route === create ? 201 : 200, publicResult(route, context, value)); }
+  catch { return serviceFailure(null, mutation); }
+}

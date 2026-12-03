@@ -1,0 +1,385 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createServer, request as httpRequest } from 'node:http';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { PodGroupService } from '../src/pod-group-service.js';
+import { podGroupRoute } from '../src/pod-group-http.js';
+
+const prefix = podId => `/api/competitions/pods/${podId}/conversation`;
+const noCall = () => assert.fail('An early HTTP denial reached a dependency.');
+const safeError = result => {
+  assert.deepEqual(Object.keys(result.data), ['error']);
+  assert.deepEqual(Object.keys(result.data.error).sort(), ['code', 'message']);
+  assert.equal(typeof result.data.error.code, 'string'); assert.equal(typeof result.data.error.message, 'string');
+  assert.ok(!JSON.stringify(result.data).includes('PRIVATE'));
+};
+
+test('conversation HTTP leaves unrelated paths unclaimed without dependency work', async () => {
+  assert.equal(await podGroupRoute({ req: { method: 'POST' }, url: new URL('http://fixture/api/account/history'),
+    enabled: false, verifySubject: noCall, readBody: noCall, admit: noCall, service: null }), null);
+});
+
+test('conversation HTTP disabled requests return no-store unavailable before auth body rate or service work', async () => {
+  for (const enabled of [false, undefined, null, 'true', 1]) {
+    const result = await podGroupRoute({ req: { method: 'POST', headers: { 'content-type': 'application/json' } },
+      url: new URL('http://fixture' + prefix('pod_test') + '/open'), enabled,
+      verifySubject: noCall, readBody: noCall, admit: noCall, service: null });
+    assert.equal(result.status, 404); assert.deepEqual(result.headers, { 'cache-control': 'no-store' }); safeError(result);
+  }
+});
+// The disposable adapter retains the real domain/account implementations and
+// models the existing bounded page/conditional-callback contract only.
+class HttpMemoryStore extends MemoryAccountHistoryStore {
+  async read(path) { return structuredClone(await super.read(path)); }
+  async update(path, change) {
+    const current = structuredClone(this.values.get(path) ?? null); change(structuredClone(current));
+    const next = change(current); this.values.set(path, structuredClone(next)); return structuredClone(next);
+  }
+  async page(path, { limit, cursor = null, direction = 'asc' }) {
+    let rows;
+    if (path.endsWith('/refs.json')) rows = Object.entries(this.values.get(path.slice(0, -10) + '.json')?.refs || {});
+    else { const start = path.slice(0, -5) + '/'; rows = [...this.values].filter(([key, value]) => key.startsWith(start) && value !== null).map(([key, value]) => [key.slice(start.length, -5), value]); }
+    const sign = direction === 'asc' ? 1 : -1;
+    rows = rows.sort(([a], [b]) => sign * (a < b ? -1 : a > b ? 1 : 0)).filter(([key]) => cursor === null || (direction === 'asc' ? key > cursor : key < cursor));
+    return { items: rows.slice(0, limit).map(([key, value]) => ({ key, value: structuredClone(value) })), nextCursor: rows.length > limit ? rows[limit - 1][0] : null };
+  }
+}
+const meeting = (title = 'Friday Commander') => ({ title, startsAt: 1_900_000_000_000, timeZone: 'America/Los_Angeles', place: { kind: 'public-venue', label: 'Local game shop' }, status: 'scheduled' });
+const messageBody = (targetAccountId, createRequestId = 'http_message_01', text = 'Hello Pod') => ({ targetAccountId, kind: 'message', createRequestId, content: { text } });
+const httpSnapshot = f => structuredClone([...f.store.values]);
+const deferredHttp = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+function noStore(result) { assert.equal(result.response.headers.get('cache-control'), 'no-store'); }
+async function readHttpJson(req, limit = 32 * 1024) {
+  const chunks = []; let size = 0;
+  for await (const chunk of req) { size += chunk.length;
+    if (size > limit) throw Object.assign(new Error('PRIVATE_TOO_LARGE'), { status: 413, code: 'BODY_TOO_LARGE' }); chunks.push(chunk); }
+  if (size === 0) return {};
+  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
+  catch { throw Object.assign(new Error('PRIVATE_INVALID_JSON'), { status: 400, code: 'INVALID_JSON' }); }
+}
+async function httpFixture(t) {
+  const store = new HttpMemoryStore(); let accountSequence = 0, podSequence = 0;
+  const accountHistory = new AccountHistory({ store, createId: () => `http_account${++accountSequence}` }), accounts = {};
+  for (const subject of ['alice', 'bob', 'carol', 'stranger']) accounts[subject] = await accountHistory.ensureAccount(subject);
+  const competitions = new Competitions({ store, createId: () => `http_pod${++podSequence}` });
+  const pod = await competitions.createPod(accounts.alice, { name: 'HTTP Friday Pod', displayName: 'Alice' }), invite = await competitions.invite(accounts.alice, 'pod', pod.id);
+  for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject === 'bob' ? 'Bob' : 'Carol' });
+  const registry = new PodGroupRegistry({ store, now: () => 1000 }), service = new PodGroupService({ accountHistory, competitions, registry });
+  const events = { verify: [], body: [], admit: [], service: [], escaped: [] };
+  for (const name of ['open', 'history', 'create', 'reviseOwnById', 'cancelOwnById', 'remove']) {
+    const original = service[name].bind(service); service[name] = async (...args) => { events.service.push({ name, args: structuredClone(args) }); return original(...args); };
+  }
+  const config = { enabled: true, service,
+    verifySubject: async req => { events.verify.push(req); const subject = /^Bearer ([a-z]+)$/.exec(req.headers.authorization || '')?.[1]; return Object.hasOwn(accounts, subject) ? subject : undefined; },
+    admit: async context => { events.admit.push(context); return true; } };
+  const server = createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://127.0.0.1');
+    try {
+      const readBody = Object.hasOwn(config, 'readBody') ? config.readBody : async limit => { events.body.push(limit); return readHttpJson(req, limit); };
+      const result = await podGroupRoute({ req, url, ...config, readBody });
+      if (result === null) { res.writeHead(418, { 'content-type': 'application/json' }); res.end('{"unrelated":true}'); return; }
+      res.writeHead(result.status, { 'content-type': 'application/json', ...result.headers }); res.end(JSON.stringify(result.data));
+    } catch (error) { events.escaped.push(error); res.writeHead(599, { 'content-type': 'application/json' }); res.end('{"escaped":true}'); }
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const request = async (path, { method = 'POST', token = 'alice', body, rawBody, headers = {} } = {}) => {
+    const payload = rawBody === undefined ? body === undefined ? undefined : JSON.stringify(body) : rawBody;
+    const response = await fetch('http://127.0.0.1:' + server.address().port + path, { method,
+      headers: { ...(token === null ? {} : { authorization: 'Bearer ' + token }), ...(payload === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+      ...(payload === undefined ? {} : { body: payload }) });
+    const text = await response.text(); return { response, status: response.status, text, data: text ? JSON.parse(text) : null };
+  };
+  const base = prefix(pod.id);
+  return { origin: 'http://127.0.0.1:' + server.address().port, store, accountHistory, accounts, competitions, pod, invite, registry, service, config, events, request, base,
+    open: (subject = 'alice', body = {}) => request(base + '/open', { token: subject, body }),
+    history: (subject = 'alice', extra = {}) => request(base + '/history', { token: subject, body: { targetAccountId: accounts[subject], ...extra } }),
+    create: (subject = 'bob', requestId = 'http_message_01', text = 'Hello Pod') => request(base + '/entries', { token: subject, body: messageBody(accounts[subject], requestId, text) }) };
+}
+
+test('conversation HTTP real loopback flow opens creates reads edits cancels and removes canonical contributions', async t => {
+  const f = await httpFixture(t), opened = await f.open('bob'); assert.equal(opened.status, 200); noStore(opened);
+  assert.deepEqual(opened.data, { targetAccountId: f.accounts.bob, data: { podId: f.pod.id, entries: [], nextCursor: null } });
+  const message = await f.create('bob'), plan = await f.request(f.base + '/entries', { token: 'bob', body: { targetAccountId: f.accounts.bob, kind: 'meetup', createRequestId: 'http_meetup_01', content: meeting() } });
+  assert.equal(message.status, 201); assert.equal(plan.status, 201); noStore(message); noStore(plan);
+  const id = plan.data.data.entry.id; assert.match(id, /^plan_[a-f0-9]{64}$/);
+  const page = await f.history('alice'); assert.equal(page.status, 200); noStore(page); assert.equal(page.data.targetAccountId, f.accounts.alice);
+  assert.equal(page.data.data.entries.length, 2); assert.deepEqual(page.data.data.entries.find(row => row.id === id).author, { label: 'Bob' });
+  assert.deepEqual(page.data.data.entries.find(row => row.id === id).actions, { edit: false, cancel: false, remove: true });
+  const edited = await f.request(f.base + '/entries/' + id, { method: 'PATCH', token: 'bob', body: { targetAccountId: f.accounts.bob, requestId: 'http_plan_edit', expectedRevision: 1, content: meeting('Saturday Commander') } });
+  assert.equal(edited.status, 200); assert.equal(edited.data.data.entry.id, id); assert.equal(edited.data.data.entry.revision, 2);
+  const cancelled = await f.request(f.base + '/entries/' + id + '/cancel', { token: 'bob', body: { targetAccountId: f.accounts.bob, requestId: 'http_plan_cancel', expectedRevision: 2 } });
+  assert.equal(cancelled.status, 200); assert.equal(cancelled.data.data.entry.id, id); assert.equal(cancelled.data.data.entry.revision, 3);
+  assert.deepEqual(cancelled.data.data.entry.content, { ...meeting('Saturday Commander'), status: 'cancelled' });
+  const removed = await f.request(f.base + '/entries/' + id, { method: 'DELETE', body: { targetAccountId: f.accounts.alice } });
+  assert.equal(removed.status, 200); noStore(removed); assert.deepEqual(removed.data, { targetAccountId: f.accounts.alice, data: { podId: f.pod.id, id, removed: true } });
+  const ownRemoved = await f.request(f.base + '/entries/' + message.data.data.entry.id, { method: 'DELETE', token: 'bob', body: { targetAccountId: f.accounts.bob } });
+  assert.equal(ownRemoved.status, 200); assert.deepEqual((await f.history('bob')).data.data.entries, []);
+  assert.ok(f.events.body.length > 0 && f.events.body.every(limit => limit === 32768));
+  assert.deepEqual(f.events.admit.map(context => context.operation), ['open', 'create', 'create', 'history', 'edit', 'cancel', 'remove', 'remove', 'history']);
+  for (const context of f.events.admit) { assert.deepEqual(Object.keys(context).sort(), ['operation', 'podId', 'req', 'subject']); assert.equal(context.podId, f.pod.id); assert.ok(f.events.verify.includes(context.req)); }
+  assert.equal(new Set(f.events.verify).size, f.events.verify.length); assert.deepEqual(f.events.escaped, []);
+});
+for (const decision of [false, null, undefined, '']) {
+  test(`conversation HTTP rejects ${String(decision)} verifier results without body rate or service access`, async t => {
+    const f = await httpFixture(t); f.config.verifySubject = async () => decision;
+    const before = httpSnapshot(f), result = await f.open(); assert.equal(result.status, 401); noStore(result); safeError(result);
+    assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.admit, []); assert.deepEqual(f.events.service, []); assert.deepEqual(httpSnapshot(f), before);
+  });
+}
+
+test('conversation HTTP verifier failures and missing required dependencies rebuild safe unavailable errors', async t => {
+  const f = await httpFixture(t), defaults = { ...f.config };
+  for (const failure of [new Error('PRIVATE_VERIFIER'), false, undefined]) {
+    f.config.verifySubject = async () => { throw failure; }; const result = await f.open(); assert.equal(result.status, 503); noStore(result); safeError(result);
+  }
+  for (const field of ['verifySubject', 'admit', 'service', 'readBody']) {
+    Object.assign(f.config, defaults); delete f.config.readBody; f.config[field] = undefined;
+    const result = await f.open(); assert.equal(result.status, 503, `${field} dependency absence was accepted.`); noStore(result); safeError(result);
+  }
+  Object.assign(f.config, defaults); delete f.config.readBody;
+  f.config.verifySubject = async () => { throw Object.assign(new Error('PRIVATE_SIGN_IN'), { status: 401, code: 'SIGN_IN_REQUIRED' }); };
+  const unauthenticated = await f.open(); assert.equal(unauthenticated.status, 401); safeError(unauthenticated);
+  assert.deepEqual(f.events.service, []);
+});
+
+for (const decision of [false, undefined, null, 0, 'true', { pending: true }]) {
+  test(`conversation HTTP admission ${JSON.stringify(decision)} never dispatches the source`, async t => {
+    const f = await httpFixture(t); f.config.admit = async () => decision;
+    const before = httpSnapshot(f), result = await f.create(); assert.equal(result.status, decision === false ? 429 : 503); noStore(result); safeError(result);
+    assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.service, []); assert.deepEqual(httpSnapshot(f), before);
+  });
+}
+
+test('conversation HTTP admission failures retain no-store safe errors before body or source work', async t => {
+  const f = await httpFixture(t); for (const failure of [new Error('PRIVATE_RATE'), false, undefined]) {
+    f.config.admit = async () => { throw failure; }; const result = await f.create(); assert.equal(result.status, 503); noStore(result); safeError(result);
+  }
+  assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.service, []);
+});
+
+test('conversation HTTP strict routes reject query encoded target unknown endpoint and unsupported methods', async t => {
+  const f = await httpFixture(t), cases = [
+    [f.base + '/open?capture=true', 'POST', 400], [f.base + '/history?cursor=PRIVATE', 'POST', 400],
+    [f.base.replace(f.pod.id, '%70' + f.pod.id.slice(1)) + '/open', 'POST', 400],
+    [f.base + '/%6fpen', 'POST', 400], [f.base + '/missing', 'POST', 404],
+    [f.base + '/open', 'GET', 405], [f.base + '/entries', 'GET', 405],
+    [f.base + '/entries/message_bad', 'DELETE', 400],
+  ];
+  for (const [path, method, status] of cases) {
+    const result = await f.request(path, { method, ...(method === 'GET' ? {} : { body: {} }) }); assert.equal(result.status, status, path); noStore(result); safeError(result);
+  }
+  assert.deepEqual(f.events.service, []);
+});
+
+test('conversation HTTP accepts JSON UTF-8 and rejects unsupported media malformed JSON arrays and empty framing', async t => {
+  const f = await httpFixture(t);
+  const valid = await f.request(f.base + '/open', { body: {}, headers: { 'content-type': 'application/json; charset=utf-8' } }); assert.equal(valid.status, 200);
+  const calls = f.events.service.length;
+  for (const contentType of ['text/plain', 'application/x-www-form-urlencoded', 'application/json; charset=iso-8859-1']) {
+    const result = await f.request(f.base + '/open', { rawBody: '{}', headers: { 'content-type': contentType } }); assert.equal(result.status, 415); noStore(result); safeError(result);
+  }
+  for (const rawBody of ['{invalid', 'null', '[]', 'false', '"PRIVATE"', '']) {
+    const result = await f.request(f.base + '/open', { rawBody }); assert.equal(result.status, 400, JSON.stringify(rawBody)); noStore(result); safeError(result);
+  }
+  assert.equal(f.events.service.length, calls);
+});
+
+test('conversation HTTP enforces the declared 32KiB UTF-8 byte limit before the reader', async t => {
+  const f = await httpFixture(t), rawBody = JSON.stringify({ text: 'é'.repeat(17000) });
+  assert.ok(rawBody.length < 32768 && Buffer.byteLength(rawBody, 'utf8') > 32768);
+  const result = await f.request(f.base + '/open', { rawBody }); assert.equal(result.status, 413); noStore(result); safeError(result);
+  assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.service, []);
+});
+
+test('conversation HTTP reader errors preserve known parse or size status and mask private or falsy dependency errors', async t => {
+  const f = await httpFixture(t);
+  for (const [failure, status] of [[Object.assign(new Error('PRIVATE_JSON'), { status: 400, code: 'INVALID_JSON' }), 400],
+    [Object.assign(new Error('PRIVATE_SIZE'), { status: 413, code: 'BODY_TOO_LARGE' }), 413], [new Error('PRIVATE_READER'), 503], [false, 503], [undefined, 503]]) {
+    f.config.readBody = async limit => { assert.equal(limit, 32768); throw failure; };
+    const result = await f.open(); assert.equal(result.status, status); noStore(result); safeError(result);
+  }
+  assert.deepEqual(f.events.service, []);
+});
+test('conversation HTTP exact operation DTOs reject owner Pod subject role retries and revision extras before source dispatch', async t => {
+  const f = await httpFixture(t), id = 'plan_' + '1'.repeat(64), target = f.accounts.bob;
+  const operations = [
+    { path: '/open', method: 'POST', body: {}, extras: [{ targetAccountId: target }, { cursor: null }, { direction: 'asc' }] },
+    { path: '/history', method: 'POST', body: { targetAccountId: target }, extras: [{ kind: 'message' }, { createRequestId: 'PRIVATE_CREATE' }] },
+    { path: '/entries', method: 'POST', body: messageBody(target), extras: [{ id }, { requestId: 'PRIVATE_RETRY' }, { expectedRevision: 1 }] },
+    { path: '/entries/' + id, method: 'PATCH', body: { targetAccountId: target, requestId: 'http_edit_input', expectedRevision: 1, content: meeting() }, extras: [{ kind: 'meetup' }, { createRequestId: 'PRIVATE_CREATE' }] },
+    { path: '/entries/' + id + '/cancel', method: 'POST', body: { targetAccountId: target, requestId: 'http_cancel_input', expectedRevision: 1 }, extras: [{ content: meeting() }, { kind: 'meetup' }] },
+    { path: '/entries/' + id, method: 'DELETE', body: { targetAccountId: target }, extras: [{ expectedRevision: 1 }, { requestId: 'PRIVATE_RETRY' }, { content: { text: 'PRIVATE_BODY' } }] },
+  ];
+  const before = httpSnapshot(f);
+  for (const operation of operations) for (const extra of [...operation.extras, { podId: f.pod.id }, { ownerId: target }, { providerSubject: 'alice' }, { role: 'admin' }, { capture: true }]) {
+    const result = await f.request(f.base + operation.path, { method: operation.method, token: 'bob', body: { ...operation.body, ...extra } });
+    assert.equal(result.status, 400, operation.path + ' ' + Object.keys(extra)); noStore(result); safeError(result);
+  }
+  assert.deepEqual(f.events.service, []); assert.deepEqual(httpSnapshot(f), before);
+});
+
+test('conversation HTTP validates mandatory target page bounds cursor binding and content without mutation', async t => {
+  const f = await httpFixture(t), targetAccountId = f.accounts.bob, before = httpSnapshot(f), badHistory = [
+    {}, { targetAccountId: null }, { targetAccountId: 'PRIVATE' }, { targetAccountId, limit: 0 }, { targetAccountId, limit: 21 },
+    { targetAccountId, direction: 'sideways' }, { targetAccountId, cursor: 'PRIVATE_CURSOR' }, { targetAccountId, cursor: '' },
+  ];
+  for (const body of badHistory) { const result = await f.request(f.base + '/history', { token: 'bob', body }); assert.equal(result.status, 400); noStore(result); safeError(result); }
+  for (const body of [messageBody(targetAccountId, 'short'), { ...messageBody(targetAccountId), content: { text: 'x'.repeat(8193) } },
+    { ...messageBody(targetAccountId), content: { text: '' } }, { ...messageBody(targetAccountId), kind: 'post' }]) {
+    const result = await f.request(f.base + '/entries', { token: 'bob', body }); assert.equal(result.status, 400); safeError(result);
+  }
+  assert.deepEqual(httpSnapshot(f), before);
+  await f.create('bob', 'http_cursor_01'); await f.create('bob', 'http_cursor_02');
+  const first = await f.history('bob', { limit: 1, direction: 'asc' }); assert.equal(first.status, 200); assert.ok(first.data.data.nextCursor);
+  const otherPod = await f.competitions.createPod(f.accounts.bob, { name: 'Cursor other Pod', displayName: 'Bob' });
+  const wrong = await f.request(prefix(otherPod.id) + '/history', { token: 'bob', body: { targetAccountId, limit: 1, cursor: first.data.data.nextCursor } });
+  assert.equal(wrong.status, 400); safeError(wrong);
+  const next = await f.history('bob', { limit: 1, direction: 'asc', cursor: first.data.data.nextCursor }); assert.equal(next.status, 200);
+  assert.notEqual(next.data.data.entries[0].id, first.data.data.entries[0].id);
+});
+
+test('conversation HTTP uses verified subject and frozen account without creating or retargeting a profile', async t => {
+  const f = await httpFixture(t), oldTarget = f.accounts.bob, created = await f.create('bob', 'http_target_owned'); assert.equal(created.status, 201);
+  const spoofed = await f.request(f.base + '/history', { token: 'bob', body: { targetAccountId: f.accounts.alice } });
+  assert.equal(spoofed.status, 409); assert.equal(spoofed.data.error.code, 'ACCOUNT_TARGET_CHANGED'); safeError(spoofed);
+  await f.accountHistory.deleteAccount('bob'); const replacement = await f.accountHistory.ensureAccount('bob'); assert.notEqual(replacement, oldTarget);
+  f.accountHistory.ensureAccount = noCall; const before = httpSnapshot(f);
+  for (const [path, method, body] of [[f.base + '/history', 'POST', { targetAccountId: oldTarget }], [f.base + '/entries', 'POST', messageBody(oldTarget, 'http_stale_write')],
+    [f.base + '/entries/' + created.data.data.entry.id, 'DELETE', { targetAccountId: oldTarget }]]) {
+    const result = await f.request(path, { method, token: 'bob', body }); assert.equal(result.status, 409); assert.equal(result.data.error.code, 'ACCOUNT_TARGET_CHANGED'); noStore(result); safeError(result);
+  }
+  const freshOpen = await f.open('bob'); assert.equal(freshOpen.status, 403); safeError(freshOpen); assert.deepEqual(httpSnapshot(f), before);
+});
+
+test('conversation HTTP current roles deny guest former ordinary and foreign-Pod access without changing contributions', async t => {
+  const f = await httpFixture(t), message = await f.create('bob', 'http_role_message'), plan = await f.request(f.base + '/entries', { token: 'bob', body: { targetAccountId: f.accounts.bob, kind: 'meetup', createRequestId: 'http_role_plan', content: meeting() } });
+  const id = plan.data.data.entry.id, before = httpSnapshot(f);
+  for (const token of [null, 'invalid']) { const result = await f.request(f.base + '/open', { token, body: {}, headers: { 'x-event-token': 'PRIVATE_GUEST', 'x-event-viewer-token': 'PRIVATE_VIEWER' } }); assert.equal(result.status, 401); safeError(result); }
+  const stranger = await f.history('stranger'); assert.equal(stranger.status, 403); safeError(stranger);
+  const ordinary = await f.request(f.base + '/entries/' + message.data.data.entry.id, { method: 'DELETE', token: 'carol', body: { targetAccountId: f.accounts.carol } }); assert.equal(ordinary.status, 403); safeError(ordinary);
+  for (const [suffix, method, body] of [['', 'PATCH', { targetAccountId: f.accounts.alice, requestId: 'http_admin_edit', expectedRevision: 1, content: meeting('PRIVATE_ADMIN_EDIT') }],
+    ['/cancel', 'POST', { targetAccountId: f.accounts.alice, requestId: 'http_admin_cancel', expectedRevision: 1 }]]) {
+    const result = await f.request(f.base + '/entries/' + id + suffix, { method, body }); assert.equal(result.status, 404); safeError(result);
+  }
+  assert.deepEqual(httpSnapshot(f), before);
+  const otherPod = await f.competitions.createPod(f.accounts.alice, { name: 'Independent Pod', displayName: 'Alice' });
+  const wrong = await f.request(prefix(otherPod.id) + '/entries/' + id, { method: 'DELETE', body: { targetAccountId: f.accounts.alice } }); assert.equal(wrong.status, 404); safeError(wrong);
+  await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
+  const former = await f.history('bob'); assert.equal(former.status, 403); safeError(former);
+  const retained = await f.history('alice'); assert.equal(retained.data.data.entries.length, 2);
+});
+
+test('conversation HTTP exact create and edit retries retain caller IDs and revisions after unknown committed outcomes', async t => {
+  const f = await httpFixture(t), create = f.service.create.bind(f.service); let loseCreate = true;
+  f.service.create = async (...args) => { const result = await create(...args); if (loseCreate) { loseCreate = false; throw new Error('PRIVATE_LOST_CREATE'); } return result; };
+  const first = await f.create('bob', 'http_exact_create', 'Original uncertain message'); assert.equal(first.status, 503); safeError(first);
+  const recovered = await f.create('bob', 'http_exact_create', 'Original uncertain message'); assert.equal(recovered.status, 201); assert.equal(recovered.data.data.entry.revision, 1);
+  const id = recovered.data.data.entry.id, revise = f.service.reviseOwnById.bind(f.service); let loseEdit = true;
+  f.service.reviseOwnById = async (...args) => { const result = await revise(...args); if (loseEdit) { loseEdit = false; throw undefined; } return result; };
+  const edit = { targetAccountId: f.accounts.bob, requestId: 'http_exact_edit', expectedRevision: 1, content: { text: 'Exact uncertain correction' } };
+  const uncertain = await f.request(f.base + '/entries/' + id, { method: 'PATCH', token: 'bob', body: edit }); assert.equal(uncertain.status, 503); safeError(uncertain);
+  const retry = await f.request(f.base + '/entries/' + id, { method: 'PATCH', token: 'bob', body: edit }); assert.equal(retry.status, 200); assert.equal(retry.data.data.entry.id, id); assert.equal(retry.data.data.entry.revision, 2);
+  const before = httpSnapshot(f), conflict = await f.request(f.base + '/entries/' + id, { method: 'PATCH', token: 'bob', body: { ...edit, content: { text: 'Different retry' } } });
+  assert.equal(conflict.status, 409); safeError(conflict); assert.deepEqual(httpSnapshot(f), before);
+  assert.deepEqual(f.events.service.filter(call => call.name === 'create').map(call => call.args[2].createRequestId), ['http_exact_create', 'http_exact_create']);
+  for (const call of f.events.service.filter(call => call.name === 'reviseOwnById')) { assert.equal(call.args[2].id, id); assert.equal(call.args[2].requestId, edit.requestId); assert.equal(call.args[2].expectedRevision, 1); }
+  assert.equal((await f.history('bob')).data.data.entries.length, 1);
+});
+test('conversation HTTP response context stays pinned when the source mutates its dispatched Pod or ID', async t => {
+  for (const field of ['podId', 'id']) {
+    const f = await httpFixture(t), created = await f.create('bob', 'http_mutable_context'), id = created.data.data.entry.id, remove = f.service.remove.bind(f.service);
+    f.service.remove = async (subject, target, input) => {
+      await remove(subject, target, input);
+      input[field] = field === 'podId' ? 'pod_substituted' : 'message_' + '0'.repeat(64);
+      return { targetAccountId: target, data: { podId: input.podId, id: input.id, removed: true } };
+    };
+    const result = await f.request(f.base + '/entries/' + id, { method: 'DELETE', token: 'bob', body: { targetAccountId: f.accounts.bob } });
+    assert.equal(result.status, 503, field + ' response followed a mutated source input.'); noStore(result); safeError(result);
+  }
+});
+function chunkedHttp(f, path, chunks) {
+  return new Promise((resolve, reject) => {
+    const request = httpRequest(f.origin + path, { method: 'POST', headers: { authorization: 'Bearer alice', 'content-type': 'application/json', 'transfer-encoding': 'chunked' } }, response => {
+      const received = []; response.on('data', chunk => received.push(chunk)); response.on('error', reject);
+      response.on('end', () => { const text = Buffer.concat(received).toString('utf8'); resolve({ status: response.statusCode, data: JSON.parse(text), headers: response.headers }); });
+    }); request.on('error', reject); for (const chunk of chunks) request.write(chunk); request.end();
+  });
+}
+
+test('conversation HTTP awaits held admission and dispatches nothing when it later denies', { timeout: 5000 }, async t => {
+  const f = await httpFixture(t), entered = deferredHttp(), gate = deferredHttp(); t.after(() => gate.resolve());
+  f.config.admit = async () => { entered.resolve(); await gate.promise; return false; };
+  const before = httpSnapshot(f), running = f.create(); await entered.promise;
+  assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.service, []); assert.deepEqual(httpSnapshot(f), before);
+  gate.resolve(); const result = await running; assert.equal(result.status, 429); noStore(result); safeError(result);
+  assert.deepEqual(f.events.body, []); assert.deepEqual(f.events.service, []); assert.deepEqual(httpSnapshot(f), before);
+});
+
+test('conversation HTTP real chunked JSON rejects empty framing and permits exactly 32KiB but rejects one more byte', async t => {
+  const f = await httpFixture(t), empty = await chunkedHttp(f, f.base + '/open', []);
+  assert.equal(empty.status, 400); assert.equal(empty.headers['cache-control'], 'no-store'); safeError(empty); assert.deepEqual(f.events.service, []);
+  const exact = '{}' + ' '.repeat(32766); assert.equal(Buffer.byteLength(exact), 32768);
+  const accepted = await chunkedHttp(f, f.base + '/open', [exact]); assert.equal(accepted.status, 200); assert.equal(accepted.headers['cache-control'], 'no-store');
+  const calls = f.events.service.length, rejected = await chunkedHttp(f, f.base + '/open', [exact + ' ']);
+  assert.equal(rejected.status, 413); assert.equal(rejected.headers['cache-control'], 'no-store'); safeError(rejected); assert.equal(f.events.service.length, calls);
+  assert.ok(f.events.body.every(limit => limit === 32768));
+});
+
+for (const damage of ['target', 'Pod', 'entry-id', 'cursor', 'root-private', 'entry-private', 'author-private', 'action-private', 'content-private']) {
+  test(`conversation HTTP rejects malformed ${damage} source history output without leaking private fields`, async t => {
+    const f = await httpFixture(t); await f.create(); const history = f.service.history.bind(f.service);
+    f.service.history = async (...args) => { const result = await history(...args), row = result.data.entries[0];
+      if (damage === 'target') result.targetAccountId = f.accounts.bob;
+      if (damage === 'Pod') result.data.podId = 'pod_other';
+      if (damage === 'entry-id') row.id = 'PRIVATE_BAD_ID';
+      if (damage === 'cursor') result.data.nextCursor = 'PRIVATE_BAD_CURSOR';
+      if (damage === 'root-private') result.snapshot = { text: 'PRIVATE_ROOT' };
+      if (damage === 'entry-private') row.ownerId = 'acct_PRIVATE';
+      if (damage === 'author-private') row.author.identityId = 'identity_PRIVATE';
+      if (damage === 'action-private') row.actions.host = true;
+      if (damage === 'content-private') row.content.ownerId = 'acct_PRIVATE';
+      return result;
+    };
+    const response = await f.history('alice'); assert.equal(response.status, 503); noStore(response); safeError(response);
+  });
+}
+
+test('conversation HTTP rejects a changed known-ID edit receipt and content-bearing removal receipt', async t => {
+  const f = await httpFixture(t), created = await f.create(), id = created.data.data.entry.id, revise = f.service.reviseOwnById.bind(f.service);
+  f.service.reviseOwnById = async (...args) => { const result = await revise(...args); result.data.entry.id = 'message_' + '0'.repeat(64); return result; };
+  const edited = await f.request(f.base + '/entries/' + id, { method: 'PATCH', token: 'bob', body: { targetAccountId: f.accounts.bob, requestId: 'http_bad_edit_ack', expectedRevision: 1, content: { text: 'Committed correction' } } });
+  assert.equal(edited.status, 503); noStore(edited); safeError(edited);
+  const remove = f.service.remove.bind(f.service);
+  f.service.remove = async (...args) => { const result = await remove(...args); result.data.content = { text: 'PRIVATE_REMOVED_BODY' }; return result; };
+  const removed = await f.request(f.base + '/entries/' + id, { method: 'DELETE', token: 'bob', body: { targetAccountId: f.accounts.bob } });
+  assert.equal(removed.status, 503); noStore(removed); safeError(removed);
+});
+
+test('conversation HTTP rebuilt source errors mask private messages snapshots falsy failures and untrusted status or codes', async t => {
+  const f = await httpFixture(t); await f.create();
+  for (const failure of [new Error('PRIVATE_SOURCE'), false, undefined, Object.assign(new Error('PRIVATE_SNAPSHOT'), { status: 403, code: 'PRIVATE_CODE', snapshot: { text: 'PRIVATE_BODY' } })]) {
+    f.service.history = async () => { throw failure; }; const result = await f.history(); assert.equal(result.status, 503); noStore(result); safeError(result);
+  }
+  f.service.history = async () => { throw Object.assign(new Error('PRIVATE_ACCESS'), { status: 500, code: 'COMPETITION_ACCESS', snapshot: { text: 'PRIVATE_BODY' } }); };
+  const denied = await f.history(); assert.equal(denied.status, 403); safeError(denied);
+});
+
+test('conversation HTTP retains actual unavailable committed-response code without echoing erased content', async t => {
+  const f = await httpFixture(t), { PodGroupStore } = await import('../src/pod-group-store.js'), point = new PodGroupStore({ store: f.store });
+  const prepare = f.registry.prepareMemberMutation.bind(f.registry);
+  f.registry.prepareMemberMutation = async (...args) => { const handle = prepare(...args); await point.erase(args[2]); return handle; };
+  const result = await f.create('bob', 'http_erased_response', 'PRIVATE_ERASED_RESPONSE');
+  assert.equal(result.status, 409); assert.equal(result.data.error.code, 'GROUP_RESPONSE_UNAVAILABLE'); noStore(result); safeError(result);
+  assert.match(result.data.error.message, /may|status|check/i);
+});
+test('conversation HTTP rejects a mutation receipt for another frozen account after the actual source commits', async t => {
+  const f = await httpFixture(t), create = f.service.create.bind(f.service);
+  f.service.create = async (...args) => { const result = await create(...args); result.targetAccountId = f.accounts.alice; return result; };
+  const response = await f.create('bob', 'http_wrong_target_receipt', 'PRIVATE_COMMITTED_WRONG_TARGET');
+  assert.equal(response.status, 503); noStore(response); safeError(response);
+  const retained = await f.history('bob'); assert.equal(retained.status, 200); assert.equal(retained.data.data.entries.length, 1);
+  assert.equal(retained.data.targetAccountId, f.accounts.bob);
+});
