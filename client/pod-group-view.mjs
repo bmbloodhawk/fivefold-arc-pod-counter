@@ -61,7 +61,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   timer = globalThis, onAuthChange, isForeground = () => true } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
-  let entries = [], trail = [null], nextCursor = null, unsubscribe, observer;
+  let entries = [], recent = [], trail = [null], nextCursor = null, unsubscribe, observer;
   function node(tag, value, className) {
     const el = doc.createElement(tag);
     if (value !== undefined) el.textContent = value;
@@ -75,6 +75,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   }
   const section = node('section', undefined, 'pod-group-view');
   const status = node('p'); status.setAttribute('role', 'status');
+  const delivery = node('p', '', 'pod-group-text'); delivery.hidden = true;
   const list = node('div', undefined, 'pod-group-history');
   list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'Conversation history');
   const pagination = node('div', undefined, 'pod-group-pagination');
@@ -92,7 +93,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
     for (const form of forms) for (const el of Object.values(form.inputs)) el.value = '';
-    forms.clear(); entries = []; trail = []; edit = action = uncertain = null; rowControls.length = 0;
+    forms.clear(); entries = []; recent = []; trail = []; edit = action = uncertain = null; rowControls.length = 0;
+    delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
     section.replaceChildren(); section.remove();
     release(() => handle.close());
@@ -212,7 +214,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     const submittedDate = model.inputs.date?.value, submittedTime = model.inputs.time?.value;
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
       : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body });
-    run({ send, operation: row ? 'edit' : 'create', done: saved => {
+    run({ send, operation: row ? 'edit' : 'create', composer: model, preview: row ? undefined : (body.text ?? body.title),
+      canReveal: () => model.version === version && !model.composing && model.form.contains(doc.activeElement), done: saved => {
       if (!forms.has(model)) return;
       if (model.version !== version || model.composing || captured !== signature(model)) {
         if (row) {
@@ -241,7 +244,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     const draftTop = draft?.getBoundingClientRect?.().top;
     const restore = rowControls.includes(focused) ? { id: focused.dataset.entryId, action: focused.textContent } : null;
     rowControls.length = 0;
-    const nodes = entries.map(row => {
+    const rows = recent.length ? [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt
+      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)) : entries;
+    const nodes = rows.map(row => {
       const item = node('article'); item.dataset.entryId = row.id;
       item.append(node('strong', row.author.label));
       if (row.kind === 'message') item.append(node('p', row.content.text, 'pod-group-text'));
@@ -257,7 +262,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
       const actions = node('div', undefined, 'pod-group-actions');
       function addAction(label, operation) {
         const el = button(label, () => {
-          if (!reading && !action && !uncertain && entries.includes(row) && list.contains(el)) operation();
+          if (!reading && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation();
         });
         el.dataset.entryId = row.id; actions.append(el); rowControls.push(el);
       }
@@ -283,7 +288,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     try {
       const result = await handle.history({ limit: 20, direction: 'desc', cursor: position.at(-1) });
       if (!live()) return;
-      trail = position; entries = result.data.entries; nextCursor = result.data.nextCursor;
+      trail = position; entries = result.data.entries; nextCursor = result.data.nextCursor; recent = [];
+      delivery.hidden = true; delivery.textContent = '';
       drawRows();
       if (!uncertain && live()) status.textContent = '';
     } catch { readError(); }
@@ -292,27 +298,43 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || (uncertain && (!again || job !== uncertain))) return;
     action = job; controls();
-    let latest = false;
+    let latest = false, revealId;
+    if (job.operation === 'create') {
+      status.textContent = again ? 'Retrying the same request…' : 'Sending…';
+      job.composer.form.append(delivery);
+      delivery.textContent = again ? 'Retrying the same request…' : 'Sending… ' + job.preview; delivery.hidden = false;
+    }
     try {
       const result = await (again ? handle.retry() : job.send());
       if (!live() || action !== job) return;
       uncertain = null;
       if (job.operation === 'remove') {
         entries = entries.filter(row => row.id !== result.data.id);
+        recent = recent.filter(row => row.id !== result.data.id);
         if (edit?.row.id === result.data.id) endEdit();
       } else {
         const saved = result.data.entry;
-        if (job.operation === 'create' && (trail.length > 1 || nextCursor || entries.length >= 20)) latest = true;
-        else if (job.operation === 'create') {
-          entries = [saved, ...entries.filter(row => row.id !== saved.id)].sort((a, b) => b.createdAt - a.createdAt
-            || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
-        } else entries = entries.map(row => row.id === saved.id ? saved : row);
+        if (job.operation === 'create') {
+          latest = trail.length > 1;
+          // Keep the server page and its continuation together. Confirmed
+          // sends supplement the latest page until a physical read replaces it.
+          if (!latest && !entries.some(row => row.id === saved.id) && !recent.some(row => row.id === saved.id)) {
+            if (recent.length < 20) recent = [saved, ...recent];
+            else latest = true;
+          }
+          delivery.textContent = latest ? 'Posted. ' + (saved.content.text ?? saved.content.title) : ''; delivery.hidden = !latest;
+          if (!latest && job.canReveal()) revealId = saved.id;
+        }
+        entries = entries.map(row => row.id === saved.id ? saved : row);
+        recent = recent.map(row => row.id === saved.id ? saved : row);
         job.done?.(saved);
       }
       drawRows();
       if (live()) status.textContent = job.operation === 'remove' ? 'Removed.' : 'Saved.';
+      if (live() && revealId) list.querySelector(`article[data-entry-id="${revealId}"]`)?.scrollIntoView({ block: 'nearest' });
     } catch (error) {
       if (!live() || action !== job) return;
+      delivery.textContent = ''; delivery.hidden = true;
       if (error?.code === 'POD_GROUP_UNKNOWN' || (again && (error?.code === 'POD_GROUP_UNAVAILABLE'
         || error?.code === 'GROUP_ROUTE_UNAVAILABLE' || error?.code?.startsWith('GROUP_HTTP_')))) {
         uncertain = job; status.textContent = 'The change may have applied. Refresh to check, or retry the same request.';
@@ -346,7 +368,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
   pagination.append(newer, refresh, older);
-  section.append(back, node('h2', 'Conversation'), status, retry, pagination, list, editor,
+  section.append(back, node('h2', 'Conversation'), status, delivery, retry, pagination, list, editor,
     makeForm('message').form, makeForm('meetup').form);
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);

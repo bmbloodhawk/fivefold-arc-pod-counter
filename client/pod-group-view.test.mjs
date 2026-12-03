@@ -192,6 +192,47 @@ test('conversation view a pending message admits one submit and preserves newer 
   assert.equal(message.value, 'Newer writing'); assert.deepEqual([message.selectionStart, message.selectionEnd], [5, 5]); mounted.close();
 });
 
+test('a full latest page shows Sending then one confirmed row before any history read and keeps its physical continuation', async () => {
+  const rows = Array.from({ length: 20 }, (_, i) => viewEntry(String(i).padStart(2, '0'), 'Existing ' + i, { createdAt: 900 - i }));
+  const saved = viewEntry('ff', 'New literal <post>', { createdAt: 1000 });
+  const f = viewFixture([], { nextCursor: 'open-asc' }), ack = deferredView(), nextPage = deferredView();
+  f.behavior.history = async ({ cursor }) => cursor === 'physical-20' ? nextPage.promise : viewDTO(rows, 'physical-20');
+  f.behavior.create = () => ack.promise;
+  const mounted = f.mount(); await mounted.ready;
+  const draft = viewField(f.root, 'Message'); draft.value = saved.content.text; draft.form.requestSubmit();
+  assert.match(f.root.textContent, /Sending/); assert.ok(f.root.textContent.includes(saved.content.text));
+  assert.equal(f.root.querySelectorAll('article').length, 20);
+  ack.resolve({ targetAccountId: 'acct_viewer', data: { podId: 'pod_view', entry: saved } }); await settleView();
+  assert.equal(f.calls.history.length, 1); assert.equal(f.root.textContent.includes('Sending'), false);
+  assert.equal(f.root.querySelectorAll('article').length, 21);
+  assert.deepEqual(f.root.querySelectorAll('article').map(el => el.dataset.entryId), [saved.id, ...rows.map(row => row.id)]);
+  viewButton(f.root, 'Older').click(); await settleView();
+  assert.equal(f.calls.history.at(-1)[0].cursor, 'physical-20');
+  assert.ok(f.root.textContent.includes(saved.content.text));
+  nextPage.resolve(viewDTO([viewEntry('dd', 'Older history')], null)); await settleView();
+  assert.equal(f.root.querySelectorAll('article').length, 1);
+  f.behavior.history = async () => viewDTO([saved, ...rows.slice(0, 19)], 'new-boundary');
+  viewButton(f.root, 'Newer').click(); await settleView(); viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.equal(f.root.querySelectorAll('article').length, 20);
+  assert.equal(f.root.querySelectorAll('article').filter(el => el.dataset.entryId === saved.id).length, 1);
+  mounted.close();
+});
+
+test('an older page keeps its position while a new send is pending and navigates to latest after confirmation', async () => {
+  const f = viewFixture([], { nextCursor: 'open-asc' }), latest = deferredView();
+  let reads = 0;
+  f.behavior.history = async () => ++reads === 1 ? viewDTO([viewEntry('a', 'First')], 'older') :
+    reads === 2 ? viewDTO([viewEntry('b', 'Older page')], null) : latest.promise;
+  const mounted = f.mount(); await mounted.ready; viewButton(f.root, 'Older').click(); await settleView();
+  const message = viewField(f.root, 'Message'); message.value = 'Posted while browsing older messages'; message.form.requestSubmit(); await settleView();
+  assert.ok(f.root.textContent.includes('Older page'));
+  assert.ok(f.root.textContent.includes('Posted while browsing older messages'), 'The verified receipt is visible during latest-page navigation.');
+  assert.equal(f.calls.history.at(-1)[0].cursor, null);
+  latest.resolve(viewDTO([viewEntry('c', 'Posted while browsing older messages')], 'older')); await settleView();
+  assert.equal(f.root.textContent.split('Posted while browsing older messages').length - 1, 1);
+  mounted.close();
+});
+
 test('history growth keeps the focused draft at its previous position in the scrolling hub', async () => {
   const f = viewFixture([viewEntry('a', 'First')]), mounted = f.mount();
   await mounted.ready;
