@@ -218,19 +218,17 @@ test('a full latest page shows Sending then one confirmed row before any history
   mounted.close();
 });
 
-test('an older page keeps its position while a new send is pending and navigates to latest after confirmation', async () => {
-  const f = viewFixture([], { nextCursor: 'open-asc' }), latest = deferredView();
+test('an older page keeps its position and confirmed send without an automatic latest-page read', async () => {
+  const f = viewFixture([], { nextCursor: 'open-asc' });
   let reads = 0;
-  f.behavior.history = async () => ++reads === 1 ? viewDTO([viewEntry('a', 'First')], 'older') :
-    reads === 2 ? viewDTO([viewEntry('b', 'Older page')], null) : latest.promise;
+  f.behavior.history = async () => ++reads === 1 ? viewDTO([viewEntry('a', 'First')], 'older') : viewDTO([viewEntry('b', 'Older page')], null);
   const mounted = f.mount(); await mounted.ready; viewButton(f.root, 'Older').click(); await settleView();
   const message = viewField(f.root, 'Message'); message.value = 'Posted while browsing older messages'; message.form.requestSubmit(); await settleView();
   assert.ok(f.root.textContent.includes('Older page'));
-  assert.ok(f.root.textContent.includes('Posted while browsing older messages'), 'The verified receipt is visible during latest-page navigation.');
-  assert.equal(f.calls.history.at(-1)[0].cursor, null);
-  latest.resolve(viewDTO([viewEntry('c', 'Posted while browsing older messages')], 'older')); await settleView();
+  assert.ok(f.root.textContent.includes('Posted while browsing older messages'), 'The verified receipt is visible on the retained older page.');
+  assert.equal(f.calls.history.length, 2); assert.equal(f.calls.history.at(-1)[0].cursor, 'older');
   assert.equal(f.root.textContent.split('Posted while browsing older messages').length - 1, 1);
-  mounted.close();
+  assert.equal(viewButton(f.root, 'Newer').disabled, false); mounted.close();
 });
 
 test('history growth keeps the focused draft at its previous position in the scrolling hub', async () => {
@@ -241,17 +239,18 @@ test('history growth keeps the focused draft at its previous position in the scr
   draft.getBoundingClientRect = () => ({ top: 100 + history.children.length * 40 - f.root.scrollTop });
   const top = draft.getBoundingClientRect().top;
   f.behavior.history = async () => viewDTO([viewEntry('b', 'Second'), viewEntry('a', 'First')]);
-  await f.timer.fire(); await settleView();
+  viewButton(f.root, 'Refresh').click(); await settleView();
   assert.equal(f.document.activeElement, draft); assert.equal(draft.getBoundingClientRect().top, top);
   mounted.close();
 });
 
-test('conversation view timer and Refresh share a single bounded history read', async () => {
+test('conversation explicit Refresh admits one bounded read and idle time never fetches history', async () => {
   const f = viewFixture(), entered = deferredView(), gate = deferredView(); f.behavior.history = () => { entered.resolve(); return gate.promise; };
-  const mounted = f.mount(); await mounted.ready; const ticking = f.timer.fire(); await entered.promise;
+  const mounted = f.mount(); await mounted.ready; assert.equal(f.timer.jobs.size, 0); await f.timer.fire(); assert.equal(f.calls.history.length, 0);
+  viewButton(f.root, 'Refresh').click(); await entered.promise;
   viewButton(f.root, 'Refresh').click(); viewButton(f.root, 'Refresh').click(); await settleView();
   assert.equal(f.calls.history.length, 1); assert.equal(f.timer.jobs.size, 0);
-  gate.resolve(viewDTO([])); await ticking; await settleView(); assert.equal(f.timer.jobs.size, 1); mounted.close(); assert.equal(f.timer.jobs.size, 0);
+  gate.resolve(viewDTO([])); await settleView(); assert.equal(f.timer.jobs.size, 0); mounted.close();
 });
 
 test('conversation view unknown mutation and a 429 retry retain the exact attempt and a newer draft', async () => {
@@ -318,15 +317,15 @@ test('conversation subscription setup failure retires the handle and leaves the 
   assert.equal(f.root.textContent, ''); assert.equal(f.calls.close, 1); assert.equal(f.timer.jobs.size, 0);
 });
 
-test('foreground refresh keeps a focused row action keyboard-accessible while blocking duplicate work', async () => {
+test('explicit Refresh keeps a focused row action keyboard-accessible while blocking duplicate work', async () => {
   const row = viewEntry('a', 'First row'), f = viewFixture([row]), gate = deferredView();
   const mounted = f.mount(); await mounted.ready;
   const edit = viewButton(f.root, 'Edit'); edit.focus();
   f.behavior.history = () => gate.promise;
-  const tick = f.timer.fire(); await settleView();
+  viewButton(f.root, 'Refresh').click(); await settleView();
   assert.equal(edit.disabled, false); assert.equal(edit.getAttribute('aria-disabled'), 'true');
   edit.click(); assert.equal(viewButton(f.root, 'Save changes'), undefined);
-  gate.resolve(viewDTO([row])); await tick; await settleView();
+  gate.resolve(viewDTO([row])); await settleView();
   assert.equal(f.document.activeElement, viewButton(f.root, 'Edit'));
   assert.notEqual(f.document.activeElement.getAttribute('aria-disabled'), 'true'); mounted.close();
 });
@@ -447,4 +446,42 @@ test('conversation view changes to date time or zone require a fresh repeated-ti
   const f = viewFixture(), mounted = f.mount(); await mounted.ready; const fold = viewField(f.root, 'Repeated time');
   for (const label of ['Date', 'Time', 'Time zone']) { fold.value = 'later'; viewField(f.root, label).dispatchEvent({ type: 'input', bubbles: true }); assert.equal(fold.value, '', label); }
   mounted.close();
+});
+
+test('conversation foreground stream delivers peers and sender receipts without idle reads or duplicate rows', async () => {
+  const f = viewFixture([viewEntry('a', 'Existing row')]), streams = [], ack = deferredView();
+  f.handle.subscribe = (options, callbacks) => { const stream = { options, callbacks, closed: 0 }; streams.push(stream); return { close() { stream.closed++; } }; };
+  const mounted = f.mount(); await mounted.ready;
+  assert.equal(streams.length, 1); assert.deepEqual(streams[0].options, {}); assert.equal(f.timer.jobs.size, 0);
+  const draft = viewField(f.root, 'Message'); draft.value = 'Newer draft'; draft.focus(); draft.setSelectionRange(2, 4);
+  streams[0].callbacks.onEntry(viewEntry('b', 'Peer <literal> row', { isMine: false }));
+  streams[0].callbacks.onEntry(viewEntry('d', 'Peer meetup', { kind: 'meetup', isMine: false }));
+  assert.ok(f.root.textContent.includes('Peer <literal> row')); assert.ok(f.root.textContent.includes('Peer meetup'));
+  assert.equal(f.document.activeElement, draft); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 4]);
+  f.behavior.create = () => ack.promise; draft.value = 'Sender row'; draft.form.requestSubmit(); await settleView();
+  assert.ok(f.root.textContent.includes('Sending')); const saved = viewEntry('c', 'Sender row');
+  streams[0].callbacks.onEntry(saved); ack.resolve({ targetAccountId: 'acct_viewer', data: { podId: 'pod_view', entry: saved } }); await settleView();
+  assert.equal(f.root.querySelectorAll('article').filter(el => el.dataset.entryId === saved.id).length, 1);
+  streams[0].callbacks.onMissed(); await f.timer.fire(); await settleView(); assert.equal(f.calls.history.length, 0);
+  assert.equal(viewButton(f.root, 'Post message').disabled, false);
+  for (let index = 0; index < 25; index++) streams[0].callbacks.onEntry({ ...viewEntry('f', 'Bounded peer ' + index, { isMine: false }), id: 'message_' + index.toString(16).padStart(64, '0') });
+  assert.equal(f.root.querySelectorAll('article').length, 21); assert.ok(f.root.textContent.includes('Choose Refresh')); assert.ok(f.root.textContent.includes('Existing row'));
+  streams[0].callbacks.onClosed(); assert.equal(f.root.textContent, ''); assert.equal(f.calls.close, 1); assert.equal(streams[0].closed, 1);
+  streams[0].callbacks.onEntry(viewEntry('e', 'PRIVATE_LATE_STREAM')); assert.equal(f.root.textContent, ''); mounted.close();
+});
+
+test('conversation explicit page reads retain intervening stream rows and older-page sends never fetch history', async () => {
+  const f = viewFixture([viewEntry('a', 'Original page')]), streams = [], read = deferredView();
+  f.handle.subscribe = (options, callbacks) => { streams.push(callbacks); return { close() {} }; };
+  const mounted = f.mount(); await mounted.ready; f.behavior.history = () => read.promise;
+  viewButton(f.root, 'Refresh').click(); await settleView(); const peer = viewEntry('b', 'Peer while page held'); streams[0].onEntry(peer);
+  read.resolve(viewDTO([viewEntry('a', 'Original page')], 'physical-older')); await settleView();
+  assert.ok(f.root.textContent.includes('Peer while page held'));
+  f.behavior.history = async () => viewDTO([viewEntry('d', 'Older row')]); viewButton(f.root, 'Older').click(); await settleView();
+  streams[0].onEntry(viewEntry('e', 'Unseen latest peer')); assert.equal(f.root.textContent.includes('Unseen latest peer'), false);
+  const before = f.calls.history.length; viewField(f.root, 'Message').value = 'Own older-page send'; viewField(f.root, 'Message').form.requestSubmit(); await settleView();
+  assert.equal(f.calls.history.length, before); assert.ok(f.root.textContent.includes('Older row')); assert.ok(f.root.textContent.includes('Own older-page send'));
+  const created = f.root.querySelectorAll('article').find(el => el.dataset.entryId === viewId('message', 'c'));
+  viewButton(created, 'Remove').click(); await settleView(); streams[0].onEntry(viewEntry('c', 'Own older-page send'));
+  assert.equal(f.root.querySelectorAll('article').some(el => el.dataset.entryId === viewId('message', 'c')), false); mounted.close();
 });

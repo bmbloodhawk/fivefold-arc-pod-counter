@@ -392,6 +392,31 @@ function unknownReceipt(result) {
   assert.match(result.data.error.message, /may have applied/i);
 }
 
+test('Feed rejects a reply creation receipt rebound to a different thread or modified text', async t => {
+  const f = await httpFixture(t); f.config.feedEnabled = true;
+  const posts = f.base.replace(/\/conversation$/, '/feed/posts'), targetAccountId = f.accounts.bob;
+  const body = (id, text) => ({ targetAccountId, createRequestId: id, content: { text } });
+  const create = input => f.request(posts, { token: 'bob', body: input });
+  const first = await create(body('first_feed_post', 'First'));
+  const second = await create(body('second_feed_post', 'Second'));
+  assert.equal(first.status, 201); assert.equal(second.status, 201);
+  const parentId = first.data.data.entry.id, other = second.data.data.entry.id;
+  const path = posts + '/' + parentId + '/comments';
+  const createFeed = f.service.createFeed.bind(f.service);
+  for (const wrong of ['parentId', 'content', 'id']) {
+    f.service.createFeed = async (...args) => {
+      const result = await createFeed(...args);
+      if (wrong === 'parentId') { result.data.parentId = other; result.data.entry.parentId = other; }
+      if (wrong === 'content') { args[2].content.text = 'Changed by source'; result.data.entry.content = args[2].content; }
+      if (wrong === 'id') result.data.entry.id = 'comment_' + '1'.repeat(64);
+      return result;
+    };
+    unknownReceipt(await f.request(path, { token: 'bob', body: body('reply_request_' + wrong, 'Reply') }));
+  }
+  assert.equal((await f.request(f.base + '/entries', { token: 'bob', body: { ...body('isolated_feed_input', 'Wrong surface'), kind: 'post' } })).status, 400);
+  assert.equal((await f.request(f.base + '/entries/' + parentId, { method: 'DELETE', token: 'bob', body: { targetAccountId } })).status, 400);
+});
+
 for (const difference of ['entry ID', 'revision', 'message text']) {
   test(`mutation receipt rejects a created row with the wrong ${difference}`, async t => {
     const f = await httpFixture(t);

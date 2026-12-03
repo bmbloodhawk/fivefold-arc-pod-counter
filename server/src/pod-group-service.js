@@ -1,5 +1,6 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval } from './pod-group-store.js';
+import { captureMemberLive } from './pod-group-registry.js';
+import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments } from './pod-group-store.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -37,7 +38,7 @@ const isFormer = member => member.status === 'left' || member.status === 'remove
 function row(entry, accountId, admin) {
   const isMine = entry.ownerId === accountId;
   const edit = isMine && entry.revision < 128;
-  return { id: entry.id, kind: entry.kind, isMine, createdAt: entry.createdAt, updatedAt: entry.updatedAt,
+  return { id: entry.id, kind: entry.kind, ...(entry.kind === 'comment' ? { parentId: entry.parentId } : {}), isMine, createdAt: entry.createdAt, updatedAt: entry.updatedAt,
     revision: entry.revision, content: structuredClone(entry.content), author: { label: entry.author.label },
     actions: { edit, cancel: edit && entry.kind === 'meetup' && entry.content.status === 'scheduled', remove: isMine || admin } };
 }
@@ -155,7 +156,7 @@ export class PodGroupService {
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,
-          owners => this.#captureAuthors(owners, current, membership));
+          owners => this.#captureAuthors(owners, current, membership), controls.parentId, controls.liveBinding);
       });
       result = completed.data;
     } catch (error) { failure = asFailure(error); failed = true; }
@@ -179,7 +180,7 @@ export class PodGroupService {
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester)); }
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester), controls.parentId, controls.liveBinding); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.
@@ -200,31 +201,68 @@ export class PodGroupService {
   async open(subject, input) { return this.#history(subject, undefined, input, true); }
   async history(subject, target, input) { return this.#history(subject, target, input, false); }
 
-  async create(subject, target, input) {
-    fields(input, ['podId', 'kind', 'createRequestId', 'content']);
+  async authorizeLive(subject, target, input) {
+    const value = captureMemberLive(input);
+    return this.#run(subject, target, value.podId, false, 'live-authorize',
+      accountId => this.registry.prepareMemberLiveAuthorization(accountId, value), () => ({ podId: value.podId }),
+      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+  }
+  async liveEntry(subject, target, input) {
+    const value = captureMemberLive(input, true);
+    return this.#run(subject, target, value.podId, false, 'live-entry',
+      accountId => this.registry.prepareMemberLiveEntry(accountId, value),
+      (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: row(saved, accountId, admin) }),
+      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+  }
+
+  async #feed(subject, target, input, capture, comments = false) {
+    fields(input, comments ? ['podId', 'parentId'] : ['podId'], capture ? ['limit'] : ['limit', 'cursor']);
+    const { podId, parentId, ...page } = input;
+    const options = comments ? captureGroupComments(podId, parentId, page) : captureGroupFeed(podId, page);
+    const purpose = comments ? 'comments' : 'feed';
+    return this.#run(subject, target, podId, capture, purpose,
+      accountId => comments ? this.registry.prepareMemberComments(accountId, podId, parentId, options)
+        : this.registry.prepareMemberFeed(accountId, podId, options),
+      (saved, accountId, admin) => ({ podId, ...(comments ? { parentId, parentRemoved: saved.parentRemoved } : {}),
+        entries: saved.entries.map(entry => entry.removed === true ? { id: entry.id, kind: 'post', removed: true } : row(entry, accountId, admin)),
+        nextCursor: saved.nextCursor }), comments ? { parentId } : {});
+  }
+  async openFeed(subject, input) { return this.#feed(subject, undefined, input, true); }
+  async feed(subject, target, input) { return this.#feed(subject, target, input, false); }
+  async comments(subject, target, input) { return this.#feed(subject, target, input, false, true); }
+
+  async #create(subject, target, input, feed) {
+    fields(input, ['podId', 'kind', 'createRequestId', 'content'], feed ? ['parentId'] : []);
+    if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(input.kind)) throw invalid();
+    if (feed && Object.hasOwn(input, 'parentId') !== (input.kind === 'comment')) throw invalid();
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
-    const { podId, kind, createRequestId, content } = input;
-    const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target }, content);
+    const { podId, kind, createRequestId, content, parentId } = input;
+    const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target, ...(parentId === undefined ? {} : { parentId }) }, content);
     return this.#run(subject, target, podId, false, 'create', async accountId => {
       const scope = { ...captured.scope, ownerId: accountId };
       const staged = await this.registry.stage(scope, captured.content);
       await this.#member(accountId, podId);
       const published = await this.registry.publish(scope, staged.revision);
       return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
-    }, (saved, accountId, admin) => ({ podId, entry: row(saved, accountId, admin) }));
+    }, (saved, accountId, admin) => ({ podId, ...(kind === 'comment' ? { parentId } : {}), entry: row(saved, accountId, admin) }));
   }
+  async create(subject, target, input) { return this.#create(subject, target, input, false); }
+  async createFeed(subject, target, input) { return this.#create(subject, target, input, true); }
 
-  async #reviseById(subject, target, input, cancel) {
-    fields(input, ['podId', 'id', 'requestId', 'expectedRevision'], cancel ? [] : ['content']);
+  async #reviseById(subject, target, input, cancel, feed = false) {
+    fields(input, ['podId', 'id', 'requestId', 'expectedRevision'], [...(cancel ? [] : ['content']), ...(feed ? ['parentId'] : [])]);
     if (!cancel && !Object.hasOwn(input, 'content')) throw invalid();
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
-    const { podId, id, requestId, expectedRevision } = input;
-    const captured = captureGroupIdChange({ podId, id }, { requestId, expectedRevision, ...(cancel ? {} : { content: input.content }) }, cancel);
+    const { podId, id, requestId, expectedRevision, parentId } = input;
+    const captured = captureGroupIdChange({ podId, id, ...(parentId === undefined ? {} : { parentId }) }, { requestId, expectedRevision, ...(cancel ? {} : { content: input.content }) }, cancel);
+    if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(captured.kind)) throw invalid();
+    if (feed && Object.hasOwn(input, 'parentId') !== (captured.kind === 'comment')) throw invalid();
     return this.#run(subject, target, captured.podId, false, 'revise', async accountId => {
-      const found = await this.registry.resolvePublished(captured.podId, captured.id);
+      const found = await this.registry.resolvePublished(captured.podId, captured.id, captured.parentId);
       if (!found) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
       if (found.scope.podId !== captured.podId || found.entry.id !== captured.id
-        || found.scope.kind !== captured.kind || found.entry.kind !== captured.kind) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+        || found.scope.kind !== captured.kind || found.entry.kind !== captured.kind || found.scope.parentId !== captured.parentId
+        || found.entry.parentId !== captured.parentId) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
       if (found.scope.ownerId !== accountId || found.entry.ownerId !== accountId) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
       // Cancellation derives fields from this exact revision. Never apply an older
       // snapshot to a caller's future revision; +1 only permits an exact retry,
@@ -242,29 +280,31 @@ export class PodGroupService {
       await this.#member(accountId, captured.podId);
       const revised = await this.registry.revise(operation.scope, operation.change, operation.placement);
       return this.registry.prepareMemberMutation(accountId, 'revise', operation.scope, revised);
-    }, (saved, accountId, admin) => ({ podId: captured.podId, entry: row(saved, accountId, admin) }));
+    }, (saved, accountId, admin) => ({ podId: captured.podId, ...(captured.kind === 'comment' ? { parentId: captured.parentId } : {}), entry: row(saved, accountId, admin) }));
   }
   async reviseOwnById(subject, target, input) { return this.#reviseById(subject, target, input, false); }
   async cancelOwnById(subject, target, input) { return this.#reviseById(subject, target, input, true); }
-  async remove(subject, target, input) {
-    fields(input, ['podId', 'id']);
+  async editFeed(subject, target, input) { return this.#reviseById(subject, target, input, false, true); }
+  async #remove(subject, target, input, feed) {
+    fields(input, ['podId', 'id'], feed ? ['parentId'] : []);
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const captured = captureGroupId(input);
+    if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(captured.kind)) throw invalid();
     let literalScope;
     const observe = current => this.#member(current, captured.podId, literalScope?.ownerId);
     return this.#run(subject, target, captured.podId, false, 'remove', async accountId => {
       const found = await this.registry.resolveRemoval(captured.podId, captured.id, async value => {
         try {
           literalScope = captureGroupScope(value);
-          if (literalScope.podId !== captured.podId || literalScope.kind !== captured.kind) throw new TypeError();
+          if (literalScope.podId !== captured.podId || literalScope.kind !== captured.kind || literalScope.parentId !== captured.parentId) throw new TypeError();
         } catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
         await observe(accountId);
-      });
+      }, captured.parentId);
       if (!found) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
       let operation;
       try {
         operation = captureGroupRemoval(found.scope, found.placement);
-        if (operation.scope.podId !== captured.podId || operation.scope.kind !== captured.kind || operation.placement.id !== captured.id
+        if (operation.scope.podId !== captured.podId || operation.scope.kind !== captured.kind || operation.scope.parentId !== captured.parentId || operation.placement.id !== captured.id
           || literalScope && JSON.stringify(operation.scope) !== JSON.stringify(literalScope)) throw new TypeError();
         literalScope = operation.scope;
       } catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
@@ -280,13 +320,16 @@ export class PodGroupService {
         return this.registry.prepareMemberRemoval(current, operation.scope, operation.placement, receipt);
       });
       return completed.data;
-    }, saved => ({ podId: saved.podId, id: saved.id, removed: saved.removed }), {
+    }, saved => ({ podId: saved.podId, id: saved.id, ...(captured.kind === 'comment' ? { parentId: captured.parentId } : {}), removed: saved.removed }), {
       observe,
       finalize: (current, handle) => this.registry.finalizeMemberRemoval(current, captured.podId, 'remove', handle),
     });
   }
+  async remove(subject, target, input) { return this.#remove(subject, target, input, false); }
+  async removeFeed(subject, target, input) { return this.#remove(subject, target, input, true); }
   async reviseOwn(subject, target, input) {
     fields(input, ['podId', 'kind', 'createRequestId', 'requestId', 'expectedRevision', 'content']);
+    if (!['message', 'meetup'].includes(input.kind)) throw invalid();
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const { podId, kind, createRequestId, requestId, expectedRevision, content } = input;
     const captured = captureGroupChange({ podId, kind, createRequestId, ownerId: target }, { requestId, expectedRevision, content });

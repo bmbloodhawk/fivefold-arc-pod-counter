@@ -1,0 +1,175 @@
+import { memberRow } from './pod-group-http.js';
+
+const MAX_CONNECTIONS = 64, MAX_WORK = 64, MAX_QUEUE = 20;
+const routePath = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})\/(conversation|feed)\/events$/;
+const claimedPath = /^\/api\/competitions\/pods\/[^/]+\/(conversation|feed)\/events(?:\/|$)/;
+const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
+const plain = value => value !== null && typeof value === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const post = value => typeof value === 'string' && /^post_[a-f0-9]{64}$/.test(value);
+const statusByCode = { ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
+  COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
+  GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503, GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_UNAVAILABLE: 404,
+  GROUP_CONTENT_ERASED: 409, GROUP_CONTENT_STORAGE: 503, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503 };
+const lostCodes = new Set(['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'COMPETITION_ACCESS', 'IDENTITY_CLOSED', 'COMPETITION_NOT_FOUND', 'POD_DELETED', 'GROUP_REGISTRY_CLOSED']);
+function codeOf(error) { try { return error?.code; } catch { return undefined; } }
+function statusOf(error) { try { return error?.status; } catch { return undefined; } }
+function json(res, status, code) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify({ error: { code, message: status === 401 ? 'Sign in to open Pod live updates.' : 'Pod live updates are unavailable.' } }));
+  return true;
+}
+function sourceFailure(res, error) {
+  const code = codeOf(error);
+  return json(res, Object.hasOwn(statusByCode, code) ? statusByCode[code] : 503,
+    Object.hasOwn(statusByCode, code) ? code : 'GROUP_HTTP_UNAVAILABLE');
+}
+function eventValue(value) {
+  if (!plain(value) || !['message', 'meetup', 'post', 'comment'].includes(value.kind)
+    || !exact(value, ['podId', 'kind', 'id', ...(value.kind === 'comment' ? ['parentId'] : [])])
+    || typeof value.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)
+    || typeof value.id !== 'string' || !new RegExp('^' + (value.kind === 'meetup' ? 'plan' : value.kind) + '_[a-f0-9]{64}$').test(value.id)
+    || value.kind === 'comment' && !post(value.parentId)) return null;
+  return { podId: value.podId, kind: value.kind, id: value.id, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}) };
+}
+const matches = (subscriber, event) => subscriber.podId === event.podId && (subscriber.surface === 'conversation'
+  ? ['message', 'meetup'].includes(event.kind) : event.kind === 'post' || event.kind === 'comment' && subscriber.parentId === event.parentId);
+function authorized(value, subscriber) {
+  return exact(value, ['targetAccountId', 'data']) && value.targetAccountId === subscriber.target
+    && exact(value.data, ['podId']) && value.data.podId === subscriber.podId;
+}
+function recipientEntry(value, subscriber, event) {
+  const result = structuredClone(value), parentId = event.kind === 'comment' ? event.parentId : undefined;
+  if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== subscriber.target
+    || !exact(result.data, ['podId', 'entry', ...(parentId ? ['parentId'] : [])]) || result.data.podId !== subscriber.podId
+    || result.data.parentId !== parentId || result.data.entry?.id !== event.id || result.data.entry.kind !== event.kind
+    || !memberRow(subscriber.podId, result.data.entry, subscriber.surface === 'feed', parentId)) throw new TypeError('Invalid live receipt.');
+  return result.data.entry;
+}
+
+// Process-local, foreground best effort. Only bounded opaque metadata waits in
+// queues; each delivered row is freshly authorized for its exact recipient.
+export function createPodGroupLive({ service, verifySubject, readJson, admit, enabled } = {}) {
+  const subscribers = new Set(), pending = new Set();
+  let work = 0;
+  function drop(subscriber) {
+    if (subscriber.closed) return;
+    subscriber.closed = true; subscriber.queue.length = 0;
+    subscribers.delete(subscriber);
+    subscriber.res.off?.('drain', subscriber.drain);
+    subscriber.res.off?.('close', subscriber.drop); subscriber.res.off?.('error', subscriber.drop);
+    subscriber.req.off?.('aborted', subscriber.drop); subscriber.req.off?.('error', subscriber.drop);
+  }
+  function write(subscriber, frame) {
+    if (subscriber.closed || subscriber.res.destroyed || subscriber.res.writableEnded) return false;
+    try {
+      if (!subscriber.res.write('data: ' + JSON.stringify(frame) + '\n\n')) {
+        subscriber.blocked = true; subscriber.res.once('drain', subscriber.drain);
+      }
+      return true;
+    } catch { drop(subscriber); try { subscriber.res.end(); } catch { /* The socket is gone. */ } return false; }
+  }
+  function close(subscriber) {
+    write(subscriber, { type: 'closed' }); drop(subscriber);
+    try { subscriber.res.end(); } catch { /* No further frame can reach a lost socket. */ }
+  }
+  function wake() { for (const subscriber of subscribers) if (work < MAX_WORK) void pump(subscriber); }
+  async function pump(subscriber) {
+    if (subscriber.closed || subscriber.blocked || subscriber.pumping || !subscriber.queue.length && !subscriber.gap) return;
+    if (work >= MAX_WORK) { subscriber.queue.length = 0; subscriber.gap = true; return; }
+    work++; subscriber.pumping = true;
+    try {
+      for (let count = 0; count < MAX_QUEUE && !subscriber.closed && !subscriber.blocked && (subscriber.queue.length || subscriber.gap); count++) {
+        const gap = subscriber.gap; subscriber.gap = false;
+        const event = gap ? null : subscriber.queue.shift();
+        try {
+          let subject;
+          try { subject = await verifySubject(subscriber.authRequest); }
+          catch (error) { if (statusOf(error) === 401) { close(subscriber); return; } throw error; }
+          if (subscriber.closed) return;
+          if (typeof subject !== 'string' || subject !== subscriber.subject) { close(subscriber); return; }
+          if (gap) {
+            const result = await service.authorizeLive(subject, subscriber.target, subscriber.context);
+            if (subscriber.closed) return;
+            if (!authorized(structuredClone(result), subscriber)) throw new TypeError('Invalid live authority receipt.');
+            write(subscriber, { type: 'missed' });
+          } else {
+            const result = await service.liveEntry(subject, subscriber.target, { podId: event.podId, surface: subscriber.surface,
+              kind: event.kind, id: event.id, ...(event.parentId ? { parentId: event.parentId } : {}) });
+            if (subscriber.closed) return;
+            write(subscriber, { type: 'entry', entry: recipientEntry(result, subscriber, event) });
+          }
+        } catch (error) {
+          if (subscriber.closed) return;
+          if (lostCodes.has(codeOf(error))) { close(subscriber); return; }
+          write(subscriber, { type: 'missed' });
+        }
+      }
+    } finally { work--; subscriber.pumping = false; wake(); }
+  }
+  async function route(req, res, url) {
+    if (!claimedPath.test(url.pathname)) return false;
+    const path = routePath.exec(url.pathname), surface = path?.[2];
+    try { if (path && (typeof enabled !== 'function' || enabled(surface) !== true)) return json(res, 404, 'GROUP_ROUTE_UNAVAILABLE'); }
+    catch { return json(res, 503, 'GROUP_HTTP_UNAVAILABLE'); }
+    if (!path || url.search || url.pathname.includes('%') || req.url !== url.pathname) return json(res, 400, 'GROUP_HTTP_INPUT');
+    if (req.method !== 'POST') return json(res, 405, 'GROUP_HTTP_METHOD');
+    if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) return json(res, 415, 'GROUP_HTTP_MEDIA_TYPE');
+    const authorization = req.headers?.authorization;
+    if (typeof authorization !== 'string' || !/^Bearer [^\s]+$/i.test(authorization)) return json(res, 401, 'GROUP_AUTH_REQUIRED');
+    if ([verifySubject, readJson, admit, service?.authorizeLive, service?.liveEntry].some(fn => typeof fn !== 'function')) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+    if (subscribers.size + pending.size >= MAX_CONNECTIONS || work >= MAX_WORK) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+    const subscriber = { req, res, podId: path[1], surface, queue: [], closed: false, blocked: false, pumping: false, gap: false,
+      authRequest: Object.freeze({ headers: Object.freeze({ authorization }) }) };
+    subscriber.drop = () => drop(subscriber);
+    subscriber.drain = () => { subscriber.blocked = false; void pump(subscriber); };
+    res.on('close', subscriber.drop); res.on('error', subscriber.drop); req.on('aborted', subscriber.drop); req.on('error', subscriber.drop);
+    pending.add(subscriber); work++;
+    try {
+      let subject;
+      try { subject = await verifySubject(subscriber.authRequest); }
+      catch (error) { return json(res, statusOf(error) === 401 ? 401 : 503, statusOf(error) === 401 ? 'GROUP_AUTH_REQUIRED' : 'GROUP_HTTP_UNAVAILABLE'); }
+      if (subscriber.closed) return true;
+      if (typeof subject !== 'string' || !subject.trim()) return json(res, 401, 'GROUP_AUTH_REQUIRED');
+      const allowed = await admit({ req, subject, podId: subscriber.podId, operation: 'subscribe' });
+      if (subscriber.closed) return true;
+      if (allowed !== true) return json(res, allowed === false ? 429 : 503, allowed === false ? 'GROUP_HTTP_RATE_LIMIT' : 'GROUP_HTTP_UNAVAILABLE');
+      if (Number(req.headers['content-length']) > 32768) return json(res, 413, 'GROUP_HTTP_BODY_TOO_LARGE');
+      let body;
+      try { body = await readJson(req, 32768); }
+      catch (error) { const status = statusOf(error); return json(res, status === 413 ? 413 : status === 400 ? 400 : 503,
+        status === 413 ? 'GROUP_HTTP_BODY_TOO_LARGE' : status === 400 ? 'GROUP_HTTP_INPUT' : 'GROUP_HTTP_UNAVAILABLE'); }
+      if (subscriber.closed) return true;
+      if (!exact(body, ['targetAccountId', ...(surface === 'feed' && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
+        || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
+      subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
+      subscriber.context = { podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) };
+      let result;
+      try { result = await service.authorizeLive(subject, subscriber.target, subscriber.context); }
+      catch (error) { return sourceFailure(res, error); }
+      if (subscriber.closed) return true;
+      if (!authorized(structuredClone(result), subscriber)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+      pending.delete(subscriber); subscribers.add(subscriber);
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+      write(subscriber, { type: 'ready' }); return true;
+    } catch { if (!subscriber.closed) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE'); return true; }
+    finally { work--; pending.delete(subscriber); if (!subscribers.has(subscriber)) drop(subscriber); wake(); }
+  }
+  function publish(value) {
+    const event = eventValue(value);
+    if (!event) return false;
+    for (const subscriber of pending) if (!subscriber.closed && subscriber.podId === event.podId
+      && (subscriber.surface === 'feed' ? ['post', 'comment'].includes(event.kind) : ['message', 'meetup'].includes(event.kind))) subscriber.gap = true;
+    for (const subscriber of subscribers) {
+      if (!matches(subscriber, event)) continue;
+      if (!subscriber.queue.some(queued => queued.id === event.id)) {
+        if (subscriber.queue.length >= MAX_QUEUE) { subscriber.queue.length = 0; subscriber.gap = true; }
+        subscriber.queue.push(event);
+      }
+      void pump(subscriber);
+    }
+    return true;
+  }
+  return { route, publish };
+}

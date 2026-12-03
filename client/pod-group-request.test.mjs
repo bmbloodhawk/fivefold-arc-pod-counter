@@ -390,3 +390,77 @@ for (const phase of ['token', 'body']) {
     assert.deepEqual((await next.history()).data.entries.map(row => row.content.text), ['Only Bob']);
   });
 }
+
+function liveFixture() {
+  let lease = Object.freeze({ status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {},
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
+  const requests = [], connected = Promise.withResolvers(), received = [], missed = [], denied = [];
+  const wire = new TextEncoder();
+  let stream;
+  const request = createPodGroupRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: candidate => candidate === lease,
+    getAccountToken: async () => 'fixture-bearer', fetchImpl: async (path, options) => {
+      requests.push({ path, options });
+      if (path.endsWith('/open')) return Response.json({ targetAccountId: lease.targetAccountId, data: { podId: 'pod_live', entries: [], nextCursor: null } });
+      assert.ok(path.endsWith('/conversation/events'));
+      const body = new ReadableStream({ start(controller) { stream = controller; connected.resolve(); } });
+      return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  return { opened: request.open('pod_live'), requests, received, missed, denied, connected: connected.promise,
+    hooks: { onEntry: row => received.push(row), onMissed: () => missed.push(true), onClosed: () => denied.push(true) },
+    write(frame, split = false) {
+      const bytes = wire.encode('data: ' + JSON.stringify(frame) + '\n\n');
+      const at = split ? bytes.indexOf(0xf0) + 1 : 0;
+      if (at) stream.enqueue(bytes.slice(0, at));
+      stream.enqueue(bytes.slice(at));
+    },
+    replace() { lease = { ...lease, sessionKey: {}, uid: 'other', targetAccountId: 'acct_other' }; },
+  };
+}
+const liveMessage = { id: 'message_' + 'a'.repeat(64), kind: 'message', isMine: false, revision: 1,
+  createdAt: 1, updatedAt: 1, content: { text: 'Hello 🌎' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false } };
+const settleStream = () => new Promise(resolve => setImmediate(resolve));
+
+test('foreground request consumes split UTF-8 frames from a credential-free URL and performs zero history reads', async () => {
+  const f = liveFixture(); await f.opened.opened;
+  try {
+    f.opened.subscribe({}, f.hooks); await f.connected;
+    f.write({ type: 'ready' }); f.write({ type: 'entry', entry: liveMessage }, true); await settleStream();
+    assert.deepEqual(f.received, [liveMessage]);
+    assert.equal(f.requests.length, 2);
+    const { path, options } = f.requests[1];
+    assert.equal(path, '/api/competitions/pods/pod_live/conversation/events');
+    assert.equal(options.method, 'POST'); assert.equal(options.headers.authorization, 'Bearer fixture-bearer');
+    assert.equal(options.body, '{"targetAccountId":"acct_viewer"}'); assert.equal(options.cache, 'no-store');
+    f.write({ type: 'entry', entry: { ...liveMessage, ownerId: 'acct_private' } }); await settleStream();
+    assert.equal(f.received.length, 1); assert.equal(f.missed.length, 1);
+    f.opened.close(); assert.equal(options.signal.aborted, true);
+  } finally { f.opened.close(); }
+});
+
+test('foreground request account replacement during a held read releases no previous-view row', async () => {
+  const f = liveFixture(); await f.opened.opened;
+  try {
+    f.opened.subscribe({}, f.hooks); await f.connected;
+    f.write({ type: 'ready' }); await settleStream();
+    f.replace(); f.write({ type: 'entry', entry: liveMessage }); await settleStream();
+    assert.deepEqual(f.received, []); assert.equal(f.opened.isCurrent(), false);
+    assert.equal(f.requests[1].options.signal.aborted, true); assert.deepEqual(f.denied, [true]); assert.deepEqual(f.missed, []);
+  } finally { f.opened.close(); }
+});
+
+
+test('foreground reconnect opens only the event stream and leaves manual history to the viewer', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = liveFixture(); await f.opened.opened;
+  try {
+    f.opened.subscribe({}, f.hooks); await f.connected;
+    f.write({ type: 'ready' }); f.write({ type: 'unknown' }); await settleStream();
+    assert.equal(f.missed.length, 1); assert.equal(f.requests.length, 2);
+    t.mock.timers.tick(1000); await settleStream();
+    assert.deepEqual(f.requests.map(r => r.path.split('/').at(-1)), ['open', 'events', 'events']);
+    f.write({ type: 'ready' }); f.write({ type: 'entry', entry: liveMessage }); await settleStream();
+    assert.deepEqual(f.received, [liveMessage]);
+    f.write({ type: 'closed' }); await settleStream(); t.mock.timers.tick(60000);
+    assert.equal(f.opened.isCurrent(), false); assert.equal(f.denied.length, 1); assert.equal(f.requests.length, 3);
+  } finally { f.opened.close(); }
+});

@@ -22,29 +22,46 @@ const io = async operation => { try { return await operation(); } catch (error) 
 const tombstone = () => ({ schemaVersion: 1, state: 'erased' });
 
 function checkedScope(input) {
-  if (!exact(input, ['podId', 'ownerId', 'createRequestId', 'kind'])) throw invalid();
+  if (!exact(input, ['podId', 'ownerId', 'createRequestId', 'kind', ...(input?.kind === 'comment' ? ['parentId'] : [])])) throw invalid();
   const { podId, ownerId, createRequestId, kind } = input;
   if (!podKey(podId) || typeof ownerId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(ownerId)
-    || !requestKey(createRequestId) || !['message', 'meetup'].includes(kind)) throw invalid();
-  return { podId, ownerId, createRequestId, kind };
+    || !requestKey(createRequestId) || !['message', 'meetup', 'post', 'comment'].includes(kind)) throw invalid();
+  if (kind === 'comment' && (typeof input.parentId !== 'string' || !/^post_[a-f0-9]{64}$/.test(input.parentId))) throw invalid();
+  return { podId, ownerId, createRequestId, kind, ...(kind === 'comment' ? { parentId: input.parentId } : {}) };
 }
-const idFor = scope => `${scope.kind === 'meetup' ? 'plan' : 'message'}_${hash(scope)}`;
+const idFor = scope => `${scope.kind === 'meetup' ? 'plan' : scope.kind}_${hash(scope)}`;
 const root = podId => `pod-group-v1/${podId}`;
 const locatorPath = scope => `${root(scope.podId)}/locators/${idFor(scope)}.json`;
-const bodyPath = (podId, key) => `${root(podId)}/entries/${key}.json`;
+const feedRoot = podId => `pod-feed-v1/${podId}`;
+const bodyPath = (podId, key) => /_(?:post|comment)_/.test(key) ? `${feedRoot(podId)}/bodies/${key}.json` : `${root(podId)}/entries/${key}.json`;
+const postLocatorPath = (podId, id) => `${root(podId)}/locators/${id}.json`;
+const intentPath = (podId, id) => `${feedRoot(podId)}/admissions/${id}.json`;
+const indexRoot = (podId, parentId) => parentId ? `${feedRoot(podId)}/threads/${parentId}/comments` : `${feedRoot(podId)}/posts`;
 function parsedKey(key) {
-  const match = typeof key === 'string' && /^i_(\d{16})_((?:message|plan)_[a-f0-9]{64})$/.exec(key);
+  const match = typeof key === 'string' && /^i_(\d{16})_((?:message|plan|post|comment)_[a-f0-9]{64})$/.exec(key);
   return match && time(Number(match[1])) ? { createdAt: Number(match[1]), id: match[2] } : null;
 }
 function placement(value, expectedId) {
-  if (!exact(value, ['schemaVersion', 'state', 'key']) || value.schemaVersion !== 1
-    || !['open', 'erased'].includes(value.state)) throw corrupt();
-  if (value.state === 'erased' && value.key === '') return { schemaVersion: 1, state: value.state, key: value.key };
-  if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
-  return { schemaVersion: 1, state: value.state, key: value.key };
+  const post = expectedId.startsWith('post_');
+  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : [])])
+    || value.schemaVersion !== (post ? 2 : 1) || !['open', 'erased'].includes(value.state)) throw corrupt();
+  if (post && (typeof value.published !== 'boolean' || value.admission !== false && !value.published || value.admission !== false
+    && (!exact(value.admission, ['id', 'key']) || !/^comment_[a-f0-9]{64}$/.test(value.admission.id)
+      || parsedKey(value.admission.key)?.id !== value.admission.id))) throw corrupt();
+  if (value.state === 'erased' && value.key === '') {
+    if (post && (value.published || value.admission !== false)) throw corrupt();
+  } else if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
+  return { schemaVersion: post ? 2 : 1, state: value.state, key: value.key,
+    ...(post ? { published: value.published, admission: value.admission && { ...value.admission } } : {}) };
+}
+function admission(value, parentId, parentKey, id, key) {
+  if (!exact(value, ['schemaVersion', 'state', 'parentId', 'parentKey', 'id', 'key']) || value.schemaVersion !== 1
+    || !['pending', 'admitted'].includes(value.state) || value.parentId !== parentId || value.parentKey !== parentKey
+    || value.id !== id || value.key !== key || parsedKey(parentKey)?.id !== parentId || parsedKey(key)?.id !== id) throw corrupt();
+  return { schemaVersion: 1, state: value.state, parentId, parentKey, id, key };
 }
 function content(kind, input) {
-  if (kind === 'message') {
+  if (['message', 'post', 'comment'].includes(kind)) {
     if (!exact(input, ['text'])) throw invalid();
     const { text: body } = input;
     if (!text(body, 8192, true)) throw invalid();
@@ -60,10 +77,10 @@ function content(kind, input) {
 }
 function record(raw, podId, key) {
   if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'erased') return tombstone();
-  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest'];
+  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest', ...(raw?.kind === 'comment' ? ['parentId'] : [])];
   if (!exact(raw, fields) || raw.schemaVersion !== 1 || !['staged', 'published'].includes(raw.state)) throw corrupt();
   try {
-    const scope = checkedScope({ podId, ownerId: raw.ownerId, createRequestId: raw.createRequestId, kind: raw.kind });
+    const scope = checkedScope({ podId, ownerId: raw.ownerId, createRequestId: raw.createRequestId, kind: raw.kind, ...(raw.kind === 'comment' ? { parentId: raw.parentId } : {}) });
     const ordered = parsedKey(key);
     if (!ordered || raw.id !== idFor(scope) || ordered.id !== raw.id || ordered.createdAt !== raw.createdAt
       || !time(raw.updatedAt) || raw.updatedAt < raw.createdAt || !Number.isInteger(raw.revision) || raw.revision < 1 || raw.revision > 128
@@ -71,7 +88,7 @@ function record(raw, podId, key) {
       || Object.entries(raw.requests).some(([request, present]) => !request.startsWith('r_') || !requestKey(request.slice(2)) || present !== true)
       || raw.requests[`r_${scope.createRequestId}`] !== true || raw.requests[`r_${raw.lastRequestId}`] !== true) throw corrupt();
     const canonical = { schemaVersion: 1, state: raw.state, id: raw.id, ownerId: scope.ownerId,
-      createRequestId: scope.createRequestId, kind: scope.kind, createdAt: raw.createdAt, updatedAt: raw.updatedAt,
+      createRequestId: scope.createRequestId, kind: scope.kind, ...(scope.kind === 'comment' ? { parentId: scope.parentId } : {}), createdAt: raw.createdAt, updatedAt: raw.updatedAt,
       revision: raw.revision, lastRequestId: raw.lastRequestId,
       requests: Object.fromEntries(Object.keys(raw.requests).sort().map(request => [request, true])), content: content(scope.kind, raw.content) };
     if (raw.bodyDigest !== bodyDigest(canonical, podId)) throw corrupt();
@@ -83,7 +100,7 @@ function bodyDigest(value, podId) {
   return hash({ podId, ...body, requests: Object.fromEntries(Object.keys(body.requests).sort().map(key => [key, true])) });
 }
 const sealed = (value, podId) => ({ ...value, bodyDigest: bodyDigest(value, podId) });
-const view = value => ({ id: value.id, kind: value.kind, ownerId: value.ownerId, createdAt: value.createdAt,
+const view = value => ({ id: value.id, kind: value.kind, ownerId: value.ownerId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), createdAt: value.createdAt,
   updatedAt: value.updatedAt, revision: value.revision, content: structuredClone(value.content) });
 const sameContent = (left, right) => JSON.stringify(left) === JSON.stringify(right);
 export const captureGroupScope = input => checkedScope(input);
@@ -98,10 +115,12 @@ export function captureGroupPublication(input, revision) {
   return { scope, revision };
 }
 export function captureGroupId(input) {
-  if (!exact(input, ['podId', 'id'])) throw invalid();
+  if (!exact(input, ['podId', 'id', ...(input?.id?.startsWith?.('comment_') ? ['parentId'] : [])])) throw invalid();
   const { podId, id } = input;
-  if (!podKey(podId) || typeof id !== 'string' || !/^(?:message|plan)_[a-f0-9]{64}$/.test(id)) throw invalid();
-  return { podId, id, kind: id.startsWith('plan_') ? 'meetup' : 'message' };
+  if (!podKey(podId) || typeof id !== 'string' || !/^(?:message|plan|post|comment)_[a-f0-9]{64}$/.test(id)) throw invalid();
+  const prefix = id.slice(0, id.indexOf('_')), kind = prefix === 'plan' ? 'meetup' : prefix;
+  if (kind === 'comment' && (typeof input.parentId !== 'string' || !/^post_[a-f0-9]{64}$/.test(input.parentId))) throw invalid();
+  return { podId, id, kind, ...(kind === 'comment' ? { parentId: input.parentId } : {}) };
 }
 export function captureGroupIdChange(input, change, cancel = false) {
   const value = captureGroupId(input);
@@ -141,7 +160,7 @@ function pageOptions(podId, input) {
     let value;
     try { value = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
     if (!exact(value, ['podId', 'direction', 'key']) || value.podId !== podId || value.direction !== direction
-      || !parsedKey(value.key) || encodeCursor(podId, direction, value.key) !== cursor) throw invalid();
+      || !parsedKey(value.key) || !/^(?:message|plan)_/.test(parsedKey(value.key).id) || encodeCursor(podId, direction, value.key) !== cursor) throw invalid();
     key = value.key;
   }
   return { limit, cursor: key, direction };
@@ -152,6 +171,28 @@ export function captureGroupHistory(podId, input = {}) {
   const captured = { ...input }, options = pageOptions(podId, captured);
   return { limit: options.limit, cursor: captured.cursor ?? null, direction: options.direction };
 }
+
+function feedPage(podId, parentId, input = {}) {
+  if (!podKey(podId) || parentId !== null && !/^post_[a-f0-9]{64}$/.test(parentId)
+    || !plain(input) || Object.keys(input).some(key => !['limit', 'cursor'].includes(key))) throw invalid();
+  const { limit = 20, cursor = null } = input, direction = parentId ? 'asc' : 'desc', prefix = parentId ? 'pc1.' : 'pf1.';
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20) throw invalid();
+  let key = null;
+  if (cursor !== null) {
+    if (typeof cursor !== 'string' || cursor.length > 512 || !cursor.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(cursor.slice(4))) throw invalid();
+    let value; try { value = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
+    if (!exact(value, ['podId', ...(parentId ? ['parentId'] : []), 'direction', 'key']) || value.podId !== podId
+      || parentId && value.parentId !== parentId || value.direction !== direction || !parsedKey(value.key)
+      || !parsedKey(value.key).id.startsWith(parentId ? 'comment_' : 'post_')
+      || feedCursor(podId, parentId, value.key) !== cursor) throw invalid();
+    key = value.key;
+  }
+  return { limit, cursor: key, direction };
+}
+const feedCursor = (podId, parentId, key) => (parentId ? 'pc1.' : 'pf1.') + Buffer.from(JSON.stringify({ podId,
+  ...(parentId ? { parentId } : {}), direction: parentId ? 'asc' : 'desc', key })).toString('base64url');
+export function captureGroupFeed(podId, input = {}) { const value = feedPage(podId, null, input); return { limit: value.limit, cursor: input.cursor ?? null }; }
+export function captureGroupComments(podId, parentId, input = {}) { const value = feedPage(podId, parentId, input); return { limit: value.limit, cursor: input.cursor ?? null }; }
 
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
@@ -186,12 +227,156 @@ export class PodGroupStore {
   async #stillOpen(scope, key) {
     if ((await this.#open(scope)).key !== key) throw corrupt();
   }
+  async #index(scope, key) {
+    const id = idFor(scope), path = `${indexRoot(scope.podId, scope.parentId)}/${key}.json`;
+    await this.#change(path, current => current ?? { schemaVersion: 1, id }, value => {
+      if (!exact(value, ['schemaVersion', 'id']) || value.schemaVersion !== 1 || value.id !== id) throw corrupt();
+      return { schemaVersion: 1, id };
+    });
+  }
+  async #settleAdmission(podId, parentId, parent) {
+    const slot = parent.admission;
+    if (!slot) return;
+    // The winning parent CAS is durable admission evidence. Persist its exact
+    // per-child receipt before releasing this one bounded slot, even if erased.
+    await this.#change(intentPath(podId, slot.id), current => {
+      const row = admission(current, parentId, parent.key, slot.id, slot.key);
+      return row.state === 'admitted' ? current : { ...row, state: 'admitted' };
+    }, value => admission(value, parentId, parent.key, slot.id, slot.key));
+    await this.#change(postLocatorPath(podId, parentId), current => {
+      const row = placement(current, parentId);
+      if (row.key !== parent.key) throw corrupt();
+      if (row.admission?.id === slot.id) {
+        if (row.admission.key !== slot.key) throw corrupt();
+        return { ...row, admission: false };
+      }
+      return current;
+    }, value => placement(value, parentId));
+  }
+  async assertCommentStage(input, authorizeParent) {
+    const scope = checkedScope(input);
+    if (scope.kind !== 'comment' || authorizeParent !== undefined && typeof authorizeParent !== 'function') throw invalid();
+    const id = idFor(scope), rawReceipt = await io(() => this.store.read(intentPath(scope.podId, id)));
+    const receipt = rawReceipt === null ? null : admission(rawReceipt, scope.parentId, rawReceipt?.parentKey, id, rawReceipt?.key);
+    const rawParent = await io(() => this.store.read(postLocatorPath(scope.podId, scope.parentId)));
+    const parent = rawParent === null ? null : placement(rawParent, scope.parentId);
+    if (receipt && (receipt.state === 'admitted' || parent?.admission?.id === id)) {
+      if (parent?.admission?.id === id && (parent.key !== receipt.parentKey || parent.admission.key !== receipt.key)) throw corrupt();
+      const rawChild = await io(() => this.store.read(locatorPath(scope)));
+      if (rawChild === null) throw corrupt();
+      const child = placement(rawChild, id);
+      if (child.state === 'erased') throw erased();
+      if (child.key !== receipt.key) throw corrupt();
+      return { admitted: true };
+    }
+    if (!parent || !parent.published) throw unavailable();
+    if (parent.state !== 'open') throw erased();
+    if (authorizeParent) await authorizeParent();
+    const afterRaw = await io(() => this.store.read(postLocatorPath(scope.podId, scope.parentId)));
+    if (afterRaw === null) throw corrupt();
+    const after = placement(afterRaw, scope.parentId);
+    if (after.key !== parent.key) throw corrupt();
+    if (after.state !== 'open') throw erased();
+    if (!after.published) throw corrupt();
+    return { admitted: false };
+  }
+  async #assertCommentAdmission(scope, key) {
+    const id = idFor(scope), raw = await io(() => this.store.read(intentPath(scope.podId, id)));
+    const row = admission(raw, scope.parentId, raw?.parentKey, id, key);
+    if (row.state !== 'admitted') throw corrupt();
+  }
+  async #admitComment(scope, key, revision, authorizeParent) {
+    const id = idFor(scope), path = postLocatorPath(scope.podId, scope.parentId), receiptPath = intentPath(scope.podId, id);
+    const rawReceipt = await io(() => this.store.read(receiptPath));
+    let receipt = rawReceipt === null ? null : admission(rawReceipt, scope.parentId, rawReceipt?.parentKey, id, key);
+    if (receipt?.state === 'admitted') return;
+    const body = await io(() => this.store.read(bodyPath(scope.podId, key)));
+    if (body === null) throw unavailable();
+    const child = record(body, scope.podId, key);
+    if (child.state === 'erased') throw erased();
+    if (child.revision !== revision || child.id !== id || child.parentId !== scope.parentId) throw conflict();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const raw = await io(() => this.store.read(path));
+      if (raw === null) throw unavailable();
+      let parent = placement(raw, scope.parentId);
+      if (receipt && receipt.parentKey !== parent.key) throw corrupt();
+      if (parent.admission?.id === id) {
+        if (parent.admission.key !== key || !receipt) throw corrupt();
+        await this.#settleAdmission(scope.podId, scope.parentId, parent); return;
+      }
+      if (parent.admission) { await this.#settleAdmission(scope.podId, scope.parentId, parent); continue; }
+      if (parent.state !== 'open' || !parent.published) {
+        // Another helper may have committed and cleared our admission while
+        // these observations awaited. Recheck its durable receipt before denial.
+        if (receipt) {
+          const latest = await io(() => this.store.read(receiptPath));
+          if (admission(latest, scope.parentId, receipt.parentKey, id, key).state === 'admitted') return;
+        }
+        throw parent.state === 'erased' && parent.published ? erased() : unavailable();
+      }
+      if (!receipt) receipt = await this.#change(receiptPath, current => current ?? {
+        schemaVersion: 1, state: 'pending', parentId: scope.parentId, parentKey: parent.key, id, key,
+      }, value => admission(value, scope.parentId, parent.key, id, key));
+      if (receipt.state === 'admitted') return;
+      if (authorizeParent) await authorizeParent();
+      parent = await this.#change(path, current => {
+        const row = placement(current, scope.parentId);
+        if (row.key !== receipt.parentKey) throw corrupt();
+        if (row.admission) return current;
+        if (row.state !== 'open' || !row.published) throw row.state === 'erased' && row.published ? erased() : unavailable();
+        return { ...row, admission: { id, key } };
+      }, value => placement(value, scope.parentId));
+      if (parent.admission?.id === id) { await this.#settleAdmission(scope.podId, scope.parentId, parent); return; }
+      if (parent.admission) await this.#settleAdmission(scope.podId, scope.parentId, parent);
+    }
+    throw conflict();
+  }
+  async observePost(podId, id) {
+    const captured = captureGroupId({ podId, id });
+    if (captured.kind !== 'post') throw invalid();
+    const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
+    if (raw === null) return null;
+    const row = placement(raw, id);
+    return row.published ? { removed: row.state === 'erased' } : null;
+  }
+  async #feedCandidates(podId, parentId, input) {
+    const options = feedPage(podId, parentId, input);
+    if (parentId && !await this.observePost(podId, parentId)) throw unavailable();
+    const page = await io(() => this.store.page(`${indexRoot(podId, parentId)}.json`, options));
+    if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
+      || page.nextCursor !== null && (!parsedKey(page.nextCursor) || !parsedKey(page.nextCursor).id.startsWith(parentId ? 'comment_' : 'post_')
+        || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+    let previous = options.cursor;
+    const candidates = [];
+    for (const item of page.items) {
+      const ordered = parsedKey(item?.key);
+      if (!exact(item, ['key', 'value']) || !ordered || !ordered.id.startsWith(parentId ? 'comment_' : 'post_')
+        || !exact(item.value, ['schemaVersion', 'id']) || item.value.schemaVersion !== 1 || item.value.id !== ordered.id
+        || previous !== null && (options.direction === 'asc' ? item.key <= previous : item.key >= previous)) throw corrupt();
+      previous = item.key;
+      const status = parentId ? null : await this.observePost(podId, ordered.id);
+      if (!parentId && !status) continue;
+      if (status?.removed) { candidates.push({ id: ordered.id, kind: 'post', removed: true }); continue; }
+      const found = await this.resolvePublished(podId, ordered.id, parentId ?? undefined);
+      if (found && found.placement.key !== item.key) throw corrupt();
+      const after = parentId ? null : await this.observePost(podId, ordered.id);
+      if (after?.removed) candidates.push({ id: ordered.id, kind: 'post', removed: true });
+      else if (found) candidates.push({ scope: found.scope, entry: found.entry });
+    }
+    const parent = parentId ? await this.observePost(podId, parentId) : null;
+    if (parentId && !parent) throw corrupt();
+    return { ...(parentId ? { parentRemoved: parent.removed } : {}), candidates,
+      nextCursor: page.nextCursor === null ? null : feedCursor(podId, parentId, page.nextCursor) };
+  }
+  async feedCandidates(podId, input = {}) { return this.#feedCandidates(podId, null, input); }
+  async commentCandidates(podId, parentId, input = {}) { return this.#feedCandidates(podId, parentId, input); }
   async stage(input, body) {
     const { scope, content: savedContent } = captureGroupStage(input, body), id = idFor(scope), createdAt = this.now();
     if (!time(createdAt)) throw corrupt();
     const reserved = await this.#change(locatorPath(scope), current => {
       if (current !== null) return current;
-      return { schemaVersion: 1, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}` };
+      return { schemaVersion: scope.kind === 'post' ? 2 : 1, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`,
+        ...(scope.kind === 'post' ? { published: false, admission: false } : {}) };
     }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
     const firstTime = parsedKey(reserved.key).createdAt;
@@ -203,7 +388,7 @@ export class PodGroupStore {
         return current;
       }
       return sealed({ schemaVersion: 1, state: 'staged', id, ownerId: scope.ownerId, createRequestId: scope.createRequestId,
-        kind: scope.kind, createdAt: firstTime, updatedAt: firstTime, revision: 1, lastRequestId: scope.createRequestId,
+        kind: scope.kind, ...(scope.kind === 'comment' ? { parentId: scope.parentId } : {}), createdAt: firstTime, updatedAt: firstTime, revision: 1, lastRequestId: scope.createRequestId,
         requests: { [`r_${scope.createRequestId}`]: true }, content: savedContent }, scope.podId);
     }, value => record(value, scope.podId, reserved.key));
     const saved = record(raw, scope.podId, reserved.key);
@@ -211,9 +396,12 @@ export class PodGroupStore {
     await this.#stillOpen(scope, reserved.key);
     return view(saved);
   }
-  async publish(input, expectedRevision) {
+  async publish(input, expectedRevision, authorizeParent) {
     const { scope } = captureGroupPublication(input, expectedRevision);
+    if (authorizeParent !== undefined && typeof authorizeParent !== 'function') throw invalid();
     const found = await this.#open(scope);
+    if (scope.kind === 'comment') await this.#admitComment(scope, found.key, expectedRevision, authorizeParent);
+    if (['post', 'comment'].includes(scope.kind)) await this.#index(scope, found.key);
     const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
       if (current === null) throw unavailable();
       const saved = record(current, scope.podId, found.key);
@@ -223,6 +411,12 @@ export class PodGroupStore {
     }, value => record(value, scope.podId, found.key));
     const saved = record(raw, scope.podId, found.key);
     if (saved.state !== 'published' || saved.revision !== expectedRevision) throw corrupt();
+    if (scope.kind === 'post') await this.#change(locatorPath(scope), current => {
+      const row = placement(current, idFor(scope));
+      if (row.state !== 'open') throw erased();
+      if (row.key !== found.key) throw corrupt();
+      return { ...row, published: true };
+    }, value => placement(value, idFor(scope)));
     await this.#stillOpen(scope, found.key); return view(saved);
   }
   async revise(input, change, original) {
@@ -251,9 +445,10 @@ export class PodGroupStore {
   async readPublished(input) {
     const scope = checkedScope(input), raw = await io(() => this.store.read(locatorPath(scope)));
     if (raw === null) return null;
-    const found = placement(raw, idFor(scope)); if (found.state === 'erased') return null;
+    const found = placement(raw, idFor(scope)); if (found.state === 'erased' || scope.kind === 'post' && !found.published) return null;
     const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
     const saved = body === null ? null : record(body, scope.podId, found.key);
+    if (saved?.state === 'published' && scope.kind === 'comment') await this.#assertCommentAdmission(scope, found.key);
     try { await this.#stillOpen(scope, found.key); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
     return saved?.state === 'published' ? view(saved) : null;
   }
@@ -267,6 +462,7 @@ export class PodGroupStore {
     if (found.state === 'erased') return null;
     const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
     const saved = body === null ? null : record(body, scope.podId, found.key);
+    if (saved?.state === 'published' && scope.kind === 'comment') await this.#assertCommentAdmission(scope, found.key);
     const afterRaw = await io(() => this.store.read(locatorPath(scope)));
     if (afterRaw === null) throw corrupt();
     const after = placement(afterRaw, id);
@@ -290,22 +486,26 @@ export class PodGroupStore {
     return placement(raw, original.id).state !== 'erased';
   }
   // Known-ID resolution is trusted internal composition, not a user DTO.
-  async resolvePublished(podId, id) {
-    const value = captureGroupId({ podId, id }), path = `${root(value.podId)}/locators/${value.id}.json`;
+  async resolvePublished(podId, id, parentId) {
+    const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
     const found = placement(raw, value.id);
-    if (found.state === 'erased') return null;
+    if (found.state === 'erased' || value.kind === 'post' && !found.published) return null;
     const body = await io(() => this.store.read(bodyPath(value.podId, found.key)));
     const saved = body === null ? null : record(body, value.podId, found.key);
+    let resolved;
+    if (saved?.state === 'published') {
+      resolved = checkedScope({ podId: value.podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind, ...(saved.kind === 'comment' ? { parentId: saved.parentId } : {}) });
+      if (saved.id !== value.id || saved.kind !== value.kind || value.kind === 'comment' && saved.parentId !== value.parentId) throw corrupt();
+      if (resolved.kind === 'comment') await this.#assertCommentAdmission(resolved, found.key);
+    }
     const afterRaw = await io(() => this.store.read(path));
     if (afterRaw === null) throw corrupt();
     const after = placement(afterRaw, value.id);
     if (after.state === 'erased') return null;
     if (after.key !== found.key) throw corrupt();
     if (saved?.state !== 'published') return null;
-    const resolved = checkedScope({ podId: value.podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind });
-    if (saved.id !== value.id || saved.kind !== value.kind) throw corrupt();
     return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key } };
   }
   // Revalidate a previously observed published placement without fetching body data.
@@ -326,7 +526,7 @@ export class PodGroupStore {
   // retained-key drain route, never a claim of prior publication.
   async resolveRemoval(input, id) { return this.#resolveRemoval(input, id); }
   async #resolveRemoval(input, id, expectedKey) {
-    const scope = checkedScope(input), requested = captureGroupId({ podId: scope.podId, id });
+    const scope = checkedScope(input), requested = captureGroupId({ podId: scope.podId, id, ...(scope.kind === 'comment' ? { parentId: scope.parentId } : {}) });
     if (requested.id !== idFor(scope) || requested.kind !== scope.kind) throw invalid();
     const raw = await io(() => this.store.read(locatorPath(scope)));
     if (raw === null) { if (expectedKey !== undefined) throw corrupt(); return null; }
@@ -335,6 +535,7 @@ export class PodGroupStore {
     // replacement body, even when that new key is otherwise well shaped.
     if (expectedKey !== undefined && found.key !== expectedKey) throw corrupt();
     if (found.state === 'erased') return found.key ? { id: requested.id, key: found.key } : null;
+    if (scope.kind === 'post' && !found.published) return null;
     const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
     const saved = body === null ? null : record(body, scope.podId, found.key);
     if (saved?.state !== 'published') return null;
@@ -344,6 +545,7 @@ export class PodGroupStore {
     if (afterRaw === null) throw corrupt();
     const after = placement(afterRaw, requested.id);
     if (after.key !== found.key) throw corrupt();
+    if (scope.kind === 'comment') await this.#assertCommentAdmission(scope, found.key);
     return { id: requested.id, key: found.key };
   }
   async removePublished(input, original) {
@@ -356,9 +558,10 @@ export class PodGroupStore {
       if (current === null) throw corrupt();
       const found = placement(current, retained.id);
       if (found.key !== retained.key) throw corrupt();
-      return { schemaVersion: 1, state: 'erased', key: retained.key };
+      return { ...found, state: 'erased' };
     }, value => placement(value, retained.id));
     if (closed.state !== 'erased' || closed.key !== retained.key) throw corrupt();
+    if (scope.kind === 'post' && closed.admission) await this.#settleAdmission(scope.podId, retained.id, closed);
     await this.#change(bodyPath(scope.podId, retained.key), current => {
       if (current === null) throw corrupt();
       const saved = record(current, scope.podId, retained.key);
@@ -399,10 +602,12 @@ export class PodGroupStore {
     // Close the locator before deleting body fields. The retained key is a
     // non-content cleanup witness, including after interruption or corruption.
     const closed = await this.#change(locatorPath(scope), current => {
-      const found = current === null ? { key: '' } : placement(current, id);
-      return { schemaVersion: 1, state: 'erased', key: found.key };
+      const found = current === null ? { schemaVersion: scope.kind === 'post' ? 2 : 1, key: '',
+        ...(scope.kind === 'post' ? { published: false, admission: false } : {}) } : placement(current, id);
+      return { ...found, state: 'erased' };
     }, value => placement(value, id));
     if (closed.state !== 'erased') throw corrupt();
+    if (scope.kind === 'post' && closed.admission) await this.#settleAdmission(scope.podId, id, closed);
     if (closed.key) {
       const saved = await this.#change(bodyPath(scope.podId, closed.key), () => tombstone(), value => {
         if (!exact(value, ['schemaVersion', 'state']) || value.schemaVersion !== 1 || value.state !== 'erased') throw corrupt();
@@ -425,7 +630,8 @@ export class PodGroupStore {
       previous = row.key;
       const saved = record(row.value, podId, row.key);
       if (saved.state !== 'published') continue;
-      const scope = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind });
+      if (!['message', 'meetup'].includes(saved.kind)) throw corrupt();
+      const scope = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind, ...(saved.kind === 'comment' ? { parentId: saved.parentId } : {}) });
       const raw = await io(() => this.store.read(locatorPath(scope)));
       if (raw === null) throw corrupt();
       const found = placement(raw, saved.id);

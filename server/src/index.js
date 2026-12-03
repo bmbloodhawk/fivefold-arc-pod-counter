@@ -38,9 +38,10 @@ const competitionWriter = accountHistory ? createPlaytestLedgerFromEnv() : null;
 const competitionPrivacyStore = competitionWriter ? competitionStoreForEnvironment(competitionWriter, appEnv) : null;
 const competitionStore = process.env.COMPETITIONS_ENABLED === 'true' ? competitionPrivacyStore : null;
 // Staging controls write exposure separately from retention duties. Keep privacy mode
-// on when hiding Conversation once this environment has accepted conversation data.
+// on when hiding either feature once this environment has accepted Pod content.
 const podConversationMode = process.env.POD_CONVERSATION_MODE;
-const podPrivacyRequired = appEnv === 'staging' && ['privacy', 'on'].includes(podConversationMode);
+const podFeedMode = process.env.POD_FEED_MODE;
+const podPrivacyRequired = appEnv === 'staging' && [podConversationMode, podFeedMode].some(mode => ['privacy', 'on'].includes(mode));
 const podRegistry = podPrivacyRequired && typeof competitionPrivacyStore?.page === 'function'
   ? new PodGroupRegistry({ store: competitionPrivacyStore }) : null;
 const trackerSetups = podRegistry ? new TrackerSetupStore({
@@ -79,6 +80,7 @@ const { server, service, competitions, competitionTables } = createRealtimeServe
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
+  podFeedEnabled: podPrivacyRequired && podFeedMode === 'on',
 });
 const competitionRecovery = competitions ? new CompetitionRecovery({ domain: competitions, tables: competitionTables }) : null;
 const competitionTimer = competitionRecovery ? setInterval(() => { void competitionRecovery.tick(); }, 15_000) : null;

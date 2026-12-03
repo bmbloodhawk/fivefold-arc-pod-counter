@@ -8,6 +8,7 @@ import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
 import { podGroupRoute } from './pod-group-http.js';
+import { createPodGroupLive } from './pod-group-live.js';
 import { podGroupExportRoute } from './pod-group-export-http.js';
 import { PodGroupOwnedExportService } from './pod-group-owned-export-service.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
@@ -2186,7 +2187,7 @@ function createPodConversationAdmission(now = Date.now) {
     if (minute !== current) { minute = current; total = 0; bySubject.clear(); }
     if (total >= 1200) return false;
     const budget = bySubject.get(subject) ?? { read: 0, write: 0 };
-    const category = operation === 'open' || operation === 'history' ? 'read' : 'write';
+    const category = ['open', 'history', 'subscribe'].includes(operation) ? 'read' : 'write';
     const limit = category === 'read' ? 60 : 20;
     if (budget[category] >= limit) return false;
     budget[category]++;
@@ -2281,7 +2282,8 @@ export function createRealtimeServer(options = {}) {
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const personalExportAuthority = podContentExport ? new ExistingAccountAuthority({ accountHistory }) : null;
   const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
-  const podConversation = conversationEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
+  const feedEnabled = options.podFeedEnabled === true && podPrivacyReady && Boolean(competitions);
+  const podConversation = conversationEnabled || feedEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
@@ -2289,6 +2291,9 @@ export function createRealtimeServer(options = {}) {
     const token = /^Bearer (.+)$/i.exec(String(req.headers.authorization || ""))?.[1];
     return accountVerifier.verify(token);
   };
+  const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
+  const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
+    readJson, admit: admitPodConversation, enabled: surface => surface === 'feed' ? feedEnabled : conversationEnabled });
   const account = async (req) => {
     const identity = await accountIdentity(req);
     return accountHistory.ensureAccount(identity.providerSubject);
@@ -2411,14 +2416,22 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/competitions/')) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
-          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled,
-            verifySubject: async request => (await accountIdentity(request)).providerSubject,
+          if (await podLive.route(req, res, url)) return;
+          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled,
+            verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
-          if (conversation) return json(res, conversation.status, conversation.data, conversation.headers);
+          if (conversation) {
+            json(res, conversation.status, conversation.data, conversation.headers);
+            if (conversation.status === 201) {
+              const { podId, entry } = conversation.data.data;
+              podLive.publish({ podId, kind: entry.kind, id: entry.id, ...(entry.parentId ? { parentId: entry.parentId } : {}) });
+            }
+            return;
+          }
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled });
+          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled });
         }
         return await roomJson(res, response.status, response.data);
       }

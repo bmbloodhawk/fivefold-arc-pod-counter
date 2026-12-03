@@ -89,9 +89,9 @@ function capture(podId, target, operation, id, input) {
   return { operation, id, path: base + path, method, payload, body };
 }
 
-function memberRow(row) {
-  if (!fields(row, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions'])
-    || !entryKey(row.id) || row.kind !== (row.id.startsWith('plan_') ? 'meetup' : 'message')
+function memberRow(row, feedKind, parentId) {
+  if (!fields(row, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions', ...(parentId ? ['parentId'] : [])])
+    || (feedKind ? !feedKey(row.id, feedKind) || row.kind !== feedKind : !entryKey(row.id) || row.kind !== (row.id.startsWith('plan_') ? 'meetup' : 'message'))
     || typeof row.isMine !== 'boolean' || !time(row.createdAt) || !time(row.updatedAt) || row.updatedAt < row.createdAt
     || !revision(row.revision) || !fields(row.author, ['label']) || !fields(row.actions, ['edit', 'cancel', 'remove'])
     || Object.values(row.actions).some(value => typeof value !== 'boolean')) throw invalid();
@@ -99,7 +99,7 @@ function memberRow(row) {
   if (typeof label !== 'string' || !label || [...label].length > 80 || /[\p{Cc}\p{Cf}<>]/u.test(label)
     || label !== label.normalize('NFC').trim().replace(/\s+/gu, ' ')) throw invalid();
   // Canonical field order also permits semantic comparisons on mutation receipts.
-  row.content = content(row.kind, row.content);
+  row.content = content(feedKind ? 'message' : row.kind, row.content);
   return row;
 }
 function receipt(state, call, status, value) {
@@ -120,6 +120,82 @@ function receipt(state, call, status, value) {
       || entry.revision !== (operation === 'create' ? 1 : payload.expectedRevision + 1)
       || (operation === 'cancel' ? entry.content.status !== 'cancelled'
         : JSON.stringify(entry.content) !== JSON.stringify(payload.content))) throw invalid();
+  }
+  return value;
+}
+
+const feedKey = (value, kind) => typeof value === 'string' && new RegExp('^' + kind + '_[a-f0-9]{64}$').test(value);
+function feedCursor(value, podId, parentId) {
+  if (value === null) return true;
+  const prefix = parentId ? 'pc1.' : 'pf1.', direction = parentId ? 'asc' : 'desc', kind = parentId ? 'comment' : 'post';
+  if (typeof value !== 'string' || value.length > 512 || !value.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(value.slice(4))) return false;
+  try {
+    const row = JSON.parse(atob(value.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
+    if (!fields(row, parentId ? ['podId', 'parentId', 'direction', 'key'] : ['podId', 'direction', 'key'])
+      || row.podId !== podId || row.direction !== direction || parentId && row.parentId !== parentId
+      || typeof row.key !== 'string' || !new RegExp('^i_\\d{16}_' + kind + '_[a-f0-9]{64}$').test(row.key)
+      || !time(Number(row.key.slice(2, 18)))) return false;
+    const canonical = { podId, ...(parentId ? { parentId } : {}), direction, key: row.key };
+    return value === prefix + btoa(JSON.stringify(canonical)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
+  } catch { return false; }
+}
+function captureFeed(podId, target, operation, identifier, input) {
+  if (!podKey(podId)) throw invalid();
+  const comment = ['comments', 'createComment', 'editComment', 'removeComment'].includes(operation);
+  const parentId = comment ? typeof identifier === 'string' ? identifier : identifier?.parentId : undefined;
+  const id = comment ? identifier?.id : identifier;
+  if (comment && !feedKey(parentId, 'post')) throw invalid();
+  let path, method = 'POST', payload;
+  if (operation === 'open' || operation === 'history' || operation === 'comments') {
+    if (!fields(input, [], operation === 'open' ? ['limit'] : ['limit', 'cursor']) || Object.values(input).includes(undefined)
+      || !Number.isInteger(input.limit ?? 20) || (input.limit ?? 20) < 1 || (input.limit ?? 20) > 20
+      || !feedCursor(input.cursor ?? null, podId, parentId)) throw invalid();
+    path = comment ? '/posts/' + parentId + '/comments/history' : '/' + operation; payload = { ...input };
+  } else if (operation === 'create' || operation === 'createComment') {
+    if (!fields(input, ['createRequestId', 'content']) || !requestKey(input.createRequestId)) throw invalid();
+    path = comment ? '/posts/' + parentId + '/comments' : '/posts';
+    payload = { createRequestId: input.createRequestId, content: content('message', input.content) };
+  } else {
+    if (!feedKey(id, comment ? 'comment' : 'post')) throw invalid();
+    path = comment ? '/posts/' + parentId + '/comments/' + id : '/posts/' + id;
+    if (operation === 'remove' || operation === 'removeComment') {
+      if (!fields(input, [])) throw invalid(); method = 'DELETE'; payload = {};
+    } else {
+      if (!['edit', 'editComment'].includes(operation) || !fields(input, ['requestId', 'expectedRevision', 'content'])
+        || !requestKey(input.requestId) || !revision(input.expectedRevision)) throw invalid();
+      method = 'PATCH'; payload = { requestId: input.requestId, expectedRevision: input.expectedRevision, content: content('message', input.content) };
+    }
+  }
+  return { operation, id, parentId, path: '/api/competitions/pods/' + podId + '/feed' + path, method, payload,
+    body: JSON.stringify(operation === 'open' ? payload : { targetAccountId: target, ...payload }) };
+}
+function feedRow(row, parentId, allowRemoved = false) {
+  if (allowRemoved && fields(row, ['id', 'kind', 'removed']) && feedKey(row.id, 'post') && row.kind === 'post' && row.removed === true) return row;
+  const kind = parentId ? 'comment' : 'post';
+  if (!fields(row, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions', ...(parentId ? ['parentId'] : [])])
+    || !feedKey(row.id, kind) || row.kind !== kind || parentId && row.parentId !== parentId) throw invalid();
+  if (row.actions?.cancel !== false) throw invalid();
+  return memberRow(row, kind, parentId);
+}
+function feedReceipt(state, call, status, value) {
+  const { operation, payload, parentId, id } = call, creating = operation === 'create' || operation === 'createComment';
+  if (status !== (creating ? 201 : 200) || !fields(value, ['targetAccountId', 'data'])
+    || value.targetAccountId !== state.target || value.data?.podId !== state.podId) throw invalid();
+  const data = value.data, extra = parentId ? ['parentId'] : [];
+  if (parentId && data.parentId !== parentId) throw invalid();
+  if (['open', 'history', 'comments'].includes(operation)) {
+    if (!fields(data, ['podId', ...extra, ...(parentId ? ['parentRemoved'] : []), 'entries', 'nextCursor'])
+      || parentId && typeof data.parentRemoved !== 'boolean' || !Array.isArray(data.entries)
+      || data.entries.length > (payload.limit ?? 20) || !feedCursor(data.nextCursor, state.podId, parentId)) throw invalid();
+    data.entries = data.entries.map(row => feedRow(row, parentId, !parentId));
+  } else if (operation === 'remove' || operation === 'removeComment') {
+    if (!fields(data, ['podId', ...extra, 'id', 'removed']) || data.id !== id || data.removed !== true) throw invalid();
+  } else {
+    if (!fields(data, ['podId', ...extra, 'entry'])) throw invalid();
+    const row = feedRow(data.entry, parentId);
+    if (!row.isMine || !creating && row.id !== id || row.revision !== (creating ? 1 : payload.expectedRevision + 1)
+      || JSON.stringify(row.content) !== JSON.stringify(payload.content)) throw invalid();
+    data.entry = row;
   }
   return value;
 }
@@ -150,14 +226,14 @@ function responseError(status, value) {
 
 // The host supplies its existing paired account access reader, token getter and
 // exact lease guard. Each open owns one view and at most one unresolved mutation.
-export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl } = {}) {
+function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl } = {}, feed = false) {
   if ([getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl].some(fn => typeof fn !== 'function')) {
     throw new RequestError('POD_GROUP_UNAVAILABLE');
   }
   let active;
   function retire(state) {
     if (active === state) active = undefined;
-    if (state) { state.ready = false; state.attempt = null; state.lease = null; }
+    if (state) { state.live?.close(); state.ready = false; state.attempt = null; state.lease = null; }
   }
   function current(state) {
     const lease = state.lease;
@@ -213,7 +289,7 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
         }
         throw invalid();
       }
-      const data = receipt(state, call, status, value);
+      const data = (feed ? feedReceipt : receipt)(state, call, status, value);
       requireCurrent(state);
       if (attempt) state.attempt = null;
       if (call.operation === 'open') state.ready = true;
@@ -233,7 +309,7 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
     }
   }
   function prepare(state, operation, id, input) {
-    try { return capture(state.podId, state.target, operation, id, structuredClone(input)); }
+    try { return (feed ? captureFeed : capture)(state.podId, state.target, operation, id, structuredClone(input)); }
     catch { throw invalid(); }
   }
   async function start(state, operation, id, input) {
@@ -241,7 +317,7 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
     if (!state.ready) throw new RequestError('POD_GROUP_BUSY');
     let call;
     try { call = prepare(state, operation, id, input); } finally { requireCurrent(state); }
-    if (operation === 'history') return send(state, call);
+    if (operation === 'history' || operation === 'comments') return send(state, call);
     if (state.attempt) throw new RequestError('POD_GROUP_BUSY');
     const attempt = { call, inFlight: true, unknown: false };
     state.attempt = attempt;
@@ -254,6 +330,99 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
     if (attempt.inFlight || !attempt.unknown) throw new RequestError('POD_GROUP_BUSY');
     attempt.inFlight = true;
     return send(state, attempt.call, attempt);
+  }
+  function subscribe(state, scope, hooks) {
+    requireCurrent(state);
+    if (!state.ready || !fields(scope, [], feed ? ['parentId'] : [])
+      || Object.hasOwn(scope, 'parentId') && !feedKey(scope.parentId, 'post')
+      || ['onEntry', 'onMissed', 'onClosed'].some(key => typeof hooks?.[key] !== 'function')) throw invalid();
+    const { parentId } = scope, { onEntry, onMissed, onClosed } = hooks;
+    const url = '/api/competitions/pods/' + state.podId + (feed ? '/feed/events' : '/conversation/events');
+    const body = JSON.stringify({ targetAccountId: state.target, ...(parentId ? { parentId } : {}) });
+    state.live?.close();
+    let controller, reconnect, delay = 1000;
+    const live = { close() {
+      if (state.live !== live) return;
+      state.live = null;
+      clearTimeout(reconnect);
+      controller?.abort();
+    } };
+    state.live = live;
+    function denied() {
+      if (state.live !== live) return;
+      live.close();
+      try { onClosed(); } finally { retire(state); }
+    }
+    function stillHere() {
+      if (state.live !== live) return false;
+      if (current(state)) return true;
+      denied();
+      return false;
+    }
+    async function connect() {
+      if (!stillHere()) return;
+      controller = new AbortController();
+      let reader;
+      try {
+        const token = await getAccountToken(state.lease);
+        if (!stillHere()) return;
+        if (typeof token !== 'string' || !token.trim()) { denied(); return; }
+        const response = await fetchImpl(url, { method: 'POST', cache: 'no-store', mode: 'same-origin',
+          credentials: 'omit', redirect: 'error', signal: controller.signal, body,
+          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'text/event-stream' } });
+        if (!stillHere()) return;
+        if (response.status !== 200) {
+          if (response.status === 401 || response.status === 403) { denied(); return; }
+          const raw = await response.text();
+          if (!stillHere()) return;
+          const error = raw.length <= 4096 && responseError(response.status, JSON.parse(raw));
+          if (error && lostAccess.has(error.code)) { denied(); return; }
+          throw invalid();
+        }
+        if (response.headers.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') throw invalid();
+        reader = response.body.getReader();
+        const decoder = new TextDecoder('utf-8', { fatal: true });
+        let buffer = '', ready = false;
+        while (stillHere()) {
+          const { value, done } = await reader.read();
+          if (!stillHere()) return;
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let cut;
+          while ((cut = buffer.indexOf('\n\n')) !== -1) {
+            if (cut > 65536) throw invalid();
+            const frame = buffer.slice(0, cut);
+            buffer = buffer.slice(cut + 2);
+            if (frame.startsWith(':') && !frame.includes('\n')) continue;
+            if (!frame.startsWith('data:') || frame.includes('\n')) throw invalid();
+            const event = JSON.parse(frame.slice(5));
+            if (!stillHere()) return;
+            if (fields(event, ['type']) && event.type === 'closed') { denied(); return; }
+            if (!ready && fields(event, ['type']) && event.type === 'ready') { ready = true; delay = 1000; continue; }
+            if (!ready) throw invalid();
+            if (fields(event, ['type']) && event.type === 'missed') { onMissed(); continue; }
+            if (!fields(event, ['type', 'entry']) || event.type !== 'entry') throw invalid();
+            const row = feed ? feedRow(event.entry, event.entry?.kind === 'comment' ? parentId : undefined) : memberRow(event.entry);
+            if (stillHere()) onEntry(row);
+          }
+          if (buffer.length > 65536) throw invalid();
+        }
+      } catch (error) {
+        if (!stillHere()) return;
+        if (error?.status === 401 || ['ACCOUNT_RECOVERY_BLOCKED', 'ACCOUNT_RECOVERY_STALE',
+          'ACCOUNT_SESSION_CHANGED', 'ACCOUNT_SESSION_DISPOSED'].includes(error?.code)) { denied(); return; }
+      } finally {
+        controller?.abort();
+        reader?.releaseLock();
+      }
+      if (!stillHere()) return;
+      onMissed();
+      if (!stillHere()) return;
+      reconnect = setTimeout(connect, delay);
+      delay = Math.min(delay * 2, 30_000);
+    }
+    void connect();
+    return live;
   }
   async function begin(state, options) {
     try {
@@ -279,10 +448,16 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
     active = state;
     return Object.freeze({
       opened: begin(state, options),
+      subscribe: (scope, hooks) => subscribe(state, scope, hooks),
       history: (page = {}) => start(state, 'history', undefined, page),
       create: input => start(state, 'create', undefined, input),
       edit: (id, input) => start(state, 'edit', id, input),
-      cancel: (id, input) => start(state, 'cancel', id, input),
+      ...(feed ? {
+        comments: (parentId, page = {}) => start(state, 'comments', parentId, page),
+        createComment: (parentId, input) => start(state, 'createComment', parentId, input),
+        editComment: (parentId, id, input) => start(state, 'editComment', { parentId, id }, input),
+        removeComment: (parentId, id) => start(state, 'removeComment', { parentId, id }, {}),
+      } : { cancel: (id, input) => start(state, 'cancel', id, input) }),
       remove: (id, input = {}) => start(state, 'remove', id, input),
       retry: () => retry(state),
       isCurrent() {
@@ -294,3 +469,6 @@ export function createPodGroupRequest({ getAccountAccess, isAccountAccessCurrent
     });
   } };
 }
+
+export const createPodGroupRequest = dependencies => createPodRequest(dependencies);
+export const createPodFeedRequest = dependencies => createPodRequest(dependencies, true);

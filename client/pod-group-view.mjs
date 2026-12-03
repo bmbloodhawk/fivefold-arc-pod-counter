@@ -1,5 +1,3 @@
-import { createTournamentRefresh } from './tournament-refresh.mjs?v=2';
-
 const mounted = new WeakMap();
 const places = { 'public-venue': 'Public venue', 'private-area': 'General area', remote: 'Remote service' };
 function formatter(zone) {
@@ -58,10 +56,12 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, createId = () => globalThis.crypto.randomUUID(),
-  timer = globalThis, onAuthChange, isForeground = () => true } = {}) {
+  onAuthChange, isForeground = () => true } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
-  let entries = [], recent = [], trail = [null], nextCursor = null, unsubscribe, observer;
+  let entries = [], recent = [], trail = [null], nextCursor = null, unsubscribe, observer, subscription;
+  let streamGeneration = 0, streamDisabled = false, noticeVersion = 0;
+  const incoming = new Map(), removedIds = new Set();
   function node(tag, value, className) {
     const el = doc.createElement(tag);
     if (value !== undefined) el.textContent = value;
@@ -75,6 +75,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   }
   const section = node('section', undefined, 'pod-group-view');
   const status = node('p'); status.setAttribute('role', 'status');
+  const streamNotice = node('p');
   const delivery = node('p', '', 'pod-group-text'); delivery.hidden = true;
   const list = node('div', undefined, 'pod-group-history');
   list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'Conversation history');
@@ -82,13 +83,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   const editor = node('div', undefined, 'pod-group-editor');
   const forms = new Set(), rowControls = [];
   let owner;
-  const scheduler = createTournamentRefresh({ visible: () => live(), timer });
   function release(callback) {
     try { callback(); } catch { /* A failed host teardown cannot keep private UI alive. */ }
   }
   function close() {
     if (closed) return;
-    closed = true;
+    closed = true; stopStream(); incoming.clear(); removedIds.clear();
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
@@ -98,7 +98,6 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
     section.replaceChildren(); section.remove();
     release(() => handle.close());
-    release(() => scheduler.stop());
     release(() => observer?.disconnect());
     if (typeof unsubscribe === 'function') release(unsubscribe);
   }
@@ -116,6 +115,53 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
         && isForeground() === true && handle.isCurrent() === true && !closed && mounted.get(root) === owner) return true;
     } catch { /* A failed foreground or lease observation retires the private view. */ }
     unavailable(); return false;
+  }
+  function stopStream() {
+    streamGeneration++;
+    const previous = subscription; subscription = null;
+    if (previous) release(() => previous.close());
+  }
+  function missed() { noticeVersion++; streamNotice.textContent = 'Live updates may be missing. Choose Refresh to check this page.'; }
+  function mergeEntry(saved, includeNew = trail.length === 1) {
+    if (removedIds.has(saved.id)) return;
+    const current = entries.find(row => row.id === saved.id) ?? recent.find(row => row.id === saved.id);
+    if (current && current.revision > saved.revision) return;
+    if (entries.some(row => row.id === saved.id)) entries = entries.map(row => row.id === saved.id ? saved : row);
+    else if (recent.some(row => row.id === saved.id)) recent = recent.map(row => row.id === saved.id ? saved : row);
+    else if (includeNew) { if (recent.length === 20) missed(); recent = [saved, ...recent].slice(0, 20); }
+    else missed();
+  }
+  function flushIncoming() {
+    for (const row of incoming.values()) mergeEntry(row);
+    incoming.clear();
+  }
+  function startStream() {
+    if (!live() || streamDisabled || typeof handle.subscribe !== 'function') return;
+    stopStream(); const generation = streamGeneration;
+    const current = () => live() && generation === streamGeneration;
+    try {
+      const lease = handle.subscribe({}, {
+        onEntry(row) {
+          if (!current() || removedIds.has(row.id)) return;
+          if (reading) {
+            incoming.set(row.id, row);
+            if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed(); }
+          } else { mergeEntry(row); drawRows(); controls(); }
+        },
+        onMissed() { if (current()) missed(); },
+        onClosed() { if (current()) unavailable(); }
+      });
+      if (generation !== streamGeneration || !live()) release(() => lease?.close());
+      else subscription = lease;
+    } catch { if (current()) missed(); }
+  }
+  function rememberRemoved(id) {
+    removedIds.add(id); incoming.delete(id);
+    if (removedIds.size > 20) {
+      // Stop rather than forget a removal and replay its delayed create event.
+      streamDisabled = true; stopStream(); incoming.clear();
+      removedIds.delete(removedIds.keys().next().value); missed();
+    }
   }
   function visibility() { live(); }
   const back = button('Back', () => { close(); onBack?.(); });
@@ -284,21 +330,22 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   function readError() { if (live()) status.textContent = 'Could not load this page. Choose Refresh to try again.'; }
   async function load(position) {
     if (!live() || reading || action) return;
-    reading = true; controls();
+    reading = true; const observedNotice = noticeVersion; controls();
     try {
       const result = await handle.history({ limit: 20, direction: 'desc', cursor: position.at(-1) });
       if (!live()) return;
-      trail = position; entries = result.data.entries; nextCursor = result.data.nextCursor; recent = [];
+      trail = [...position]; entries = result.data.entries; nextCursor = result.data.nextCursor; recent = [];
+      if (observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
       delivery.hidden = true; delivery.textContent = '';
       drawRows();
       if (!uncertain && live()) status.textContent = '';
     } catch { readError(); }
-    finally { if (live()) { reading = false; controls(); } }
+    finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
   }
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || (uncertain && (!again || job !== uncertain))) return;
     action = job; controls();
-    let latest = false, revealId;
+    let revealId;
     if (job.operation === 'create') {
       status.textContent = again ? 'Retrying the same request…' : 'Sending…';
       job.composer.form.append(delivery);
@@ -309,24 +356,17 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
       if (!live() || action !== job) return;
       uncertain = null;
       if (job.operation === 'remove') {
+        rememberRemoved(result.data.id);
         entries = entries.filter(row => row.id !== result.data.id);
         recent = recent.filter(row => row.id !== result.data.id);
         if (edit?.row.id === result.data.id) endEdit();
       } else {
         const saved = result.data.entry;
+        mergeEntry(saved, true);
         if (job.operation === 'create') {
-          latest = trail.length > 1;
-          // Keep the server page and its continuation together. Confirmed
-          // sends supplement the latest page until a physical read replaces it.
-          if (!latest && !entries.some(row => row.id === saved.id) && !recent.some(row => row.id === saved.id)) {
-            if (recent.length < 20) recent = [saved, ...recent];
-            else latest = true;
-          }
-          delivery.textContent = latest ? 'Posted. ' + (saved.content.text ?? saved.content.title) : ''; delivery.hidden = !latest;
-          if (!latest && job.canReveal()) revealId = saved.id;
+          delivery.textContent = ''; delivery.hidden = true;
+          if (job.canReveal()) revealId = saved.id;
         }
-        entries = entries.map(row => row.id === saved.id ? saved : row);
-        recent = recent.map(row => row.id === saved.id ? saved : row);
         job.done?.(saved);
       }
       drawRows();
@@ -344,7 +384,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
           : 'Check the current conversation before making another change.';
       }
     } finally {
-      if (live() && action === job) { action = null; controls(); if (latest) void load([null]); }
+      if (live() && action === job) { action = null; controls(); }
     }
   }
   async function start() {
@@ -356,9 +396,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
       else { reading = false; await load([null]); }
       if (!live()) return;
       ready = true;
-      scheduler.start(() => load(trail));
+      startStream();
     } catch { readError(); }
-    finally { if (live()) { reading = false; controls(); } }
+    finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
   }
   owner = { close };
   const previous = mounted.get(root);
@@ -368,7 +408,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, createI
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
   pagination.append(newer, refresh, older);
-  section.append(back, node('h2', 'Conversation'), status, delivery, retry, pagination, list, editor,
+  section.append(back, node('h2', 'Conversation'), status, streamNotice, delivery, retry, pagination, list, editor,
     makeForm('message').form, makeForm('meetup').form);
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);

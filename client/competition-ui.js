@@ -26,7 +26,7 @@ export function createCompetitionHub(adapter) {
   const beginEntry = id => { const generation = (entryGenerations.get(id) || 0) + 1; entryGenerations.set(id, generation); return generation; };
   let guests = readLocal(guestsKey) || {}, pending = readLocal(pendingKey, sessionStorage);
   let pendingRevision = 0;
-  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podFeedEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
   let inviteScanner = null, inviteScanVideo = null, inviteScanEpoch = 0;
   const stopInviteScanner = () => {
     inviteScanEpoch++; inviteScanner?.stop(inviteScanVideo); inviteScanVideo = null;
@@ -39,6 +39,11 @@ export function createCompetitionHub(adapter) {
   let refreshDrawing = false, viewClock = null, viewClockTick = null, viewer = null, viewStamp = 0, hostViewerLink = null;
   let viewerRequestController = null;
   let conversation = null;
+  let podFeed = null;
+  const stopPodFeed = () => {
+    const owner = podFeed; podFeed = null;
+    try { owner?.close(); } catch { /* Its captured screen owner remains retired. */ }
+  };
   const stopConversation = () => {
     const current = conversation; conversation = null;
     try { current?.close(); } catch { /* Retire this owner even if its cleanup fails. */ }
@@ -53,7 +58,7 @@ export function createCompetitionHub(adapter) {
   };
   const refresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden });
   const tableRefresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden, interval: 2000, minimumInterval: 2000 });
-  const stopView = () => { stopConversation(); refresh.stop(); tableRefresh.stop(); viewerRequestController?.abort(); viewerRequestController = null; clearInterval(viewClock); viewClock = null; viewClockTick = null; };
+  const stopView = () => { stopPodFeed(); stopConversation(); refresh.stop(); tableRefresh.stop(); viewerRequestController?.abort(); viewerRequestController = null; clearInterval(viewClock); viewClock = null; viewClockTick = null; };
   const startViewClock = tick => { clearInterval(viewClock); viewClockTick = tick; tick(); viewClock = !document.hidden && dialog.open && viewClockTick === tick ? setInterval(tick, 1000) : null; };
   const roomScopes = new Map(Object.entries(readLocal(roomScopesKey, sessionStorage) || {}));
   const rememberRoom = (code, scopeId) => { roomScopes.set(code, scopeId); writeLocal(roomScopesKey, Object.fromEntries(roomScopes), sessionStorage); };
@@ -336,10 +341,13 @@ export function createCompetitionHub(adapter) {
   }
   async function scopeScreen(kind, id) { return kind === 'pod' ? podScreen(id) : eventScreen(id); }
   async function podScreen(id) {
+    const navigation = navigationEpoch;
     const pod = await request(route('pod', id));
+    if (navigation !== navigationEpoch) return;
     const ranked = pod.members.filter(row => row.status === 'active');
     draw(pod.name, `<div class="competition-actions">${button('podPlay', 'Play', true)}${podConversationEnabled && typeof adapter.mountPodConversation === 'function' ? button('podConversation', 'Conversation') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
       <div class="competition-actions">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
+      ${podFeedEnabled && typeof adapter.mountPodFeed === 'function' ? '<div id="podFeed"></div>' : ''}
       ${ranked.length === 1 ? '<p class="competition-help">Invite your group, then create a Table or join your host’s Table by code. Guests can also play.</p>' : ''}
       <ol class="competition-ranks">${ranked.map((row, i) => `<li><span class="competition-rank">${i + 1}</span><span><strong>${escape(row.name)}${row.id === pod.me ? ' · You' : ''}</strong><small>${row.provisional ? `Provisional · ${row.ratedGames}/10 rated games` : `${row.gamesPlayed} games · ${row.wins} wins`}</small></span><b>${Math.round(row.rating)}</b></li>`).join('')}</ol>
       ${pod.pendingGames ? `<button type="button" id="podPending" class="text-action">${pod.pendingGames} result${pod.pendingGames === 1 ? '' : 's'} awaiting confirmation</button>` : ''}
@@ -348,6 +356,24 @@ export function createCompetitionHub(adapter) {
     bind('#podInviteMember', () => inviteScreen('pod', id));
     bind('#podActivity', () => activityScreen(pod));
     bind('#podHistory', () => historyScreen('pod', id)); bind('#podPending', () => pendingScreen('pod', id)); bind('#podManage', () => podMenu(pod));
+    mountFeed(pod);
+  }
+  function mountFeed(pod) {
+    if (!podFeedEnabled || typeof adapter.mountPodFeed !== 'function') return;
+    const root = content.querySelector('#podFeed'); if (!root) return;
+    const navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, disposed = false, mounted;
+    const current = () => !retired && podFeed === owner && navigation === navigationEpoch && stamp === viewStamp && dialog.open && !document.hidden;
+    const dispose = () => { retired = true; if (!disposed && typeof mounted?.close === 'function') { disposed = true; try { mounted.close(); } catch { /* Retire despite cleanup errors. */ } } };
+    const owner = { close: dispose }; podFeed = owner;
+    try {
+      mounted = adapter.mountPodFeed({ root, podId: pod.id, isForeground: current,
+        onUnavailable: () => { if (current()) { stopPodFeed(); message('Feed closed. Reopen this Pod to continue.'); } } });
+      if (typeof mounted?.close !== 'function') throw new TypeError();
+    } catch {
+      if (current()) { stopPodFeed(); root.textContent = 'Feed is unavailable. Reopen this Pod to try again.'; }
+    }
+    if (!current()) dispose();
   }
   function conversationScreen(pod) {
     if (!podConversationEnabled || typeof adapter.mountPodConversation !== 'function') return;
@@ -1046,6 +1072,7 @@ export function createCompetitionHub(adapter) {
     refresh.visibilityChanged(); tableRefresh.visibilityChanged(); clearInterval(viewClock); viewClock = null;
     if (!document.hidden && viewClockTick && dialog.open) { viewClockTick(); if (viewClockTick) viewClock = setInterval(viewClockTick, 1000); }
     if(!document.hidden)return;
+    stopPodFeed();
     retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
@@ -1064,7 +1091,7 @@ export function createCompetitionHub(adapter) {
     if (fragment?.viewerToken) draw('Private event board', '<p>Opening this private read-only view…</p>');
     try {
       const config = await request('config', { noAccount: true, viewAware: false });
-      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true;
+      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podFeedEnabled = config.podFeedEnabled === true;
       document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
       if (navigation !== navigationEpoch) return;
       if (!enabled) { if (fragment) draw('Invites unavailable', '<p>Pods and tournaments are not enabled on this server.</p>'); return; }
@@ -1095,6 +1122,7 @@ export function createCompetitionHub(adapter) {
   return {
     init, isOpen: () => dialog.open, openSpectator,
     retirePodConversation: retireConversation,
+    retirePodFeed: stopPodFeed,
     async returnToTournament() { if (context?.linked && context.canAccess && context.kind === 'tournament') await run(() => eventScreen(context.id)); },
     async openTournamentClock() { if (context?.linked && context.canAccess && context.kind === 'tournament' && context.assignmentId) await run(() => clockScreen(context.id, context.assignmentId)); },
     observeTable(snapshot) {
@@ -1152,7 +1180,7 @@ export function createCompetitionHub(adapter) {
     },
     clearPending() { setPending(null); },
     authChanged(signedIn, { restored = false } = {}) {
-      retireConversation(); stopInviteScanner();
+      stopPodFeed(); retireConversation(); stopInviteScanner();
       if (!restored) authEpoch++;
       if (!restored) hostViewerLink = null;
       observation = null; contextAttempt = null; context = null; clearTimeout(retrySetup);
