@@ -827,6 +827,54 @@ test('deck adapter compares the exact captured revision including signed zero', 
   await assert.rejects(store.patchFromHistory(A, X, captured, row()), code('DECK_REVISION_CONFLICT'));
 });
 
+const revisionOperations = {
+  create: (store, expected) => create(store, Y, expected),
+  patch: (store, expected) => patch(store, X, expected, { notes: 'Edited' }),
+  closeDeck: (store, expected) => store.closeDeck(A, X, expected),
+  closeAccount: (store, expected) => store.closeAccount(A, expected),
+};
+
+for (const [version, seed] of [[1, envelope], [2, codecEnvelope]]) {
+  for (const [operation, run] of Object.entries(revisionOperations)) {
+    for (const stored of [-0, +0]) {
+      const sign = Object.is(stored, -0) ? '-0' : '+0';
+      test(`deck adapter v${version} ${operation} requires matching signed zero for stored ${sign}`, async () => {
+        const original = seed({ [X]: row() }, { revision: stored });
+        const f = fixture(structuredClone(original)), store = adapterStore(f.storage);
+        await assert.rejects(run(store, -stored), code('DECK_REVISION_CONFLICT'));
+        assert.equal(f.writes(), 0);
+        assert.deepEqual(f.raw(), original);
+        const saved = await run(store, stored);
+        assert.equal(saved.revision, 1);
+        assert.equal(f.writes(), 1);
+      });
+    }
+  }
+}
+
+test('default v1 store retains numeric equality for signed zero', async () => {
+  for (const run of Object.values(revisionOperations)) {
+    const f = fixture(envelope({ [X]: row() }, { revision: -0 }));
+    assert.equal((await run(f.decks, +0)).revision, 1);
+    assert.equal(f.writes(), 1);
+  }
+});
+
+test('signed zero checks preserve omitted-revision and achieved-closure behavior', async () => {
+  for (const seed of [envelope, codecEnvelope]) {
+    for (const close of [revisionOperations.closeDeck, revisionOperations.closeAccount]) {
+      const live = fixture(seed({ [X]: row() }, { revision: -0 }));
+      await assert.rejects(close(adapterStore(live.storage)), code('INVALID_DECK_REQUEST'));
+      assert.equal(live.writes(), 0);
+      const empty = fixture(seed({}, { revision: -0 }));
+      assert.equal((await close(adapterStore(empty.storage))).revision, 1);
+      const closed = fixture(seed({ [X]: row() }, { revision: -0, closed: true }));
+      assert.equal((await close(adapterStore(closed.storage), +0)).revision, -0);
+      assert.equal(closed.writes(), 0);
+    }
+  }
+});
+
 test('deck adapter native close and purge retain v1/v2 fences across fresh instances', async t => {
   const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
   const storage = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });

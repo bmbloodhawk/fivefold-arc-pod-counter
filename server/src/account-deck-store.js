@@ -225,10 +225,13 @@ function setStoredBody(current, key, body, rowType = 'normalized') {
   current.decks[key] = storedRow(current.schemaVersion, body, rowType);
 }
 
-function requireEditable(current, target, expected) {
+// The default v1 writer treats both signs of zero as the same revision.
+const sameNumericRevision = (stored, expected) => stored === expected;
+
+function requireEditable(current, target, expected, sameRevision = Object.is) {
   if (current.closed) throw error('DECK_ACCOUNT_CLOSED', 'This account deck store is permanently closed.');
   if (Object.hasOwn(current.closedDecks, target)) throw error('DECK_CLOSED', 'This source deck is permanently closed.');
-  if (current.revision !== expected) throw conflict();
+  if (!sameRevision(current.revision, expected)) throw conflict();
 }
 
 class AccountDeckOperations {
@@ -240,8 +243,8 @@ class AccountDeckOperations {
     accountDeckPath(accountId); id(target); const input = detached(request);
     fields(input, ['revision', 'metadata']); const expected = revision(input.revision);
     const body = metadata(input.metadata, target);
-    return this[commitDeckChange](accountId, current => {
-      requireEditable(current, target, expected);
+    return this[commitDeckChange](accountId, (current, sameRevision) => {
+      requireEditable(current, target, expected, sameRevision);
       if (Object.hasOwn(current.decks, target)) throw error('DECK_EXISTS', 'This deck already exists.');
       setStoredBody(current, target, body);
     });
@@ -251,8 +254,8 @@ class AccountDeckOperations {
     fields(input, ['revision', 'changes']); const expected = revision(input.revision);
     fields(input.changes, [], [...ROW_OPTIONAL, 'commanderName', 'updatedAt', 'favorite']);
     if (!Object.keys(input.changes).length) throw invalid();
-    return this[commitDeckChange](accountId, current => {
-      requireEditable(current, target, expected);
+    return this[commitDeckChange](accountId, (current, sameRevision) => {
+      requireEditable(current, target, expected, sameRevision);
       if (!Object.hasOwn(current.decks, target)) throw error('DECK_MISSING', 'Choose an existing deck.', 404);
       const body = metadata({ ...storedBody(current, target), ...input.changes }, target);
       setStoredBody(current, target, body, current.decks[target].rowType);
@@ -262,10 +265,10 @@ class AccountDeckOperations {
   // Admission and original account/deck binding MUST occur in a separate canonical intent owner.
   async closeDeck(accountId, target, expectedRevision) {
     accountDeckPath(accountId); id(target); if (expectedRevision !== undefined) revision(expectedRevision);
-    return this[commitDeckChange](accountId, current => {
+    return this[commitDeckChange](accountId, (current, sameRevision) => {
       if (closed(current, target)) return false; // Already attained: never restore a purged body.
       if (Object.hasOwn(current.decks, target) && expectedRevision === undefined) throw invalid();
-      if (expectedRevision !== undefined && current.revision !== expectedRevision) throw conflict();
+      if (expectedRevision !== undefined && !sameRevision(current.revision, expectedRevision)) throw conflict();
       current.closedDecks[target] = true;
     }, true);
   }
@@ -279,10 +282,10 @@ class AccountDeckOperations {
   }
   async closeAccount(accountId, expectedRevision) {
     accountDeckPath(accountId); if (expectedRevision !== undefined) revision(expectedRevision);
-    return this[commitDeckChange](accountId, current => {
+    return this[commitDeckChange](accountId, (current, sameRevision) => {
       if (current.closed) return false;
       if (Object.keys(current.decks).length && expectedRevision === undefined) throw invalid();
-      if (expectedRevision !== undefined && current.revision !== expectedRevision) throw conflict();
+      if (expectedRevision !== undefined && !sameRevision(current.revision, expectedRevision)) throw conflict();
       current.closed = true;
     }, true);
   }
@@ -314,7 +317,7 @@ export class AccountDeckStore extends AccountDeckOperations {
         if (!terminal || Object.keys(current.decks).length) throw conversion();
         current = { format: 'envelope', schemaVersion: 1, accountId, revision: 0, closed: false, decks: {}, closedDecks: {} };
       }
-      const changed = change(current);
+      const changed = change(current, sameNumericRevision);
       if (changed === false) { candidate = detached(current); return raw; }
       // Ordinary writes cannot advance at MAX_SAFE. Terminal cleanup saturates, never wraps;
       // native ETags still arbitrate physical writes, and all ordinary writers are then disabled.
@@ -401,7 +404,7 @@ export class VersionedAccountDeckStore extends AccountDeckOperations {
           || (original && !isDeepStrictEqual(original, state))) throw conflict();
       if (state.format !== 'envelope') throw conversion();
       original ??= detached(state);
-      if (change(state) === false) {
+      if (change(state, Object.is) === false) {
         expected = detached(raw);
         return raw;
       }
@@ -457,7 +460,7 @@ export class VersionedAccountDeckStore extends AccountDeckOperations {
     const tag = creating ? 'normalized' : historyProfile(captured.schemaVersion, captured.rowType, body, target);
     return this[commitDeckChange](accountId, current => {
       requireEditable(current, target, captured.revision);
-      if (!Object.is(current.revision, captured.revision) || storedProfile(current, target) !== captured.rowType
+      if (storedProfile(current, target) !== captured.rowType
           || !isDeepStrictEqual(storedBody(current, target), captured.decks[target])) {
         throw conflict();
       }
