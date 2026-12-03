@@ -1094,6 +1094,7 @@ export function createCompetitionHub(adapter) {
   });
   return {
     init, isOpen: () => dialog.open, openSpectator,
+    retirePodConversation: retireConversation,
     async returnToTournament() { if (context?.linked && context.canAccess && context.kind === 'tournament') await run(() => eventScreen(context.id)); },
     async openTournamentClock() { if (context?.linked && context.canAccess && context.kind === 'tournament' && context.assignmentId) await run(() => clockScreen(context.id, context.assignmentId)); },
     observeTable(snapshot) {

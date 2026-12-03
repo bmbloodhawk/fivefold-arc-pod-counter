@@ -12,7 +12,9 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=12';
+import { createCompetitionHub } from './competition-ui.js?v=13';
+import { createPodGroupRequest } from './pod-group-request.mjs?v=1';
+import { mountPodGroupView } from './pod-group-view.mjs?v=1';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -68,12 +70,21 @@ const transport = new RealtimeAdapter({ apiBase: apiBaseFromPage() });
 let tournamentTableContext = null;
 const tournamentRoundButton = $('#tournamentRoundButton');
 const returnToTournamentButton = $('#returnToTournamentButton');
+const podConversationRequests = createPodGroupRequest({
+  getAccountAccess: currentPersonalAccess,
+  isAccountAccessCurrent: isPersonalLeaseCurrent,
+  getAccountToken: personalAccountToken,
+  fetchImpl: (path, init) => fetch(path, init),
+});
 const competitionHub = createCompetitionHub({
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
+  mountPodConversation: ({ root, podId, onBack, onUnavailable }) => mountPodGroupView({
+    root, handle: podConversationRequests.open(podId), onBack, onUnavailable,
+  }),
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),
   closeTableMenu: () => closeGameMenu(),
@@ -318,6 +329,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
   if (view && accountDeleteView !== view) return;
   if (!keepProfile) {
     accountViewGeneration++;
+    competitionHub.retirePodConversation?.();
     const podExport = $('#exportPodContentButton');
     if (podExport) { podExport.hidden = true; podExport.disabled = false; podExport.onclick = null; }
   }
