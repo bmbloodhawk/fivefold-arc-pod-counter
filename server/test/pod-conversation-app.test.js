@@ -56,7 +56,7 @@ async function fixture(t) {
     };
     return Object.assign(request, { origin });
   }
-  return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id };
+  return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id, databaseCalls: database.calls };
 }
 
 test('App mounts the actual conversation only with working privacy and checks the current member', async t => {
@@ -164,4 +164,111 @@ test('Two actual Conversation clients post and read a meetup through the mounted
   await author.cancel(entry.data.entry.id, { requestId: randomUUID(), expectedRevision: 1 });
   assert.equal((await viewer.history()).data.entries[0].content.status, 'cancelled');
   author.close(); viewer.close();
+});
+
+test('Mounted Feed persists posts and independent replies across server instances and denies nonmembers', async t => {
+  const f = await fixture(t);
+  const disabled = await f.open();
+  const base = `/api/competitions/pods/${f.pod}/feed`;
+  const call = (request, token, path, input, method = 'POST') => request(base + path, { method, token, input });
+  assert.equal((await disabled(config)).data.podFeedEnabled, false);
+  assert.equal((await call(disabled, 'alice', '/open', {})).status, 404);
+  const first = await f.open({ podFeedEnabled: true });
+  assert.equal((await first(config)).data.podFeedEnabled, true);
+  const outsider = await f.accountHistory.ensureAccount('outsider');
+  const other = { targetAccountId: outsider };
+  assert.equal((await call(first, 'outsider', '/open', {})).status, 403);
+  const alice = { targetAccountId: f.alice }, bob = { targetAccountId: f.bob };
+  const post = { ...alice, createRequestId: randomUUID(), content: { text: 'Bring your new deck?' } };
+  const sent = await call(first, 'alice', '/posts', post);
+  assert.equal(sent.status, 201); assert.equal(sent.cache, 'no-store');
+  const parent = sent.data.data.entry.id, path = '/posts/' + parent, thread = path + '/comments';
+  assert.match(parent, /^post_[a-f0-9]{64}$/);
+  assert.equal((await call(first, 'alice', '/posts', post)).data.data.entry.id, parent);
+  const reply = { ...bob, createRequestId: randomUUID(), content: { text: 'I can bring two.' } };
+  const saved = await call(first, 'bob', thread, reply);
+  assert.equal(saved.status, 201); assert.equal(saved.data.data.parentId, parent);
+  const id = saved.data.data.entry.id; assert.match(id, /^comment_[a-f0-9]{64}$/);
+  const second = await f.open({ podFeedEnabled: true });
+  const read = await call(second, 'bob', '/open', {}); assert.equal(read.data.targetAccountId, f.bob);
+  assert.deepEqual(read.data.data.entries.map(row => [row.id, row.content.text]), [[parent, post.content.text]]);
+  const replies = await call(second, 'alice', thread + '/history', alice);
+  assert.deepEqual(replies.data.data.entries.map(row => [row.id, row.parentId, row.content.text]), [[id, parent, reply.content.text]]);
+  assert.equal(replies.data.data.parentRemoved, false);
+  assert.equal((await call(second, 'outsider', thread + '/history', other)).status, 403);
+  assert.equal((await call(second, 'outsider', thread, { ...reply, ...other })).status, 403);
+  assert.equal((await call(second, 'bob', path, bob, 'DELETE')).status, 403);
+  const badThread = '/posts/post_' + '0'.repeat(64) + '/comments';
+  assert.notEqual((await call(second, 'bob', badThread + '/' + id, bob, 'DELETE')).status, 200);
+  const changed = await call(second, 'bob', thread + '/' + id, { ...bob, requestId: randomUUID(), expectedRevision: 1, content: { text: 'Three decks.' } }, 'PATCH');
+  assert.equal(changed.status, 200); assert.equal(changed.data.data.entry.revision, 2);
+  assert.equal((await call(second, 'alice', path, alice, 'DELETE')).status, 200);
+  const remaining = await call(first, 'bob', thread + '/history', bob);
+  assert.equal(remaining.data.data.parentRemoved, true); assert.equal(remaining.data.data.entries[0].content.text, 'Three decks.');
+  assert.deepEqual((await call(first, 'bob', '/history', bob)).data.data.entries, [{ id: parent, kind: 'post', removed: true }]);
+  assert.notEqual((await call(first, 'bob', thread, { ...reply, createRequestId: randomUUID() })).status, 201);
+  const owned = await disabled('/api/account/export/pod-content', { method: 'POST', token: 'bob', input: bob });
+  assert.equal(owned.status, 200);
+  assert.deepEqual(owned.data.data.entries.map(row => [row.kind, row.parentId, row.id, row.content.text]), [['comment', parent, id, 'Three decks.']]);
+  assert.deepEqual((await first(conversation(f.pod, 'history'), { method: 'POST', input: alice })).data.data.entries, []);
+  assert.equal((await call(first, 'alice', thread + '/' + id, alice, 'DELETE')).status, 200);
+  assert.deepEqual((await call(second, 'bob', thread + '/history', bob)).data.data.entries, []);
+});
+
+test('Privacy-only mode erases a closed account’s post and keeps a different member’s owned reply until Pod deletion', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true, podConversationEnabled: false });
+  const path = `/api/competitions/pods/${f.pod}/feed`;
+  const create = (url, token, targetAccountId, text) => request(url, { method: 'POST', token,
+    input: { targetAccountId, createRequestId: randomUUID(), content: { text } } });
+  const saved = await create(path + '/posts', 'bob', f.bob, 'A departing member’s post');
+  assert.equal(saved.status, 201);
+  const parent = saved.data.data.entry.id, thread = path + '/posts/' + parent + '/comments';
+  assert.equal((await create(thread, 'alice', f.alice, 'My independent reply')).status, 201);
+  const privacy = await f.open({ podFeedEnabled: false, podConversationEnabled: false });
+  assert.equal((await privacy('/api/account', { method: 'DELETE', token: 'bob',
+    input: { deletionId: randomUUID(), targetAccountId: f.bob } })).status, 204);
+  const feed = await request(path + '/open', { method: 'POST', input: {} });
+  assert.deepEqual(feed.data.data.entries, [{ id: parent, kind: 'post', removed: true }]);
+  const read = await request(thread + '/history', { method: 'POST', input: { targetAccountId: f.alice } });
+  assert.equal(read.data.data.parentRemoved, true); assert.equal(read.data.data.entries[0].content.text, 'My independent reply');
+  assert.notEqual((await create(thread, 'alice', f.alice, 'New reply after parent closure')).status, 201);
+  const exportOwned = () => privacy('/api/account/export/pod-content', { method: 'POST', input: { targetAccountId: f.alice } });
+  const before = await exportOwned();
+  assert.equal(before.data.data.entries[0].parentId, parent);
+  let deleted;
+  for (let i = 0; i < 4; i++) {
+    deleted = await privacy(`/api/competitions/pod/${f.pod}`, { method: 'DELETE', input: { confirmationName: 'Friday Pod' } });
+    if (deleted.status !== 409) break;
+    assert.equal(deleted.data.error.code, 'POD_DELETION_PENDING');
+  }
+  assert.equal(deleted.status, 200);
+  assert.equal((await request(path + '/open', { method: 'POST', input: {} })).status, 404);
+  assert.deepEqual((await exportOwned()).data.data.entries, []);
+});
+
+test('Warm Feed and Comments acknowledgements and subsequent history reads are measured separately on loopback', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const feed = `/api/competitions/pods/${f.pod}/feed`;
+  const samples = {};
+  async function timed(name, path, token, body, expected, sample) {
+    const start = performance.now(), calls = f.databaseCalls.length;
+    const response = await request(path, { method: 'POST', token, input: body });
+    const ms = Math.round((performance.now() - start) * 10) / 10;
+    assert.equal(response.status, expected);
+    if (sample) (samples[name] ??= []).push({ ms, databaseRequests: f.databaseCalls.length - calls });
+    return response.data.data;
+  }
+  for (let i = 0; i < 4; i++) {
+    const sample = i > 0;
+    const post = await timed('postAck', feed + '/posts', 'alice', { targetAccountId: f.alice,
+      createRequestId: randomUUID(), content: { text: 'Warm feed ' + i } }, 201, sample);
+    const thread = feed + '/posts/' + post.entry.id + '/comments';
+    const reply = await timed('commentAck', thread, 'bob', { targetAccountId: f.bob,
+      createRequestId: randomUUID(), content: { text: 'Warm reply ' + i } }, 201, sample);
+    const page = await timed('feedHistory', feed + '/history', 'bob', { targetAccountId: f.bob, limit: 1 }, 200, sample);
+    const comments = await timed('commentHistory', thread + '/history', 'alice', { targetAccountId: f.alice, limit: 1 }, 200, sample);
+    assert.equal(page.entries[0].id, post.entry.id);
+    assert.equal(comments.entries[0].id, reply.entry.id);
+  }
+  t.diagnostic('Local mounted HTTP and REST fixture, one warm-up then three samples, history limit 1. ' + JSON.stringify(samples));
 });

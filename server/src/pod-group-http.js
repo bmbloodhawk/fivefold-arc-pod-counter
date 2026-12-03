@@ -1,7 +1,9 @@
-import { captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, groupIdForScope } from './pod-group-store.js';
+import { captureGroupComments, captureGroupFeed, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, groupIdForScope } from './pod-group-store.js';
 import { cleanText } from './competition-values.js';
 
-const prefix = /^\/api\/competitions\/pods\/([^/]*)\/conversation(?:\/|$)/;
+const prefix = /^\/api\/competitions\/pods\/([^/]*)\/(conversation|feed)(?:\/|$)/;
+const postKey = /^post_[a-f0-9]{64}$/;
+const commentKey = /^comment_[a-f0-9]{64}$/;
 const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const bodyLimit = 32 * 1024;
 const accountId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -62,40 +64,81 @@ function match(parts, method) {
   return null;
 }
 
-function capture(route, podId, id, body) {
+const feedOpen = { ...open, serviceMethod: 'openFeed' };
+const feedPage = { ...history, serviceMethod: 'feed', optional: ['limit', 'cursor'] };
+const commentPage = { ...feedPage, serviceMethod: 'comments' };
+const feedCreate = { ...create, serviceMethod: 'createFeed', required: ['targetAccountId', 'createRequestId', 'content'] };
+const feedEdit = { ...edit, serviceMethod: 'editFeed' };
+const feedRemove = { ...remove, serviceMethod: 'removeFeed' };
+
+function matchFeed(parts, method) {
+  const [collection, parent, comments, child] = parts;
+  if (parts.length === 1) {
+    if (collection === 'open') return feedOpen;
+    if (collection === 'history') return feedPage;
+    if (collection === 'posts') return feedCreate;
+  }
+  if (collection !== 'posts' || !postKey.test(parent)) return null;
+  if (parts.length === 2) return method === 'DELETE' ? feedRemove : feedEdit;
+  if (comments !== 'comments') return null;
+  if (parts.length === 3) return feedCreate;
+  if (parts.length !== 4) return null;
+  if (child === 'history') return commentPage;
+  if (commentKey.test(child)) return method === 'DELETE' ? feedRemove : feedEdit;
+  return null;
+}
+
+function capturePage(feed, podId, parentId, input) {
+  if (!feed) return captureGroupHistory(podId, input);
+  return parentId ? captureGroupComments(podId, parentId, input) : captureGroupFeed(podId, input);
+}
+
+function capture(route, { podId, id, parentId, feed }, body) {
   if (!fields(body, route.required, route.optional)) throw new TypeError();
   const { targetAccountId: target, ...input } = body;
-  if (route !== open && !accountId(target)) throw new TypeError();
-  if (route === open || route === history) {
-    captureGroupHistory(podId, input);
-    return { target, input: { podId, ...input } };
+  const context = parentId ? { podId, parentId } : { podId };
+  if (route.operation !== 'open' && !accountId(target)) throw new TypeError();
+  if (route.operation === 'open' || route.operation === 'history') {
+    capturePage(feed, podId, parentId, input);
+    return { target, input: { ...context, ...input } };
   }
-  if (route === create) {
-    const { scope, content } = captureGroupStage({ podId, ownerId: target, kind: input.kind,
+  if (route.operation === 'create') {
+    const kind = feed ? (parentId ? 'comment' : 'post') : input.kind;
+    if (!feed && !['message', 'meetup'].includes(kind)) throw new TypeError();
+    const { scope, content } = captureGroupStage({ ...context, ownerId: target, kind,
       createRequestId: input.createRequestId }, input.content);
-    return { target, input: { podId, kind: scope.kind, createRequestId: scope.createRequestId, content },
+    return { target, input: { ...context, kind: scope.kind, createRequestId: scope.createRequestId, content },
       expectedEntry: { id: groupIdForScope(scope), revision: 1, content: structuredClone(content) } };
   }
-  if (route === remove) {
-    captureGroupId({ podId, id });
-    return { target, input: { podId, id } };
+  const point = { ...context, id };
+  const { kind } = captureGroupId(point);
+  if (feed ? kind !== (parentId ? 'comment' : 'post') : !['message', 'meetup'].includes(kind)) throw new TypeError();
+  if (route.operation === 'remove') {
+    return { target, input: point };
   }
-  const { change } = captureGroupIdChange({ podId, id }, input, route === cancel);
+  const { change } = captureGroupIdChange(point, input, route === cancel);
   const expectedEntry = { id, revision: change.expectedRevision + 1 };
-  if (route === edit) expectedEntry.content = structuredClone(change.content);
-  return { target, input: { podId, id, ...change }, expectedEntry };
+  if (route.operation === 'edit') expectedEntry.content = structuredClone(change.content);
+  return { target, input: { ...point, ...change }, expectedEntry };
 }
 
 // The member service owns content validation and authority. Check the public
 // result envelope and nested shapes before handing a receipt to the transport.
-function memberRow(podId, entry) {
-  if (!fields(entry, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions'])
-    || captureGroupId({ podId, id: entry.id }).kind !== entry.kind || typeof entry.isMine !== 'boolean'
+function memberRow(podId, entry, feed, parentId) {
+  const scope = parentId ? { podId, id: entry?.id, parentId } : { podId, id: entry?.id };
+  if (!fields(entry, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions', ...(parentId ? ['parentId'] : [])])
+    || (feed ? entry.kind !== (parentId ? 'comment' : 'post') : !['message', 'meetup'].includes(entry.kind))
+    || entry.parentId !== parentId || captureGroupId(scope).kind !== entry.kind || typeof entry.isMine !== 'boolean'
     || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || !Number.isSafeInteger(entry.updatedAt)
     || entry.updatedAt < entry.createdAt || !Number.isInteger(entry.revision) || entry.revision < 1 || entry.revision > 128
     || !fields(entry.author, ['label']) || cleanText(entry.author.label, 'Author label') !== entry.author.label
     || !fields(entry.actions, ['edit', 'cancel', 'remove']) || Object.values(entry.actions).some(v => typeof v !== 'boolean')) return false;
   const body = entry.content;
+  if (feed) {
+    if (entry.actions.cancel || entry.actions.edit && !entry.isMine) return false;
+    captureGroupIdChange(scope, { requestId: 'receipt_check', expectedRevision: entry.revision, content: body });
+    return true;
+  }
   if (entry.kind === 'message') return fields(body, ['text']) && typeof body.text === 'string';
   return fields(body, ['title', 'startsAt', 'timeZone', 'place', 'status'])
     && typeof body.title === 'string' && Number.isSafeInteger(body.startsAt) && typeof body.timeZone === 'string'
@@ -105,44 +148,56 @@ function memberRow(podId, entry) {
 
 function matchesContent(entry, expected) {
   const body = entry.content;
-  if (entry.kind === 'message') return body.text === expected.text;
+  if (entry.kind !== 'meetup') return body.text === expected.text;
   return body.title === expected.title && body.startsAt === expected.startsAt && body.timeZone === expected.timeZone
     && body.place.kind === expected.place.kind && body.place.label === expected.place.label && body.status === expected.status;
 }
 
-function publicResult(route, { target, podId, id, expectedEntry, limit, direction }, value) {
+function validPageRow(entry, { podId, feed, parentId }) {
+  if (feed && !parentId && entry?.removed === true) {
+    return fields(entry, ['id', 'kind', 'removed']) && entry.kind === 'post' && typeof entry.id === 'string' && postKey.test(entry.id);
+  }
+  return memberRow(podId, entry, feed, parentId);
+}
+
+function publicResult(route, { target, podId, id, expectedEntry, limit, direction, feed, parentId }, value) {
   // Detach the JSON result before inspecting it. A later change to a source
   // object cannot add fields between validation and HTTP serialization.
   const result = structuredClone(value);
   if (!fields(result, ['targetAccountId', 'data']) || !accountId(result.targetAccountId)
-    || route !== open && result.targetAccountId !== target || result.data?.podId !== podId) throw new TypeError();
+    || route.operation !== 'open' && result.targetAccountId !== target || result.data?.podId !== podId) throw new TypeError();
   const { data } = result;
-  if (route === open || route === history) {
-    if (!fields(data, ['podId', 'entries', 'nextCursor']) || !Array.isArray(data.entries)
+  const identity = parentId ? ['podId', 'parentId'] : ['podId'];
+  if (data.parentId !== parentId) throw new TypeError();
+  if (route.operation === 'open' || route.operation === 'history') {
+    if (!fields(data, [...identity, 'entries', 'nextCursor', ...(parentId ? ['parentRemoved'] : [])]) || !Array.isArray(data.entries)
+      || parentId && typeof data.parentRemoved !== 'boolean'
       || data.entries.length > (limit ?? 20) || (data.nextCursor !== null && typeof data.nextCursor !== 'string')
-      || !Array.from(data.entries).every(entry => memberRow(podId, entry))) throw new TypeError();
-    captureGroupHistory(podId, { cursor: data.nextCursor, direction });
-  } else if (route === remove) {
-    if (!fields(data, ['podId', 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
+      || !Array.from(data.entries).every(entry => validPageRow(entry, { podId, feed, parentId }))
+      || new Set(data.entries.map(entry => entry.id)).size !== data.entries.length) throw new TypeError();
+    capturePage(feed, podId, parentId, feed ? { cursor: data.nextCursor } : { cursor: data.nextCursor, direction });
+  } else if (route.operation === 'remove') {
+    if (!fields(data, [...identity, 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
   } else {
     const entry = data.entry;
-    if (!fields(data, ['podId', 'entry']) || !memberRow(podId, entry) || !entry.isMine
+    if (!fields(data, [...identity, 'entry']) || !memberRow(podId, entry, feed, parentId) || !entry.isMine
       || entry.id !== expectedEntry.id || entry.revision !== expectedEntry.revision
       || (route === cancel ? entry.content.status !== 'cancelled' : !matchesContent(entry, expectedEntry.content))) throw new TypeError();
   }
   return result;
 }
 
-// Unmounted router. The composition supplies a fresh subject verifier, a
-// byte-bounded JSON reader and admission policy for each claimed request.
-export async function podGroupRoute({ req, url, enabled, verifySubject, readBody, admit, service }) {
+// Feed and Conversation share transport gates. Their route-specific captures
+// and receipt checks keep their kinds and physical pages separate.
+export async function podGroupRoute({ req, url, enabled, feedEnabled, verifySubject, readBody, admit, service }) {
   const path = prefix.exec(url.pathname);
   if (!path && !prefix.test(req.url ?? '')) return null;
-  if (enabled !== true) return missing();
+  const feed = path?.[2] === 'feed';
+  if ((feed ? feedEnabled : enabled) !== true) return missing();
   if (!path || (req.url !== undefined && req.url !== url.pathname) || url.search || url.pathname.includes('%')) return invalid();
   const podId = path[1], parts = url.pathname.slice(path[0].length).split('/');
   if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
-  const route = match(parts, req.method);
+  const route = (feed ? matchFeed : match)(parts, req.method);
   if (!route) return missing();
   if (route.method !== req.method) return error(405, 'GROUP_HTTP_METHOD', 'Unsupported conversation method.');
   if (typeof verifySubject !== 'function' || typeof readBody !== 'function' || typeof admit !== 'function'
@@ -173,17 +228,19 @@ export async function podGroupRoute({ req, url, enabled, verifySubject, readBody
   // carry a JSON object even when its only optional field is omitted.
   if (req.readableDidRead === false || req.headers['content-length'] === '0') return invalid();
   let captured;
-  try { captured = capture(route, podId, parts[1], body); }
+  const parentId = feed && parts[2] === 'comments' ? parts[1] : undefined;
+  const point = { feed, podId, parentId, id: parentId ? parts[3] : parts[1] };
+  try { captured = capture(route, point, body); }
   catch { return invalid(); }
   // Receipt expectations are private to the router across service I/O.
-  const context = { target: captured.target, podId, id: parts[1], expectedEntry: captured.expectedEntry,
+  const context = { ...point, target: captured.target, expectedEntry: captured.expectedEntry,
     limit: captured.input.limit, direction: captured.input.direction };
-  const mutation = route !== open && route !== history;
+  const mutation = route.operation !== 'open' && route.operation !== 'history';
   let value;
   try {
-    value = route === open ? await service.open(subject, captured.input)
+    value = route.operation === 'open' ? await service[route.serviceMethod](subject, captured.input)
       : await service[route.serviceMethod](subject, captured.target, captured.input);
   } catch (cause) { return serviceFailure(cause, mutation); }
-  try { return response(route === create ? 201 : 200, publicResult(route, context, value)); }
+  try { return response(route.operation === 'create' ? 201 : 200, publicResult(route, context, value)); }
   catch { return serviceFailure(null, mutation); }
 }

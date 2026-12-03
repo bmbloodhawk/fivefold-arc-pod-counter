@@ -2281,7 +2281,8 @@ export function createRealtimeServer(options = {}) {
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const personalExportAuthority = podContentExport ? new ExistingAccountAuthority({ accountHistory }) : null;
   const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
-  const podConversation = conversationEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
+  const feedEnabled = options.podFeedEnabled === true && podPrivacyReady && Boolean(competitions);
+  const podConversation = conversationEnabled || feedEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
@@ -2411,14 +2412,14 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/competitions/')) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
-          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled,
+          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled,
             verifySubject: async request => (await accountIdentity(request)).providerSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
           if (conversation) return json(res, conversation.status, conversation.data, conversation.headers);
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled });
+          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled });
         }
         return await roomJson(res, response.status, response.data);
       }

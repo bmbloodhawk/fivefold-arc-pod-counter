@@ -53,16 +53,17 @@ function cursorPosition(cursor, target) {
 }
 
 function validEntry(entry) {
-  const identity = ['id', 'podId', 'kind'];
+  const identity = entry?.kind === 'comment' ? ['id', 'podId', 'kind', 'parentId'] : ['id', 'podId', 'kind'];
   if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content'])) return false;
   const { id, podId, kind, createdAt, updatedAt, revision, content, state } = entry;
-  if (captureGroupId({ podId, id }).kind !== kind) return false;
+  const point = kind === 'comment' ? { podId, id, parentId: entry.parentId } : { podId, id };
+  if (captureGroupId(point).kind !== kind) return false;
   if (state === 'body-unobserved') return fields(entry, [...identity, 'state']);
   if (Object.hasOwn(entry, 'state') && state !== 'staged') return false;
   if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state'])
     || !time(createdAt) || !time(updatedAt) || updatedAt < createdAt) return false;
   // Reuse the point schema for content and revision bounds without dispatching a change.
-  captureGroupIdChange({ podId, id }, { requestId: 'export_receipt', expectedRevision: revision, content });
+  captureGroupIdChange(point, { requestId: 'export_receipt', expectedRevision: revision, content });
   return true;
 }
 

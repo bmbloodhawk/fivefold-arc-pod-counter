@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { PodGroupStore } from '../src/pod-group-store.js';
+import { PodGroupService } from '../src/pod-group-service.js';
+import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
+
+class FeedMemoryStore extends MemoryAccountHistoryStore {
+  pages = [];
+  async read(path) { return structuredClone(await super.read(path)); }
+  async write(path, value) { return super.write(path, structuredClone(value)); }
+  async update(path, change) {
+    const current = structuredClone(this.values.get(path) ?? null);
+    change(structuredClone(current));
+    const next = change(current); this.values.set(path, structuredClone(next)); return structuredClone(next);
+  }
+  async page(path, { limit, cursor = null, direction = 'asc' }) {
+    this.pages.push({ path, limit, cursor, direction });
+    let entries;
+    if (path.endsWith('/refs.json')) entries = Object.entries(this.values.get(path.slice(0, -10) + '.json')?.refs || {});
+    else {
+      const prefix = path.slice(0, -5) + '/';
+      entries = [...this.values].filter(([key, value]) => key.startsWith(prefix) && value !== null)
+        .map(([key, value]) => [key.slice(prefix.length, -5), value]);
+    }
+    const sign = direction === 'asc' ? 1 : -1;
+    const rows = entries.sort(([a], [b]) => sign * (a < b ? -1 : a > b ? 1 : 0))
+      .filter(([key]) => cursor === null || (direction === 'asc' ? key > cursor : key < cursor));
+    return { items: rows.slice(0, limit).map(([key, value]) => ({ key, value: structuredClone(value) })),
+      nextCursor: rows.length > limit ? rows[limit - 1][0] : null };
+  }
+}
+const denied = error => error?.status === 403 && error.code === 'COMPETITION_ACCESS';
+const safeStatus = status => error => error?.status === status && !String(error.message).includes('PRIVATE');
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+function holdOnce(object, method, matches = () => true, after = false) {
+  const original = object[method].bind(object), entered = deferred(), released = deferred(); let held = false;
+  object[method] = async (...args) => {
+    if (held || !matches(...args)) return original(...args);
+    held = true; const result = after ? await original(...args) : undefined;
+    entered.resolve(); await released.promise; return after ? result : original(...args);
+  };
+  return { entered: entered.promise, release: () => released.resolve(), restore: () => { object[method] = original; } };
+}
+async function fixture() {
+  const store = new FeedMemoryStore(); let accountSequence = 0, podSequence = 0, time = 1000;
+  const history = new AccountHistory({ store, createId: () => `feed_account${++accountSequence}` }), accounts = {};
+  for (const subject of ['alice', 'bob', 'carol', 'stranger']) accounts[subject] = await history.ensureAccount(subject);
+  const registry = new PodGroupRegistry({ store, now: () => time });
+  const competitions = new Competitions({ store, now: () => time, createId: () => `feed_pod${++podSequence}`, podContentEraser: registry });
+  const pod = await competitions.createPod(accounts.alice, { name: 'Private feed', displayName: 'Alice' });
+  const invite = await competitions.invite(accounts.alice, 'pod', pod.id);
+  for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject === 'bob' ? 'Bob' : 'Carol' });
+  const point = new PodGroupStore({ store, now: () => time });
+  const service = new PodGroupService({ accountHistory: history, competitions, registry });
+  const owned = new PodGroupOwnedExportService({ accountHistory: history, registry });
+  const scope = (subject, request, kind = 'post', parentId) => ({ podId: pod.id, ownerId: accounts[subject], createRequestId: request, kind,
+    ...(parentId === undefined ? {} : { parentId }) });
+  return { store, history, accounts, competitions, pod, invite, registry, point, service, owned, scope, tick: () => ++time,
+    post: (subject = 'alice', createRequestId = 'feed_post_0001', text = 'Topic') => service.createFeed(subject, accounts[subject], { podId: pod.id, kind: 'post', createRequestId, content: { text } }),
+    comment: (subject, parentId, createRequestId = 'feed_comment_0001', text = 'Independent reply') => service.createFeed(subject, accounts[subject], { podId: pod.id, parentId, kind: 'comment', createRequestId, content: { text } }),
+    feed: (subject = 'alice', options = {}) => service.feed(subject, accounts[subject], { podId: pod.id, ...options }),
+    comments: (subject, parentId, options = {}) => service.comments(subject, accounts[subject], { podId: pod.id, parentId, ...options }),
+    leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
+}
+
+test('feed service current members share separate canonical posts and parent-bound comments with private author DTOs', async () => {
+  const f = await fixture(), opened = await f.service.openFeed('bob', { podId: f.pod.id });
+  assert.deepEqual(opened, { targetAccountId: f.accounts.bob, data: { podId: f.pod.id, entries: [], nextCursor: null } });
+  const post = await f.post('alice', 'feed_main_post', 'Literal <b>topic</b>'), id = post.data.entry.id;
+  assert.match(id, /^post_[a-f0-9]{64}$/); assert.equal(post.data.entry.kind, 'post');
+  const comment = await f.comment('bob', id), reply = comment.data.entry;
+  assert.match(reply.id, /^comment_[a-f0-9]{64}$/); assert.equal(reply.parentId, id); assert.equal(comment.data.parentId, id);
+  assert.deepEqual(reply.author, { label: 'Bob' }); assert.deepEqual(reply.actions, { edit: true, cancel: false, remove: true });
+  assert.deepEqual((await f.feed('bob')).data.entries.map(row => row.id), [id]);
+  const page = await f.comments('carol', id);
+  assert.deepEqual(Object.keys(page.data).sort(), ['entries', 'nextCursor', 'parentId', 'parentRemoved', 'podId']);
+  assert.equal(page.data.parentRemoved, false); assert.equal(page.data.entries[0].id, reply.id);
+  assert.deepEqual(page.data.entries[0].actions, { edit: false, cancel: false, remove: false });
+  for (const secret of ['ownerId', 'createRequestId', 'bodyDigest', 'requests', f.accounts.alice, f.accounts.bob, 'identity_']) assert.equal(JSON.stringify(page.data).includes(secret), false);
+  assert.deepEqual((await f.service.history('alice', f.accounts.alice, { podId: f.pod.id })).data.entries, []);
+});
+
+test('feed service parent removal keeps independent comments under an anonymous parent and blocks a fresh reply', async () => {
+  const f = await fixture(), post = (await f.post('alice', 'feed_removed_parent', 'PRIVATE_PARENT_BODY')).data.entry;
+  const comment = (await f.comment('bob', post.id, 'feed_retained_reply', 'Retained independently')).data.entry;
+  assert.deepEqual(await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: post.id }),
+    { targetAccountId: f.accounts.alice, data: { podId: f.pod.id, id: post.id, removed: true } });
+  assert.deepEqual((await f.feed('carol')).data.entries, [{ id: post.id, kind: 'post', removed: true }]);
+  const replies = await f.comments('carol', post.id); assert.equal(replies.data.parentRemoved, true);
+  assert.equal(replies.data.entries[0].id, comment.id); assert.equal(JSON.stringify(replies).includes('PRIVATE_PARENT_BODY'), false);
+  await assert.rejects(f.comment('carol', post.id, 'feed_rejected_new'), safeStatus(409));
+  const edited = await f.service.editFeed('bob', f.accounts.bob, { podId: f.pod.id, id: comment.id, parentId: post.id,
+    requestId: 'feed_reply_edit', expectedRevision: 1, content: { text: 'Edited retained reply' } });
+  assert.equal(edited.data.entry.revision, 2); assert.equal(edited.data.entry.parentId, post.id);
+});
+
+test('feed service owned export includes only literal authors across staged posts comments and conversation', async () => {
+  const f = await fixture(), post = (await f.post('alice', 'feed_export_parent')).data.entry;
+  const comment = (await f.comment('bob', post.id, 'feed_export_comment', 'Owned comment bytes')).data.entry;
+  await f.registry.stage(f.scope('bob', 'feed_export_staged', 'post'), { text: 'Saved staged post' });
+  await f.service.create('bob', f.accounts.bob, { podId: f.pod.id, kind: 'message', createRequestId: 'feed_export_chat', content: { text: 'Owned chat bytes' } });
+  const entries = []; let cursor = null;
+  do { const page = await f.owned.exportPage('bob', f.accounts.bob, { limit: 20, cursor }); entries.push(...page.data.entries); cursor = page.data.nextCursor; } while (cursor);
+  assert.deepEqual(entries.map(row => row.kind).sort(), ['comment', 'message', 'post']);
+  assert.equal(entries.find(row => row.kind === 'comment').id, comment.id); assert.equal(entries.find(row => row.kind === 'comment').parentId, post.id);
+  assert.equal(entries.find(row => row.kind === 'post').state, 'staged');
+  assert.equal(entries.some(row => row.id === post.id), false);
+});
+
+test('feed service author closure masks a live parent before drain but preserves admitted independent replies and exact retry', async () => {
+  const f = await fixture(), parent = (await f.post('alice', 'feed_author_parent', 'PRIVATE_CLOSED_AUTHOR')).data.entry;
+  const child = (await f.comment('bob', parent.id, 'feed_author_reply', 'Retained independent text')).data.entry;
+  await f.registry.closeAuthor(f.accounts.alice);
+  assert.equal((await f.point.resolvePublished(f.pod.id, parent.id)).entry.content.text, 'PRIVATE_CLOSED_AUTHOR', 'This case must precede physical drain.');
+  assert.deepEqual((await f.feed('carol')).data.entries, [{ id: parent.id, kind: 'post', removed: true }]);
+  const page = await f.comments('carol', parent.id); assert.equal(page.data.parentRemoved, true); assert.equal(page.data.entries[0].id, child.id);
+  assert.equal(JSON.stringify(page).includes('PRIVATE_CLOSED_AUTHOR'), false);
+  await assert.rejects(f.comment('carol', parent.id, 'feed_closed_fresh'), safeStatus(409));
+  const retry = await f.comment('bob', parent.id, 'feed_author_reply', 'Retained independent text');
+  assert.equal(retry.data.entry.id, child.id); assert.equal(retry.data.entry.revision, 1);
+});
+
+test('feed service comments only expose their exact parent and preserve author edit versus admin remove boundaries', async () => {
+  const f = await fixture(), first = (await f.post('alice', 'feed_first_parent')).data.entry, second = (await f.post('bob', 'feed_second_parent')).data.entry;
+  const child = (await f.comment('carol', first.id, 'feed_bound_comment')).data.entry;
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.service.editFeed('alice', f.accounts.alice, { podId: f.pod.id, parentId: first.id, id: child.id,
+    requestId: 'feed_admin_edit', expectedRevision: 1, content: { text: 'PRIVATE_UNAUTHORIZED_EDIT' } }), safeStatus(404));
+  await assert.rejects(f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: first.id, id: child.id }), denied);
+  await assert.rejects(f.service.editFeed('carol', f.accounts.carol, { podId: f.pod.id, parentId: second.id, id: child.id,
+    requestId: 'feed_parent_swap', expectedRevision: 1, content: { text: 'PRIVATE_WRONG_THREAD' } }), safeStatus(503));
+  assert.deepEqual(f.store.values, before);
+  await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, parentId: first.id, id: child.id });
+  assert.deepEqual((await f.comments('bob', first.id)).data.entries, []);
+  assert.equal((await f.feed('bob')).data.entries.length, 2);
+});
+
+test('feed service feed and comments retain physical order page bounds and parent-bound cursors', async () => {
+  const f = await fixture(), posts = [];
+  for (let n = 0; n < 4; n++) { f.tick(); posts.push((await f.post('alice', `feed_page_post_${n}`)).data.entry); }
+  const replies = [];
+  for (let n = 0; n < 4; n++) { f.tick(); replies.push((await f.comment('bob', posts[0].id, `feed_page_reply_${n}`)).data.entry); }
+  f.store.pages = [];
+  const first = await f.feed('carol', { limit: 2 }); assert.deepEqual(first.data.entries.map(row => row.id), posts.slice(2).reverse().map(row => row.id));
+  const next = await f.feed('carol', { limit: 2, cursor: first.data.nextCursor }); assert.deepEqual(next.data.entries.map(row => row.id), posts.slice(0, 2).reverse().map(row => row.id));
+  const comments = await f.comments('alice', posts[0].id, { limit: 2 }); assert.deepEqual(comments.data.entries.map(row => row.id), replies.slice(0, 2).map(row => row.id));
+  await assert.rejects(f.comments('alice', posts[1].id, { limit: 2, cursor: comments.data.nextCursor }), safeStatus(400));
+  await assert.rejects(f.feed('alice', { cursor: comments.data.nextCursor }), safeStatus(400));
+  assert.equal(f.store.pages.length, 3); assert.ok(f.store.pages.every(page => page.limit === 2));
+});
+
+for (const loss of ['author', 'parent', 'member', 'account']) {
+  test(`feed service observes ${loss} loss during final account waits without fresh body or name enrichment`, { timeout: 5000 }, async t => {
+    const f = await fixture(), parent = (await f.post('alice', 'feed_late_parent', 'PRIVATE_LATE_PARENT')).data.entry;
+    await f.comment('bob', parent.id, 'feed_late_reply'); let reads = 0;
+    const held = holdOnce(f.history, 'isAccountAvailable', () => ++reads === 2, true); t.after(() => { held.release(); held.restore(); });
+    const running = loss === 'author' || loss === 'parent' ? f.feed('carol') : f.comments('carol', parent.id);
+    const rejected = loss === 'member' ? assert.rejects(running, denied) : loss === 'account' ? assert.rejects(running, safeStatus(409)) : null;
+    await held.entered;
+    if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+    if (loss === 'parent') await f.point.erase(f.scope('alice', 'feed_late_parent'));
+    if (loss === 'member') await f.leave('carol');
+    if (loss === 'account') { await f.history.deleteAccount('carol'); await f.history.ensureAccount('carol'); }
+    const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/bodies/'), 'A final feed gate fetched payload.'); return read(path); };
+    f.competitions.name = () => assert.fail('A final feed gate fetched a name.'); f.competitions.participantDirectory = () => assert.fail('A final feed gate fetched aliases.');
+    held.release();
+    if (rejected) await rejected; else assert.deepEqual((await running).data.entries, [{ id: parent.id, kind: 'post', removed: true }]);
+  });
+}
+
+test('feed service requires frozen existing accounts and keeps conversation operations closed to Feed kinds and IDs', async () => {
+  const f = await fixture(), post = (await f.post('alice', 'feed_strict_scope')).data.entry, before = structuredClone(f.store.values);
+  await assert.rejects(f.service.feed('alice', undefined, { podId: f.pod.id }), { code: 'ACCOUNT_TARGET_REQUIRED' });
+  await assert.rejects(f.feed('stranger'), denied);
+  await assert.rejects(f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'post', createRequestId: 'feed_legacy_create', content: { text: 'PRIVATE_WRONG_SURFACE' } }), safeStatus(400));
+  await assert.rejects(f.service.reviseOwnById('alice', f.accounts.alice, { podId: f.pod.id, id: post.id, requestId: 'feed_legacy_edit', expectedRevision: 1, content: { text: 'PRIVATE_WRONG_SURFACE' } }), safeStatus(400));
+  await assert.rejects(f.service.remove('alice', f.accounts.alice, { podId: f.pod.id, id: post.id }), safeStatus(400));
+  await assert.rejects(f.service.createFeed('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message', createRequestId: 'feed_wrong_kind', content: { text: 'PRIVATE_WRONG_KIND' } }), safeStatus(400));
+  assert.deepEqual(f.store.values, before);
+});
+
+test('feed service bounded author erasure removes only that author across posts and comments while Pod erasure drains both kinds', async () => {
+  const f = await fixture(), parent = (await f.post('alice', 'feed_erase_parent', 'PRIVATE_PARENT_ERASURE')).data.entry;
+  const retained = (await f.comment('bob', parent.id, 'feed_erase_survivor', 'Independent retained comment')).data.entry;
+  const other = (await f.post('bob', 'feed_erase_other', 'Independent retained post')).data.entry;
+  await f.comment('alice', other.id, 'feed_erase_owned_reply', 'PRIVATE_REPLY_ERASURE');
+  let complete = false;
+  for (let step = 0; step < 64; step++) if ((await f.registry.eraseAuthor(f.accounts.alice, { limit: 20 })).erased) { complete = true; break; }
+  assert.equal(complete, true);
+  assert.equal((await f.comments('bob', parent.id)).data.entries[0].id, retained.id);
+  assert.equal((await f.comments('bob', parent.id)).data.parentRemoved, true);
+  assert.deepEqual((await f.comments('bob', other.id)).data.entries, []);
+  const feed = (await f.feed('bob')).data.entries;
+  assert.ok(feed.some(row => row.id === other.id && row.content.text === 'Independent retained post'));
+  assert.ok(feed.some(row => row.id === parent.id && row.removed === true));
+  assert.equal(JSON.stringify([...f.store.values]).includes('PRIVATE_PARENT_ERASURE'), false);
+  assert.equal(JSON.stringify([...f.store.values]).includes('PRIVATE_REPLY_ERASURE'), false);
+  const exportRows = []; let cursor = null;
+  do { const page = await f.owned.exportPage('bob', f.accounts.bob, { limit: 20, cursor }); exportRows.push(...page.data.entries); cursor = page.data.nextCursor; } while (cursor);
+  assert.deepEqual(exportRows.map(row => row.id).sort(), [other.id, retained.id].sort());
+  complete = false;
+  for (let step = 0; step < 64; step++) if ((await f.registry.erasePod(f.pod.id, { limit: 20 })).erased) { complete = true; break; }
+  assert.equal(complete, true);
+  assert.equal(await f.point.readPublished(f.scope('bob', 'feed_erase_survivor', 'comment', parent.id)), null);
+  assert.equal(await f.point.readPublished(f.scope('bob', 'feed_erase_other')), null);
+});
+
+test('feed service actual canonical Pod deletion includes post and comment bodies through the unchanged shared eraser', async () => {
+  const f = await fixture(), parent = (await f.post('alice', 'feed_delete_pod_parent', 'PRIVATE_CANONICAL_PARENT')).data.entry;
+  await f.comment('bob', parent.id, 'feed_delete_pod_comment', 'PRIVATE_CANONICAL_COMMENT');
+  const otherPod = await f.competitions.createPod(f.accounts.carol, { name: 'Surviving Pod', displayName: 'Carol' });
+  const survivor = await f.service.createFeed('carol', f.accounts.carol, { podId: otherPod.id, kind: 'post', createRequestId: 'feed_surviving_pod', content: { text: 'Survives other Pod deletion' } });
+  let deleted = false;
+  for (let step = 0; step < 64; step++) {
+    try { assert.deepEqual(await f.competitions.deletePod(f.accounts.alice, f.pod.id, { confirmationName: f.pod.name }), { deleted: true }); deleted = true; break; }
+    catch (error) { if (error.code !== 'POD_DELETION_PENDING') throw error; }
+  }
+  assert.equal(deleted, true);
+  await assert.rejects(f.feed('bob'), safeStatus(404));
+  assert.equal(JSON.stringify([...f.store.values]).includes('PRIVATE_CANONICAL_PARENT'), false);
+  assert.equal(JSON.stringify([...f.store.values]).includes('PRIVATE_CANONICAL_COMMENT'), false);
+  const remaining = await f.service.feed('carol', f.accounts.carol, { podId: otherPod.id });
+  assert.equal(remaining.data.entries[0].id, survivor.data.entry.id);
+});
+
+test('feed service rejects malformed and cross-scope point page evidence rather than inventing an anonymous parent', async t => {
+  const original = PodGroupStore.prototype.feedCandidates; t.after(() => { PodGroupStore.prototype.feedCandidates = original; });
+  for (const damage of ['undefined', 'wrong-Pod', 'wrong-kind', 'bad-cursor', 'private-stub']) {
+    const f = await fixture(); await f.post('alice', 'feed_bad_page');
+    PodGroupStore.prototype.feedCandidates = async function(...args) {
+      const page = await original.apply(this, args);
+      if (damage === 'undefined') return undefined;
+      if (damage === 'wrong-Pod') page.candidates[0].scope.podId = 'pod_substituted';
+      if (damage === 'wrong-kind') page.candidates[0].entry.kind = 'message';
+      if (damage === 'bad-cursor') page.nextCursor = 'PRIVATE_CURSOR';
+      if (damage === 'private-stub') page.candidates[0] = { id: page.candidates[0].entry.id, kind: 'post', removed: true, author: { label: 'PRIVATE_AUTHOR' } };
+      return page;
+    };
+    await assert.rejects(f.feed('bob'), safeStatus(503));
+    PodGroupStore.prototype.feedCandidates = original;
+  }
+});
+
+test('feed service consumes projected thread response before binding failures and cannot replay another parent context', async () => {
+  const f = await fixture(), parent = (await f.post('alice', 'feed_batch_parent')).data.entry;
+  await f.comment('bob', parent.id, 'feed_batch_child');
+  const batch = await f.registry.prepareMemberComments(f.accounts.carol, f.pod.id, parent.id);
+  await assert.rejects(f.registry.projectMemberAuthors(f.accounts.carol, f.pod.id, 'feed', batch, () => assert.fail('Wrong purpose acquired aliases.')), safeStatus(400));
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.carol, f.pod.id, 'comments', batch), safeStatus(400));
+  const fresh = await f.registry.prepareMemberComments(f.accounts.carol, f.pod.id, parent.id);
+  await assert.rejects(new PodGroupRegistry({ store: f.store }).finalizeMemberResponse(f.accounts.carol, f.pod.id, 'comments', fresh, undefined, parent.id), safeStatus(400));
+  const raw = await f.registry.finalizeMemberResponse(f.accounts.carol, f.pod.id, 'comments', fresh, undefined, parent.id);
+  assert.equal(raw.parentRemoved, false); assert.equal(raw.entries[0].parentId, parent.id);
+});
+
+for (const boundary of ['projection', 'finalization']) {
+  test(`feed service binds an empty thread batch to the requested parent at ${boundary}`, async () => {
+    const f = await fixture(), parentA = (await f.post('alice', 'feed_bound_parent_a')).data.entry.id;
+    const parentB = (await f.post('bob', 'feed_bound_parent_b')).data.entry.id;
+    await f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, id: parentB });
+    const rawB = await f.registry.prepareMemberComments(f.accounts.carol, f.pod.id, parentB);
+    const project = f.registry.projectMemberAuthors.bind(f.registry);
+    const substituted = boundary === 'projection' ? rawB
+      : await project(f.accounts.carol, f.pod.id, 'comments', rawB, () => new Map(), parentB);
+    if (boundary === 'projection') f.registry.prepareMemberComments = async () => substituted;
+    else f.registry.projectMemberAuthors = async (...args) => { await project(...args); return substituted; };
+    await assert.rejects(f.comments('carol', parentA), safeStatus(400));
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.carol, f.pod.id, 'comments', substituted,
+      boundary === 'projection' ? undefined : () => new Map(), parentB), safeStatus(400));
+  });
+}
+
+for (const parentState of ['removed', 'author-closed', 'unknown', 'foreign-Pod', 'unpublished']) {
+  test(`feed service known ${parentState} parent denies fresh reply before enrolling or saving draft bytes`, async () => {
+    const f = await fixture(); let parentId;
+    if (parentState === 'unknown') parentId = 'post_' + '0'.repeat(64);
+    else if (parentState === 'foreign-Pod') {
+      const pod = await f.competitions.createPod(f.accounts.alice, { name: 'Foreign parent Pod', displayName: 'Alice' });
+      parentId = (await f.service.createFeed('alice', f.accounts.alice, { podId: pod.id, kind: 'post', createRequestId: 'feed_foreign_parent', content: { text: 'Foreign parent' } })).data.entry.id;
+    } else if (parentState === 'unpublished') parentId = (await f.registry.stage(f.scope('alice', 'feed_unpublished_parent'), { text: 'Not published' })).id;
+    else {
+      parentId = (await f.post('alice', 'feed_pre_stage_parent')).data.entry.id;
+      if (parentState === 'removed') await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: parentId });
+      else await f.registry.closeAuthor(f.accounts.alice);
+    }
+    const before = structuredClone(f.store.values);
+    await assert.rejects(f.comment('carol', parentId, 'feed_rejected_draft', 'PRIVATE_UNSAVED_REPLY'), safeStatus(['removed', 'author-closed'].includes(parentState) ? 409 : 404));
+    assert.deepEqual(f.store.values, before, 'A known unavailable parent enrolled or persisted a rejected fresh reply.');
+  });
+}

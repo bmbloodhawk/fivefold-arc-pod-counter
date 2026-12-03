@@ -241,3 +241,9 @@ for (const kind of kinds) {
     });
   }
 }
+
+test('bounded Pod export preserves post and staged comment kinds and parent binding',async()=>{
+  const parentId='post_'+'a'.repeat(64),entries=[{id:parentId,podId:'pod_owned',kind:'post',content:{text:'Owned post'}},{id:'comment_'+'b'.repeat(64),podId:'pod_owned',parentId,kind:'comment',state:'staged',content:{text:'Owned staged comment'}}];
+  const f=fixture({podPages:[{targetAccountId:'acct_fixture',data:{entries,nextCursor:null}}]});await f.start('account');await f.context.$('#exportPodContentButton').onclick();
+  assert.deepEqual(JSON.parse(await f.blobs.at(-1).blob.text()),{entries,hasMore:false});
+});

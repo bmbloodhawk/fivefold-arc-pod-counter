@@ -103,3 +103,35 @@
 .pod-group-view label { display: grid; gap: 6px; min-width: 0; }
 .pod-group-view textarea { min-height: 7rem; resize: vertical; }
 .pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
+
+/* Inline Pod feed uses the existing hub surfaces and native touch controls. */
+.pod-feed-view, .pod-feed-card, .pod-feed-thread { min-width: 0; }
+.pod-feed-view { display: grid; gap: 12px; margin-block: 16px 24px; }
+.pod-feed-view [hidden] { display: none; }
+.pod-feed-view h3, .pod-feed-view p { margin-block: 0 8px; overflow-wrap: anywhere; }
+.pod-feed-view > button { width: 100%; text-align: start; }
+.pod-feed-view button, .pod-feed-view textarea { font: inherit; font-size: max(1rem, 1em); min-height: 48px; }
+.pod-feed-view button { padding: 8px 12px; }
+.pod-feed-list { display: grid; gap: 12px; list-style: none; padding: 0; margin: 0; }
+.pod-feed-card, .pod-feed-provisional { padding: 12px; border: 1px solid color-mix(in srgb, var(--muted) 38%, transparent); border-radius: 10px; background: var(--surface); }
+.pod-feed-provisional { margin-block: 10px; border-style: dashed; }
+.pod-feed-provisional small { display: block; color: var(--muted); }
+.pod-feed-text { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; }
+.pod-feed-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.pod-feed-actions > button { flex: 1 1 80px; min-width: 0; }
+.pod-feed-thread { padding-block-start: 12px; margin-block-start: 8px; border-block-start: 1px solid color-mix(in srgb, var(--muted) 30%, transparent); }
+.pod-feed-comment { padding: 8px; background: var(--surface-raised, var(--surface)); border-inline-start: 2px solid var(--brass); }
+.pod-feed-form { display: grid; gap: 8px; margin-block: 12px; }
+.pod-feed-form textarea { box-sizing: border-box; width: 100%; min-width: 0; min-height: 5rem; resize: vertical; }
+.pod-feed-form label { display: block; }
+.pod-feed-form button[type=submit] { justify-self: end; min-width: 96px; }
+.pod-feed-view [role=status] { min-height: 1.5rem; line-height: 1.5; }.pod-feed-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.pod-feed-heading h3 { margin: 0; }
+.pod-feed-pager { justify-content: flex-end; }
+.pod-feed-pager > button { flex: 0 0 auto; }
+.pod-feed-view > .secondary-action { border-color: var(--brass); color: var(--brass); background: var(--surface); }
+.pod-feed-view button:focus-visible, .pod-feed-view textarea:focus-visible { outline: 2px solid var(--brass); outline-offset: 3px; }
+.pod-feed-view [role=status] { min-height: 0; margin: 0; }
+.pod-feed-view [role=status]:empty { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.pod-feed-pending:empty, .pod-feed-editor:empty { display: none; }.pod-feed-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-block-end: 8px; }
+.pod-feed-meta time { color: var(--muted); font-size: .8rem; }
