@@ -132,6 +132,75 @@ export function classifyAccountDeckRoot(raw, accountId) {
   accountDeckPath(accountId);
   return visible(decode(raw, accountId));
 }
+// Pure UNUSED v2 codec. Row tags choose validation only; they confer no origin/admission authority.
+// Current decode/classifier/encoder/store stay v1-only until a separately coordinated adapter exists.
+const stringifyDeckCodecRow = value => JSON.stringify(value, (_key, item) => Object.is(item, -0) ? JSON.rawJSON('-0') : item);
+function encodeDeckCodecRow(target, value, rowType) {
+  id(target);
+  const body = metadata(detached(value), target, rowType === 'compatible');
+  return stringifyDeckCodecRow({ rowType, metadata: body });
+}
+export const encodeNormalizedDeckRow = (target, value) => encodeDeckCodecRow(target, value, 'normalized');
+export const encodeCompatibleDeckRow = (target, value) => encodeDeckCodecRow(target, value, 'compatible');
+
+// Full private decode retains tagged closing bodies. Ordinary views must never drive serialization/ACKs.
+function decodeDeckCodec(raw, accountId) {
+  try {
+    const value = raw === null ? null : detached(raw);
+    if (!plain(value) || value.schemaVersion !== 2) {
+      const current = decode(value, accountId);
+      return { ...current, decks: Object.fromEntries(Object.entries(current.decks).map(([key, body]) =>
+        [key, { rowType: current.format === 'legacy' ? 'compatible' : 'normalized', metadata: body }])) };
+    }
+    fields(value, ['schemaVersion', 'accountId', 'revision', 'closed'], ['decks', 'closedDecks']);
+    if (value.accountId !== accountId || typeof value.closed !== 'boolean') throw corrupt();
+    revision(value.revision);
+    const stored = value.decks ?? {}, closedDecks = value.closedDecks ?? {};
+    if (!plain(stored) || !plain(closedDecks)) throw corrupt();
+    const entries = Object.entries(stored);
+    for (const [key, json] of entries) { id(key); if (typeof json !== 'string') throw corrupt(); }
+    for (const [key, marker] of Object.entries(closedDecks)) if (id(key) && marker !== true) throw corrupt();
+    // Own descriptors above precede all measurement. Count actual wire whitespace BEFORE parsing.
+    if (Buffer.byteLength(JSON.stringify(stored), 'utf8') > ACCOUNT_DECK_LIMITS.bytes) throw corrupt();
+    const decks = Object.fromEntries(entries.map(([key, json]) => {
+      const wrapper = detached(JSON.parse(json));
+      fields(wrapper, ['rowType', 'metadata']);
+      if (!['normalized', 'compatible'].includes(wrapper.rowType)) throw corrupt();
+      metadata(wrapper.metadata, key, wrapper.rowType === 'compatible');
+      return [key, wrapper];
+    }));
+    const current = { format: 'envelope', schemaVersion: 2, accountId, revision: value.revision, closed: value.closed, decks, closedDecks };
+    bounds(current); return current;
+  } catch { throw corrupt(); }
+}
+export function classifyDeckCodecRoot(raw, accountId) {
+  accountDeckPath(accountId);
+  const current = decodeDeckCodec(raw, accountId);
+  // Literal internal metadata differs from H's immediate normalized DTO and native GET omission.
+  // A future HTTP adapter must own that projection; this pure view never repairs stored metadata.
+  return visible({ ...current, decks: Object.fromEntries(Object.entries(current.decks).map(([key, wrapper]) => [key, wrapper.metadata])) });
+}
+export function reencodeDeckEnvelopeV2(rawEnvelope, accountId) {
+  accountDeckPath(accountId);
+  const current = decodeDeckCodec(rawEnvelope, accountId);
+  if (current.format !== 'envelope') throw corrupt(); // No initialization/conversion authority for legacy/null/{}.
+  bounds(current);
+  const decks = Object.fromEntries(Object.entries(current.decks).map(([key, wrapper]) => [key, stringifyDeckCodecRow(wrapper)]));
+  // Includes wrapper/escaping and negative-zero bytes; no capacity increase, eviction or repair.
+  if (Buffer.byteLength(JSON.stringify(decks), 'utf8') > ACCOUNT_DECK_LIMITS.bytes) throw limit();
+  return { schemaVersion: 2, accountId: current.accountId, revision: current.revision, closed: current.closed,
+    decks, closedDecks: { ...current.closedDecks } };
+}
+export function matchesDeckEnvelopeAck(expectedCandidate, result, accountId) {
+  try {
+    accountDeckPath(accountId);
+    const expected = decodeDeckCodec(expectedCandidate, accountId);
+    if (expected.format !== 'envelope') return false; // Undefined/uncomputed/legacy/null is never an envelope receipt.
+    const acknowledged = decodeDeckCodec(result, accountId);
+    return acknowledged.format === 'envelope' && isDeepStrictEqual(acknowledged, expected);
+  } catch { return false; }
+}
+
 const closed = (current, target) => current.closed || Object.hasOwn(current.closedDecks, target);
 const conflict = () => error('DECK_REVISION_CONFLICT', 'Decks changed; review the current revision.');
 const notClosed = () => error('DECK_NOT_CLOSED', 'Only a permanently closed target can be purged.');

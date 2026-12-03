@@ -429,3 +429,286 @@ test('N1 pure classified view rejects own accessors, foreign scope and raw capac
   assert.throws(() => accountDeckStorage.classifyAccountDeckRoot(oversized, A), code('INVALID_DECK_STATE'));
   assert.equal(executed, 0);
 });
+
+// FFA-SUB-006f: pure codec preparation only. No current reader/writer is switched to v2.
+const codecApis = () => {
+  for (const name of ['encodeNormalizedDeckRow', 'encodeCompatibleDeckRow', 'classifyDeckCodecRoot', 'reencodeDeckEnvelopeV2', 'matchesDeckEnvelopeAck']) {
+    assert.equal(typeof accountDeckStorage[name], 'function', name + ' must be implemented');
+  }
+  return accountDeckStorage;
+};
+const codecEnvelope = (decks = { [X]: row() }, extra = {}, rowType = 'compatible') => ({
+  schemaVersion: 2, accountId: A, revision: 7, closed: false,
+  decks: Object.fromEntries(Object.entries(decks).map(([key, metadata]) => [key, JSON.stringify({ rowType, metadata })])),
+  closedDecks: {}, ...extra,
+});
+const reverseMap = value => Object.fromEntries(Object.entries(value).reverse());
+
+test('v2 codec literal metadata round-trips without tag leakage, defaults or positional repair', () => {
+  const c = codecApis();
+  const variants = [row(), row(X, { favorite: null, archived: null }), row(X, { favorite: false, archived: false }), row(X, { createdAt: -0, updatedAt: -0 }),
+    ...[[], [null, ['R']], [['R']], [[], []], [[], ['R']], [['R'], []]].map(commanderColors => row(X, {
+      commanderName: 'A / B', commanderNames: ['A', 'B'], commanderColors,
+    }))];
+  const omitted = row(); for (const key of ['favorite', 'archived', 'name', 'notes', 'commanderNames', 'commanderColors', 'colors']) delete omitted[key];
+  omitted.commanderName = 'Literal / single name'; variants.push(omitted);
+  const longNames = ['😀'.repeat(120), 'É'.repeat(120)];
+  variants.push(row(X, { commanderName: longNames.join(' / '), commanderNames: longNames, commanderColors: [[], ['R']], notes: '<literal> & café' }));
+  for (const metadata of variants) {
+    const json = c.encodeCompatibleDeckRow(X, metadata);
+    assert.deepEqual(JSON.parse(json), { rowType: 'compatible', metadata });
+    const raw = codecEnvelope({}, { decks: { [X]: json } });
+    const observed = c.classifyDeckCodecRoot(firebaseShape(raw), A);
+    assert.deepEqual(observed.decks, { [X]: metadata });
+    assert.equal(Object.hasOwn(observed.decks[X], 'rowType'), false);
+    assert.equal(Object.hasOwn(observed, 'rowTypes'), false);
+    assert.deepEqual(c.reencodeDeckEnvelopeV2(raw, A), raw);
+  }
+  const strict = row(); const json = c.encodeNormalizedDeckRow(X, strict);
+  assert.deepEqual(JSON.parse(json), { rowType: 'normalized', metadata: strict });
+  const observed = c.classifyDeckCodecRoot(codecEnvelope({}, { decks: { [X]: json } }), A);
+  observed.decks[X].commanderNames[0] = 'Detached'; assert.equal(strict.commanderNames[0], 'Éowyn');
+});
+
+test('v2 codec both profiles keep strict IDs commander invariants timestamps and exact fields', () => {
+  const c = codecApis();
+  const missing = key => { const body = row(); delete body[key]; return body; };
+  const invalidRows = [missing('commanderName'), missing('createdAt'), missing('updatedAt'), row(Y),
+    row(X, { commanderName: 'Mismatch' }), row(X, { commanderNames: [] }), row(X, { commanderNames: ['A', 'B', 'C'] }),
+    row(X, { commanderColors: null }), row(X, { commanderColors: [[], []] }), row(X, { colors: ['R', 'R'] }),
+    row(X, { colors: ['C'] }), row(X, { createdAt: -1 }), row(X, { updatedAt: Number.MAX_SAFE_INTEGER + 1 }),
+    row(X, { createdAt: '1' }), row(X, { name: ' leading' }), row(X, { notes: 'a\nb' }),
+    row(X, { commanderName: 'e\u0301', commanderNames: ['e\u0301'] }), row(X, { notes: 'x'.repeat(501) }),
+    row(X, { favorite: 0 }), row(X, { archived: '' }), row(X, { rowType: 'compatible' })];
+  for (const encode of [c.encodeNormalizedDeckRow, c.encodeCompatibleDeckRow]) {
+    for (const metadata of invalidRows) assert.throws(() => encode(X, metadata), code('INVALID_DECK_REQUEST'));
+    for (const target of ['a', 'deck_', 'deck_bad_id', 'deck_' + 'x'.repeat(81)]) assert.throws(() => encode(target, row(target)), code('INVALID_DECK_REQUEST'));
+  }
+  const relaxed = [missing('favorite'), row(X, { favorite: null }), row(X, { archived: null }), row(X, { commanderColors: [] }), row(X, { commanderColors: [null] })];
+  for (const metadata of relaxed) {
+    assert.throws(() => c.encodeNormalizedDeckRow(X, metadata), code('INVALID_DECK_REQUEST'));
+    assert.deepEqual(JSON.parse(c.encodeCompatibleDeckRow(X, metadata)).metadata, metadata);
+    const raw = codecEnvelope({ [X]: metadata }, {}, 'normalized');
+    assert.throws(() => c.classifyDeckCodecRoot(raw, A), code('INVALID_DECK_STATE'));
+  }
+});
+
+test('v2 codec actual H and native RTDB oracle preserves literal storage and immediate null response separately', async t => {
+  const c = codecApis(); const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  let number = 0; const history = new AccountHistory({ store, createId: () => String(++number), now: () => 1234 });
+  const shapes = [[[], ['R']], [['R'], []], [[], []]], expected = [[null, ['R']], [['R']], undefined];
+  for (let index = 0; index < shapes.length; index++) {
+    const created = await history.createDeck(A, { commanderNames: ['A', 'B'], commanderColors: shapes[index], colors: ['R'] });
+    // Current H requires the explicit complete tuple when native RTDB omitted/truncated its empty slots.
+    const updated = await history.updateDeck(A, created.deckId, { commanderColors: shapes[index], favorite: null, archived: null, name: null, notes: null });
+    for (const key of ['favorite', 'archived', 'name', 'notes']) assert.equal(updated[key], null);
+    const native = (await store.read(accountDeckPath(A)))[created.deckId];
+    for (const key of ['favorite', 'archived', 'name', 'notes']) assert.equal(Object.hasOwn(native, key), false);
+    assert.deepEqual(native.commanderColors, expected[index]);
+    const literal = codecEnvelope({}, { decks: {
+      [created.deckId]: c.encodeCompatibleDeckRow(created.deckId, native),
+      [X]: c.encodeCompatibleDeckRow(X, { ...updated, deckId: X }),
+    } });
+    await store.write('codec-oracle/' + index + '.json', literal);
+    const stored = await store.read('codec-oracle/' + index + '.json');
+    assert.equal(typeof stored.decks[created.deckId], 'string');
+    const observed = c.classifyDeckCodecRoot(stored, A).decks;
+    assert.deepEqual(observed[created.deckId], native);
+    assert.deepEqual(observed[X], { ...updated, deckId: X });
+  }
+  await assert.rejects(history.createDeck(A, { commanderName: 'A', rowType: 'compatible' }), /not allowed/);
+  await assert.rejects(history.updateDeck(A, 'deck_1', { rowType: 'compatible' }), /not allowed/);
+});
+
+test('v2 codec serialization retains full closed bodies markers header and revision without initialization', () => {
+  const c = codecApis();
+  for (const closed of [false, true]) {
+    const raw = envelope({ [X]: row(), [Y]: row(Y) }, { revision: Number.MAX_SAFE_INTEGER, closed, closedDecks: { [X]: true, deck_removed: true } });
+    const before = structuredClone(raw), v2 = c.reencodeDeckEnvelopeV2(raw, A);
+    assert.deepEqual(raw, before); assert.equal(v2.schemaVersion, 2);
+    for (const key of ['accountId', 'revision', 'closed', 'closedDecks']) assert.deepEqual(v2[key], raw[key]);
+    for (const key of [X, Y]) assert.deepEqual(JSON.parse(v2.decks[key]), { rowType: 'normalized', metadata: JSON.parse(raw.decks[key]) });
+    assert.deepEqual(c.classifyDeckCodecRoot(v2, A).decks, closed ? {} : { [Y]: row(Y) });
+    assert.deepEqual(c.reencodeDeckEnvelopeV2(v2, A), v2);
+  }
+  for (const raw of [null, {}, { [X]: row() }]) assert.throws(() => c.reencodeDeckEnvelopeV2(raw, A), code('INVALID_DECK_STATE'));
+  for (const version of [1, 2]) {
+    for (const maps of [{}, { decks: null, closedDecks: null }]) {
+      const raw = { schemaVersion: version, accountId: A, revision: 8, closed: true, ...maps };
+      assert.deepEqual(c.reencodeDeckEnvelopeV2(raw, A), { schemaVersion: 2, accountId: A, revision: 8, closed: true, decks: {}, closedDecks: {} });
+    }
+  }
+  const legacy = { [X]: row(X, { favorite: null }) };
+  assert.deepEqual(c.classifyDeckCodecRoot(legacy, A), accountDeckStorage.classifyAccountDeckRoot(legacy, A));
+  const v1 = envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } });
+  assert.deepEqual(c.classifyDeckCodecRoot(v1, A), accountDeckStorage.classifyAccountDeckRoot(v1, A));
+  const signed = envelope(); signed.decks[X] = JSON.stringify(row()).replace('"createdAt":1', '"createdAt":-0');
+  const retained = c.reencodeDeckEnvelopeV2(signed, A);
+  assert.ok(Object.is(JSON.parse(retained.decks[X]).metadata.createdAt, -0));
+});
+
+test('v2 codec rejects malformed foreign unknown wrappers headers and hidden bodies', () => {
+  const c = codecApis();
+  const bad = [codecEnvelope({}, { schemaVersion: 3 }), codecEnvelope({}, { accountId: B }), codecEnvelope({}, { revision: -1 }),
+    codecEnvelope({}, { revision: Number.MAX_SAFE_INTEGER + 1 }), codecEnvelope({}, { closed: null }), codecEnvelope({}, { extra: true }),
+    codecEnvelope({}, { decks: [] }), codecEnvelope({}, { closedDecks: { [X]: false } }), codecEnvelope({}, { decks: { [X]: row() } }),
+    codecEnvelope({}, { decks: { [X]: '{}' } }), codecEnvelope({}, { decks: { [X]: '{' } }),
+    ...[{ rowType: 'unknown', metadata: row() }, { rowType: 'compatible', metadata: row(), extra: true }, { metadata: row() },
+      { rowType: 'compatible', metadata: row(Y) }, { rowType: 'normalized', metadata: row(X, { favorite: null }) }]
+      .map(body => codecEnvelope({}, { closed: true, closedDecks: { [X]: true }, decks: { [X]: JSON.stringify(body) } }))];
+  for (const raw of bad) {
+    const before = structuredClone(raw);
+    assert.throws(() => c.classifyDeckCodecRoot(raw, A), code('INVALID_DECK_STATE'));
+    assert.throws(() => c.reencodeDeckEnvelopeV2(raw, A), code('INVALID_DECK_STATE'));
+    assert.deepEqual(raw, before); assert.equal(c.matchesDeckEnvelopeAck(raw, raw, A), false);
+  }
+});
+
+test('v2 codec descriptor safety rejects own getters setters symbols functions sparse arrays and cycles without execution', () => {
+  const c = codecApis(); let executed = 0;
+  const getter = object => Object.defineProperty(object, 'name', { enumerable: true, get() { executed++; return 'oops'; } });
+  const arrayGetter = ['R']; Object.defineProperty(arrayGetter, '0', { enumerable: true, get() { executed++; return 'R'; } });
+  const sparse = new Array(1), extended = []; extended.extra = 'R';
+  const numeric = new Array(1); numeric['4294967295'] = 'R';
+  const symbol = row(); symbol[Symbol('extra')] = true;
+  const hidden = row(); Object.defineProperty(hidden, 'extra', { value: 1 });
+  const setter = row(); Object.defineProperty(setter, 'notes', { enumerable: true, set() { executed++; } });
+  const cycle = row(); cycle.notes = cycle;
+  const json = row(X, { toJSON() { executed++; return row(); } });
+  const invalidRows = [getter(row()), row(X, { colors: arrayGetter }), row(X, { colors: sparse }), row(X, { colors: extended }),
+    row(X, { colors: numeric }), symbol, hidden, setter, cycle, json, row(X, { colors: new Set(['R']) })];
+  for (const encode of [c.encodeNormalizedDeckRow, c.encodeCompatibleDeckRow]) {
+    for (const metadata of invalidRows) assert.throws(() => encode(X, metadata), code('INVALID_DECK_REQUEST'));
+  }
+  const rootGetter = codecEnvelope(); Object.defineProperty(rootGetter, 'revision', { enumerable: true, get() { executed++; return 7; } });
+  const mapGetter = codecEnvelope(); Object.defineProperty(mapGetter.decks, X, { enumerable: true, get() { executed++; return '{}'; } });
+  const markerGetter = codecEnvelope(); Object.defineProperty(markerGetter.closedDecks, Y, { enumerable: true, get() { executed++; return true; } });
+  const rootJson = codecEnvelope(); rootJson.toJSON = () => { executed++; return {}; };
+  const legacy = { [X]: row(X, { colors: arrayGetter }) };
+  for (const raw of [rootGetter, mapGetter, markerGetter, rootJson, legacy]) {
+    assert.throws(() => c.classifyDeckCodecRoot(raw, A), code('INVALID_DECK_STATE'));
+    assert.throws(() => c.reencodeDeckEnvelopeV2(raw, A), code('INVALID_DECK_STATE'));
+    assert.equal(c.matchesDeckEnvelopeAck(raw, codecEnvelope(), A), false);
+    assert.equal(c.matchesDeckEnvelopeAck(codecEnvelope(), raw, A), false);
+  }
+  assert.equal(executed, 0);
+});
+
+test('v2 codec measures actual stored UTF8 whitespace before parse and output wrappers with escaping', () => {
+  const c = codecApis(), raw = codecEnvelope(); raw.decks[X] = ' '.repeat(ACCOUNT_DECK_LIMITS.bytes) + raw.decks[X];
+  const parse = JSON.parse; let parses = 0;
+  JSON.parse = (...args) => { parses++; return parse(...args); };
+  try {
+    assert.throws(() => c.classifyDeckCodecRoot(raw, A), code('INVALID_DECK_STATE'));
+    assert.throws(() => c.reencodeDeckEnvelopeV2(raw, A), code('INVALID_DECK_STATE'));
+  } finally { JSON.parse = parse; }
+  assert.equal(parses, 0);
+  assert.equal(c.matchesDeckEnvelopeAck(raw, codecEnvelope(), A), false);
+  const bodies = {}; let candidate, v2Bytes = 0;
+  for (let index = 0; v2Bytes <= ACCOUNT_DECK_LIMITS.bytes; index++) {
+    const key = 'deck_' + index; bodies[key] = row(key, { notes: '"'.repeat(500) }); candidate = envelope(bodies);
+    v2Bytes = Buffer.byteLength(JSON.stringify(codecEnvelope(bodies).decks), 'utf8');
+  }
+  assert.ok(Buffer.byteLength(JSON.stringify(candidate.decks), 'utf8') <= ACCOUNT_DECK_LIMITS.bytes);
+  const before = structuredClone(candidate);
+  assert.throws(() => c.reencodeDeckEnvelopeV2(candidate, A), code('DECK_STORAGE_LIMIT'));
+  assert.deepEqual(candidate, before);
+  const multibyte = codecEnvelope({ [X]: row(X, { notes: '😀'.repeat(500) }) });
+  assert.ok(Buffer.byteLength(JSON.stringify(multibyte.decks), 'utf8') > JSON.stringify(multibyte.decks).length);
+  assert.deepEqual(c.classifyDeckCodecRoot(multibyte, A).decks[X].notes, '😀'.repeat(500));
+});
+
+test('v2 codec reserves union marker capacity without eviction or capacity increase', () => {
+  const c = codecApis();
+  assert.deepEqual(ACCOUNT_DECK_LIMITS, { ids: 1024, bytes: 1024 * 1024, closureBytes: 128 * 1024 });
+  const bodies = Object.fromEntries(Array.from({ length: ACCOUNT_DECK_LIMITS.ids }, (_, index) => ['deck_' + index, row('deck_' + index)]));
+  const markers = Object.fromEntries(Object.keys(bodies).map(key => [key, true]));
+  assert.ok(Buffer.byteLength(JSON.stringify(markers), 'utf8') <= ACCOUNT_DECK_LIMITS.closureBytes);
+  const raw = codecEnvelope(bodies, { closedDecks: markers });
+  assert.deepEqual(c.classifyDeckCodecRoot(raw, A).decks, {});
+  const encoded = c.reencodeDeckEnvelopeV2(raw, A);
+  assert.equal(Object.keys(encoded.decks).length, ACCOUNT_DECK_LIMITS.ids); assert.deepEqual(encoded.closedDecks, markers);
+  const over = structuredClone(raw); over.closedDecks.deck_extra = true;
+  assert.throws(() => c.classifyDeckCodecRoot(over, A), code('INVALID_DECK_STATE'));
+  assert.throws(() => c.reencodeDeckEnvelopeV2(over, A), code('INVALID_DECK_STATE'));
+  assert.equal(Object.keys(raw.closedDecks).length, ACCOUNT_DECK_LIMITS.ids);
+});
+
+test('v2 codec ACK requires a full computed valid envelope and ignores only object insertion order', () => {
+  const c = codecApis(); const expected = codecEnvelope({ [X]: row(), [Y]: row(Y, { colors: ['R', 'G'] }) }, { closedDecks: { [X]: true, deck_gone: true } });
+  const reordered = reverseMap(structuredClone(expected)); reordered.closedDecks = reverseMap(reordered.closedDecks);
+  reordered.decks = reverseMap(reordered.decks);
+  for (const key of Object.keys(reordered.decks)) {
+    const wrapper = JSON.parse(reordered.decks[key]); wrapper.metadata = reverseMap(wrapper.metadata);
+    reordered.decks[key] = JSON.stringify(reverseMap(wrapper));
+  }
+  assert.equal(c.matchesDeckEnvelopeAck(expected, reordered, A), true);
+  assert.equal(c.matchesDeckEnvelopeAck(envelope({ [X]: row() }), envelope({ [X]: row() }), A), true);
+  const wrong = [];
+  for (const extra of [{ schemaVersion: 1 }, { accountId: B }, { revision: 6 }, { closed: true }, { closedDecks: { [X]: true } }]) wrong.push({ ...structuredClone(expected), ...extra });
+  for (const [key, change] of [[X, body => { body.metadata.notes = 'wrong hidden body'; }], [X, body => { body.rowType = 'normalized'; }],
+    [X, body => { delete body.metadata.name; }], [X, body => { body.metadata.favorite = null; }],
+    [Y, body => { body.metadata.colors.reverse(); }]]) {
+    const next = structuredClone(expected), wrapper = JSON.parse(next.decks[key]); change(wrapper); next.decks[key] = JSON.stringify(wrapper); wrong.push(next);
+  }
+  for (const result of [undefined, null, false, 0, '', {}, { [X]: row() }, ...wrong]) assert.equal(c.matchesDeckEnvelopeAck(expected, result, A), false);
+  for (const uncomputed of [undefined, null, false, {}, { [X]: row() }, c.classifyDeckCodecRoot(expected, A)]) {
+    assert.equal(c.matchesDeckEnvelopeAck(uncomputed, expected, A), false);
+  }
+  const empty = codecEnvelope({}, { closed: true });
+  assert.equal(c.matchesDeckEnvelopeAck(empty, { schemaVersion: 2, accountId: A, revision: 7, closed: true }, A), true);
+  const signed = codecEnvelope({}, { decks: { [X]: c.encodeCompatibleDeckRow(X, row(X, { createdAt: -0 })) } });
+  assert.equal(c.matchesDeckEnvelopeAck(signed, codecEnvelope({ [X]: row(X, { createdAt: 0 }) }), A), false);
+  assert.equal(c.matchesDeckEnvelopeAck(signed, structuredClone(signed), A), true);
+});
+
+test('v2 codec current store refuses v2 for every read mutation and terminal path without downgrade', async () => {
+  const raw = codecEnvelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } }), f = fixture(raw);
+  assert.throws(() => accountDeckStorage.classifyAccountDeckRoot(raw, A), code('INVALID_DECK_STATE'));
+  const actions = [() => f.decks.read(A), () => f.decks.readClosingDeck(A, X), () => create(f.decks, 'deck_new', 7),
+    () => patch(f.decks, Y, 7, { notes: 'late' }), () => f.decks.closeDeck(A, Y, 7), () => f.decks.purgeClosedDeck(A, X),
+    () => f.decks.closeAccount(A, 7), () => f.decks.purgeClosedAccount(A)];
+  for (const action of actions) await assert.rejects(action(), code('INVALID_DECK_STATE'));
+  assert.equal(f.writes(), 0); assert.equal(f.raw(), raw);
+  const v1 = fixture(); await create(v1.decks, X, 4);
+  assert.equal(v1.raw().schemaVersion, 1); assert.deepEqual(JSON.parse(v1.raw().decks[X]), row());
+  assert.equal(Object.hasOwn(JSON.parse(v1.raw().decks[X]), 'rowType'), false);
+});
+
+test('v2 codec actual held native H PUT loses with 412 and refuses newly seeded v2 without replay', { timeout: 5000 }, async t => {
+  const entered = deferred(), release = deferred(); let hold = false, conditionalPuts = 0;
+  const path = accountDeckPath(A);
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async request => {
+    if (request.path === '/' + path) { conditionalPuts++; if (hold) { hold = false; entered.resolve(); await release.promise; } }
+  } });
+  t.after(async () => { release.resolve(); await rest.close(); });
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  await store.write(path, { [X]: row(X, { colors: ['R'] }), [Y]: row(Y, { colors: ['R'] }) });
+  const history = new AccountHistory({ store, now: () => 10 });
+  hold = true; const pending = history.updateDeck(A, Y, { notes: 'late' }).then(value => ({ value }), error => ({ error }));
+  assert.equal(await Promise.race([entered.promise.then(() => true), pending.then(() => false)]), true);
+  const seeded = codecEnvelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } });
+  try { await store.write(path, seeded); } finally { release.resolve(); }
+  const result = await pending;
+  assert.equal(rest.conflicts, 1); assert.equal(result.error?.code, 'INVALID_DECK_STATE'); assert.equal(conditionalPuts, 1);
+  assert.deepEqual(rest.read(path), seeded);
+  await assert.rejects(history.decks(A), code('INVALID_DECK_STATE'));
+  assert.deepEqual(rest.read(path), seeded);
+});
+
+test('v2 codec keeps current H legacy purge null ACK valid only after its callback computed null', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  const path = accountDeckPath(A), accountPath = 'account-history/accounts/' + A + '.json', gamesPath = 'account-history/games/' + A + '.json';
+  const history = new AccountHistory({ store });
+  await store.write(path, { [X]: row() }); await store.write(accountPath, { accountId: A }); await store.write(gamesPath, { game_saved: { gameId: 'game_saved' } });
+  const update = store.update.bind(store); let calls = 0;
+  store.update = async (target, change) => { if (target === path) { calls++; return null; } return update(target, change); };
+  await assert.rejects(history.purgeDeletionTarget(A), code('DECK_METADATA_UNCONFIRMED'));
+  assert.equal(calls, 1); assert.deepEqual(await store.read(path), firebaseShape({ [X]: row() }));
+  assert.deepEqual(await store.read(accountPath), { accountId: A }); assert.deepEqual(await store.read(gamesPath), { game_saved: { gameId: 'game_saved' } });
+  store.update = async (target, change) => { if (target === path) calls++; return update(target, change); };
+  assert.deepEqual(await history.purgeDeletionTarget(A), { targetAccountId: A, purged: true });
+  assert.equal(calls, 2); assert.equal(await store.read(path), null); assert.equal(await store.read(accountPath), null); assert.equal(await store.read(gamesPath), null);
+});
