@@ -712,3 +712,196 @@ test('v2 codec keeps current H legacy purge null ACK valid only after its callba
   assert.deepEqual(await history.purgeDeletionTarget(A), { targetAccountId: A, purged: true });
   assert.equal(calls, 2); assert.equal(await store.read(path), null); assert.equal(await store.read(accountPath), null); assert.equal(await store.read(gamesPath), null);
 });
+
+const adapterStore = storage => new accountDeckStorage.VersionedAccountDeckStore({ store: storage });
+
+test('deck adapter keeps strict and history-derived updates distinct across both envelope versions', async () => {
+  for (const initial of [envelope({ [X]: row() }), codecEnvelope({ [X]: row() }, {}, 'normalized')]) {
+    const f = fixture(initial), store = adapterStore(f.storage), captured = await store.capture(A, X);
+    assert.equal(captured.target, X);
+    assert.equal(captured.rowType, 'normalized');
+    const nullable = row(X, { favorite: null, archived: null, createdAt: 1, updatedAt: -0 });
+    await assert.rejects(patch(store, X, captured.revision, { favorite: null }), code('INVALID_DECK_REQUEST'));
+    await assert.rejects(store.patchFromHistory(A, X, captured, row(X, { colors: ['C'] })), code('INVALID_DECK_REQUEST'));
+    if (initial.schemaVersion === 1) {
+      await assert.rejects(store.patchFromHistory(A, X, captured, nullable), code('DECK_CONVERSION_REQUIRED'));
+      assert.equal(f.writes(), 0);
+      await store.patchFromHistory(A, X, captured, row(X, { updatedAt: -0 }));
+      assert.equal(f.raw().schemaVersion, 1);
+      assert.ok(Object.is(JSON.parse(f.raw().decks[X]).updatedAt, -0));
+    } else {
+      const saved = await store.patchFromHistory(A, X, captured, nullable);
+      assert.deepEqual(saved.decks[X], nullable);
+      assert.deepEqual(JSON.parse(f.raw().decks[X]), { rowType: 'compatible', metadata: nullable });
+      await store.patchFromHistory(A, X, await store.capture(A, X), row());
+      assert.equal(JSON.parse(f.raw().decks[X]).rowType, 'compatible');
+    }
+    const next = await store.capture(A, Y);
+    await store.createFromHistory(A, Y, next, row(Y));
+    const created = JSON.parse(f.raw().decks[Y]);
+    assert.deepEqual(created, initial.schemaVersion === 1 ? row(Y) : { rowType: 'normalized', metadata: row(Y) });
+    await assert.rejects(store.patchFromHistory(A, Y, next, row(Y)), code('DECK_REVISION_CONFLICT'));
+  }
+});
+
+test('deck adapter checks original tag, row, account, version and revision inside its conditional write', async () => {
+  const source = codecEnvelope();
+  for (const winner of [
+    codecEnvelope({}, { revision: 8 }),
+    codecEnvelope({ [X]: row(X, { notes: 'Changed' }) }),
+    codecEnvelope({ [X]: row() }, {}, 'normalized'),
+    envelope({ [X]: row() }, { revision: 7 }),
+    { [X]: row() }, null,
+  ]) {
+    let calls = 0;
+    const store = adapterStore({ read: async () => source, update: async (_path, change) => { calls++; return change(winner); } });
+    const captured = await store.capture(A, X);
+    await assert.rejects(store.patchFromHistory(A, X, captured, row(X, { notes: 'Late' })), code('DECK_REVISION_CONFLICT'));
+    assert.equal(calls, 1);
+    await assert.rejects(store.patchFromHistory(B, X, captured, row()), code('INVALID_DECK_REQUEST'));
+    await assert.rejects(store.patchFromHistory(A, Y, captured, row(Y)), code('INVALID_DECK_REQUEST'));
+    assert.equal(calls, 1);
+  }
+});
+
+test('deck adapter terminal primitives retain hidden bodies, irreversible fences and saturated revisions', async () => {
+  for (const seed of [envelope, codecEnvelope]) {
+    const raw = seed({ [X]: row(), [Y]: row(Y) }, { revision: Number.MAX_SAFE_INTEGER });
+    const f = fixture(raw), store = adapterStore(f.storage);
+    await assert.rejects(patch(store, X, raw.revision, { notes: 'late' }), code('DECK_STORAGE_LIMIT'));
+    await store.closeDeck(A, X, raw.revision);
+    assert.deepEqual((await store.read(A)).decks, { [Y]: row(Y) });
+    assert.deepEqual(await store.readClosingDeck(A, X), row());
+    assert.equal(f.raw().decks[X], raw.decks[X]);
+    await store.purgeClosedDeck(A, X);
+    assert.equal(f.raw().closedDecks[X], true);
+    await assert.rejects(create(store, X, raw.revision), code('DECK_CLOSED'));
+    await store.closeAccount(A, raw.revision);
+    assert.deepEqual(await store.readClosingDeck(A, Y), row(Y));
+    await store.purgeClosedAccount(A);
+    const state = await store.read(A);
+    assert.equal(state.schemaVersion, raw.schemaVersion);
+    assert.equal(state.revision, Number.MAX_SAFE_INTEGER);
+    assert.equal(state.closed, true);
+    assert.deepEqual(state.closedDecks, { [X]: true });
+    assert.deepEqual(state.decks, {});
+  }
+  for (const raw of [null, {}, { [X]: row() }]) {
+    const f = fixture(raw), store = adapterStore(f.storage);
+    assert.equal((await store.capture(A, X)).format, 'legacy');
+    for (const operation of [() => create(store, X, 0), () => store.closeDeck(A, X), () => store.closeAccount(A)]) {
+      await assert.rejects(operation(), code('DECK_CONVERSION_REQUIRED'));
+    }
+    assert.equal(f.writes(), 0);
+  }
+});
+
+test('deck adapter rejects unknown and wrong full receipts after one logical update', async () => {
+  const initial = codecEnvelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [Y]: true } });
+  for (const fault of ['hidden', 'tag', 'marker', 'revision', 'null', 'uncomputed', 'lost']) {
+    let calls = 0;
+    const store = adapterStore({ read: async () => initial, async update(_path, change) {
+      calls++;
+      if (fault === 'uncomputed') return initial;
+      const next = structuredClone(change(initial));
+      if (fault === 'lost') throw Error('Lost ACK');
+      if (fault === 'null') return null;
+      if (fault === 'hidden') next.decks[Y] = accountDeckStorage.encodeCompatibleDeckRow(Y, row(Y, { notes: 'Wrong' }));
+      if (fault === 'tag') next.decks[Y] = accountDeckStorage.encodeNormalizedDeckRow(Y, row(Y));
+      if (fault === 'marker') delete next.closedDecks[Y];
+      if (fault === 'revision') next.revision--;
+      return next;
+    } });
+    const captured = await store.capture(A, X);
+    await assert.rejects(store.patchFromHistory(A, X, captured, row(X, { notes: 'Edited' })),
+      fault === 'lost' ? /Lost ACK/ : code('DECK_ACK_UNCONFIRMED'));
+    assert.equal(calls, 1);
+  }
+});
+
+test('deck adapter compares the exact captured revision including signed zero', async () => {
+  const source = codecEnvelope({ [X]: row() }, { revision: -0 });
+  const winner = { ...source, revision: 0 };
+  const store = adapterStore({ read: async () => source, update: async (_path, change) => change(winner) });
+  const captured = await store.capture(A, X);
+  await assert.rejects(store.patchFromHistory(A, X, captured, row()), code('DECK_REVISION_CONFLICT'));
+});
+
+test('deck adapter native close and purge retain v1/v2 fences across fresh instances', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const storage = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  storage.accessToken = async () => 'local-fixture-only';
+  const path = accountDeckPath(A);
+  for (const seed of [envelope, codecEnvelope]) {
+    const original = seed({ [X]: row(), [Y]: row(Y) }, { revision: Number.MAX_SAFE_INTEGER - 1 });
+    await storage.write(path, original);
+    await adapterStore(storage).closeDeck(A, X, original.revision);
+    assert.deepEqual(await adapterStore(storage).readClosingDeck(A, X), row());
+    const closing = await storage.read(path);
+    assert.equal(closing.decks[X], original.decks[X]);
+    assert.equal(closing.revision, Number.MAX_SAFE_INTEGER);
+    await adapterStore(storage).purgeClosedDeck(A, X);
+    const purged = await storage.read(path);
+    assert.equal(Object.hasOwn(purged.decks, X), false);
+    assert.equal(purged.decks[Y], original.decks[Y]);
+    assert.deepEqual(purged.closedDecks, { [X]: true });
+    await adapterStore(storage).closeAccount(A, Number.MAX_SAFE_INTEGER);
+    assert.deepEqual(await adapterStore(storage).readClosingDeck(A, Y), row(Y));
+    await adapterStore(storage).purgeClosedAccount(A);
+    const final = await storage.read(path);
+    assert.deepEqual(final, { schemaVersion: original.schemaVersion, accountId: A, revision: Number.MAX_SAFE_INTEGER,
+      closed: true, closedDecks: { [X]: true } });
+    await assert.rejects(create(adapterStore(storage), Y, Number.MAX_SAFE_INTEGER), code('DECK_ACCOUNT_CLOSED'));
+  }
+});
+
+test('deck adapter held native terminal PUT refuses a competing acknowledged revision', { timeout: 5000 }, async t => {
+  const path = accountDeckPath(A), entered = deferred(), release = deferred();
+  let attempts = 0;
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async request => {
+    if (request.path === '/' + path) { attempts++; entered.resolve(); await release.promise; }
+  } });
+  t.after(async () => { release.resolve(); await rest.close(); });
+  const storage = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  storage.accessToken = async () => 'local-fixture-only';
+  const seed = codecEnvelope(), target = adapterStore(storage);
+  await storage.write(path, seed);
+  const pending = target.closeDeck(A, X, seed.revision).then(() => null, failure => failure);
+  assert.equal(await Promise.race([entered.promise.then(() => true), pending.then(() => false)]), true);
+  const winner = codecEnvelope({ [X]: row(X, { notes: 'New revision' }) }, { revision: 8, closedDecks: { [Y]: true } });
+  try { await storage.write(path, winner); } finally { release.resolve(); }
+  assert.equal((await pending)?.code, 'DECK_REVISION_CONFLICT');
+  assert.equal(attempts, 1);
+  assert.equal(rest.conflicts, 1);
+  assert.deepEqual(await storage.read(path), winner);
+});
+
+test('deck adapter refuses excessive output bytes and marker union without eviction', async () => {
+  const bytes = value => Buffer.byteLength(JSON.stringify(value));
+  const rows = {};
+  let length = bytes(rows), over;
+  for (let index = 0; ; index++) {
+    const key = 'deck_' + index;
+    const body = row(key, { notes: '"'.repeat(500) });
+    const json = accountDeckStorage.encodeNormalizedDeckRow(key, body);
+    const increment = bytes({ [key]: json }) - 2 + Number(index > 0);
+    if (length + increment > ACCOUNT_DECK_LIMITS.bytes) { over = body; break; }
+    rows[key] = json;
+    length += increment;
+  }
+  const raw = codecEnvelope({}, { decks: rows, closedDecks: { deck_0: true } });
+  const f = fixture(raw), store = adapterStore(f.storage);
+  assert.ok(bytes(rows) <= ACCOUNT_DECK_LIMITS.bytes);
+  await assert.rejects(create(store, over.deckId, raw.revision, over), code('DECK_STORAGE_LIMIT'));
+  assert.equal(f.raw(), raw);
+  const markers = Object.fromEntries(Array.from({ length: ACCOUNT_DECK_LIMITS.ids }, (_, n) => ['deck_' + n, true]));
+  const full = codecEnvelope({}, { closedDecks: markers });
+  const fenced = fixture(full);
+  await assert.rejects(adapterStore(fenced.storage).closeDeck(A, X), code('DECK_STORAGE_LIMIT'));
+  assert.equal(fenced.raw(), full);
+  const surplus = codecEnvelope();
+  surplus.decks[X] = ' '.repeat(ACCOUNT_DECK_LIMITS.bytes) + surplus.decks[X];
+  const invalid = fixture(surplus);
+  await assert.rejects(adapterStore(invalid.storage).closeDeck(A, X, 7), code('INVALID_DECK_STATE'));
+  assert.equal(invalid.writes(), 0);
+});

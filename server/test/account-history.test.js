@@ -760,3 +760,414 @@ for (const operation of ['updateDeck', 'removeDeck']) test(`N1 capture ${operati
     : f.history.removeDeck(f.accountId, target), /Deck is invalid/);
   assert.equal(coercions, 0); assert.equal(reads, 0);
 });
+
+// FFA-SUB-006h: explicit server-only adapter opt-in; default refusal controls above remain intact.
+async function adapterFixture(version = 2, options = {}) {
+  const f = await n1Fixture({ envelope: version !== 'legacy', ...options });
+  if (version === 2) {
+    await f.store.update(f.path, raw => ({ ...raw, schemaVersion: 2,
+      decks: Object.fromEntries(Object.entries(raw.decks).map(([key, json]) => [key, JSON.stringify({ rowType: 'normalized', metadata: JSON.parse(json) })])) }));
+  }
+  let ids = 0, clock = 100;
+  f.history = new AccountHistory({ store: f.store, versionedDecks: true, now: () => clock, createId: () => 'adapter-' + ++ids });
+  f.events.length = 0;
+  return { ...f, ids: () => ids, setClock: value => { clock = value; } };
+}
+
+test('adapter actual opted H reads v2 live and archived rows while retaining closed-body privacy', async () => {
+  const f = await adapterFixture(2);
+  assert.deepEqual(await f.history.decks(f.accountId), [f.live]);
+  assert.deepEqual(await f.history.decks(f.accountId, { includeArchived: true }), [f.live, f.archived]);
+  const exported = await f.history.export(f.accountId);
+  assert.deepEqual(exported.decks, [f.live, f.archived]);
+  assert.equal(JSON.stringify(exported).includes('HIDDEN RECONSTRUCTIVE NOTES'), false);
+});
+
+test('adapter actual opted H creates and patches v1 without converting unrelated or closed rows', async () => {
+  const f = await adapterFixture(1), before = structuredClone(await f.store.read(f.path));
+  const created = await f.history.createDeck(f.accountId, { commanderName: '  Café   captain ', colors: ['R', 'R'], notes: '  Keep  land ' });
+  assert.equal(created.commanderName, 'Café captain'); assert.deepEqual(created.colors, ['R']); assert.equal(created.notes, 'Keep land');
+  assert.equal(created.favorite, false); assert.equal(created.deckId, 'deck_adapter-1');
+  const changed = await f.history.updateDeck(f.accountId, created.deckId, { notes: ' Updated  plan ' });
+  assert.equal(changed.notes, 'Updated plan');
+  const raw = await f.store.read(f.path);
+  assert.equal(raw.schemaVersion, 1); assert.equal(raw.revision, before.revision + 2);
+  assert.deepEqual(raw.closedDecks, before.closedDecks);
+  for (const key of Object.keys(before.decks)) assert.equal(raw.decks[key], before.decks[key]);
+});
+
+for (const [reader, call] of Object.entries(n1ReaderCalls)) test(`adapter actual opted v2 ${reader} consumes flat live metadata without hidden bodies`, async () => {
+  const f = await adapterFixture(2);
+  const result = await call(f);
+  const text = JSON.stringify(result) ?? '';
+  for (const privatePart of ['HIDDEN PRIVATE BODY', 'HIDDEN RECONSTRUCTIVE NOTES', '"rowType"', '"closedDecks"']) assert.equal(text.includes(privatePart), false);
+  if (reader === 'earnedSkinAwards') assert.deepEqual(result, { 'color-wheel': 'new' });
+  if (reader === 'studioSkinChoices') assert.equal(result[0].state, 'new');
+  if (reader === 'saveGame') assert.equal(result.deckId, f.live.deckId);
+  if (reader === 'summary') assert.deepEqual(result.deckStats.map(item => item.deckId), [f.live.deckId, f.archived.deckId]);
+  if (['recoverAppearanceHistory', 'saveCompletedGame', 'preserveLegacyAwards'].includes(reader)) {
+    const progress = await f.store.read(n1Path('verified-progress', f.accountId));
+    assert.deepEqual(progress.legacyColors, f.live.colors); assert.equal(progress.awards['color-wheel'].historical, true);
+  }
+});
+
+test('adapter opted v2 closed metadata cannot grant color awards or game membership', async () => {
+  const f = await adapterFixture(2, { liveColors: ['G'] });
+  assert.deepEqual(await f.history.earnedSkinAwards(f.accountId, ['color-wheel']), {});
+  assert.equal((await f.history.studioSkinChoices(f.accountId, n1Release))[0].state, 'locked');
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.history.saveGame(f.accountId, { tableSize: 4, won: false, deckId: f.hidden.deckId }), /Deck is invalid/);
+  assert.deepEqual(f.store.values, before);
+  const closed = await adapterFixture(2, { closed: true });
+  assert.deepEqual(await closed.history.decks(closed.accountId, { includeArchived: true }), []);
+  assert.deepEqual((await closed.history.summary(closed.accountId)).deckStats, []);
+  assert.deepEqual((await closed.history.export(closed.accountId)).decks, []);
+});
+
+test('adapter opted v1 incompatible null result is refused before color-award side effects', async () => {
+  const f = await adapterFixture(1), before = structuredClone(f.store.values); let awards = 0;
+  const preserve = f.history.preserveLegacyAwards.bind(f.history);
+  f.history.preserveLegacyAwards = async (...args) => { awards++; return preserve(...args); };
+  await assert.rejects(f.history.updateDeck(f.accountId, f.live.deckId, { colors: ['G'], favorite: null }), { code: 'DECK_CONVERSION_REQUIRED' });
+  assert.equal(awards, 0); assert.deepEqual(f.store.values, before);
+  assert.equal(f.events.some(event => event.method === 'update' || event.method === 'write'), false);
+});
+
+test('adapter opted PATCH preserves missing and positional compatible tuples and export literals', async () => {
+  for (const version of ['legacy', 2]) for (const paired of [undefined, [], [null, ['R']], [['R']]]) {
+    const f = await adapterFixture(version), metadata = n1Row(f.live.deckId, { favorite: null, archived: null, colors: [], name: null, notes: null });
+    if (paired === undefined) { delete metadata.commanderNames; delete metadata.commanderColors; metadata.commanderName = 'Literal / single'; }
+    else { metadata.commanderNames = ['A', 'B']; metadata.commanderName = 'A / B'; metadata.commanderColors = paired; }
+    delete metadata.favorite;
+    await f.store.update(f.path, raw => version === 'legacy' ? { ...raw, [metadata.deckId]: metadata }
+      : { ...raw, decks: { ...raw.decks, [metadata.deckId]: JSON.stringify({ rowType: 'compatible', metadata }) } });
+    f.events.length = 0;
+    const changed = await f.history.updateDeck(f.accountId, metadata.deckId, { notes: ' Updated  café ' });
+    const expected = { ...metadata, notes: 'Updated café', updatedAt: 100 };
+    assert.deepEqual(changed, expected);
+    const raw = await f.store.read(f.path), literal = version === 'legacy' ? raw[metadata.deckId] : JSON.parse(raw.decks[metadata.deckId]).metadata;
+    assert.deepEqual(literal, expected);
+    if (version === 2) assert.equal(JSON.parse(raw.decks[metadata.deckId]).rowType, 'compatible');
+    assert.deepEqual((await f.history.export(f.accountId)).decks.find(item => item.deckId === metadata.deckId), expected);
+    if (version === 2) {
+      const projected = (await f.history.decks(f.accountId)).find(item => item.deckId === metadata.deckId);
+      for (const key of ['favorite', 'archived', 'name', 'colors']) assert.equal(Object.hasOwn(projected, key), false);
+      assert.deepEqual(projected.commanderColors, paired === undefined || paired.length === 0 ? undefined : paired);
+    }
+  }
+});
+
+test('adapter opted explicit tuple changes keep input normalization and reject incomplete commander-count changes', async () => {
+  const f = await adapterFixture(2), before = structuredClone(await f.store.read(f.path));
+  await assert.rejects(f.history.updateDeck(f.accountId, f.live.deckId, { commanderNames: ['A', 'B'] }));
+  assert.deepEqual(await f.store.read(f.path), before);
+  const changed = await f.history.updateDeck(f.accountId, f.live.deckId, { commanderNames: ['  Café ', ' B  captain '], commanderColors: [['R', 'R'], []], colors: ['R', 'R'], notes: '  Keep  land ' });
+  assert.deepEqual(changed.commanderNames, ['Café', 'B captain']); assert.equal(changed.commanderName, 'Café / B captain');
+  assert.deepEqual(changed.commanderColors, [['R'], []]); assert.deepEqual(changed.colors, ['R']); assert.equal(changed.notes, 'Keep land');
+  const literal = JSON.parse((await f.store.read(f.path)).decks[f.live.deckId]);
+  assert.equal(literal.rowType, 'normalized'); assert.deepEqual(literal.metadata, changed);
+  const after = structuredClone(f.store.values);
+  for (const input of [{ rowType: 'compatible' }, { schemaVersion: 2 }, { revision: 99 }, { accountId: 'acct_other' }]) {
+    await assert.rejects(f.history.updateDeck(f.accountId, f.live.deckId, input), /not allowed/);
+    await assert.rejects(f.history.createDeck(f.accountId, { commanderName: 'A', ...input }), /not allowed/);
+  }
+  assert.deepEqual(f.store.values, after);
+});
+
+test('adapter opted v2 normalized rows move to compatible only for actual H null results and never expose tags', async () => {
+  const f = await adapterFixture(2), before = structuredClone(await f.store.read(f.path));
+  const changed = await f.history.updateDeck(f.accountId, f.live.deckId, { favorite: null, archived: null, name: null, notes: null });
+  for (const key of ['favorite', 'archived', 'name', 'notes']) assert.equal(changed[key], null);
+  const raw = await f.store.read(f.path), encoded = JSON.parse(raw.decks[f.live.deckId]);
+  assert.equal(raw.schemaVersion, 2); assert.equal(raw.revision, before.revision + 1); assert.equal(encoded.rowType, 'compatible');
+  assert.deepEqual(encoded.metadata, changed); assert.deepEqual(raw.closedDecks, before.closedDecks);
+  for (const key of [f.archived.deckId, f.hidden.deckId]) assert.equal(raw.decks[key], before.decks[key]);
+  const read = (await f.history.decks(f.accountId)).find(item => item.deckId === f.live.deckId);
+  for (const key of ['favorite', 'archived', 'name', 'notes', 'rowType']) assert.equal(Object.hasOwn(read, key), false);
+  assert.deepEqual((await f.history.export(f.accountId)).decks.find(item => item.deckId === f.live.deckId), changed);
+  const strictAgain = await f.history.updateDeck(f.accountId, f.live.deckId, { favorite: false, archived: false, name: 'Restored', notes: 'Restored' });
+  assert.equal(JSON.parse((await f.store.read(f.path)).decks[f.live.deckId]).rowType, 'compatible');
+  assert.deepEqual((await f.history.decks(f.accountId)).find(item => item.deckId === f.live.deckId), strictAgain);
+});
+
+test('adapter actual native null DTO GET omission and literal v2 export stay distinct for all paired shapes', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  const legacy = new AccountHistory({ store, now: () => 100 }), opted = new AccountHistory({ store, versionedDecks: true, now: () => 100 });
+  for (const [index, paired] of [[[], ['R']], [['R'], []], [[], []]].entries()) {
+    const left = 'acct_native-' + index, right = 'acct_literal-' + index;
+    const body = n1Row('deck_pair', { commanderName: 'A / B', commanderNames: ['A', 'B'], commanderColors: paired, colors: ['R'] });
+    await store.write(accountDeckPath(left), { [body.deckId]: body });
+    await store.write(accountDeckPath(right), { schemaVersion: 2, accountId: right, revision: 8, closed: false,
+      decks: { [body.deckId]: JSON.stringify({ rowType: 'normalized', metadata: body }) }, closedDecks: {} });
+    const input = { commanderColors: paired, favorite: null, archived: null, name: null, notes: null, colors: [] };
+    const expected = await legacy.updateDeck(left, body.deckId, input), actual = await opted.updateDeck(right, body.deckId, input);
+    assert.deepEqual(actual, expected);
+    for (const key of ['favorite', 'archived', 'name', 'notes']) assert.equal(actual[key], null);
+    assert.deepEqual(await opted.decks(right), await legacy.decks(left));
+    const raw = await store.read(accountDeckPath(right)); assert.deepEqual(JSON.parse(raw.decks[body.deckId]).metadata, actual);
+    assert.deepEqual((await opted.export(right)).decks, [actual]);
+    assert.deepEqual(actual.commanderColors, paired);
+  }
+});
+
+test('adapter opted legacy roots stay legacy while valid v1 and v2 creates keep their own format', async () => {
+  for (const version of ['legacy', 1, 2]) {
+    const f = await adapterFixture(version), before = await f.store.read(f.path);
+    const created = await f.history.createDeck(f.accountId, { commanderName: '  Éowyn ', notes: '  Keep  land ' });
+    assert.equal(created.favorite, false); assert.equal(created.name, null); assert.equal(created.notes, 'Keep land');
+    assert.deepEqual(created.commanderColors, [[]]); assert.deepEqual(created.colors, []);
+    const raw = await f.store.read(f.path);
+    if (version === 'legacy') { assert.equal(Object.hasOwn(raw, 'schemaVersion'), false); assert.deepEqual(raw[created.deckId], created); }
+    else { assert.equal(raw.schemaVersion, version); assert.equal(raw.revision, before.revision + 1);
+      const encoded = JSON.parse(raw.decks[created.deckId]); assert.deepEqual(version === 2 ? encoded.metadata : encoded, created);
+      if (version === 2) assert.equal(encoded.rowType, 'normalized'); }
+  }
+});
+
+test('adapter opted capture rejects changed envelope revision version or target across award waits', async () => {
+  for (const version of [1, 2]) for (const mode of ['revision', 'version', 'target']) {
+    const f = await adapterFixture(version), entered = n1Deferred(), release = n1Deferred();
+    f.history.preserveLegacyAwards = async () => { entered.resolve(); await release.promise; };
+    const input = { colors: ['G'], notes: 'CAPTURED' };
+    const pending = f.history.updateDeck(f.accountId, f.live.deckId, input).then(value => ({ value }), error => ({ error }));
+    assert.equal(await Promise.race([entered.promise.then(() => true), pending.then(() => false)]), true);
+    input.notes = 'MUTATED'; input.colors.push('R'); f.setClock(999);
+    await f.store.update(f.path, raw => {
+      const next = structuredClone(raw);
+      if (mode === 'revision') next.revision++;
+      if (mode === 'version') { next.schemaVersion = version === 1 ? 2 : 1; next.decks = Object.fromEntries(Object.entries(next.decks).map(([key, json]) => {
+        const decoded = JSON.parse(json), body = version === 1 ? decoded : decoded.metadata;
+        return [key, JSON.stringify(version === 1 ? { rowType: 'normalized', metadata: body } : body)];
+      })); }
+      if (mode === 'target') { const decoded = JSON.parse(next.decks[f.live.deckId]); (version === 2 ? decoded.metadata : decoded).notes = 'WINNER'; next.decks[f.live.deckId] = JSON.stringify(decoded); }
+      return next;
+    });
+    const winner = structuredClone(await f.store.read(f.path)); release.resolve(); const result = await pending;
+    assert.equal(result.error?.code, 'DECK_REVISION_CONFLICT'); assert.deepEqual(await f.store.read(f.path), winner);
+  }
+});
+
+test('adapter opted successful patch detaches input and captures time before award awaits', async () => {
+  const f = await adapterFixture(2), entered = n1Deferred(), release = n1Deferred();
+  f.history.preserveLegacyAwards = async () => { entered.resolve(); await release.promise; };
+  const input = { notes: 'CAPTURED', colors: ['G'] }, pending = f.history.updateDeck(f.accountId, f.live.deckId, input);
+  await entered.promise; input.notes = 'MUTATED'; input.colors.push('R'); f.setClock(999); release.resolve();
+  const result = await pending; assert.equal(result.notes, 'CAPTURED'); assert.deepEqual(result.colors, ['G']); assert.equal(result.updatedAt, 100);
+});
+
+for (const version of [1, 2]) for (const operation of ['removeDeck', 'closeDeletionTarget', 'purgeDeletionTarget', 'deleteAccount']) {
+  test(`adapter opted ${operation} refuses v${version} before every destructive or award effect without real lifecycle`, async () => {
+    for (const target of ['live', 'missing']) {
+      const f = await adapterFixture(version); let awards = 0;
+      f.history.preserveLegacyAwards = async () => { awards++; throw new Error('Award side effect reached'); };
+      const before = structuredClone(f.store.values); f.events.length = 0;
+      const call = operation === 'removeDeck' ? () => f.history.removeDeck(f.accountId, target === 'live' ? f.live.deckId : 'deck_foreign')
+        : operation === 'deleteAccount' ? () => f.history.deleteAccount('n1-subject') : () => f.history[operation](f.accountId);
+      await assert.rejects(call(), { code: 'DECK_LIFECYCLE_UNAVAILABLE', status: 503 });
+      assert.equal(awards, 0); assert.deepEqual(f.store.values, before); assert.deepEqual(f.events, []);
+    }
+  });
+}
+
+test('adapter opted legacy null purge requires the computed exact candidate and preserves later records on unknown ACK', async () => {
+  for (const computed of [false, true]) {
+    const f = await adapterFixture('legacy'), update = f.store.update.bind(f.store), before = structuredClone(f.store.values); let metadataCalls = 0;
+    f.store.update = async (path, change) => { if (path !== f.path) return update(path, change); metadataCalls++; return computed ? update(path, change) : null; };
+    if (computed) { assert.deepEqual(await f.history.purgeDeletionTarget(f.accountId), { targetAccountId: f.accountId, purged: true }); assert.equal(await f.store.read(f.path), null); }
+    else { await assert.rejects(f.history.purgeDeletionTarget(f.accountId), { code: 'DECK_METADATA_UNCONFIRMED' }); assert.deepEqual(f.store.values, before); }
+    assert.equal(metadataCalls, 1);
+  }
+});
+
+async function adapterNativeRace(t, version, operation, winnerChange) {
+  const entered = n1Deferred(), release = n1Deferred(), accountId = 'acct_adapter-native', path = accountDeckPath(accountId);
+  let hold = false, conditionalPuts = 0, ids = 0, ticks = 0; const candidates = [];
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async request => {
+    if (request.path === '/' + path) { conditionalPuts++; if (hold) { hold = false; entered.resolve(); await release.promise; } }
+  } });
+  t.after(async () => { release.resolve(); await rest.close(); });
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  const body = n1Row('deck_live'), hidden = n1Row('deck_hidden');
+  const initial = version === 'legacy' ? { [body.deckId]: body } : { schemaVersion: version, accountId, revision: 9, closed: false,
+    decks: Object.fromEntries([body, hidden].map(metadata => [metadata.deckId, JSON.stringify(version === 2 ? { rowType: 'normalized', metadata } : metadata)])), closedDecks: { [hidden.deckId]: true } };
+  await store.write(path, initial);
+  const update = store.update.bind(store);
+  store.update = (target, change) => update(target, raw => { const next = change(raw); if (target === path) candidates.push(structuredClone(next)); return next; });
+  const history = new AccountHistory({ store, versionedDecks: true, createId: () => 'stable-' + ++ids, now: () => 100 + ++ticks });
+  hold = true;
+  const pending = (operation === 'create' ? history.createDeck(accountId, { commanderName: 'New', colors: ['R'] })
+    : history.updateDeck(accountId, body.deckId, { notes: 'CAPTURED' })).then(value => ({ value }), error => ({ error }));
+  assert.equal(await Promise.race([entered.promise.then(() => true), pending.then(() => false)]), true, 'Actual H must reach native conditional PUT');
+  let winner;
+  try { winner = winnerChange(structuredClone(initial)); await store.write(path, winner); } finally { release.resolve(); }
+  const result = await pending;
+  assert.equal(rest.conflicts, 1);
+  return { store, rest, accountId, path, body, initial, winner: firebaseShape(winner), result, candidates, conditionalPuts, ids, ticks };
+}
+
+for (const version of ['legacy', 1, 2]) for (const operation of ['create', 'patch']) {
+  test(`adapter native412 ${operation} ${version} keeps captured identity time and revision policy`, { timeout: 5000 }, async t => {
+    const f = await adapterNativeRace(t, version, operation, raw => version === 'legacy' ? { ...raw, deck_other: n1Row('deck_other') }
+      : { ...raw, revision: raw.revision + 1 });
+    if (version === 'legacy') {
+      assert.equal(f.result.error, undefined); assert.equal(f.conditionalPuts, 2);
+      const raw = await f.store.read(f.path); assert.deepEqual(raw.deck_other, n1Row('deck_other'));
+      const target = operation === 'create' ? 'deck_stable-1' : f.body.deckId;
+      if (operation === 'create') {
+        assert.equal(f.ids, 1); assert.equal(f.result.value.createdAt, 101); assert.equal(f.result.value.updatedAt, 102);
+        assert.deepEqual(f.candidates.map(candidate => [candidate[target].deckId, candidate[target].createdAt, candidate[target].updatedAt]), [[target, 101, 102], [target, 101, 102]]);
+      } else { assert.equal(f.result.value.updatedAt, 101); assert.equal(raw[target].notes, 'CAPTURED'); }
+    } else {
+      assert.equal(f.result.error?.code, 'DECK_REVISION_CONFLICT'); assert.equal(f.conditionalPuts, 1);
+      assert.deepEqual(await f.store.read(f.path), f.winner);
+      if (operation === 'create') {
+        assert.equal(f.ids, 1); const decoded = JSON.parse(f.candidates[0].decks['deck_stable-1']);
+        const body = version === 2 ? decoded.metadata : decoded; assert.equal(body.createdAt, 101); assert.equal(body.updatedAt, 102);
+      }
+    }
+  });
+}
+
+for (const [from, to] of [['legacy', 1], ['legacy', 2], [1, 2], [2, 1]]) {
+  test(`adapter native412 capture ${from} never crosses to ${to} or issues a second PUT`, { timeout: 5000 }, async t => {
+    const f = await adapterNativeRace(t, from, 'patch', raw => {
+      const rows = from === 'legacy' ? raw : Object.fromEntries(Object.entries(raw.decks).map(([key, json]) => [key, from === 2 ? JSON.parse(json).metadata : JSON.parse(json)]));
+      return { schemaVersion: to, accountId: 'acct_adapter-native', revision: from === 'legacy' ? 0 : raw.revision, closed: false,
+        decks: Object.fromEntries(Object.entries(rows).map(([key, metadata]) => [key, JSON.stringify(to === 2 ? { rowType: 'normalized', metadata } : metadata)])),
+        closedDecks: from === 'legacy' ? {} : raw.closedDecks };
+    });
+    assert.equal(typeof f.result.error?.code, 'string'); assert.equal(f.conditionalPuts, 1); assert.deepEqual(await f.store.read(f.path), f.winner);
+  });
+}
+
+for (const operation of ['createDeck', 'updateDeck']) for (const ack of ['uncomputed', 'undefined', 'null', 'false', 'stale', 'wrong-hidden', 'wrong-tag', 'missing-marker', 'wrong-revision']) {
+  test(`adapter opted v2 ${operation} ${ack} ACK never confirms or automatically replays`, async () => {
+    const f = await adapterFixture(2), before = structuredClone(await f.store.read(f.path)), update = f.store.update.bind(f.store); let calls = 0;
+    f.store.update = async (path, change) => {
+      if (path !== f.path) return update(path, change); calls++;
+      if (ack === 'uncomputed') return before;
+      const result = await update(path, change);
+      if (ack === 'undefined') return undefined; if (ack === 'null') return null; if (ack === 'false') return false; if (ack === 'stale') return before;
+      const wrong = structuredClone(result);
+      if (ack === 'missing-marker') wrong.closedDecks = {};
+      else if (ack === 'wrong-revision') wrong.revision--;
+      else { const wrapper = JSON.parse(wrong.decks[f.hidden.deckId]);
+        if (ack === 'wrong-hidden') wrapper.metadata.notes = 'WRONG HIDDEN ACK'; else wrapper.rowType = 'compatible';
+        wrong.decks[f.hidden.deckId] = JSON.stringify(wrapper); }
+      return wrong;
+    };
+    const call = operation === 'createDeck' ? f.history.createDeck(f.accountId, { commanderName: 'New', colors: ['R'] })
+      : f.history.updateDeck(f.accountId, f.live.deckId, { notes: 'CAPTURED' });
+    await assert.rejects(call, error => error.status === 503 && ['DECK_ACK_UNCONFIRMED', 'DECK_METADATA_UNCONFIRMED'].includes(error.code));
+    assert.equal(calls, 1);
+    assert.equal(f.events.some(event => event.path === f.path && event.method === 'write'), false);
+  });
+}
+
+test('adapter opted H ACK accepts reordered maps while preserving v2 row tags and hidden bodies', async () => {
+  const f = await adapterFixture(2), update = f.store.update.bind(f.store);
+  f.store.update = async (path, change) => {
+    const result = await update(path, change); if (path !== f.path) return result;
+    const reversed = Object.fromEntries(Object.entries(result).reverse());
+    reversed.closedDecks = Object.fromEntries(Object.entries(result.closedDecks).reverse());
+    reversed.decks = Object.fromEntries(Object.entries(result.decks).reverse().map(([key, json]) => {
+      const wrapper = JSON.parse(json); wrapper.metadata = Object.fromEntries(Object.entries(wrapper.metadata).reverse());
+      return [key, JSON.stringify(Object.fromEntries(Object.entries(wrapper).reverse()))];
+    }));
+    return reversed;
+  };
+  const result = await f.history.updateDeck(f.accountId, f.live.deckId, { notes: 'CONFIRMED' });
+  assert.equal(result.notes, 'CONFIRMED');
+});
+
+test('adapter opted explicit colors retain existing H iterable normalization semantics', async () => {
+  const normal = await n1Fixture({ envelope: false }), opted = await adapterFixture('legacy');
+  const expected = await normal.history.updateDeck(normal.accountId, normal.live.deckId, { colors: 'RRU' });
+  const actual = await opted.history.updateDeck(opted.accountId, opted.live.deckId, { colors: 'RRU' });
+  assert.deepEqual(expected.colors, ['R', 'U']); assert.deepEqual(actual, expected);
+});
+
+for (const operation of ['removeDeck', 'closeDeletionTarget', 'purgeDeletionTarget', 'deleteAccount']) {
+  test(`adapter opted ${operation} rejects corrupt or foreign metadata before every effect`, async () => {
+    for (const foreign of [false, true]) {
+      const f = await adapterFixture(2);
+      await f.store.write(f.path, foreign ? { ...(await f.store.read(f.path)), accountId: 'acct_other' } : { schemaVersion: 99 });
+      const before = structuredClone(f.store.values); f.events.length = 0;
+      const call = operation === 'removeDeck' ? () => f.history.removeDeck(f.accountId, f.live.deckId)
+        : operation === 'deleteAccount' ? () => f.history.deleteAccount('n1-subject') : () => f.history[operation](f.accountId);
+      await assert.rejects(call(), { code: 'INVALID_DECK_STATE', status: 503 });
+      assert.deepEqual(f.store.values, before); assert.deepEqual(f.events, []);
+    }
+  });
+}
+
+for (const version of [1, 2]) test(`adapter pre-award revision exhaustion v${version} rejects colors and text before any effect`, async () => {
+  const f = await adapterFixture(version);
+  await f.store.update(f.path, raw => ({ ...raw, revision: Number.MAX_SAFE_INTEGER }));
+  const before = structuredClone(f.store.values); f.events.length = 0; let awards = 0;
+  f.history.preserveLegacyAwards = async () => {
+    awards++; const path = n1Path('accounts', f.accountId);
+    await f.store.write(path, { ...(await f.store.read(path)), syntheticAwardEffect: true });
+  };
+  await assert.rejects(f.history.updateDeck(f.accountId, f.live.deckId, { colors: ['G'], notes: 'Updated text' }), { code: 'DECK_STORAGE_LIMIT' });
+  assert.equal(awards, 0, 'Known exhausted revision must refuse before legacy award preservation');
+  assert.deepEqual(f.events, []); assert.deepEqual(f.store.values, before);
+});
+
+test('adapter pre-award valid near-cap v2 rejects escaped output growth before any effect or hidden-row loss', async () => {
+  const { ACCOUNT_DECK_LIMITS, classifyDeckCodecRoot } = await import('../src/account-deck-store.js');
+  const f = await adapterFixture(2), raw = structuredClone(await f.store.read(f.path));
+  const rowString = (key, count) => JSON.stringify({ rowType: 'normalized', metadata: n1Row(key, { notes: '"'.repeat(count) }) });
+  const entryBytes = (key, json) => Buffer.byteLength(JSON.stringify(key) + ':' + JSON.stringify(json), 'utf8');
+  let size = Buffer.byteLength(JSON.stringify(raw.decks), 'utf8'), index = 0;
+  while (true) {
+    const key = 'deck_capacity-' + index++, json = rowString(key, 500), extra = entryBytes(key, json) + 1;
+    if (size + extra > ACCOUNT_DECK_LIMITS.bytes) {
+      let low = 1, high = 500, fitting = 0;
+      while (low <= high) {
+        const count = Math.floor((low + high) / 2);
+        if (size + entryBytes(key, rowString(key, count)) + 1 <= ACCOUNT_DECK_LIMITS.bytes) { fitting = count; low = count + 1; }
+        else high = count - 1;
+      }
+      if (fitting) { const final = rowString(key, fitting); raw.decks[key] = final; size += entryBytes(key, final) + 1; }
+      break;
+    }
+    raw.decks[key] = json; size += extra;
+  }
+  assert.equal(Buffer.byteLength(JSON.stringify(raw.decks), 'utf8'), size);
+  assert.ok(size <= ACCOUNT_DECK_LIMITS.bytes); assert.ok(ACCOUNT_DECK_LIMITS.bytes - size < 1024);
+  assert.equal(raw.closedDecks[f.hidden.deckId], true);
+  const visible = classifyDeckCodecRoot(raw, f.accountId); assert.equal(Object.hasOwn(visible.decks, f.hidden.deckId), false);
+  const projected = structuredClone(raw), wrapper = JSON.parse(projected.decks[f.live.deckId]);
+  wrapper.metadata = { ...wrapper.metadata, colors: ['G'], notes: '"'.repeat(500), updatedAt: 100 };
+  projected.decks[f.live.deckId] = JSON.stringify(wrapper);
+  assert.ok(Buffer.byteLength(JSON.stringify(projected.decks), 'utf8') > ACCOUNT_DECK_LIMITS.bytes);
+  await f.store.write(f.path, raw);
+  const before = structuredClone(f.store.values); f.events.length = 0; let awards = 0;
+  f.history.preserveLegacyAwards = async () => {
+    awards++; const path = n1Path('accounts', f.accountId);
+    await f.store.write(path, { ...(await f.store.read(path)), syntheticAwardEffect: true });
+  };
+  await assert.rejects(f.history.updateDeck(f.accountId, f.live.deckId, { colors: ['G'], notes: '"'.repeat(500) }), { code: 'DECK_STORAGE_LIMIT' });
+  assert.equal(awards, 0, 'Known output budget failure must refuse before legacy award preservation');
+  assert.deepEqual(f.events, []); assert.deepEqual(f.store.values, before);
+});
+
+test('adapter projected v2 GET sorts nullable favorite like actual native legacy while owned export stays literal', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only';
+  const legacyAccount = 'acct_native-order', literalAccount = 'acct_literal-order';
+  const older = n1Row('deck_older', { favorite: true, updatedAt: 10 }), newer = n1Row('deck_newer', { favorite: null, updatedAt: 20 });
+  await store.write(accountDeckPath(legacyAccount), { [older.deckId]: older, [newer.deckId]: newer });
+  await store.write(accountDeckPath(literalAccount), { schemaVersion: 2, accountId: literalAccount, revision: 4, closed: false,
+    decks: { [older.deckId]: JSON.stringify({ rowType: 'normalized', metadata: older }), [newer.deckId]: JSON.stringify({ rowType: 'compatible', metadata: newer }) }, closedDecks: {} });
+  const normal = new AccountHistory({ store, now: () => 100 }), opted = new AccountHistory({ store, versionedDecks: true, now: () => 100 });
+  const native = await normal.decks(legacyAccount), visible = await opted.decks(literalAccount);
+  assert.deepEqual(native.map(item => item.deckId), [newer.deckId, older.deckId]);
+  assert.equal(Object.hasOwn(native[0], 'favorite'), false);
+  assert.deepEqual(visible, native, 'Public v2 sorting must use the actual projected values');
+  const exported = await opted.export(literalAccount);
+  assert.deepEqual(exported.decks, [older, newer], 'Owned export keeps literal null and literal favorite sorting');
+  assert.equal(JSON.parse((await store.read(accountDeckPath(literalAccount))).decks[newer.deckId]).metadata.favorite, null);
+});

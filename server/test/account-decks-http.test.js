@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { accountDeckPath } from '../src/account-deck-store.js';
+import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
+import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { createRealtimeServer } from '../src/app.js';
 
 const PATH = '/api/account/decks';
@@ -13,10 +16,9 @@ const paired = {
   notes: ' Private   opening plan ', favorite: true,
 };
 
-async function fixture(t) {
+async function fixture(t, { store = new MemoryAccountHistoryStore(), versionedDecks = false } = {}) {
   let id = 0;
-  const store = new MemoryAccountHistoryStore();
-  const history = new AccountHistory({ store, now: () => NOW, createId: () => `fixture-${++id}` });
+  const history = new AccountHistory({ store, ...(versionedDecks && { versionedDecks }), now: () => NOW, createId: () => `fixture-${++id}` });
   const alice = await history.ensureAccount('alice');
   const bob = await history.ensureAccount('bob');
   const verified = [];
@@ -243,4 +245,121 @@ test('DELETE account games still reaches its neighboring route without removing 
   assert.deepEqual((await f.request()).data, { decks: [deck] });
   assert.deepEqual(await f.history.summary(f.bob), otherBefore);
   assert.ok(otherBefore.games.some(item => item.gameId === otherGame.gameId));
+});
+
+// Exercise the actual authenticated app using the already-seeded Alice and Bob account mappings.
+async function nativeAdapterFixture(t) {
+  const rest = await startCompetitionRestFixture();
+  t.after(() => rest.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  store.accessToken = async () => 'local-fixture-only';
+  return { ...(await fixture(t, { store, versionedDecks: true })), rest };
+}
+
+test('adapter HTTP POST/PATCH responses, subsequent GET and owned export preserve their own deck shapes', async t => {
+  const f = await nativeAdapterFixture(t);
+  const path = accountDeckPath(f.alice);
+  await f.store.write(path, { schemaVersion: 2, accountId: f.alice, revision: 6, closed: false });
+  const created = await f.request(PATH, { method: 'POST', body: {
+    commanderNames: ['Éowyn', 'Nadier'], commanderColors: [[], ['R']], notes: '  Café   notes ',
+  } });
+  assert.equal(created.status, 201);
+  const deck = created.data.deck;
+  assert.deepEqual(deck, { deckId: deck.deckId, commanderName: 'Éowyn / Nadier', commanderNames: ['Éowyn', 'Nadier'],
+    commanderColors: [[], ['R']], name: null, colors: [], notes: 'Café notes', favorite: false, createdAt: NOW, updatedAt: NOW });
+  const item = PATH + '/' + deck.deckId;
+  const changed = await f.request(item, { method: 'PATCH', body: { notes: null, favorite: null, archived: null } });
+  const literal = { ...deck, notes: null, favorite: null, archived: null };
+  assert.equal(changed.status, 200);
+  assert.deepEqual(changed.data, { deck: literal });
+  const stored = await f.store.read(path);
+  assert.equal(stored.schemaVersion, 2);
+  assert.equal(stored.revision, 8);
+  assert.deepEqual(JSON.parse(stored.decks[deck.deckId]), { rowType: 'compatible', metadata: literal });
+  const visible = { deckId: deck.deckId, commanderName: deck.commanderName, commanderNames: deck.commanderNames,
+    commanderColors: [null, ['R']], createdAt: NOW, updatedAt: NOW };
+  assert.deepEqual((await f.request()).data, { decks: [visible] });
+  assert.deepEqual((await f.request('/api/account/export')).data.export.decks, [literal]);
+  assert.deepEqual((await f.request(PATH + '?accountId=' + f.alice, { token: 'bob' })).data, { decks: [] });
+  assert.deepEqual((await f.request('/api/account/export', { token: 'bob' })).data.export.decks, []);
+  for (const [method, url] of [['POST', PATH], ['PATCH', item]]) {
+    const body = method === 'POST' ? { commanderName: 'A', rowType: 'compatible' } : { notes: 'B', rowType: 'compatible' };
+    const denied = await f.request(url, { method, body });
+    assert.ok(denied.status >= 400);
+  }
+  assert.deepEqual(await f.store.read(path), stored);
+});
+
+test('adapter authenticated legacy and v1 requests retain format and v1 refuses nullable flags', async t => {
+  const f = await nativeAdapterFixture(t);
+  const path = accountDeckPath(f.alice);
+  const body = { commanderName: 'Alela', colors: ['U'], notes: '  Owner note ' };
+  const legacy = await f.request(PATH, { method: 'POST', body });
+  assert.equal(legacy.status, 201);
+  const target = legacy.data.deck.deckId;
+  const stored = await f.store.read(path);
+  assert.equal(Object.hasOwn(stored, 'schemaVersion'), false);
+  assert.deepEqual((await f.request()).data, { decks: [stored[target]] });
+  const removed = await f.request(PATH + '/' + target, { method: 'DELETE' });
+  assert.equal(removed.status, 204);
+  assert.equal(await f.store.read(path), null);
+  await f.store.write(path, { schemaVersion: 1, accountId: f.alice, revision: 9, closed: false });
+  const v1 = await f.request(PATH, { method: 'POST', body });
+  assert.equal(v1.status, 201);
+  const deck = v1.data.deck, item = PATH + '/' + deck.deckId;
+  assert.equal(deck.name, null);
+  assert.deepEqual(deck.commanderColors, [[]]);
+  assert.deepEqual((await f.request()).data, { decks: [deck] });
+  const changed = await f.request(item, { method: 'PATCH', body: { notes: ' New  note ' } });
+  assert.deepEqual(changed.data, { deck: { ...deck, notes: 'New note' } });
+  const before = await f.store.read(path);
+  const count = f.rest.calls.length;
+  const incompatible = await f.request(item, { method: 'PATCH', body: { archived: null } });
+  assert.equal(incompatible.status, 503);
+  assert.equal(incompatible.data.error.code, 'DECK_CONVERSION_REQUIRED');
+  assert.deepEqual(f.rest.calls.slice(count).filter(call => call.method !== 'GET'), []);
+  assert.deepEqual(await f.store.read(path), before);
+  assert.equal(before.schemaVersion, 1);
+  assert.equal(before.revision, 11);
+  assert.deepEqual(JSON.parse(before.decks[deck.deckId]), changed.data.deck);
+});
+
+test('adapter HTTP DELETE of an envelope requires lifecycle before award or metadata writes', async t => {
+  const f = await nativeAdapterFixture(t);
+  const path = accountDeckPath(f.alice);
+  const row = { deckId: 'deck_retained', commanderName: 'Alela', favorite: false, createdAt: NOW, updatedAt: NOW };
+  for (const version of [1, 2]) {
+    await f.store.write(path, { schemaVersion: version, accountId: f.alice, revision: 3, closed: false,
+      decks: { [row.deckId]: JSON.stringify(version === 1 ? row : { rowType: 'normalized', metadata: row }) } });
+    const before = await f.store.read(path), count = f.rest.calls.length;
+    const removed = await f.request(PATH + '/' + row.deckId, { method: 'DELETE' });
+    assert.equal(removed.status, 503);
+    assert.equal(removed.data.error.code, 'DECK_LIFECYCLE_UNAVAILABLE');
+    assert.deepEqual(f.rest.calls.slice(count).filter(call => call.method !== 'GET'), []);
+    assert.deepEqual(await f.store.read(path), before);
+  }
+});
+
+test('adapter HTTP unknown PATCH acknowledgement returns an error without replaying a committed native update', async t => {
+  const f = await nativeAdapterFixture(t);
+  const path = accountDeckPath(f.alice);
+  const row = { deckId: 'deck_private', commanderName: 'Ayla', notes: 'Before', favorite: false, createdAt: NOW, updatedAt: NOW };
+  await f.store.write(path, { schemaVersion: 2, accountId: f.alice, revision: 6, closed: false,
+    decks: { [row.deckId]: JSON.stringify({ rowType: 'normalized', metadata: row }) } });
+  let updates = 0;
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (target, change) => {
+    const acknowledged = await update(target, change);
+    if (target !== path) return acknowledged;
+    updates++;
+    return undefined;
+  };
+  const result = await f.request(PATH + '/' + row.deckId, { method: 'PATCH', body: { notes: 'After' } });
+  assert.equal(updates, 1);
+  assert.equal(result.status, 503);
+  assert.equal(Object.hasOwn(result.data, 'deck'), false);
+  assert.ok(result.data.error);
+  const committed = await f.store.read(path);
+  assert.equal(committed.revision, 7);
+  assert.deepEqual(JSON.parse(committed.decks[row.deckId]).metadata, { ...row, notes: 'After' });
 });

@@ -9,14 +9,14 @@ const definition = name => ({ name, trackers: [{ id: 'count', kind: 'count', lab
 const subjectPath = subject => `account-history/subjects/${createHash('sha256').update(subject).digest('hex')}.json`;
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
 const code = name => e => e?.code === name;
-async function fixture() {
+async function fixture({ versionedDecks = false } = {}) {
   const backing = new MemoryAccountHistoryStore(); let beforeReturn = null, afterUpdate = null, serial = 0;
   const store = {
     read: async path => { const value = structuredClone(await backing.read(path)); await beforeReturn?.(path, value); return value; },
     write: (...args) => backing.write(...args),
     update: async (...args) => { const value = await backing.update(...args); await afterUpdate?.(...args); return value; },
   };
-  const history = new AccountHistory({ store, createId: () => ++serial === 1 ? 'owner_1' : String(serial) });
+  const history = new AccountHistory({ store, ...(versionedDecks && { versionedDecks }), createId: () => ++serial === 1 ? 'owner_1' : String(serial) });
   const accountId = await history.ensureAccount('provider');
   const deck = await history.createDeck(accountId, { commanderName: 'Alela' });
   const second = await history.createDeck(accountId, { commanderName: 'Brion' });
@@ -212,4 +212,22 @@ test('semantic snapshot comparison still treats tracker array order as meaningfu
     value.profiles[f.deck.deckId] = JSON.stringify(body);
   } });
   await assert.rejects(f.owned.export('provider', f.accountId), code('TRACKER_SETUP_CHANGED'));
+});
+test('adapter tracker saves accept live and archived v2 members and reject closed source or account membership', async () => {
+  const f = await fixture({ versionedDecks: true });
+  const path = 'account-history/decks/' + f.accountId + '.json';
+  const archived = { ...f.second, archived: true };
+  const hidden = { ...f.deck, deckId: 'deck_hidden', notes: 'hidden source' };
+  const envelope = { schemaVersion: 2, accountId: f.accountId, revision: 6, closed: false,
+    decks: Object.fromEntries([f.deck, archived, hidden].map(metadata => [
+      metadata.deckId, JSON.stringify({ rowType: 'normalized', metadata }),
+    ])), closedDecks: { [hidden.deckId]: true } };
+  await f.store.write(path, envelope);
+  await f.setups.save(f.accountId, f.deck.deckId, { revision: 3, definition: definition('Live member') });
+  await f.setups.save(f.accountId, f.second.deckId, { revision: 4, definition: definition('Archived member') });
+  const before = structuredClone(await f.store.read(trackerSetupPath(f.accountId)));
+  await assert.rejects(f.setups.save(f.accountId, hidden.deckId, { revision: 5, definition: definition('Hidden source') }), code('TRACKER_OWNER_REQUIRED'));
+  await f.store.write(path, { ...envelope, closed: true });
+  await assert.rejects(f.setups.save(f.accountId, f.deck.deckId, { revision: 5, definition: definition('Closed account') }), code('TRACKER_OWNER_REQUIRED'));
+  assert.deepEqual(await f.store.read(trackerSetupPath(f.accountId)), before);
 });

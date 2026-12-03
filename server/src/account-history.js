@@ -1,4 +1,4 @@
-import { accountDeckPath, classifyAccountDeckRoot, detachAccountDeckData } from './account-deck-store.js';
+import { VersionedAccountDeckStore, accountDeckPath, classifyAccountDeckRoot, detachAccountDeckData } from './account-deck-store.js';
 import { recordedAward, studioRewardStatus } from './studio-reward-evidence.js';
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from 'node:util';
@@ -31,6 +31,22 @@ const normalizeDeckCommanderColors = (value, count) => {
   if (!Array.isArray(value) || value.length !== count || value.some(colors => !Array.isArray(colors) || colors.some(color => !["W", "U", "B", "R", "G"].includes(color)))) throw new TypeError("Commander colors are invalid");
   return value.map(colors => [...new Set(colors)]);
 };
+
+// Only the public list of v2 decks emulates native RTDB omission. H and owned export use literal rows.
+function publicDeckRow(deck) {
+  const row = { ...deck };
+  for (const key of ['name', 'notes', 'favorite', 'archived']) {
+    if (row[key] === null) delete row[key];
+  }
+  if (row.colors?.length === 0) delete row.colors;
+  if (row.commanderColors) {
+    const slots = row.commanderColors.map(colors => colors?.length ? colors : null);
+    while (slots.length && slots.at(-1) === null) slots.pop();
+    if (slots.length) row.commanderColors = slots;
+    else delete row.commanderColors;
+  }
+  return row;
+}
 
 const COUNTER_TOTAL_KEYS = ["poison", "energy", "radiation", "commanderDamage"];
 const UTC_DAY_MS = 86_400_000;
@@ -375,13 +391,29 @@ export function accountHistoryStoreForEnvironment(store, appEnv) {
 }
 
 export class AccountHistory {
-  constructor({ store, now = () => Date.now(), createId = () => randomUUID() } = {}) {
+  #versionedDecks;
+  constructor({ store, now = () => Date.now(), createId = () => randomUUID(), versionedDecks = false } = {}) {
     if (!store?.read || !store?.write || !store?.update) throw new TypeError("Account history requires storage with conditional updates");
     this.store = store; this.now = now; this.createId = createId;
+    if (versionedDecks === true) this.#versionedDecks = new VersionedAccountDeckStore({ store });
+  }
+
+  async #deckRoot(accountId) {
+    if (this.#versionedDecks) return this.#versionedDecks.read(accountId);
+    return classifyAccountDeckRoot(await this.store.read(decksPath(accountId)), accountId);
   }
 
   async #deckRows(accountId) {
-    return classifyAccountDeckRoot(await this.store.read(decksPath(accountId)), accountId).decks;
+    return (await this.#deckRoot(accountId)).decks;
+  }
+
+  // The canonical lifecycle must bind the original target before an envelope deletion can start.
+  async #legacyDeletionRows(accountId) {
+    const current = await this.#deckRoot(accountId);
+    if (this.#versionedDecks && current.format !== 'legacy') {
+      throw Object.assign(new Error('Deck deletion requires the account lifecycle.'), { code: 'DECK_LIFECYCLE_UNAVAILABLE', status: 503 });
+    }
+    return current.decks;
   }
 
   async #legacyDeckChange(accountId, change) {
@@ -822,6 +854,13 @@ export class AccountHistory {
     if (input.favorite != null && typeof input.favorite !== "boolean") throw new TypeError("Favorite is invalid");
     const deckId = `deck_${this.createId()}`;
     const deck = { deckId, commanderName, commanderNames, commanderColors, name: text(input.name, 120), colors, notes: text(input.notes, 500), favorite: input.favorite === true, createdAt: this.now(), updatedAt: this.now() };
+    if (this.#versionedDecks) {
+      const captured = await this.#versionedDecks.capture(accountId, deckId);
+      if (captured.format === 'envelope') {
+        await this.#versionedDecks.createFromHistory(accountId, deckId, captured, deck);
+        return deck;
+      }
+    }
     await this.#legacyDeckChange(accountId, decks => {
       if (Object.hasOwn(decks, deckId)) throw Object.assign(new Error('Deck already exists.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
       return { ...decks, [deckId]: deck };
@@ -830,23 +869,58 @@ export class AccountHistory {
   }
 
   async decks(accountId, { includeArchived = false } = {}) {
-    return Object.values((await this.#deckRows(accountId)) || {}).filter(deck => includeArchived || !deck.archived).sort((a, b) => Number(b.favorite) - Number(a.favorite) || b.updatedAt - a.updatedAt);
+    return this.#listDecks(accountId, includeArchived, true);
+  }
+
+  async #listDecks(accountId, includeArchived, publicRead) {
+    const root = await this.#deckRoot(accountId);
+    const listed = Object.values(root.decks).filter(deck => includeArchived || !deck.archived);
+    const rows = publicRead && root.schemaVersion === 2 ? listed.map(publicDeckRow) : listed;
+    return rows.sort((a, b) => Number(b.favorite) - Number(a.favorite) || b.updatedAt - a.updatedAt);
   }
 
   async updateDeck(accountId, deckId, input = {}) {
     decksPath(accountId); input = detachAccountDeckData(input);
     if (typeof deckId !== "string" || !/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId)) throw new TypeError("Deck is invalid");
     const updatedAt = this.now();
-    const decks = await this.#deckRows(accountId); const deck = decks[deckId]; if (!deck) throw new TypeError("Deck is invalid");
+    const captured = this.#versionedDecks ? await this.#versionedDecks.capture(accountId, deckId) : await this.#deckRoot(accountId);
+    const deck = captured.decks[deckId];
+    if (!deck) throw new TypeError("Deck is invalid");
     const extra = Object.keys(input).find(key => !["favorite", "archived", "commanderNames", "commanderColors", "name", "colors", "notes"].includes(key)); if (extra) throw new TypeError(`Deck field is not allowed: ${extra}`);
     if (input.favorite != null && typeof input.favorite !== "boolean" || input.archived != null && typeof input.archived !== "boolean") throw new TypeError("Deck update is invalid");
-    const commanderNames = input.commanderNames === undefined ? deck.commanderNames : input.commanderNames.map(value => text(value, 120));
-    if (!Array.isArray(commanderNames) || commanderNames.length < 1 || commanderNames.length > 2 || commanderNames.some(name => !name)) throw new TypeError("Commander names are invalid");
-    const commanderColors = input.commanderColors === undefined ? normalizeDeckCommanderColors(deck.commanderColors, commanderNames.length) : normalizeDeckCommanderColors(input.commanderColors, commanderNames.length);
-    const colors = input.colors === undefined ? deck.colors : [...new Set(input.colors)];
-    if (!Array.isArray(colors) || colors.some(color => !["W", "U", "B", "R", "G"].includes(color))) throw new TypeError("Deck colors are invalid");
-    if (input.colors !== undefined) await this.preserveLegacyAwards(accountId);
-    const updated = { ...deck, ...input, commanderNames, commanderColors, commanderName: commanderNames.join(" / "), colors, ...(input.name !== undefined ? { name: text(input.name, 120) } : {}), ...(input.notes !== undefined ? { notes: text(input.notes, 500) } : {}), updatedAt };
+    const updated = { ...deck, ...input, updatedAt };
+    // Opted PATCH validates explicit input. Unchanged legacy tuples can be missing or truncated.
+    if (!this.#versionedDecks || input.commanderNames !== undefined) {
+      const names = input.commanderNames === undefined ? deck.commanderNames : input.commanderNames.map(value => text(value, 120));
+      if (!Array.isArray(names) || names.length < 1 || names.length > 2 || names.some(name => !name)) throw new TypeError("Commander names are invalid");
+      if (this.#versionedDecks && names.length !== (deck.commanderNames?.length ?? 1) && input.commanderColors === undefined) {
+        throw new TypeError("Supply commander colors for the new commander count");
+      }
+      updated.commanderNames = names;
+      updated.commanderName = names.join(" / ");
+    }
+    if (!this.#versionedDecks || input.commanderColors !== undefined) {
+      const slots = input.commanderColors === undefined ? deck.commanderColors : input.commanderColors;
+      updated.commanderColors = normalizeDeckCommanderColors(slots, updated.commanderNames?.length ?? 1);
+    }
+    if (!this.#versionedDecks || input.colors !== undefined) {
+      const colors = input.colors === undefined ? deck.colors : [...new Set(input.colors)];
+      if (!Array.isArray(colors) || colors.some(color => !["W", "U", "B", "R", "G"].includes(color))) throw new TypeError("Deck colors are invalid");
+      updated.colors = colors;
+    }
+    // Default H takes its legacy award snapshot before validating optional text.
+    if (!this.#versionedDecks && input.colors !== undefined) await this.preserveLegacyAwards(accountId);
+    if (input.name !== undefined) updated.name = text(input.name, 120);
+    if (input.notes !== undefined) updated.notes = text(input.notes, 500);
+    if (this.#versionedDecks) {
+      const envelope = captured.format === 'envelope';
+      if (envelope) this.#versionedDecks.validateHistoryPatch(captured, deckId, updated);
+      if (input.colors !== undefined) await this.preserveLegacyAwards(accountId);
+      if (envelope) {
+        await this.#versionedDecks.patchFromHistory(accountId, deckId, captured, updated);
+        return updated;
+      }
+    }
     await this.#legacyDeckChange(accountId, latest => {
       if (!isDeepStrictEqual(latest[deckId], deck)) throw Object.assign(new Error('Deck changed; review the original target.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
       return { ...latest, [deckId]: updated };
@@ -905,7 +979,7 @@ export class AccountHistory {
 
   async removeDeck(accountId, deckId) {
     if (typeof deckId !== "string" || !/^deck_[A-Za-z0-9-]{1,80}$/.test(deckId)) throw new TypeError("Deck is invalid");
-    const decks = await this.#deckRows(accountId), captured = decks[deckId];
+    const decks = await this.#legacyDeletionRows(accountId), captured = decks[deckId];
     if (captured) await this.preserveLegacyAwards(accountId);
     await this.#legacyDeckChange(accountId, latest => {
       if (!captured) return false; // Missing/foreign original target: no initialization or fence.
@@ -965,13 +1039,14 @@ export class AccountHistory {
   }
 
   async export(accountId) {
-    return { schemaVersion: 1, exportedAt: this.now(), history: await this.summary(accountId), decks: await this.decks(accountId, { includeArchived: true }), preferences: await this.preferences(accountId) };
+    return { schemaVersion: 1, exportedAt: this.now(), history: await this.summary(accountId), decks: await this.#listDecks(accountId, true, false), preferences: await this.preferences(accountId) };
   }
 
   // Fixed-target primitives for the unexposed deletion coordinator. They never
   // discover/create an account or substitute a replacement provider mapping.
   async closeDeletionTarget(accountId) {
     deletionTarget(accountId);
+    if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
     for (const path of [progressPath(accountId), explorationEnrollmentPath(accountId)]) {
       const result = await this.store.update(path, () => ({ closed: true }));
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
@@ -981,6 +1056,7 @@ export class AccountHistory {
 
   async purgeDeletionTarget(accountId) {
     deletionTarget(accountId);
+    if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
     await this.#legacyDeckChange(accountId, () => null);
     await Promise.all([gamesPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
     return { targetAccountId: accountId, purged: true };
@@ -1005,6 +1081,7 @@ export class AccountHistory {
     const mapping = await this.store.read(mappingPath);
     const accountId = mapping?.accountId; if (!accountId) return false;
     decksPath(accountId);
+    if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
     // Close the progression record first so an in-flight save cannot recreate it.
     await this.store.update(progressPath(accountId), () => ({ closed: true }));
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
