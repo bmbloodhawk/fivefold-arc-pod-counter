@@ -1625,3 +1625,63 @@ test('author labels late requester authority denial outranks concurrent registry
   await assert.rejects(f.history('alice'), error => { privateFree(error); return denied(error) && !String(error.message).includes('PRIVATE'); });
   assert.equal(erased, true);
 });
+for (const shape of ['foreign-only', 'own-first-mixed', 'empty']) {
+  test(`author labels P2 healthy ${shape} confirmation observes the requester once after all foreign authors`, async () => {
+    const f = await fixture();
+    if (shape === 'own-first-mixed') { await f.create('alice', 'label_p2_order_own'); f.tick(); }
+    if (shape !== 'empty') await f.create('bob', 'label_p2_order_other');
+    const finalize = f.registry.finalizeMemberResponse.bind(f.registry), identity = f.competitions.identity.bind(f.competitions), observed = []; let armed = false;
+    f.registry.finalizeMemberResponse = (...args) => { armed = true; return finalize(...args); };
+    f.competitions.identity = async (...args) => { if (armed) { observed.push(args[0]); assert.equal(args.length, 1, 'Final confirmation attempted identity creation.'); } return identity(...args); };
+    const page = await f.history('alice'); assert.equal(page.data.entries.length, shape === 'empty' ? 0 : shape === 'foreign-only' ? 1 : 2);
+    assert.deepEqual(observed, shape === 'empty' ? [f.accounts.alice] : [f.accounts.bob, f.accounts.alice]);
+  });
+}
+async function labelReplaceRequesterIdentity(f) {
+  const originalIdentity = await f.competitions.identity(f.accounts.alice);
+  await f.competitions.joinPod(f.accounts.stranger, f.invite.token, { displayName: 'PRIVATE_REPLACEMENT_MEMBER' });
+  const replacementIdentity = await f.competitions.identity(f.accounts.stranger);
+  assert.notEqual(replacementIdentity, originalIdentity);
+  // Simulate an identity remap in the disposable canonical backing record. The
+  // replacement identity and Pod membership were created by real domain APIs.
+  await f.competitions.changeDirectory(directory => {
+    const oldKey = Object.keys(directory.accounts).find(key => directory.accounts[key] === originalIdentity);
+    const replacementKey = Object.keys(directory.accounts).find(key => directory.accounts[key] === replacementIdentity);
+    assert.ok(oldKey && replacementKey); delete directory.accounts[replacementKey];
+    directory.accounts[oldKey] = replacementIdentity; directory.identities[replacementIdentity].accountKey = oldKey;
+    return directory;
+  });
+  assert.equal(await f.competitions.identity(f.accounts.alice), replacementIdentity);
+  return replacementIdentity;
+}
+
+for (const shape of ['foreign-only', 'own-first-mixed']) for (const change of ['closure', 'replacement']) {
+  test(`author labels P2 corrected ${shape} denies requester ${change} during a held foreign identity lookup`, { timeout: 5000 }, async t => {
+    const f = await fixture();
+    if (shape === 'own-first-mixed') { await f.create('alice', 'label_p2_lifecycle_own', 'PRIVATE_OWN_CONTEXT'); f.tick(); }
+    await f.create('bob', 'label_p2_lifecycle_foreign', 'PRIVATE_FOREIGN_CONTEXT');
+    const finalize = f.registry.finalizeMemberResponse.bind(f.registry); let armed = false;
+    f.registry.finalizeMemberResponse = (...args) => { armed = true; return finalize(...args); };
+    const held = holdOnce(f.competitions, 'identity', accountId => armed && accountId === f.accounts.bob, true); t.after(() => { held.release(); held.restore(); });
+    const running = f.history('alice'), rejected = assert.rejects(running, error => { privateFree(error); return denied(error) && !String(error.message).includes('PRIVATE'); });
+    await held.entered;
+    try { if (change === 'closure') await f.competitions.eraseAccount(f.accounts.alice); else await labelReplaceRequesterIdentity(f); }
+    finally { held.release(); }
+    await rejected;
+  });
+}
+
+test('author labels P2 corrected requester denial outranks a foreign identity read failure after a held lookup', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('bob', 'label_p2_failure_foreign', 'PRIVATE_FOREIGN_CONTEXT');
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry), identity = f.competitions.identity.bind(f.competitions), entered = deferred(), gate = deferred();
+  let armed = false, held = false; t.after(() => gate.resolve());
+  f.registry.finalizeMemberResponse = (...args) => { armed = true; return finalize(...args); };
+  f.competitions.identity = async (...args) => {
+    const result = await identity(...args);
+    if (armed && !held && args[0] === f.accounts.bob) { held = true; entered.resolve(); await gate.promise; throw new Error('PRIVATE_FOREIGN_LOOKUP'); }
+    return result;
+  };
+  const running = f.history('alice'), rejected = assert.rejects(running, error => { privateFree(error); return denied(error) && !String(error.message).includes('PRIVATE'); });
+  await entered.promise; try { await f.competitions.eraseAccount(f.accounts.alice); } finally { gate.resolve(); }
+  await rejected;
+});

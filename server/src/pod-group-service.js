@@ -109,20 +109,23 @@ export class PodGroupService {
 
   async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester) {
     const labels = new Map();
-    for (const [owner, witness] of witnesses) {
-      const member = scope.members[witness.participantId];
-      // identity() exposes only the mapping. Never resolve another alias after
-      // the account waits, even if the account now maps to a different identity.
-      let label = unavailableAuthor;
-      if (witness.identityId !== null || owner === requester) {
-        const currentIdentity = await this.#authorIdentity(owner);
-        if (owner === requester && currentIdentity !== viewer.identityId) throw denyRequester();
-        if (currentIdentity && currentIdentity === witness.identityId && member?.kind === 'member'
-          && member.identityId === currentIdentity && (member.status === 'active' || isFormer(member))) {
-          label = witness.label ?? (isFormer(member) ? formerAuthor : unavailableAuthor);
+    try {
+      for (const [owner, witness] of witnesses) {
+        const member = scope.members[witness.participantId];
+        let label = unavailableAuthor;
+        if (witness.identityId !== null) {
+          const identity = owner === requester ? viewer.identityId : await this.#authorIdentity(owner);
+          if (identity === witness.identityId && member?.kind === 'member'
+            && member.identityId === identity && (member.status === 'active' || isFormer(member))) {
+            label = witness.label ?? (isFormer(member) ? formerAuthor : unavailableAuthor);
+          }
         }
+        labels.set(owner, label);
       }
-      labels.set(owner, label);
+    } finally {
+      // A foreign lookup can outlast the viewer's membership observation. Check
+      // the fixed viewer last, including on an empty page or a failed lookup.
+      if (await this.#authorIdentity(requester) !== viewer.identityId) throw denyRequester();
     }
     return labels;
   }
