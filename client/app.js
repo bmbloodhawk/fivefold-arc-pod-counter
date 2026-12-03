@@ -1,4 +1,4 @@
-import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=96';
+import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=97';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
 import { LifeAdjustmentBatcher } from './life-adjustment-batcher.js?v=74';
@@ -69,7 +69,8 @@ let tournamentTableContext = null;
 const tournamentRoundButton = $('#tournamentRoundButton');
 const returnToTournamentButton = $('#returnToTournamentButton');
 const competitionHub = createCompetitionHub({
-  getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, snapshot: transport.snapshot }),
+  getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
+  getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
@@ -77,10 +78,12 @@ const competitionHub = createCompetitionHub({
   openSignIn: () => openMyProfile(),
   closeTableMenu: () => closeGameMenu(),
   returnToTable: () => { if (state) { showTableView(); render(); } },
-  onCompetitionContext: value => {
+  onCompetitionContext: (value, observed, confirmedSeat) => {
+    if (observed && (observed.code !== transport.roomCode || observed.seatId !== transport.seatId
+      || observed.sessionEpoch !== transport.sessionEpoch || observed.connectionId !== transport.connectionId)) return;
     tournamentTableContext = value ? { ...value, code: transport.roomCode, receivedAt: Date.now() } : null;
-    if (pendingSeatAssociation?.code === transport.roomCode && value?.seatLinked) pendingSeatAssociation = null;
-    if (pendingSeatAssociation) renderSeatAccountAssociation();
+    const association = currentSeatAssociation();
+    if (association && association !== confirmedSeat) renderSeatAccountAssociation();
     if (state) {
       if ([dom.game, dom.lobby, dom.intermission].some(view => !view.hidden)) showTableView();
       renderTurnFlow();
@@ -298,7 +301,7 @@ function currentPersonalAccess() {
   const access = accountRecovery.currentAccess();
   if (access.status === 'guest') return { status: 'guest' };
   if (access.status !== 'authorized' || !personalSession || !isAccountSessionCurrent(personalSession)
-    || access.uid !== personalSession.uid || accountDeleteView?.targetAccountId === access.targetAccountId)
+    || access.uid !== personalSession.uid || discoveredTarget !== access.targetAccountId || accountDeleteView?.targetAccountId === access.targetAccountId)
     return { status: 'blocked' };
   return { ...access, session: personalSession, sessionKey: personalSession.sessionKey, profileEpoch: awardProfileEpoch,
     hostEpoch: accountHostEpoch, viewGeneration: accountViewGeneration };
@@ -311,9 +314,10 @@ function isPersonalLeaseCurrent(lease) {
     && current.targetAccountId === lease.targetAccountId && lease.profileEpoch === awardProfileEpoch && lease.hostEpoch === accountHostEpoch;
 }
 function requirePersonalLease(lease) { if (!isPersonalLeaseCurrent(lease)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
-function retireAccountView(view = accountDeleteView) {
+function retireAccountView(view = accountDeleteView, { keepProfile = false } = {}) {
   if (view && accountDeleteView !== view) return;
-  accountViewGeneration++; accountDeleteView = null; accountDeleteTask = null; accountRecovery.retireView();
+  if (!keepProfile) accountViewGeneration++;
+  accountDeleteView = null; accountDeleteTask = null; accountRecovery.retireView();
 }
 function retirePrivateSettings() {
   for (const id of ['accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField',
@@ -363,6 +367,19 @@ async function acquireAccountSignIn(operation) {
     throw error;
   }
 }
+function applyAccountObservation(state) {
+  const target = state.phase === 'ready' && state.available ? state.targetAccountId : null;
+  if (discoveredTarget && discoveredTarget !== target) {
+    retireAccountView(); resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings();
+    myGamesContent.hidden = true; myGamesContent.textContent = '';
+    exportAccountButton.hidden = true; deleteAccountButton.hidden = true;
+    myGamesStatus.textContent = target ? 'Your account changed. Reopen your profile to load its settings.' : 'Check account recovery before using your saved profile.';
+    if (registration.hasCapturedSession()) registration.retire();
+    signOutAttempt = null; signOutInFlight = false; signOutButton.disabled = false;
+    homeSignOutButton.disabled = !homeAccountSignedIn; homeSignOutButton.textContent = 'Sign out';
+  }
+  discoveredTarget = target; renderAccountRecovery();
+}
 async function discoverPersonalAccount({ restore = false, session, fresh = false } = {}) {
   const epoch = accountHostEpoch;
   const paired = session || await (restore ? restoredAccountSession() : currentAccountSession());
@@ -375,12 +392,7 @@ async function discoverPersonalAccount({ restore = false, session, fresh = false
     const state = await accountRecovery.reconcile({ restore });
     if (epoch !== accountHostEpoch || accountDiscovery !== discovery || (paired && !isAccountSessionCurrent(paired))) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
     personalSession = paired;
-    if (discoveredTarget && discoveredTarget !== state.targetAccountId) {
-      retireAccountView(); resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings(); myGamesContent.hidden = true;
-      if (registration.hasCapturedSession()) registration.retire();
-      signOutAttempt = null; signOutInFlight = false; signOutButton.disabled = false; homeSignOutButton.textContent = 'Sign out';
-    }
-    discoveredTarget = state.targetAccountId; renderAccountRecovery(); return state;
+    applyAccountObservation(state); return state;
   }).finally(() => { if (accountDiscovery === discovery) discovery.pending = false; });
   accountDiscovery = discovery;
   return discovery.promise;
@@ -388,8 +400,9 @@ async function discoverPersonalAccount({ restore = false, session, fresh = false
 async function personalAccountLease({ session, explicitSetup = false, restore = true } = {}) {
   const generation = accountViewGeneration, epoch = accountHostEpoch;
   if (accountDeleteView && (!accountDeleteView.targetAccountId || accountDeleteView.targetAccountId === accountRecovery.state().targetAccountId)) throw accountRecoveryError();
-  const state = await discoverPersonalAccount({ restore, session, fresh: explicitSetup });
-  if (generation !== accountViewGeneration || epoch !== accountHostEpoch) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  let state;
+  try { state = await discoverPersonalAccount({ restore, session, fresh: explicitSetup }); }
+  finally { if (generation !== accountViewGeneration || epoch !== accountHostEpoch) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
   if (state.phase === 'guest') return null;
   if (explicitSetup && state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0) {
     if (!accountAdmission) {
@@ -405,7 +418,8 @@ async function personalAccountLease({ session, explicitSetup = false, restore = 
       }).finally(() => { if (accountAdmission === admission) accountAdmission = null; });
       accountAdmission = admission;
     }
-    await accountAdmission;
+    try { await accountAdmission; }
+    finally { if (generation !== accountViewGeneration || epoch !== accountHostEpoch) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
   }
   const access = currentPersonalAccess();
   if (access.status !== 'authorized') { renderAccountRecovery(); throw accountRecoveryError(); }
@@ -424,21 +438,40 @@ async function personalFetch(lease, path, init = {}) {
   try {
     const response = await fetch(path, { ...init, cache: 'no-store' }); requirePersonalLease(lease);
     return new Proxy(response, { get(target, key) {
-      if (key === 'json') return async () => { requirePersonalLease(lease); const value = await target.json(); requirePersonalLease(lease); return value; };
+      if (key === 'json') return async () => {
+        requirePersonalLease(lease);
+        try { return await target.json(); } finally { requirePersonalLease(lease); }
+      };
       const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
     } });
   } catch (error) { requirePersonalLease(lease); throw error; }
 }
 function isAccountDeleteViewCurrent(view) {
   return accountDeleteView === view && view.generation === accountViewGeneration && view.hostEpoch === accountHostEpoch
-    && view.profileEpoch === awardProfileEpoch && personalSession?.uid === view.uid && personalSession.sessionKey === view.sessionKey
-    && isAccountSessionCurrent(personalSession);
+    && view.profileEpoch === awardProfileEpoch && (personalSession
+      ? personalSession.uid === view.uid && personalSession.sessionKey === view.sessionKey && isAccountSessionCurrent(personalSession)
+      : view.uid === null && view.sessionKey === null);
+}
+function runAccountDeletionTask(view, operation) {
+  const task = Promise.resolve().then(operation).catch(error => {
+    if (!isAccountDeleteViewCurrent(view)) return;
+    if (view.profileTarget !== view.targetAccountId) { renderAccountRecovery(); return; }
+    const ownedError = Object.assign(error, { accountView: view });
+    showAccountRecoveryError(ownedError);
+    throw ownedError;
+  }).finally(() => {
+    if (accountDeleteTask !== task) return;
+    accountDeleteTask = null;
+    if (accountDeleteView === view) retireAccountView(view, { keepProfile: true });
+  });
+  accountDeleteTask = task; return task;
 }
 function renderAccountRecovery() {
   const panel = $('#accountRecoveryPanel'), operations = $('#accountRecoveryOperations'), setup = $('#setupAccountButton');
   const state = accountRecovery.state();
-  panel.hidden = !pendingSeatAssociation && (state.phase === 'guest' || (state.phase === 'ready' && state.available && state.operations.length === 0));
-  $('#retryAccountAssociationButton').hidden = !pendingSeatAssociation;
+  const association = currentSeatAssociation();
+  panel.hidden = !association && (state.phase === 'guest' || (state.phase === 'ready' && state.available && state.operations.length === 0));
+  $('#retryAccountAssociationButton').hidden = !association;
   setup.hidden = !(state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0);
   operations.replaceChildren();
   for (const row of state.operations) {
@@ -449,20 +482,47 @@ function renderAccountRecovery() {
   }
 }
 function showAccountRecoveryError(error) {
-  if (error.accountView && isAccountDeleteViewCurrent(error.accountView)) if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message;
+  const view = error.accountView;
+  if (view && view.profileTarget === view.targetAccountId && isAccountDeleteViewCurrent(view) && error.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message;
 }
-async function optionalSeatAccountAssociation() {
-  const lease = currentPersonalAccess();
-  if (lease.status === 'guest') return { token: null, pending: false };
-  if (lease.status !== 'authorized') return { token: null, pending: true };
-  try { return { token: await personalAccountToken(lease), pending: false }; }
-  catch { return { token: null, pending: true }; }
+const SEAT_ASSOCIATION_NOTICE = 'Your Table seat is joined. Account linking needs recovery. Open your profile, then retry the account link.';
+function seatClaimAccountCurrent(lease) {
+  return lease?.status === 'guest' ? currentPersonalAccess().status === 'guest' : isPersonalLeaseCurrent(lease);
+}
+function currentSeatAssociation() {
+  const association = pendingSeatAssociation;
+  if (!association) return null;
+  if (association.sessionEpoch !== transport.sessionEpoch || (transport.roomCode &&
+    (association.code !== transport.roomCode || association.seatId !== transport.seatId))) {
+    pendingSeatAssociation = null;
+    $('#retryAccountAssociationButton').hidden = true;
+    const status = $('#competitionSetupStatus');
+    if (status.textContent === SEAT_ASSOCIATION_NOTICE) { status.textContent = ''; status.hidden = true; }
+    return null;
+  }
+  if (!transport.roomCode || seatClaimAccountCurrent(association.sentLease)) return null;
+  return association;
+}
+async function retrySeatAccountAssociation() {
+  const association = currentSeatAssociation();
+  if (!association) return;
+  try {
+    const lease = await personalAccountLease();
+    if (association !== currentSeatAssociation() || !isPersonalLeaseCurrent(lease)) return;
+    const result = await competitionHub.retrySeatAssociation(association, lease);
+    if (result?.confirmedSeat === association && result.current() && association === currentSeatAssociation() && isPersonalLeaseCurrent(lease)) {
+      pendingSeatAssociation = null;
+      renderAccountRecovery();
+    } else if (association === currentSeatAssociation()) renderSeatAccountAssociation();
+  } catch (error) {
+    if (association === currentSeatAssociation()) renderSeatAccountAssociation();
+  }
 }
 function renderSeatAccountAssociation() {
-  if (!pendingSeatAssociation || pendingSeatAssociation.code !== transport.roomCode) return;
+  const association = currentSeatAssociation(); if (!association) return;
   $('#accountRecoveryPanel').hidden = false; $('#retryAccountAssociationButton').hidden = false;
   const status = $('#competitionSetupStatus'); status.hidden = false;
-  status.textContent = 'Your Table seat is joined. Account linking needs recovery. Open your profile, then retry the account link.';
+  status.textContent = SEAT_ASSOCIATION_NOTICE;
 }
 // End account recovery host.
 
@@ -1514,49 +1574,73 @@ async function deleteAccountData() {
   if (accountDeleteTask) return accountDeleteTask;
   retireAccountView(); resetAwardProfile();
   const view = { generation: accountViewGeneration, hostEpoch: accountHostEpoch, profileEpoch: awardProfileEpoch,
-    uid: null, sessionKey: null, targetAccountId: discoveredTarget, profileTarget: discoveredTarget, deletionId: null };
+    uid: personalSession?.uid ?? null, sessionKey: personalSession?.sessionKey ?? null,
+    targetAccountId: discoveredTarget, profileTarget: discoveredTarget, deletionId: null };
   accountDeleteView = view;
-  const task = Promise.resolve().then(async () => {
+  return runAccountDeletionTask(view, async () => {
     const session = await currentAccountSession();
     if (view.generation !== accountViewGeneration || view.hostEpoch !== accountHostEpoch || !session || !isAccountSessionCurrent(session)) return;
     personalSession = session; view.uid = session.uid; view.sessionKey = session.sessionKey;
     if (accountDiscovery?.pending) await accountDiscovery.promise;
     if (!isAccountDeleteViewCurrent(view)) return;
-    const handle = await accountRecovery.prepareDeletion();
+    const priorDiscovery = accountDiscovery;
+    let handle;
+    try { handle = await accountRecovery.prepareDeletion(); }
+    finally {
+      // Prepare reconciles inside the controller. Even a refused confirmation can
+      // have observed a different target or lost the authority behind the fields.
+      if (isAccountSessionCurrent(session) && view.hostEpoch === accountHostEpoch && accountDiscovery === priorDiscovery
+        && (!accountDeleteView || accountDeleteView === view)) {
+        const state = accountRecovery.state();
+        if (state.phase !== 'discovering') {
+          accountDiscovery = { session, pending: false, promise: Promise.resolve(state) };
+          applyAccountObservation(state);
+        }
+      }
+    }
     if (!isAccountDeleteViewCurrent(view)) return;
     if (view.targetAccountId && view.targetAccountId !== handle.targetAccountId) { retireAccountView(view); return; }
     view.targetAccountId = handle.targetAccountId; view.profileTarget = handle.targetAccountId;
-    discoveredTarget = handle.targetAccountId;
-    accountDiscovery = { session, pending: false, promise: Promise.resolve(accountRecovery.state()) };
+    if (discoveredTarget !== handle.targetAccountId) { retireAccountView(view); return; }
     if (!window.confirm('Permanently delete your saved games, decks, and account data? Shared Pod/tournament results keep their numbers as Deleted member, with your name and account link removed. This cannot be undone.')) { retireAccountView(view); return; }
     if (!isAccountDeleteViewCurrent(view)) return;
     const result = await accountRecovery.confirmDeletion(handle);
     applyAccountDeletionResult(view, result);
-  }).catch(error => { if (isAccountDeleteViewCurrent(view)) throw Object.assign(error, { accountView: view }); })
-    .finally(() => { if (accountDeleteTask === task) accountDeleteTask = null; });
-  accountDeleteTask = task; return task;
+  });
 }
 async function resumeAccountDeletion(intent) {
   if (accountDeleteTask) return accountDeleteTask;
   const generation = accountViewGeneration, epoch = accountHostEpoch, profileEpoch = awardProfileEpoch;
-  const state = await discoverPersonalAccount({ restore: true });
+  await discoverPersonalAccount({ restore: true });
   if (generation !== accountViewGeneration || epoch !== accountHostEpoch || profileEpoch !== awardProfileEpoch) return;
   if (accountDeleteTask) return accountDeleteTask;
-  if (!personalSession || !state.operations.some(row => row.intent.deletionId === intent.deletionId && row.intent.targetAccountId === intent.targetAccountId)) throw accountRecoveryError();
-  retireAccountView();
+  const state = accountRecovery.state();
+  if (!personalSession || !isAccountSessionCurrent(personalSession) || state.uid !== personalSession.uid || state.phase !== 'ready') return;
+  if (!state.operations.some(row => row.intent.deletionId === intent.deletionId && row.intent.targetAccountId === intent.targetAccountId)) { renderAccountRecovery(); return; }
+  retireAccountView(accountDeleteView, { keepProfile: state.targetAccountId !== intent.targetAccountId });
   if (state.targetAccountId === intent.targetAccountId) resetAwardProfile();
   const view = { generation: accountViewGeneration, hostEpoch: accountHostEpoch, profileEpoch: awardProfileEpoch,
     uid: personalSession.uid, sessionKey: personalSession.sessionKey, targetAccountId: intent.targetAccountId,
     profileTarget: state.targetAccountId, deletionId: intent.deletionId };
   accountDeleteView = view;
-  const task = accountRecovery.resumeDeletion(intent).then(result => applyAccountDeletionResult(view, result))
-    .catch(error => { if (isAccountDeleteViewCurrent(view)) throw Object.assign(error, { accountView: view }); })
-    .finally(() => { if (accountDeleteTask === task) accountDeleteTask = null; });
-  accountDeleteTask = task; return task;
+  return runAccountDeletionTask(view, async () => {
+    if (isAccountDeleteViewCurrent(view)) applyAccountDeletionResult(view, await accountRecovery.resumeDeletion(intent));
+  });
 }
 function applyAccountDeletionResult(view, result) {
-  if (!isAccountDeleteViewCurrent(view) || !result.appliesToView || (view.deletionId && result.intent?.deletionId !== view.deletionId)
+  if (!isAccountDeleteViewCurrent(view)) return;
+  if (result.status === 'unknown' && !result.intent && !view.deletionId && view.profileTarget === view.targetAccountId) {
+    myGamesStatus.textContent = 'Deletion could not start. Check your account and try again.';
+    return;
+  }
+  if ((view.deletionId && result.intent?.deletionId !== view.deletionId)
     || result.intent?.targetAccountId !== view.targetAccountId) return;
+  if (!result.appliesToView) {
+    if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {
+      retireAccountView(view, { keepProfile: true }); renderAccountRecovery();
+    }
+    return;
+  }
   if (result.status === 'complete' && view.profileTarget === view.targetAccountId) {
     resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings();
     exportAccountButton.hidden = true; deleteAccountButton.hidden = true; myGamesContent.hidden = true;
@@ -1584,13 +1668,16 @@ async function signOut() {
   homeAccountMessage.hidden = true; homeAccountMessage.textContent = '';
   retirePersonalAccount({ clearPrivate: false });
   const profileEpoch = awardProfileEpoch, hostEpoch = accountHostEpoch, generation = accountViewGeneration;
-  const currentIntent = () => signOutAttempt === attempt && profileEpoch === awardProfileEpoch
-    && hostEpoch === accountHostEpoch && generation === accountViewGeneration;
+  const currentIntent = () => signOutAttempt === attempt && hostEpoch === accountHostEpoch && retiringTarget === discoveredTarget
+    && (!personalSession || (retiringSession?.uid === personalSession.uid && retiringSession.sessionKey === personalSession.sessionKey));
+  const currentView = () => profileEpoch === awardProfileEpoch && generation === accountViewGeneration;
   try {
     await signOutAccount();
+    if (retiringSession) isAccountSessionCurrent(retiringSession);
     if (!currentIntent()) return;
+    const closeProfile = currentView();
     retirePersonalAccount();
-    if (myGamesDialog.open) myGamesDialog.close(); if (myDecksDialog.open) myDecksDialog.close();
+    if (closeProfile && myGamesDialog.open) myGamesDialog.close(); if (myDecksDialog.open) myDecksDialog.close();
   } catch (error) {
     if (!currentIntent()) return;
     if (retiringSession && isAccountSessionCurrent(retiringSession)) {
@@ -1601,8 +1688,9 @@ async function signOut() {
       else { clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings(); myGamesContent.hidden = true; }
     }
     if (!currentIntent()) return;
-    myGamesStatus.textContent = error?.message || 'Sign-out did not finish. Please try again.';
-    homeAccountMessage.textContent = myGamesStatus.textContent; homeAccountMessage.hidden = false;
+    const message = error?.message || 'Sign-out did not finish. Please try again.';
+    if (currentView()) myGamesStatus.textContent = message;
+    homeAccountMessage.textContent = message; homeAccountMessage.hidden = false;
   } finally {
     if (signOutAttempt === attempt) {
       const ownsControls = currentIntent(); signOutAttempt = null; signOutInFlight = false;
@@ -1654,7 +1742,10 @@ function showView(view) {
     joinSetupRevision++;
     if (joinSubmitAttempt) { joinSubmitAttempt = null; $('#joinForm button[type="submit"]').disabled = false; }
   }
-  if (pendingTableCreation) pendingTableCreation.foreground = false;
+  if (pendingTableCreation && (!pendingTableCreation.code || view !== tableViewForState())) {
+    pendingTableCreation.foreground = false;
+    if (pendingTableCreation.code && pendingTableCreation.code === transport.roomCode) backgroundTableEpoch = transport.sessionEpoch;
+  }
   if ([dom.game, dom.lobby, dom.intermission].includes(view)) backgroundTableEpoch = null;
   if (view === dom.create || view === dom.join
       || (activeTableRecoveryEpoch === transport.sessionEpoch && ![dom.game, dom.lobby, dom.intermission].includes(view))) {
@@ -2606,6 +2697,8 @@ async function submitJoinForm(event) {
   const ownerName = String(form.get('name') || '').trim() || ownerPlayerId;
   const attempt = { code, navigation: joinSetupRevision, sent: false }; joinSubmitAttempt = attempt;
   $('#joinForm button[type="submit"]').disabled = true; renderJoinSeatClaim();
+  const lease = currentPersonalAccess(), group = competitionHub.seatBindingIntent(code);
+  let association;
   try {
     const { snapshot } = await transport.inspectRoom(code);
     if (!currentJoinAttempt(attempt)) return;
@@ -2616,20 +2709,42 @@ async function submitJoinForm(event) {
     if (!snapshot.seats[seatId] || (snapshot.seats[seatId].claimed && !reclaim)) {
       await recoverJoinSeatChoice(attempt, 'taken', ownerPlayerId, snapshot); return;
     }
-    const association = await optionalSeatAccountAssociation(); const accountToken = association.token;
+    // An explicit group link requires current account authority. An ordinary
+    // seat can use the observed pair without waiting for a token refresh.
+    let accountToken = reclaim || group?.guest ? null : lease.session?.token;
+    if (!reclaim && group?.pending && !group.guest) {
+      if (lease.status !== 'authorized') throw accountRecoveryError();
+      accountToken = await personalAccountToken(lease);
+    }
     if (!currentJoinAttempt(attempt)) return;
     if (uncertainJoinTables.has(code)) { showUnconfirmedJoin(code); return; }
-    attempt.sent = true;
-    uncertainJoinTables.set(code, attempt);
-    const result = await transport.claimRoom({ code, seatId, name: ownerName, commanderCount, commanderNames, commanderColors, accountToken, newSeatOnly: replacingSeat });
+    const accountTokenAtClaim = () => {
+      if (!currentJoinAttempt(attempt)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+      const authorized = Boolean(accountToken && isPersonalLeaseCurrent(lease));
+      const binding = competitionHub.seatBindingIntent(code);
+      if (!reclaim && (group?.pending !== binding?.pending || group?.scopeId !== binding?.scopeId || group?.guest !== binding?.guest
+        || (binding?.pending && !binding.guest && !authorized))) throw accountRecoveryError();
+      if (!reclaim && !group?.guest) {
+        association = { code, seatId, sessionEpoch: transport.sessionEpoch, sentLease: authorized || lease.status === 'guest' ? lease : null };
+        pendingSeatAssociation = association;
+      }
+      attempt.sent = true;
+      uncertainJoinTables.set(code, attempt);
+      return authorized ? accountToken : null;
+    };
+    const result = await transport.claimRoom({ code, seatId, name: ownerName, commanderCount, commanderNames, commanderColors, accountTokenAtClaim, reclaimOnly: reclaim, newSeatOnly: replacingSeat });
     if (result?.ignored) return;
     if (!result?.snapshot) throw new Error('Join response was not confirmed');
     if (uncertainJoinTables.get(code) === attempt) uncertainJoinTables.delete(code);
     attempt.sent = false;
+    if (association && pendingSeatAssociation === association && !result.competitionWarning && seatClaimAccountCurrent(association.sentLease)) pendingSeatAssociation = null;
     joinSeatRecovery = null; showSharedGame(result.snapshot);
-    if (association.pending) { pendingSeatAssociation = { code, seatId, sessionEpoch: transport.sessionEpoch }; renderSeatAccountAssociation(); }
+    if (association && pendingSeatAssociation === association) {
+      association.sentLease = null; association.retryClaim = Boolean(result.competitionWarning); renderSeatAccountAssociation();
+    }
     if (result.competitionWarning) showError(new Error(result.competitionWarning));
   } catch (error) {
+    if (association && pendingSeatAssociation === association) pendingSeatAssociation = null;
     // A definitive rejection resolves this Table's attempt even after navigation.
     if (attempt.sent && error.status >= 400 && error.status < 500) {
       if (uncertainJoinTables.get(code) === attempt) uncertainJoinTables.delete(code);
@@ -2970,8 +3085,9 @@ async function startGame({ baseVersion } = {}) {
   const currentTable = () => state?.podCode === requestRoom && transport.sessionEpoch === requestEpoch;
   renderTurnFlow();
   try {
-    await competitionHub.beforeStart();
+    const requireCurrentBinding = await competitionHub.beforeStart();
     if (!currentTable() || state.turn.gameStarted || (startingNextGame && state.lifecycle?.status !== 'intermission')) return;
+    requireCurrentBinding?.();
     const result = await transport.startGame({ baseVersion });
     if (!currentTable()) return;
     if (result.conflict) {
@@ -2979,7 +3095,7 @@ async function startGame({ baseVersion } = {}) {
       else showError(new Error('The table changed first. The latest lobby is shown.'));
     }
   } catch (error) {
-    if (!currentTable()) return;
+    if (!currentTable() || error.isCurrentGroup?.() === false) return;
     if (startingNextGame) showTableRequestError(error);
     else showError(error);
   } finally {
@@ -3569,7 +3685,9 @@ $('#createForm').addEventListener('submit', async event => {
     skinAuthority = await accountTokenForSkin(tableSkinId);
     if (!creation.foreground) return;
     if (skinAuthority.lease) requirePersonalLease(skinAuthority.lease);
-    result = await transport.createRoom({ accountToken: skinAuthority.token, playerCount, seatCapacity, startingLife: config.startingLife, gameFormat, commanderCount: ownerCommanderCount, commanderNames: ownerCommanderNames, commanderColors: ownerCommanderColors, name: ownerName, roundLimitMinutes, tableSkinId });
+    result = await transport.createRoom({ accountToken: skinAuthority.token, accountLease: skinAuthority.lease,
+      isAccountLeaseCurrent: lease => creation.foreground && isPersonalLeaseCurrent(lease),
+      playerCount, seatCapacity, startingLife: config.startingLife, gameFormat, commanderCount: ownerCommanderCount, commanderNames: ownerCommanderNames, commanderColors: ownerCommanderColors, name: ownerName, roundLimitMinutes, tableSkinId });
     if (skinAuthority.lease && !isPersonalLeaseCurrent(skinAuthority.lease)) creation.foreground = false;
   } catch (error) {
     if (creation.foreground && error?.code !== 'ACCOUNT_RECOVERY_STALE' && (!skinAuthority?.lease || isPersonalLeaseCurrent(skinAuthority.lease))) showError(error);
@@ -3580,9 +3698,17 @@ $('#createForm').addEventListener('submit', async event => {
     createButton.textContent = 'Create table';
   }
   if (result.ignored) return;
-  if (creation.foreground) showSharedGame(result.snapshot);
-  else { backgroundTableEpoch = transport.sessionEpoch; state = stateFromSnapshot(result.snapshot); saveTable(); clearActiveTable({ code: state.podCode, seatId: transport.seatId }); renderSavedTables(); render(); }
-  try { await competitionHub.tableCreated(result.snapshot.code, creation.group); } catch (error) { if (creation.foreground) showError(error); }
+  creation.code = result.snapshot.code;
+  const seatId = transport.seatId, sessionEpoch = transport.sessionEpoch;
+  pendingTableCreation = creation;
+  try {
+    if (creation.foreground) showSharedGame(result.snapshot);
+    else { backgroundTableEpoch = transport.sessionEpoch; state = stateFromSnapshot(result.snapshot); saveTable(); clearActiveTable({ code: state.podCode, seatId: transport.seatId }); renderSavedTables(); render(); }
+    await competitionHub.tableCreated(creation.code, creation.group).catch(error => {
+      if (pendingTableCreation === creation && creation.foreground && transport.roomCode === creation.code
+        && transport.seatId === seatId && transport.sessionEpoch === sessionEpoch && error.isCurrentGroup?.() !== false) showError(error);
+    });
+  } finally { if (pendingTableCreation === creation) pendingTableCreation = null; }
 });
 $('#joinForm').addEventListener('submit', submitJoinForm);
 $('#recoverPodButton').addEventListener('click', async () => { const code = latestRecoverableHostTable()?.code; if (!code) return showError(new Error('This phone does not have a saved host table to recover.')); try { const { snapshot } = await transport.restoreRoom(code); const host = snapshot.seats[snapshot.hostSeatId]; const result = await transport.claimRoom({ code, seatId: snapshot.hostSeatId, name: host.name, commanderCount: host.commanderCount, commanderNames: host.commanderNames, commanderColors: host.commanderColors }); showSharedGame(result.snapshot); } catch (error) { showError(error); } });
@@ -3791,7 +3917,7 @@ signOutButton.addEventListener('click', () => void signOut());
 myGamesContent.addEventListener('click', event => { const id = event.target.closest('[data-remove-game]')?.dataset.removeGame; if (id) void removeAccountItem('games', id); }); myDecksContent.addEventListener('click', event => { const editId = event.target.closest('[data-edit-deck]')?.dataset.editDeck; const removeId = event.target.closest('[data-remove-deck]')?.dataset.removeDeck; const favoriteId = event.target.closest('[data-toggle-favorite]')?.dataset.toggleFavorite; const archiveId = event.target.closest('[data-toggle-archive]')?.dataset.toggleArchive; const exportId = event.target.closest('[data-export-deck]')?.dataset.exportDeck; if (editId) beginDeckEdit(editId); else if (removeId) void removeAccountItem('decks', removeId); else if (favoriteId) { const label = event.target.textContent === 'Favorite'; void updateSavedDeck(favoriteId, { favorite: label }).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); } else if (archiveId) { const label = event.target.textContent === 'Archive'; void updateSavedDeck(archiveId, { archived: label }).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); } else if (exportId) void exportDeckSummary(exportId).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); });
 exportAccountButton.addEventListener('click', () => { void exportAccountData().catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; }); });
 deleteAccountButton.addEventListener('click', () => { void deleteAccountData().catch(showAccountRecoveryError); });
-$('#retryAccountAssociationButton').addEventListener('click', () => { const association = pendingSeatAssociation; void personalAccountLease().then(lease => { if (!association || association !== pendingSeatAssociation || !lease || !isPersonalLeaseCurrent(lease) || association.code !== transport.roomCode) return; competitionHub.authChanged(true); renderSeatAccountAssociation(); }).catch(error => { if (association === pendingSeatAssociation) renderSeatAccountAssociation(); }); });
+$('#retryAccountAssociationButton').addEventListener('click', retrySeatAccountAssociation);
 $('#retryAccountRecoveryButton').addEventListener('click', () => { void discoverPersonalAccount({ restore: true, fresh: true }).catch(() => {}); });
 $('#setupAccountButton').addEventListener('click', () => { const epoch = awardProfileEpoch; void personalAccountLease({ explicitSetup: true }).then(lease => { if (lease && isPersonalLeaseCurrent(lease)) return showMyGames(); }).catch(error => { if (epoch === awardProfileEpoch) if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; }); });
 dom.cardCameraButton.addEventListener('click', openCardCamera); dom.cardAdvisorForm.addEventListener('submit', event => { if (event.submitter?.value === 'close') return; event.preventDefault(); lookupCardTitles(); });
@@ -3845,7 +3971,7 @@ transport.addEventListener('state', event => {
   lifeBatcher.clear();
   optimisticLifeDelta = 0;
 });
-transport.addEventListener('state', event => { if (event.detail?.seats?.length) { const previousTossKey = coinTossKey(state?.lastCoinToss); const previousRollKey = startingPlayerRollKey(state?.turn?.startingPlayerRoll); const previousTurnKey = state?.turn?.lastHandoff ? `${state.turn.lastHandoff.handedOffAt}:${state.turn.lastHandoff.toSeatId}` : null; state = stateFromSnapshot(event.detail); if (awaitingConfirmedResync && transport.status === 'connected') { awaitingConfirmedResync = false; const presentation = connectionPresentation({ status: 'connected', resynced: true }); dom.syncBanner.textContent = presentation.syncMessage; dom.syncBanner.hidden = false; clearTimeout(syncBannerTimer); syncBannerTimer = setTimeout(() => { dom.syncBanner.hidden = true; }, 5000); } const nextRollKey = startingPlayerRollKey(state.turn.startingPlayerRoll); const nextTurnKey = state.turn.lastHandoff ? `${state.turn.lastHandoff.handedOffAt}:${state.turn.lastHandoff.toSeatId}` : null; const expectedTableView = tableViewForState(); if (expectedTableView.hidden && !pendingTableCreation && backgroundTableEpoch !== transport.sessionEpoch) showView(expectedTableView); if (nextTurnKey && nextTurnKey !== previousTurnKey && nextTurnKey !== lastTurnHandoffKey) { lastTurnHandoffKey = nextTurnKey; showTurnHandoff(); } if (nextRollKey && nextRollKey !== previousRollKey && nextRollKey !== lastStartingRollKey) { lastStartingRollKey = nextRollKey; showStartingPlayerRoll(state.turn.startingPlayerRoll); } else if (coinTossKey(state.lastCoinToss) && coinTossKey(state.lastCoinToss) !== previousTossKey) { const dialog = coinTossDialogRequested; coinTossDialogRequested = false; showCoinToss(state.lastCoinToss, { dialog }); } else render(); } });
+transport.addEventListener('state', event => { if (event.detail?.seats?.length) { const previousTossKey = coinTossKey(state?.lastCoinToss); const previousRollKey = startingPlayerRollKey(state?.turn?.startingPlayerRoll); const previousTurnKey = state?.turn?.lastHandoff ? `${state.turn.lastHandoff.handedOffAt}:${state.turn.lastHandoff.toSeatId}` : null; state = stateFromSnapshot(event.detail); if (awaitingConfirmedResync && transport.status === 'connected') { awaitingConfirmedResync = false; const presentation = connectionPresentation({ status: 'connected', resynced: true }); dom.syncBanner.textContent = presentation.syncMessage; dom.syncBanner.hidden = false; clearTimeout(syncBannerTimer); syncBannerTimer = setTimeout(() => { dom.syncBanner.hidden = true; }, 5000); } const nextRollKey = startingPlayerRollKey(state.turn.startingPlayerRoll); const nextTurnKey = state.turn.lastHandoff ? `${state.turn.lastHandoff.handedOffAt}:${state.turn.lastHandoff.toSeatId}` : null; const expectedTableView = tableViewForState(); if (expectedTableView.hidden && (!pendingTableCreation || (pendingTableCreation.code === state.podCode && pendingTableCreation.foreground)) && backgroundTableEpoch !== transport.sessionEpoch) showView(expectedTableView); if (nextTurnKey && nextTurnKey !== previousTurnKey && nextTurnKey !== lastTurnHandoffKey) { lastTurnHandoffKey = nextTurnKey; showTurnHandoff(); } if (nextRollKey && nextRollKey !== previousRollKey && nextRollKey !== lastStartingRollKey) { lastStartingRollKey = nextRollKey; showStartingPlayerRoll(state.turn.startingPlayerRoll); } else if (coinTossKey(state.lastCoinToss) && coinTossKey(state.lastCoinToss) !== previousTossKey) { const dialog = coinTossDialogRequested; coinTossDialogRequested = false; showCoinToss(state.lastCoinToss, { dialog }); } else render(); } });
 transport.addEventListener('state', event => { const roomCode = event.detail?.code; if (!roomCode || reportedDiagnostics.has(roomCode)) return; reportedDiagnostics.add(roomCode); setTimeout(() => recordClientDiagnostic('session_started'), 0); });
 transport.addEventListener('state', event => { if (event.detail?.seats?.length) void applySelectedAppearance(); });
 transport.addEventListener('state', event => competitionHub.observeTable(event.detail));

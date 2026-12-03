@@ -181,16 +181,8 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     isSessionCurrent: context.isAccountSessionCurrent, createId: () => '11111111-1111-4111-8111-111111111111',
     onState(event) { const view = context.accountDeleteView; if (event.type === 'intent' && view && event.state.uid === view.uid && event.intent.targetAccountId === view.targetAccountId) view.deletionId = event.intent.deletionId; },
   });
-  context.personalAccountLease = async () => {
-    const profileEpoch = context.awardProfileEpoch, hostEpoch = context.accountHostEpoch, paired = await context.currentAccountSession();
-    if (profileEpoch !== context.awardProfileEpoch || hostEpoch !== context.accountHostEpoch || paired && !context.isAccountSessionCurrent(paired)) throw context.accountRecoveryError('ACCOUNT_RECOVERY_STALE');
-    await context.accountRecovery.reconcile(); context.personalSession = paired;
-    const lease = context.currentPersonalAccess();
-    if (lease.status === 'guest') return null;
-    if (lease.status !== 'authorized') throw context.accountRecoveryError();
-    return lease;
-  };
-  runInContext(app.slice(app.indexOf('async function captureRegistrationSession('), app.indexOf('async function personalAccountLease('))
+  context.restoredAccountSession = context.currentAccountSession;
+  runInContext(app.slice(app.indexOf('async function captureRegistrationSession('), app.indexOf('async function personalAccountToken('))
     + app.slice(app.indexOf('function retireAccountView('), app.indexOf('function retirePrivateSettings('))
     + app.slice(app.indexOf('function isAccountDeleteViewCurrent('), app.indexOf('function renderAccountRecovery(')) + source, context);
   const activateEditor = () => { if (navigationSource) runInContext('deckEditorOpen = true; deckEditor.hidden = false; deckLibraryView.hidden = true;', context); };
@@ -228,11 +220,16 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     context.deckName.value = 'Fresh B deck'; context.deckNotes.value = 'Private B notes'; context.deckFavorite.checked = false;
     context.deckCommanderColors = []; colors.forEach(input => { input.checked = input.value === 'G'; });
   };
+  function switchProvider(value) {
+    if (token === value) return;
+    token = value;
+    context.retirePersonalAccount();
+  }
   return { context, radio, colors, draft, assertCleared, fillB, lookup, write, preferences,
     lookupEntered, writeEntered, preferencesEntered, signOutResponse, deleteResponse, deleteEntered, tokenResponse,
     recoveryStorage, serverOperations,
-    setToken(value) { token = value; },
-    signInB() { token = 'token_B'; return context.finishAccountSignIn(token); } };
+    setToken: switchProvider,
+    signInB() { switchProvider('token_B'); return context.finishAccountSignIn(token); } };
 }
 
 test('successful sign-out removes the previous private deck editor and cached library', async () => {

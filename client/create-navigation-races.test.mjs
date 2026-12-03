@@ -27,7 +27,7 @@ function fixture({ skin = 'earned-skin', retireAfterSkin = false, blocked = fals
     FormData: class { get(key) { return values[key] || ''; } },
     commanderColorsFromFields: () => [], validateCreateStartingLife: () => 40,
     calls: 0, tokenReads: 0, configurations: [], accountHostEpoch: 0, accountViewGeneration: 0, awardProfileEpoch: 0,
-    accountDeleteView: null, personalSession: session, unlockedSkinChoices: () => [{ id: 'earned-skin' }],
+    accountDeleteView: null, personalSession: session, discoveredTarget: 'acct_owner', unlockedSkinChoices: () => [{ id: 'earned-skin' }],
     accountRecovery: { currentAccess: () => blocked ? { status: 'blocked' } : { status: 'authorized', uid: session.uid, targetAccountId: 'acct_owner' } },
     isAccountSessionCurrent: value => value === session,
     async personalAccountLease() {
@@ -88,4 +88,15 @@ for (const blocked of [false, true]) test(`built-in creation ignores ${blocked ?
   assert.equal(f.context.tokenReads, 0, 'The built-in path never waits for the unreleased token.');
   assert.equal(f.context.calls, 1); assert.equal(f.context.configurations[0].accountToken, null);
   assert.equal(f.context.shown, 1); assert.equal(f.context.links, 1);
+});
+
+test('a rendering failure after confirmed creation leaves the connection error dialog closed', async () => {
+  const f = fixture({ skin: '' });
+  f.context.showSharedGame = () => { throw new Error('render failed after confirmation'); };
+  const pending = f.submit();
+  await f.entered.promise;
+  f.context.transport.roomCode = 'ABC123'; f.complete();
+  await assert.rejects(pending, /render failed after confirmation/);
+  assert.deepEqual(f.context.errors, []);
+  assert.equal(f.context.calls, 1); assert.equal(f.context.pendingTableCreation, null);
 });

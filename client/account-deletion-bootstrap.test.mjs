@@ -69,6 +69,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   let next;
   const reader = createAccountSessionReader({ load: async () => ({ auth, subscribe(callback) { next = callback; callback(auth.currentUser); return () => {}; } }) });
   const backend = createRealtimeServer({ appEnv: 'test', accountHistory: history,
+    appearanceSkins: [{ id: 'field-notes', name: 'Field Notes' }],
     competitionStore: new MemoryAccountHistoryStore(),
     competitionEraser: new Competitions({ store: new MemoryAccountHistoryStore() }),
     accountVerifier: { verify: async token => { assert.equal(token, 'owner-token'); return { providerSubject: 'owner' }; } },
@@ -112,7 +113,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
 function actualHub(f, transport, onCompetitionContext = () => {}) {
   const doc = { hidden: false, querySelector: selector => f.context.$(selector), addEventListener() {} };
   const context = createContext({ ...model, ...spectator, document: doc, window: { addEventListener() {} },
-    localStorage: f.storage, sessionStorage: new Storage(), location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} },
+    localStorage: f.storage, sessionStorage: f.context.sessionStorage, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} },
     createTournamentRefresh, AbortController, URLSearchParams, crypto, TextEncoder,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     fetch: f.context.fetch,
@@ -120,7 +121,8 @@ function actualHub(f, transport, onCompetitionContext = () => {}) {
   // Expose the actual pending setter only to drive deliberate group selection in this VM harness.
   const createHub = runInContext(hubSource.replace(/^import .*;\n/gm, '').replace('export function createCompetitionHub', 'function createCompetitionHub')
     .replace('    init, isOpen:', '    __setPendingForTest: setPending, __pendingForTest: () => pending, init, isOpen:') + '\ncreateCompetitionHub;', context);
-  return createHub({ getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, snapshot: transport.snapshot }),
+  return createHub({ getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
+    getPendingSeatAssociation: () => f.context.currentSeatAssociation(),
     getAccountAccess: () => f.context.currentPersonalAccess(), getAccountToken: lease => f.context.personalAccountToken(lease),
     isAccountAccessCurrent: lease => f.context.isPersonalLeaseCurrent(lease), getPreferredName: () => '', onCompetitionContext,
   });
@@ -153,6 +155,261 @@ async function eventually(predicate) {
   for (let i = 0; i < 100; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
   assert.ok(predicate(), 'local transport condition settled');
 }
+
+function mountPreferenceSave(f) {
+  for (const id of ['accountPreferredName', 'accountDefaultPlayerCount', 'accountDefaultRoundLimit', 'accountPersonalSkin', 'accountUsePersonalSkin']) f.context[id] = f.context.$('#' + id);
+  f.context.accountDefaultPlayerCount.value = '4'; f.context.interfaceStyle = 'dial';
+  f.context.applySelectedAppearance = () => {}; f.context.accountPreferences = null;
+  runInContext(appFunction('saveAccountPreferences'), f.context);
+}
+
+for (const target of ['unchanged', 'replacement', 'unverified']) test(`mounted Settings prepare handles ${target} target before any confirmation or editable data crosses targets`, async t => {
+  const f = await mounted(t), a = await f.history.ensureAccount('owner');
+  await f.context.personalAccountLease(); mountPreferenceSave(f);
+  f.context.accountPreferredName.value = 'Private A draft'; f.context.$('#accountPreferredNameField').hidden = false;
+  f.context.$('#saveAccountPreferencesButton').hidden = false; f.context.myGamesContent.hidden = false;
+  let b;
+  if (target === 'replacement') {
+    await f.history.detachDeletionTarget('owner', a); b = await f.history.ensureAccount('owner');
+  } else if (target === 'unverified') {
+    f.backend.server.prependListener('request', (req, res) => { if (req.url === '/api/account/deletion-context') req.socket.destroy(); });
+  }
+  runInContext(appStatement("deleteAccountButton.addEventListener('click'"), f.context);
+  f.context.deleteAccountButton.click(); await runInContext('accountDeleteTask', f.context).catch(() => {});
+  assert.equal(f.requests.some(row => row.method === 'DELETE'), false);
+  if (target === 'unchanged') {
+    assert.ok(f.order.includes('confirm')); assert.equal(f.context.accountPreferredName.value, 'Private A draft');
+    await f.context.saveAccountPreferences();
+    assert.equal(JSON.parse(f.requests.find(r => r.method === 'PUT').body).preferredName, 'Private A draft');
+  } else {
+    assert.equal(f.order.includes('confirm'), false);
+    assert.equal(f.context.$('#saveAccountPreferencesButton').hidden, true);
+    assert.equal(f.context.$('#accountPreferredNameField').hidden, true);
+    assert.equal(f.context.accountPreferredName.value, ''); assert.equal(f.context.myGamesContent.hidden, true);
+    if (b) assert.equal(f.context.currentPersonalAccess().targetAccountId, b);
+    else assert.equal(f.context.currentPersonalAccess().status, 'blocked');
+    assert.equal(f.requests.some(r => r.method === 'PUT'), false);
+  }
+});
+
+test('a superseded Settings prepare releases the same target after newer discovery', async t => {
+  const f = await mounted(t, { confirm: true }), target = await f.history.ensureAccount('owner');
+  await f.context.personalAccountLease(); mountPreferenceSave(f);
+  f.context.accountPreferredName.value = 'Same owner draft';
+  const held = Promise.withResolvers(), release = Promise.withResolvers();
+  t.after(() => release.resolve());
+  let delay = true;
+  f.backend.server.prependListener('request', (req, res) => {
+    if (!delay || req.url !== '/api/account/deletion-context') return;
+    delay = false;
+    const end = res.end.bind(res);
+    res.end = (...args) => { held.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  runInContext(appStatement("deleteAccountButton.addEventListener('click'"), f.context);
+  f.context.deleteAccountButton.click();
+  const preparation = runInContext('accountDeleteTask', f.context);
+  await held.promise;
+  const discover = f.context.discoverPersonalAccount; let retry;
+  f.context.discoverPersonalAccount = (...args) => (retry = discover(...args));
+  runInContext(appStatement("$('#retryAccountRecoveryButton').addEventListener('click'"), f.context);
+  f.context.$('#retryAccountRecoveryButton').click(); await retry;
+  release.resolve(); await preparation.catch(() => {});
+  assert.equal(f.order.includes('confirm'), false);
+  assert.equal(f.requests.some(row => row.method === 'DELETE'), false);
+  assert.equal(f.context.currentPersonalAccess().targetAccountId, target);
+  await f.context.saveAccountPreferences();
+  assert.equal(JSON.parse(f.requests.find(row => row.method === 'PUT').body).preferredName, 'Same owner draft');
+});
+
+test('mounted host blocks private dispatch during disagreement with strict controller observation', async t => {
+  const f = await mounted(t), a = await f.history.ensureAccount('owner');
+  await f.context.personalAccountLease(); mountPreferenceSave(f);
+  f.context.accountPreferredName.value = 'Private A draft';
+  await f.history.detachDeletionTarget('owner', a); const b = await f.history.ensureAccount('owner');
+  const observation = await runInContext('accountRecovery.reconcile()', f.context);
+  assert.equal(observation.targetAccountId, b);
+  await f.context.saveAccountPreferences();
+  assert.equal(f.requests.some(r => r.method === 'PUT'), false);
+  assert.equal(f.context.currentPersonalAccess().status, 'blocked');
+});
+
+for (const stage of ['initial', 'confirmed']) for (const replacement of [false, true])
+  test(`mounted Settings settles a ${stage} credential failure with ${replacement ? 'replacement B' : 'current A'}`, async t => {
+    const f = await mounted(t), a = await f.history.ensureAccount('owner');
+    await f.context.personalAccountLease();
+    const entered = Promise.withResolvers(), release = Promise.withResolvers();
+    const user = f.auth.currentUser, normalToken = user.getIdToken;
+    const failNextCredential = () => { user.getIdToken = () => { user.getIdToken = normalToken; entered.resolve(); return release.promise; }; };
+    if (stage === 'initial') failNextCredential();
+    else f.context.window.confirm = () => { f.order.push('confirm'); failNextCredential(); return true; };
+    runInContext(appStatement("deleteAccountButton.addEventListener('click'"), f.context);
+    f.context.deleteAccountButton.click(); const task = runInContext('accountDeleteTask', f.context);
+    await entered.promise; let target = a;
+    if (replacement) {
+      await f.history.detachDeletionTarget('owner', a); target = await f.history.ensureAccount('owner');
+      await f.context.discoverPersonalAccount({ fresh: true });
+      f.context.myGamesStatus.textContent = 'B status'; f.context.$('#accountPreferredName').value = 'B draft';
+    }
+    release.reject(new Error('Credential unavailable')); await task.catch(() => {}); await turn();
+    assert.equal(f.order.includes('confirm'), stage === 'confirmed');
+    assert.equal(runInContext('accountDeleteView', f.context), null); assert.equal(runInContext('accountDeleteTask', f.context), null);
+    assert.equal(f.context.currentPersonalAccess().targetAccountId, target);
+    assert.equal(f.requests.some(r => r.method === 'DELETE'), false); assert.equal(f.storage.length, 0);
+    if (replacement) {
+      assert.equal(f.context.myGamesStatus.textContent, 'B status'); assert.equal(f.context.$('#accountPreferredName').value, 'B draft');
+    } else {
+      assert.match(f.context.myGamesStatus.textContent, stage === 'initial' ? /Credential unavailable/ : /could not start|did not start/i);
+    }
+  });
+
+for (const close of [false, true]) test(`mounted preference acquisition credential rejection protects the ${close ? 'reopened' : 'current'} Profile`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease(); mountPreferenceSave(f);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  f.auth.currentUser.getIdToken = () => { entered.resolve(); return release.promise; };
+  const saving = f.context.saveAccountPreferences(); await entered.promise;
+  if (close) { f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); f.context.myGamesStatus.textContent = 'New Profile'; }
+  release.reject(new Error('Credential unavailable')); await saving;
+  assert.equal(f.context.myGamesStatus.textContent, close ? 'New Profile' : 'Credential unavailable');
+  assert.equal(f.requests.some(r => r.method === 'PUT'), false);
+});
+
+test('mounted Settings prepare still retires A when its fresh observation settles after Close', async t => {
+  const f = await mounted(t), a = await f.history.ensureAccount('owner');
+  await f.context.personalAccountLease(); mountPreferenceSave(f);
+  f.context.accountPreferredName.value = 'A draft'; f.context.$('#saveAccountPreferencesButton').hidden = false;
+  await f.history.detachDeletionTarget('owner', a); const b = await f.history.ensureAccount('owner');
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+  f.backend.server.prependListener('request', (req, res) => {
+    if (req.url !== '/api/account/deletion-context') return;
+    const end = res.end.bind(res); res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  const oldPrepare = f.context.deleteAccountData(); await entered.promise;
+  f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); release.resolve(); await oldPrepare;
+  assert.equal(f.context.accountPreferredName.value, ''); assert.equal(f.context.$('#saveAccountPreferencesButton').hidden, true);
+  assert.equal(f.context.currentPersonalAccess().targetAccountId, b);
+  assert.equal(f.order.includes('confirm'), false); assert.equal(f.requests.some(r => r.method === 'DELETE'), false);
+});
+
+for (const outcome of ['failure', 'success']) test(`mounted Sign out ${outcome} after Profile Close and reopen releases account controls`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  const provider = Promise.withResolvers(); let calls = 0;
+  f.context.signOutAccount = async () => { if (++calls === 1) await provider.promise; };
+  runInContext(appFunction('signOut'), f.context);
+  f.context.myGamesContent.innerHTML = 'Owned draft';
+  const signingOut = f.context.signOut(); await turn(); f.context.myGamesDialog.close();
+  f.context.myGamesDialog.showModal(); f.context.myGamesStatus.textContent = 'Reopened profile';
+  if (outcome === 'failure') provider.reject(new Error('provider failed')); else provider.resolve();
+  await signingOut;
+  assert.equal(f.context.signOutButton.disabled, false); assert.equal(f.context.homeSignOutButton.textContent, 'Sign out');
+  assert.equal(f.context.homeAccountSignedIn, outcome === 'failure');
+  if (outcome === 'failure') {
+    assert.equal(f.context.homeSignOutButton.disabled, false); assert.equal(f.context.clears, 0);
+    assert.equal(f.context.myGamesContent.innerHTML, 'Owned draft'); assert.equal(f.context.myGamesStatus.textContent, 'Reopened profile');
+    assert.match(f.context.homeAccountMessage.textContent, /provider failed/);
+    await f.context.signOut(); assert.equal(calls, 2); assert.equal(f.context.homeAccountSignedIn, false);
+  } else {
+    assert.ok(f.context.clears > 0); assert.equal(f.context.myGamesContent.hidden, true);
+  }
+});
+
+for (const result of ['complete', 'unknown']) test(`mounted Resume of A with available B repaints only its exact ${result} operation`, async t => {
+  const f = await mounted(t, { confirm: true }), a = await f.history.ensureAccount('owner');
+  await f.history.createDeck(a, { commanderName: 'A' });
+  let failPurge = true;
+  const write = f.store.write.bind(f.store);
+  f.store.write = async (path, value) => {
+    if (failPurge && path === `account-history/decks/${a}.json` && value === null) throw new Error('temporarily unavailable');
+    return write(path, value);
+  };
+  await f.context.deleteAccountData(); const intent = JSON.parse([...f.storage.values.values()][0]);
+  await f.history.detachDeletionTarget('owner', a); const b = await f.history.ensureAccount('owner');
+  const ops = f.context.$('#accountRecoveryOperations');
+  ops.children = []; ops.replaceChildren = () => { ops.children = []; }; ops.append = node => ops.children.push(node);
+  await f.context.discoverPersonalAccount({ fresh: true }); assert.equal(ops.children.length, 1);
+  const bLease = f.context.currentPersonalAccess(); assert.equal(bLease.targetAccountId, b);
+  const oldButton = ops.children[0];
+  mountPreferenceSave(f); f.context.accountPreferredName.value = 'B draft'; f.context.myGamesStatus.textContent = 'B profile';
+  f.context.$('#saveAccountPreferencesButton').hidden = false;
+  failPurge = result === 'unknown';
+  // Observe settlement of the actual click callback, including its outer catch.
+  const resume = f.context.resumeAccountDeletion; let settled;
+  f.context.resumeAccountDeletion = (...args) => (settled = resume(...args));
+  oldButton.click(); await settled.catch(() => {}); await turn();
+  assert.equal(ops.children.length, result === 'complete' ? 0 : 1);
+  assert.equal(f.context.$('#accountRecoveryPanel').hidden, result === 'complete');
+  assert.equal(runInContext('accountDeleteView', f.context), null);
+  assert.equal(f.context.isPersonalLeaseCurrent(bLease), true);
+  assert.equal(f.context.accountPreferredName.value, 'B draft'); assert.equal(f.context.myGamesStatus.textContent, 'B profile');
+  assert.equal(f.context.$('#saveAccountPreferencesButton').hidden, false);
+  assert.equal(await f.history.existingAccount('owner'), b);
+  if (result === 'complete') {
+    oldButton.click(); await assert.doesNotReject(settled); await turn();
+    assert.equal(f.context.myGamesStatus.textContent, 'B profile');
+    assert.equal(f.requests.filter(r => r.method === 'DELETE').length, 2);
+  } else {
+    assert.deepEqual(JSON.parse([...f.storage.values.values()][0]), intent);
+    assert.equal(ops.children[0].textContent, 'Check and resume account deletion');
+  }
+});
+
+for (const close of [false, true]) test(`mounted deliberate Setup settles its second GET in the ${close ? 'reopened' : 'original'} Profile`, async t => {
+  const f = await mounted(t), entered = Promise.withResolvers(), release = Promise.withResolvers(); let reads = 0, opens = 0;
+  t.after(() => release.resolve());
+  f.backend.server.prependListener('request', (req, res) => {
+    if (req.url !== '/api/account/deletion-context' || ++reads !== 2) return;
+    const end = res.end.bind(res); res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  f.context.showMyGames = () => opens++;
+  runInContext(appStatement("$('#setupAccountButton').addEventListener('click'"), f.context);
+  const acquire = f.context.personalAccountLease; let pending;
+  f.context.personalAccountLease = (...args) => (pending = acquire(...args));
+  f.context.$('#setupAccountButton').click(); await entered.promise;
+  assert.ok(await f.history.existingAccount('owner'));
+  if (close) { f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); f.context.myGamesStatus.textContent = 'New Profile'; }
+  release.resolve(); await pending.catch(() => {}); await turn();
+  assert.equal(opens, close ? 0 : 1); assert.equal(f.requests.filter(r => r.url === '/api/account/preferences').length, 1);
+  if (close) assert.equal(f.context.myGamesStatus.textContent, 'New Profile');
+});
+
+for (const close of [false, true]) test(`mounted failed creating request after ${close ? 'Close and reopen' : 'current Setup'} keeps the result with the initiating view`, async t => {
+  const f = await mounted(t), entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+  f.backend.server.prependListener('request', (req, res) => {
+    if (req.url !== '/api/account/preferences') return;
+    res.end = () => { entered.resolve(); void release.promise.then(() => req.socket.destroy()); return res; };
+  });
+  f.context.showMyGames = () => assert.fail('A lost creation response cannot open a Profile.');
+  runInContext(appStatement("$('#setupAccountButton').addEventListener('click'"), f.context);
+  const acquire = f.context.personalAccountLease; let pending;
+  f.context.personalAccountLease = (...args) => (pending = acquire(...args));
+  f.context.$('#setupAccountButton').click(); await entered.promise;
+  if (close) { f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); f.context.myGamesStatus.textContent = 'New Profile'; }
+  release.resolve(); await assert.rejects(pending); await turn();
+  assert.ok(await f.history.existingAccount('owner'), 'The creating request may already have taken effect.');
+  if (close) assert.equal(f.context.myGamesStatus.textContent, 'New Profile');
+  else assert.match(f.context.myGamesStatus.textContent, /fetch failed/);
+});
+
+for (const close of [false, true]) test(`mounted response body parse failure after headers ${close ? 'preserves the reopened Profile' : 'reaches the current Settings owner'}`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  mountPreferenceSave(f);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+  const originalFetch = f.context.fetch;
+  f.context.fetch = async (...args) => {
+    const response = await originalFetch(...args), json = response.json.bind(response);
+    response.json = () => { entered.resolve(); return json(); }; return response;
+  };
+  f.backend.server.prependListener('request', (req, res) => {
+    if (req.method !== 'PUT') return;
+    const end = res.end.bind(res);
+    res.end = () => { res.write('{'); void release.promise.then(() => end('invalid json')); return res; };
+  });
+  f.context.myGamesStatus.textContent = 'Initial status';
+  const saving = f.context.saveAccountPreferences(); await entered.promise;
+  if (close) { f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); f.context.myGamesStatus.textContent = 'New Profile'; }
+  release.resolve(); await saving;
+  if (close) assert.equal(f.context.myGamesStatus.textContent, 'New Profile');
+  else assert.match(f.context.myGamesStatus.textContent, /JSON|property name/);
+});
 
 test('actual reload discovers missing mapping without a creating preferences request', async t => {
   const f = await mounted(t);
@@ -535,6 +792,231 @@ test('a late earned-skin transport error cannot report into the replacement acco
   assert.deepEqual(f.context.errors, ['B current']);
 });
 
+function localTransport(t, f, intercept) {
+  const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, EventSource: globalThis.EventSource };
+  globalThis.fetch = intercept || f.context.fetch; globalThis.localStorage = f.storage; globalThis.EventSource = LoopbackEventSource;
+  const transport = new RealtimeAdapter({ apiBase: f.origin });
+  f.context.transport = transport;
+  t.after(() => { transport.disconnect(); Object.assign(globalThis, previous); });
+  return transport;
+}
+
+for (const outcome of ['retired before POST', 'current', 'lost after retirement', 'lost then replacement target', 'current lost response', 'accepted after retirement'])
+test(`earned room at real HTTP dispatch: ${outcome}`, async t => {
+  const f = await mounted(t), id = await f.history.ensureAccount('owner');
+  await f.store.write(`account-history/verified-progress/${id}.json`, { awards: { 'appearance-field-notes': { historical: true } } });
+  await f.context.personalAccountLease();
+  const requests = [], gate = Promise.withResolvers(), entered = Promise.withResolvers(); t.after(() => gate.resolve());
+  const transport = localTransport(t, f, async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/rooms') requests.push({ token: init.headers.Authorization, ...JSON.parse(init.body) });
+    const response = await f.context.fetch(url, init);
+    if (path === '/api/connections' && outcome === 'retired before POST') {
+      entered.resolve(); await gate.promise;
+    } else if (path === '/api/rooms' && requests.length === 1 && /lost|accepted after/.test(outcome)) {
+      assert.equal(response.status, 201);
+      entered.resolve(); await gate.promise;
+      if (outcome.includes('lost')) throw new Error('Synthetic lost create response after server acceptance.');
+    }
+    return response;
+  });
+  const hub = actualHub(f, transport); await hub.init();
+  Object.assign(f.context, { competitionHub: hub, pendingTableCreation: null, createStep: 4, state: null,
+    unlockedSkinChoices: () => [{ id: 'field-notes' }], validateCreateStartingLife: () => 20,
+    FormData: class { get(key) { return ({ gameFormat: 'casual', tableSkinId: 'field-notes', name: 'Host' })[key] || ''; } },
+    errors: [], saved: [], shown: [], showError(error) { f.context.errors.push(error); },
+    showSharedGame(snapshot) { f.context.shown.push(snapshot.code); },
+    stateFromSnapshot: value => ({ ...value, podCode: value.code }), saveTable() { f.context.saved.push(f.context.state.podCode); },
+    clearActiveTable() {}, renderSavedTables() {}, render() {},
+  });
+  f.context.dom.localSimulation = { checked: false };
+  runInContext(appFunction('accountTokenForSkin') + '\n' + appStatement("$('#createForm').addEventListener('submit'"), f.context);
+  const submission = f.context.$('#createForm').dispatch('submit');
+  if (outcome !== 'current') {
+    await entered.promise;
+    if (outcome !== 'current lost response') f.context.retireAccountView();
+    gate.resolve();
+  }
+  await submission;
+  const expected = outcome === 'retired before POST' ? 0 : outcome === 'current lost response' ? 2 : 1;
+  assert.equal(requests.length, expected, 'Each real POST requires the original authority, including the automatic replay.');
+  assert.equal(f.backend.service.rooms.size, expected ? 1 : 0);
+  assert.ok(requests.every(request => request.token === 'Bearer owner-token'));
+  assert.equal(f.context.errors.length, 0);
+  if (outcome === 'lost after retirement' || outcome === 'lost then replacement target') {
+    assert.equal(transport.creationAttempt.body.operationId, requests[0].operationId);
+    assert.equal(transport.roomCode, null);
+    const originalConnection = transport.connectionId;
+    if (outcome === 'lost then replacement target') {
+      await f.history.detachDeletionTarget('owner', id); const replacement = await f.history.ensureAccount('owner');
+      assert.notEqual(replacement, id);
+      await f.store.write(`account-history/verified-progress/${replacement}.json`, { awards: { 'appearance-field-notes': { historical: true } } });
+      await f.context.discoverPersonalAccount({ fresh: true });
+    }
+    await f.context.$('#createForm').dispatch('submit');
+    assert.equal(transport.connectionId, originalConnection);
+    if (outcome === 'lost then replacement target') {
+      assert.equal(requests.length, 1); assert.equal(transport.creationAttempt.body.operationId, requests[0].operationId);
+      assert.equal(f.context.errors.length, 1, 'B must learn that the original creation is unresolved.');
+    } else {
+      assert.equal(requests.length, 2); assert.equal(requests[0].operationId, requests[1].operationId);
+      assert.equal(f.context.shown.length, 1); assert.equal(f.backend.service.rooms.size, 1);
+    }
+  } else if (outcome === 'accepted after retirement') {
+    assert.deepEqual(f.context.saved, [transport.roomCode]); assert.equal(f.context.shown.length, 0);
+  } else if (expected) {
+    assert.equal(f.context.shown.length, 1); assert.equal(transport.snapshot.config.earnedTableSkinName, 'Field Notes');
+    if (requests.length === 2) assert.equal(requests[0].operationId, requests[1].operationId);
+  }
+});
+
+async function mountedJoin(t, f, intercept, { entrant = false } = {}) {
+  const host = f.backend.service.createConnection();
+  const { snapshot } = f.backend.service.createRoom(host.connectionId, { playerCount: 3, startingLife: 20 });
+  if (entrant) {
+    f.storage.setItem('fivefold-arc:event-access', JSON.stringify({ event_fixture: { id: 'event_fixture', guestToken: 'synthetic-entrant-access' } }));
+    f.context.sessionStorage.setItem('fivefold-arc:competition-tables', JSON.stringify({ [snapshot.code]: 'event_fixture' }));
+  }
+  const transport = localTransport(t, f, intercept);
+  const notifyContext = runInContext('(' + appCallback('onCompetitionContext: ') + ')', f.context);
+  const hub = actualHub(f, transport, notifyContext); await hub.init();
+  Object.assign(f.context, { competitionHub: hub, joinSetupRevision: 0, joinSubmitAttempt: null, joinSeatRecovery: null,
+    uncertainJoinTables: new Map(), joinGameFormat: 'casual', state: null,
+    FormData: class { get(key) { return key === 'name' ? 'Joining player' : ''; } },
+    errors: [], shown: [], showError(error) { f.context.errors.push(error); }, showSharedGame(value) { f.context.shown.push(value); },
+  });
+  f.context.dom.joinSeatView.hidden = false; f.context.dom.joinSeat = { value: 'P2' }; f.context.$('#podCode').value = snapshot.code;
+  runInContext(['submitJoinForm', 'currentJoinAttempt', 'showUnconfirmedJoin', 'renderJoinSeatClaim'].map(appFunction).join('\n') + '\n'
+    + appStatement("$('#joinForm').addEventListener('submit'") + '\n' + appStatement("$('#retryAccountAssociationButton').addEventListener('click'"), f.context);
+  return { transport, hub, hostConnection: host.connectionId, code: snapshot.code, submit: () => f.context.$('#joinForm').dispatch('submit') };
+}
+
+for (const outcome of ['current', 'retired', 'guest replaced', 'explicit group retired', 'group token failure', 'remembered entrant', 'strict reclaim', 'token refresh held', 'connection failure'])
+test(`optional seat at real HTTP dispatch: ${outcome}`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  const entered = Promise.withResolvers(), gate = Promise.withResolvers(), tokens = []; t.after(() => gate.resolve());
+  const { transport, hub, code, submit } = await mountedJoin(t, f, async (url, init) => {
+    const path = new URL(url).pathname;
+    if (path === '/api/connections') {
+      if (outcome === 'connection failure') throw new Error('Connection failed before any seat claim.');
+      if (outcome.includes('retired') || outcome === 'guest replaced') { entered.resolve(); await gate.promise; }
+    }
+    if (path.endsWith('/claim') || path.endsWith('/reclaim')) tokens.push(init.headers.Authorization || null);
+    return f.context.fetch(url, init);
+  }, { entrant: outcome === 'remembered entrant' });
+  if (['explicit group retired', 'group token failure', 'strict reclaim'].includes(outcome))
+    hub.__setPendingForTest({ kind: 'pod', id: 'pod_A', name: 'Original group', forRoomCode: code });
+  if (outcome === 'strict reclaim') {
+    await transport.claimRoom({ code, seatId: 1 }); tokens.length = 0; f.context.retirePersonalAccount();
+    f.auth.currentUser.getIdToken = () => assert.fail('Saved seat recovery uses only its own credential.');
+  }
+  if (outcome === 'group token failure') f.auth.currentUser.getIdToken = async () => { throw new Error('Synthetic provider rejected the current group token.'); };
+  if (outcome === 'token refresh held') f.auth.currentUser.getIdToken = () => gate.promise;
+  if (outcome === 'guest replaced') { f.switchUser(null); assert.equal(await f.context.personalAccountLease(), null); }
+  const joining = submit();
+  if (outcome.includes('retired')) { await entered.promise; f.context.retireAccountView(); gate.resolve(); }
+  if (outcome === 'guest replaced') {
+    await entered.promise;
+    f.switchUser({ uid: 'owner', getIdToken: async () => 'owner-token' }); await f.context.personalAccountLease();
+    gate.resolve();
+  }
+  if (outcome === 'token refresh held') {
+    try { await eventually(() => tokens.length > 0); }
+    finally { gate.resolve('owner-token'); }
+  }
+  await joining;
+  if (outcome === 'explicit group retired' || outcome === 'connection failure' || outcome === 'group token failure') {
+    assert.deepEqual(tokens, []); assert.equal(f.context.uncertainJoinTables.size, 0);
+    assert.equal(f.context.shown.length, 0); assert.equal(f.context.errors.length, 1);
+    if (outcome !== 'connection failure') assert.equal(hub.__pendingForTest().id, 'pod_A');
+    return;
+  }
+  assert.equal(transport.seatId, 1); assert.equal(f.context.shown.length, 1); assert.equal(f.context.errors.length, 0);
+  assert.deepEqual(tokens, [['retired', 'guest replaced', 'remembered entrant', 'strict reclaim'].includes(outcome) ? null : 'Bearer owner-token']);
+  if (outcome === 'strict reclaim') assert.ok(f.requests.some(row => row.url.endsWith('/reclaim')));
+  assert.equal(f.context.uncertainJoinTables.size, 0);
+  const pending = runInContext('pendingSeatAssociation', f.context);
+  if (outcome === 'retired' || outcome === 'guest replaced') {
+    assert.ok(pending, 'replacing the initiating account must leave an explicit seat association');
+    assert.equal(pending.code, code); assert.equal(pending.seatId, transport.seatId); assert.equal(pending.sessionEpoch, transport.sessionEpoch);
+    assert.match(f.context.$('#competitionSetupStatus').textContent, /linking needs recovery/i);
+  } else assert.equal(pending, null);
+});
+
+for (const change of ['seat', 'session']) test(`old optional association cannot paint, retry or acknowledge a replacement ${change} on the same room`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  const { transport, code, hub } = await mountedJoin(t, f);
+  await transport.claimRoom({ code, seatId: 1 });
+  runInContext('pendingSeatAssociation = { code: transport.roomCode, seatId: transport.seatId, sessionEpoch: transport.sessionEpoch }; renderSeatAccountAssociation();', f.context);
+  const previous = { code, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch };
+  if (change === 'seat') transport.seatId = 2; else transport.sessionEpoch++;
+  f.context.$('#competitionSetupStatus').textContent = 'Replacement seat';
+  let retries = 0;
+  f.context.competitionHub = { authChanged() { retries++; }, retrySeatAssociation() { retries++; } };
+  f.context.renderSeatAccountAssociation(); f.context.$('#retryAccountAssociationButton').click(); await turn();
+  assert.equal(f.context.$('#competitionSetupStatus').textContent, 'Replacement seat');
+  assert.equal(retries, 0); assert.equal(runInContext('pendingSeatAssociation', f.context), null);
+  const callback = runInContext('(' + appCallback('onCompetitionContext: ') + ')', f.context);
+  runInContext('pendingSeatAssociation = { code: transport.roomCode, seatId: transport.seatId, sessionEpoch: transport.sessionEpoch };', f.context);
+  f.context.tournamentTableContext = null; callback({ seatLinked: true }, previous);
+  assert.ok(runInContext('pendingSeatAssociation', f.context), 'old acknowledgment must preserve the replacement operation');
+  callback({ seatLinked: true }, { code, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch });
+  assert.ok(runInContext('pendingSeatAssociation', f.context), 'a passive context has no explicit retry acknowledgment');
+  f.context.competitionHub = hub;
+  await f.context.$('#retryAccountAssociationButton').click();
+  assert.equal(runInContext('pendingSeatAssociation', f.context), null);
+});
+
+for (const result of ['current', 'retired lease', 'replaced intent']) test(`unbound Table clears its optional association only for a current explicit retry: ${result}`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner');
+  const { transport, hub, submit } = await mountedJoin(t, f); await submit();
+  const association = f.context.currentSeatAssociation(); assert.ok(association);
+  await f.context.personalAccountLease();
+  hub.observeTable(transport.snapshot);
+  await eventually(() => f.context.tournamentTableContext?.linked === false);
+  assert.equal(f.context.currentSeatAssociation(), association);
+  assert.ok(f.requests.some(row => row.url.includes('/tables/context?') && !row.headers.authorization));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+  f.backend.server.prependListener('request', (req, res) => {
+    if (!req.url.includes('/tables/context?') || !req.headers.authorization) return;
+    const end = res.end.bind(res); res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  const retry = f.context.$('#retryAccountAssociationButton').click(); await entered.promise;
+  if (result === 'retired lease') f.context.retireAccountView();
+  if (result === 'replaced intent') runInContext('pendingSeatAssociation = { ...pendingSeatAssociation }', f.context);
+  release.resolve(); await retry;
+  assert.equal(Boolean(f.context.currentSeatAssociation()), result !== 'current');
+  assert.equal(f.context.$('#retryAccountAssociationButton').hidden, result === 'current');
+  if (result === 'current') assert.doesNotMatch(f.context.$('#competitionSetupStatus').textContent, /linking needs recovery/i);
+});
+
+for (const bound of [false, true]) test(`a confirmed seat with an actual group warning remains retryable through claim failure: bound=${bound}`, async t => {
+  const f = await mounted(t), member = await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  const { transport, hub, hostConnection, code, submit } = await mountedJoin(t, f);
+  const tables = f.backend.competitionTables, domain = f.backend.competitions;
+  if (bound) {
+    const host = await f.history.ensureAccount('synthetic-host'), pod = await domain.createPod(host, { name: 'Retry Pod', displayName: 'Host' });
+    const invite = await domain.invite(host, 'pod', pod.id);
+    await domain.joinPod(member, invite.token, { displayName: 'Member' });
+    await tables.bind({ accountId: host }, { kind: 'pod', id: pod.id, code, connectionId: hostConnection });
+  }
+  const claim = tables.claim.bind(tables); let attempts = 0;
+  tables.claim = (...args) => { if (++attempts <= 2) throw Object.assign(new Error('Synthetic claim unavailable'), { status: 503 }); return claim(...args); };
+  await submit();
+  assert.equal(transport.seatId, 1); assert.match(f.context.errors[0]?.message, /group linking needs a retry/i);
+  const association = f.context.currentSeatAssociation(); assert.ok(association);
+  assert.equal(tables.unresolvedClaims.size, 1);
+  hub.observeTable(transport.snapshot); await eventually(() => Boolean(f.context.tournamentTableContext));
+  assert.equal(f.context.currentSeatAssociation(), association); assert.equal(attempts, 1);
+  await f.context.$('#retryAccountAssociationButton').click();
+  assert.equal(attempts, 2); assert.equal(f.context.currentSeatAssociation(), association); assert.equal(tables.unresolvedClaims.size, 1);
+  await f.context.$('#retryAccountAssociationButton').click();
+  assert.equal(attempts, 3); assert.equal(f.context.currentSeatAssociation(), null); assert.equal(tables.unresolvedClaims.size, 0);
+  assert.equal(f.context.$('#retryAccountAssociationButton').hidden, true);
+  if (bound) assert.equal(f.context.tournamentTableContext.seatLinked, true);
+  assert.doesNotMatch(f.context.$('#competitionSetupStatus').textContent, /linking needs recovery/i);
+});
+
 for (const recovery of ['held', 'failed']) test(`actual app create/Start, real hub, strict reclaim, SSE/life/reconnect finish with ${recovery} personal discovery`, async t => {
   const f = await mounted(t); await f.history.ensureAccount('owner');
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
@@ -594,4 +1076,111 @@ for (const recovery of ['held', 'failed']) test(`actual app create/Start, real h
   assert.equal(f.requests.some(row => row.url === '/api/account/preferences'), false);
   assert.equal(f.requests.some(row => row.method === 'DELETE'), false);
   release.resolve(); await discovery;
+});
+
+async function mountedGroupTable(t) {
+  const f = await mounted(t);
+  await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, EventSource: globalThis.EventSource };
+  globalThis.fetch = f.context.fetch; globalThis.localStorage = f.storage; globalThis.EventSource = LoopbackEventSource;
+  const host = new RealtimeAdapter({ apiBase: f.origin }), otherSeat = new RealtimeAdapter({ apiBase: f.origin });
+  t.after(() => { host.disconnect(); otherSeat.disconnect(); Object.assign(globalThis, previous); });
+  const hub = actualHub(f, host); await hub.init();
+  Object.assign(f.context.dom, { lobby: element(), game: element(), intermission: element(), localSimulation: { checked: false } });
+  f.context.dom.views = [f.context.dom.lobby, f.context.dom.landing];
+  Object.assign(f.context, {
+    transport: host, competitionHub: hub, pendingTableCreation: null, createStep: 4, gameStartRequest: null,
+    backgroundTableEpoch: null, joinSetupRevision: 0, joinSubmitAttempt: null, activeTableRecoveryEpoch: null,
+    unlockedSkinChoices: () => [], validateCreateStartingLife: () => 20, state: null, savedRooms: [], errors: [],
+    FormData: class { get(key) { return ({ gameFormat: 'casual', playerCount: '2', name: 'Host' })[key] || ''; } },
+    clearDeepJoinCode() {}, stateFromSnapshot: snapshot => ({ ...snapshot, podCode: snapshot.code }),
+    saveTable() { f.context.savedRooms.push(f.context.state.podCode); }, tableViewForState: () => f.context.dom.lobby,
+    dialLayout: { update() {} }, syncGameWakeLock() {}, renderSavedTables() {}, applySelectedAppearance() {},
+    render() {}, renderTurnFlow() {}, showError(error) { f.context.errors.push(error); },
+  });
+  f.context.window.scrollTo = () => {};
+  runInContext(['showView', 'showTableView', 'showSharedGame', 'accountTokenForSkin', 'startGame'].map(appFunction).join('\n')
+    + '\n' + appStatement("$('#createForm').addEventListener('submit'"), f.context);
+  async function group(name) {
+    const response = await f.context.fetch('/api/competitions/pods', { method: 'POST',
+      headers: { authorization: 'Bearer owner-token', 'content-type': 'application/json' }, body: JSON.stringify({ name, displayName: 'Host' }) });
+    const value = await response.json(); assert.ok(response.ok, JSON.stringify(value));
+    return { id: value.id, name, kind: 'pod', forRoomCode: host.roomCode };
+  }
+  async function ready() {
+    await f.context.$('#createForm').dispatch('submit');
+    assert.ok(host.roomCode); assert.deepEqual(f.context.errors, []);
+    await otherSeat.claimRoom({ code: host.roomCode, seatId: 1, name: 'Guest' });
+    await eventually(() => host.snapshot.seats[1].claimed);
+  }
+  function holdResponse(path) {
+    const entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+    f.backend.server.prependListener('request', (req, res) => {
+      if (req.url !== path) return;
+      const end = res.end.bind(res); res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+    });
+    return { entered: entered.promise, release: release.resolve };
+  }
+  return { ...f, host, hub, group, ready, holdResponse, starts: () => f.requests.filter(row => row.url.endsWith('/start-game')) };
+}
+
+test('mounted Start keeps the exact conflicting group across a second Start', async t => {
+  const f = await mountedGroupTable(t); await f.ready();
+  const first = await f.group('Already linked'), requested = await f.group('Deliberate replacement');
+  f.hub.__setPendingForTest(first); await f.hub.beforeStart();
+  f.hub.__setPendingForTest(requested);
+  await f.context.startGame(); await f.context.startGame();
+  assert.deepEqual(f.context.errors.map(error => error.code), ['TABLE_ALREADY_LINKED', 'TABLE_ALREADY_LINKED']);
+  assert.equal(f.hub.__pendingForTest(), requested); assert.equal(f.starts().length, 0);
+  assert.equal(f.requests.filter(row => row.url.endsWith('/tables/bind') && JSON.parse(row.body).id === requested.id).length, 2);
+  assert.match(f.context.$('#competitionSetupStatus').textContent, /already belongs/i);
+});
+
+for (const replacement of [false, true]) test(`mounted Start after a held real group bind with replacement=${replacement}`, async t => {
+  const f = await mountedGroupTable(t); await f.ready();
+  const first = await f.group('First group'), second = await f.group('Second group'), held = f.holdResponse('/api/competitions/tables/bind');
+  f.hub.__setPendingForTest(first);
+  const starting = f.context.startGame(); await held.entered;
+  if (replacement) f.hub.__setPendingForTest(second);
+  held.release(); await starting;
+  assert.equal(f.starts().length, replacement ? 0 : 1);
+  assert.equal(f.hub.__pendingForTest(), replacement ? second : null);
+  if (replacement) assert.match(f.context.errors[0]?.message, /group.*changed|group.*retry/i);
+  else assert.deepEqual(f.context.errors, []);
+});
+
+for (const change of ['current', 'navigation', 'group', 'account']) test(`mounted create reports a held group bind failure only to its ${change} owner`, async t => {
+  const f = await mountedGroupTable(t), held = f.holdResponse('/api/competitions/tables/bind');
+  const group = { kind: 'pod', id: 'pod_missing', name: 'Original group', forRoomCode: null };
+  f.hub.__setPendingForTest(group);
+  const creating = f.context.$('#createForm').dispatch('submit'); await held.entered;
+  assert.deepEqual(f.context.savedRooms, [f.host.roomCode]);
+  if (change === 'navigation') f.context.showView(f.context.dom.landing);
+  if (change === 'group') f.hub.__setPendingForTest({ ...group, id: 'pod_other', forRoomCode: f.host.roomCode });
+  if (change === 'account') f.context.retireAccountView();
+  held.release(); await creating;
+  assert.equal(f.context.errors.length, change === 'current' ? 1 : 0);
+  assert.equal(f.context.savedRooms.length, 1);
+  if (change === 'navigation') assert.equal(f.context.dom.landing.hidden, false);
+  if (change === 'group') assert.equal(f.hub.__pendingForTest().id, 'pod_other');
+});
+
+for (const replacement of [false, true]) test(`created Table binds with original private authority only, blocked replacement=${replacement}`, async t => {
+  const f = await mountedGroupTable(t), held = f.holdResponse('/api/rooms');
+  const group = await f.group('Original group'), a = await f.history.existingAccount('owner');
+  f.hub.__setPendingForTest(group);
+  if (replacement) {
+    runInContext('accountRecovery.retire()', f.context);
+    assert.equal(f.context.currentPersonalAccess().status, 'blocked');
+  }
+  const creating = f.context.$('#createForm').dispatch('submit'); await held.entered;
+  if (replacement) {
+    await f.history.detachDeletionTarget('owner', a); await f.history.ensureAccount('owner');
+    await f.context.discoverPersonalAccount({ fresh: true }); assert.equal(f.context.currentPersonalAccess().status, 'authorized');
+  }
+  held.release(); await creating;
+  assert.equal(f.requests.filter(row => row.url.endsWith('/tables/bind')).length, replacement ? 0 : 1);
+  assert.deepEqual(f.context.savedRooms, [f.host.roomCode]);
+  assert.equal(f.hub.__pendingForTest(), replacement ? group : null);
+  if (replacement) assert.match(f.context.$('#competitionSetupStatus').textContent, /recovery|group.*changed/i);
 });

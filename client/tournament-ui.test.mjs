@@ -61,7 +61,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   let accountToken = tokenProvider || (() => assert.fail('Viewer must not get an account token'));
@@ -145,7 +145,8 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const createHub = runInContext(source.replace(/^import .*;\n/gm, '').replace('export function createCompetitionHub', 'function createCompetitionHub') + '\ncreateCompetitionHub;', context);
   const hub = createHub({ getAccountToken: lease => accountToken(lease),
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
-    getSession() { if (currentSession) return currentSession; assert.fail('Viewer must not inspect a seat'); }, getPreferredName: () => 'Guest name', onClose() {} });
+    getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
+    getPendingSeatAssociation, onCompetitionContext, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored,
@@ -354,7 +355,8 @@ function releasedTableFlow({ failLeave = false } = {}) {
     },
     setPending(link) { actions.push(`pending:${link.assignmentId}`); }, close(next) { next(); }, scopeScreen() {},
   });
-  const launch = runInContext(extract('  async function launchTable(', '  async function syncSetup(') + 'launchTable;', context);
+  const launch = runInContext(extract('  const sameSeat = ', '  const hasPendingTableBinding = ')
+    + extract('  async function launchTable(', '  async function syncSetup(') + 'launchTable;', context);
   return { actions, bindings, launch: () => launch({ kind: 'tournament', id: 'event_one', name: 'Friday', assignmentId: 'assignment_one' }), title: () => title, html: () => html };
 }
 
@@ -381,7 +383,7 @@ function setupContext({ released = false } = {}) {
     enabled: true, syncing: null, observation: null, contextAttempt: null, authEpoch: 0, retrySetup: null,
     session: () => ({ code: 'OLD111', seatId: 0, connectionId: 'connection_one', snapshot: { lifecycle: { status: 'lobby' } } }),
     setupObservationKey: () => 'setup', contextObservationKey: () => 'context', clearTimeout() {},
-    pending: null, roomScopes: new Map(), context: null,
+    pending: null, pendingRevision: 0, roomScopes: new Map(), context: null,
     async request(path) {
       requests.push(path);
       if (path === 'tables/claim' && released) throw Object.assign(new Error('This Table was replaced.'), { code: 'EVENT_TABLE_RELEASED' });
@@ -402,14 +404,14 @@ for (const completion of ['success', 'TABLE_ALREADY_LINKED']) test(`late setup $
   const original = { ...pendingCompetition, forRoomCode: 'OLD111' };
   const replacement = { ...original, id: 'pod_replacement', name: 'Replacement group' };
   f.context.pending = original;
-  f.context.setPending = value => { f.context.pending = value; };
+  f.context.setPending = value => { f.context.pending = value; f.context.pendingRevision++; };
   f.context.request = async () => {
     await held.promise;
     if (completion !== 'success') throw Object.assign(new Error('An earlier link conflicts.'), { code: completion });
     return { id: original.id, kind: 'pod', linked: true, canAccess: true, seatLinked: true };
   };
   const operation = f.sync(true);
-  f.context.pending = replacement; f.context.setupStatus.textContent = 'Replacement group recovery';
+  f.context.setPending(replacement); f.context.setupStatus.textContent = 'Replacement group recovery';
   held.resolve(); await operation.catch(() => {});
   assert.equal(f.context.pending, replacement);
   assert.equal(f.context.setupStatus.textContent, 'Replacement group recovery');
@@ -421,6 +423,95 @@ const recoverySession = () => ({ code: 'PLAY11', seatId: 0, connectionId: 'seat_
 const pendingCompetition = { kind: 'pod', id: 'pod_original', name: 'Original group', forRoomCode: 'PLAY11' };
 const deferredRecovery = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 const recoveryResponse = data => ({ ok: true, json: async () => data });
+
+for (const entrant of [false, true]) test(`guest-to-account change respects a created Table's captured entrant=${entrant} binding`, async () => {
+  const link = { ...pendingCompetition, kind: entrant ? 'tournament' : 'pod', forRoomCode: null };
+  const f = privateViewerHarness({ accountAccess: { status: 'guest' }, currentSession: recoverySession(), pendingLink: link,
+    guestAccess: entrant ? { [link.id]: { guestToken: 'original-entrant' } } : {}, tokenProvider: async () => 'new-account',
+    responseFor: url => url.endsWith('/tables/bind') ? recoveryResponse({ ...link, linked: true, canAccess: true, seatLinked: true }) : null });
+  await f.hub.init(); const creation = f.hub.captureTableCreation(); f.setAccess({ status: 'authorized' });
+  if (entrant) {
+    await f.hub.tableCreated('PLAY11', creation);
+    const bind = f.requests.find(row => row.url.endsWith('/tables/bind'));
+    assert.equal(bind.options.headers['x-event-token'], 'original-entrant'); assert.equal(bind.options.headers.authorization, undefined);
+  } else {
+    await assert.rejects(f.hub.tableCreated('PLAY11', creation), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+    assert.equal(f.requests.some(row => row.url.endsWith('/tables/bind')), false);
+    assert.deepEqual(JSON.parse(f.stored.get('fivefold-arc:pending-competition')), link);
+  }
+});
+
+test('explicit Start retains a flat-code conflict and retries the same group', async () => {
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized' }, currentSession: recoverySession(), pendingLink: pendingCompetition,
+    tokenProvider: async () => 'same-account', responseFor: url => url.endsWith('/tables/bind')
+      ? { ok: false, status: 409, json: async () => ({ code: 'TABLE_ALREADY_LINKED', message: 'Another group owns this Table.' }) } : null });
+  await f.hub.init();
+  await assert.rejects(f.hub.beforeStart(), { code: 'TABLE_ALREADY_LINKED' });
+  await assert.rejects(f.hub.beforeStart(), { code: 'TABLE_ALREADY_LINKED' });
+  assert.equal(f.requests.filter(row => row.url.endsWith('/tables/bind')).length, 2);
+  assert.deepEqual(JSON.parse(f.stored.get('fivefold-arc:pending-competition')), pendingCompetition);
+});
+
+test('an optional pending seat blocks automatic claims until its exact retry, including after account change', async () => {
+  const session = { ...recoverySession(), sessionEpoch: 1 }, lease = { status: 'authorized' };
+  const association = { code: session.code, seatId: session.seatId, sessionEpoch: session.sessionEpoch };
+  const f = privateViewerHarness({ accountAccess: lease, currentSession: session, getPendingSeatAssociation: () => association,
+    tokenProvider: async () => 'authorized-owner',
+    responseFor: url => url.includes('/tables/') ? recoveryResponse({ linked: true, canAccess: true, seatLinked: url.endsWith('/claim'), id: 'pod_member', kind: 'pod' }) : null });
+  await f.hub.init(); f.hub.observeTable(session.snapshot); await f.settle();
+  f.hub.authChanged(true, { restored: true }); await f.settle();
+  assert.equal(f.requests.filter(row => row.url.endsWith('/tables/claim')).length, 0);
+  const observations = f.requests.filter(row => row.url.includes('/tables/context?'));
+  assert.ok(observations.length >= 2); assert.ok(observations.every(row => !row.options.headers.authorization));
+  await f.hub.retrySeatAssociation(association, lease);
+  assert.equal(f.requests.filter(row => row.url.endsWith('/tables/claim') && row.options.headers.authorization === 'Bearer authorized-owner').length, 1);
+});
+
+for (const result of ['matching', 'other group', 'other assignment', 'released', 'unlinked', 'seat not linked']) test(`group Start requires a matching bind and seat observation: ${result}`, async () => {
+  const pending = { ...pendingCompetition, kind: 'tournament', id: 'event_group', assignmentId: 'assignment_one' };
+  const expected = { kind: pending.kind, id: pending.id, assignmentId: pending.assignmentId, linked: true, canAccess: true, seatLinked: true };
+  const context = { ...expected, ...({ 'other group': { id: 'event_other' }, 'other assignment': { assignmentId: 'assignment_other' },
+    released: { released: true }, unlinked: { linked: false }, 'seat not linked': { seatLinked: false } }[result] || {}) };
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized' }, currentSession: recoverySession(), pendingLink: pending,
+    tokenProvider: async () => 'authorized-owner', responseFor: url => url.endsWith('/tables/bind') ? recoveryResponse(context)
+      : url.endsWith('/tables/claim') ? recoveryResponse({ linked: false }) : null });
+  await f.hub.init();
+  if (result === 'matching') {
+    await f.hub.beforeStart(); assert.equal(f.stored.has('fivefold-arc:pending-competition'), false);
+  } else {
+    await assert.rejects(f.hub.beforeStart(), { code: 'TABLE_BINDING_UNCONFIRMED' });
+    assert.deepEqual(JSON.parse(f.stored.get('fivefold-arc:pending-competition')), pending);
+    assert.equal(f.requests.filter(row => row.url.endsWith('/tables/claim')).length, result === 'seat not linked' ? 1 : 0);
+  }
+});
+
+for (const changed of ['seat', 'session', 'intent']) test(`a pending seat retry cannot claim after its ${changed} changes during token acquisition`, async () => {
+  const session = { ...recoverySession(), sessionEpoch: 4 }, lease = { status: 'authorized' };
+  let association = { code: session.code, seatId: session.seatId, sessionEpoch: session.sessionEpoch }, reads = 0;
+  const entered = deferredRecovery(), held = deferredRecovery();
+  const f = privateViewerHarness({ accountAccess: lease, currentSession: session, getPendingSeatAssociation: () => association,
+    async tokenProvider() { if (++reads === 2) { entered.resolve(); await held.promise; } return 'current-owner'; },
+    responseFor: url => url.includes('/tables/') ? recoveryResponse({ linked: true, canAccess: true, seatLinked: false, id: 'pod_member', kind: 'pod' }) : null });
+  await f.hub.init();
+  const retry = f.hub.retrySeatAssociation(association, lease); await entered.promise;
+  if (changed === 'seat') session.seatId++; else if (changed === 'session') session.sessionEpoch++; else association = { ...association };
+  held.resolve(); await retry;
+  assert.equal(f.requests.some(row => row.url.endsWith('/tables/claim')), false);
+});
+
+for (const rejection of [false, true]) test(`a Table detail response for the old seat cannot publish to the next seat, rejection=${rejection}`, async () => {
+  const session = { ...recoverySession(), sessionEpoch: 1 }, published = [], entered = deferredRecovery(), held = deferredRecovery();
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized' }, currentSession: session, tokenProvider: async () => 'owner',
+    onCompetitionContext: (value, seat) => published.push({ value, seat }), async responseFor(url) {
+      if (!url.includes('/tables/context?')) return;
+      entered.resolve(); await held.promise; if (rejection) throw new Error('Old group error');
+      return recoveryResponse({ linked: true, canAccess: true, seatLinked: true, id: 'pod_old', kind: 'pod', name: 'Old group' });
+    } });
+  await f.hub.init(); f.elements.get('#competitionContextButton').click(); await entered.promise;
+  session.seatId = 1; session.sessionEpoch++; held.resolve(); await f.settle();
+  assert.equal(published.length, 0); assert.doesNotMatch(f.content.innerHTML, /Old group/);
+  assert.doesNotMatch(f.elements.get('#competitionStatus').textContent, /Old group/);
+});
 
 test('ordinary real hub Start never waits for unresolved personal recovery or background setup', async () => {
   const held = deferredRecovery(); let tokenCalls = 0;
@@ -567,7 +658,8 @@ test('actual replaced Table screen keeps tournament navigation and hides guest s
       roster: [{ seatId: 0, name: 'Guest', kind: 'guest' }], assignedGuests: [{ id: 'entrant_guest', name: 'Guest' }] }),
     adapter: { onCompetitionContext() {} }, draw(title, value) { html = value; }, escape, button, bind() {}, submit() {},
   });
-  const screen = runInContext(extract('  async function tableScreen(', "  backButton.addEventListener(") + 'tableScreen;', context);
+  const screen = runInContext(extract('  const sameSeat = ', '  const hasPendingTableBinding = ')
+    + extract('  async function tableScreen(', "  backButton.addEventListener(") + 'tableScreen;', context);
   await screen();
   assert.match(html, /id="openTableScope"/); assert.match(html, /cannot start a game/);
   assert.doesNotMatch(html, /id="attestEventGuest"/);

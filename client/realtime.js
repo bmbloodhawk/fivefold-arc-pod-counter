@@ -20,31 +20,40 @@ export class RealtimeAdapter extends EventTarget {
     this.status = 'local'; this.localMode = true; this.stopped = false; this.sessionEpoch = 0;
   }
 
-  async createRoom({ playerCount, seatCapacity = playerCount, startingLife, gameFormat = 'commander', commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), name = 'P1', roundLimitMinutes = null, tableSkinId = null, accountToken = null }) {
+  async createRoom({ playerCount, seatCapacity = playerCount, startingLife, gameFormat = 'commander', commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), name = 'P1', roundLimitMinutes = null, tableSkinId = null, accountToken = null, accountLease = null, isAccountLeaseCurrent }) {
     const body = structuredClone({ playerCount, seatCapacity, startingLife, gameFormat, commanderCount, commanderNames, commanderColors, name, ...(roundLimitMinutes ? { roundLimitMinutes } : {}), ...(tableSkinId ? { tableSkinId } : {}) });
     const fingerprint = JSON.stringify(body);
     let attempt = this.creationAttempt;
-    if (!attempt || attempt.fingerprint !== fingerprint || attempt.accountToken !== accountToken
+    const sameOwner = attempt?.accountLease || accountLease
+      ? Boolean(attempt?.accountLease && accountLease && attempt.accountLease.uid === accountLease.uid
+        && attempt.accountLease.sessionKey === accountLease.sessionKey && attempt.accountLease.targetAccountId === accountLease.targetAccountId)
+      : attempt?.accountToken === accountToken;
+    if (attempt?.accountLease && attempt.sent && attempt.fingerprint === fingerprint && !sameOwner && this.#isCurrentSession(attempt.epoch))
+      throw new Error('An earlier account may already have created this Table. Check that account before retrying this setup.');
+    if (!attempt || attempt.fingerprint !== fingerprint || !sameOwner
       || !this.#isCurrentSession(attempt.epoch) || (attempt.connectionId && attempt.connectionId !== this.connectionId)) {
       const epoch = this.#beginSession();
-      attempt = { epoch, fingerprint, accountToken, body: { ...body, operationId: creationOperationId() }, connectionId: null, pending: null };
+      attempt = { epoch, fingerprint, accountToken, accountLease, body: { ...body, operationId: creationOperationId() }, connectionId: null, pending: null, sent: false };
       this.creationAttempt = attempt;
     }
     if (attempt.pending) return attempt.pending;
-    const pending = this.#createRoomAttempt(attempt);
+    const pending = this.#createRoomAttempt(attempt, accountToken, accountLease, isAccountLeaseCurrent);
     attempt.pending = pending;
     try { return await pending; }
     finally { if (attempt.pending === pending) attempt.pending = null; }
   }
 
-  async #createRoomAttempt(attempt) {
-    const { epoch, body, accountToken } = attempt;
+  async #createRoomAttempt(attempt, accountToken, accountLease, isAccountLeaseCurrent) {
+    const { epoch, body } = attempt;
     try {
       if (!attempt.connectionId) {
         if (!await this.#startConnection(epoch)) return { ignored: true };
         attempt.connectionId = this.connectionId;
       }
       const requestCreation = async () => {
+        if (accountLease && !isAccountLeaseCurrent(accountLease))
+          throw Object.assign(new Error('This creation screen or account changed.'), { code: 'ACCOUNT_RECOVERY_STALE' });
+        attempt.sent = true;
         const result = await this.#request('/api/rooms', { method: 'POST', authenticated: true, accountToken, body });
         if (!result.snapshot?.code || !Number.isInteger(result.seatId) || !result.reclaimToken) {
           throw new Error('The table creation response was interrupted. Try again.');
@@ -57,7 +66,7 @@ export class RealtimeAdapter extends EventTarget {
         if (!this.#isCurrentSession(epoch)) return { ignored: true };
         // A dropped response may hide an accepted creation. Retry that same
         // connection and operation once; never allocate another table here.
-        if (error.status) throw error;
+        if (error.status || error.code === 'ACCOUNT_RECOVERY_STALE') throw error;
         result = await requestCreation();
       }
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
@@ -69,7 +78,7 @@ export class RealtimeAdapter extends EventTarget {
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
       // A failed recovery save also leaves an allocated table behind. Keep
       // that intent for an explicit retry without retrying the HTTP failure.
-      if ((error.status && error.code !== 'RECOVERY_SAVE_FAILED') || !attempt.connectionId) this.creationAttempt = null;
+      if ((error.status && error.code !== 'RECOVERY_SAVE_FAILED') || !attempt.sent) this.creationAttempt = null;
       throw error;
     }
   }
@@ -121,7 +130,7 @@ export class RealtimeAdapter extends EventTarget {
     return resume;
   }
 
-  async claimRoom({ code, seatId, name, commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), accountToken = null, reclaimOnly = false, newSeatOnly = false }) {
+  async claimRoom({ code, seatId, name, commanderCount = 1, commanderNames = Array.from({ length: commanderCount }, () => ''), commanderColors = Array.from({ length: commanderCount }, () => []), accountToken = null, accountTokenAtClaim, reclaimOnly = false, newSeatOnly = false }) {
     const epoch = this.#beginSession();
     try {
       const normalizedCode = code.toUpperCase();
@@ -131,6 +140,7 @@ export class RealtimeAdapter extends EventTarget {
       // An explicitly chosen replacement needs fresh ownership, not an obsolete token for a reopened seat.
       const savedToken = recoveryToken || (newSeatOnly ? null : this.#storedToken(normalizedCode, seatId));
       const action = reclaimOnly ? 'reclaim' : 'claim';
+      if (accountTokenAtClaim) accountToken = accountTokenAtClaim();
       const result = await this.#request(`/api/rooms/${encodeURIComponent(normalizedCode)}/${action}`, {
         method: 'POST', authenticated: true, accountToken, body: { seatId, ...(savedToken ? { reclaimToken: savedToken } : { name, commanderCount, commanderNames, commanderColors }) }
       });

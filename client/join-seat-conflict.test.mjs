@@ -18,7 +18,7 @@ const viewSource = app.slice(viewStart, app.indexOf('\n}', viewStart) + 2);
 const accountSource = app.slice(app.indexOf('function currentPersonalAccess()'), app.indexOf('function retireAccountView('))
   + app.slice(app.indexOf('async function personalAccountToken('), app.indexOf('async function personalFetch('))
   + app.slice(app.indexOf('function renderAccountRecovery()'), app.indexOf('function showAccountRecoveryError('))
-  + app.slice(app.indexOf('async function optionalSeatAccountAssociation()'), app.indexOf('// End account recovery host.'));
+  + app.slice(app.indexOf('const SEAT_ASSOCIATION_NOTICE'), app.indexOf('// End account recovery host.'));
 const retryAssociationSource = app.match(/^\$\('#retryAccountAssociationButton'\).*$/m)?.[0] || '';
 const deferred = () => Promise.withResolvers();
 
@@ -59,12 +59,12 @@ function joiner(f, name, tokens = new Map()) {
     sessionEpoch: 0, inspectRoom: () => { stats.inspectCalls++; return f.call(`/api/rooms/${node('#podCode').value}`); },
     hasStoredReclaimToken: (code, seatId) => tokens.has(seatId),
     async claimRoom(input) {
-      stats.claimCalls++;
       const connectionId = (await f.call('/api/connections', { body: {} })).connectionId;
-      const { code, accountToken, newSeatOnly, ...details } = input;
+      const { code, accountTokenAtClaim, newSeatOnly, ...details } = input;
+      transport.sessionEpoch++; accountTokenAtClaim?.(); stats.claimCalls++;
       const body = !newSeatOnly && tokens.has(details.seatId) ? { seatId: details.seatId, reclaimToken: tokens.get(details.seatId) } : details;
       const result = await f.call(`/api/rooms/${code}/claim`, { connectionId, body });
-      if (result.snapshot) { transport.roomCode = code; transport.seatId = details.seatId; transport.sessionEpoch++; }
+      if (result.snapshot) { transport.roomCode = code; transport.seatId = details.seatId; }
       return result;
     },
   };
@@ -75,10 +75,14 @@ function joiner(f, name, tokens = new Map()) {
   dom.views = [dom.joinSeatView, dom.join, dom.landing, dom.game, dom.lobby, dom.intermission];
   const context = createContext({ $: node, $$: () => [], dom, transport, joinGameFormat: 'commander', joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0, uncertainJoinTables: new Map(),
     selectedDeckId: '', state: null, pendingTableCreation: null, backgroundTableEpoch: null, activeTableRecoveryEpoch: null,
-    competitionHub: { clearPending() {}, authChanged() { stats.associationRetries = (stats.associationRetries || 0) + 1; } }, window: { scrollTo() {} }, dialLayout: { update() {} }, syncGameWakeLock() {}, clearActiveTable() {}, cancelActiveTableRecovery() {},
+    competitionHub: { clearPending() { stats.groupBinding = false; }, seatBindingIntent: () => stats.groupBinding ? { pending: 'fixture-group', scopeId: 'pod_fixture', guest: false } : null,
+      retrySeatAssociation(association, lease) {
+        assert.equal(association, context.currentSeatAssociation()); assert.ok(context.isPersonalLeaseCurrent(lease));
+        stats.associationRetries = (stats.associationRetries || 0) + 1;
+      } }, window: { scrollTo() {} }, dialLayout: { update() {} }, syncGameWakeLock() {}, clearActiveTable() {}, cancelActiveTableRecovery() {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(key) { return this.fields[key]; } }, normaliseIdentity: values => values,
     updateFormatSetup() {}, loadSetupDecks() { stats.deckLoads++; dom.joinDeck.value = ''; }, showJoinStep(step) { stats.step = step; },
-    personalSession: pairedSession, accountDeleteView: null, awardProfileEpoch: 0, accountHostEpoch: 0, accountViewGeneration: 0, pendingSeatAssociation: null,
+    personalSession: pairedSession, discoveredTarget: 'acct_fixture', accountDeleteView: null, awardProfileEpoch: 0, accountHostEpoch: 0, accountViewGeneration: 0, pendingSeatAssociation: null,
     accountRecovery: { currentAccess: () => ({ status: accessStatus, uid: pairedSession.uid, targetAccountId: 'acct_fixture' }),
       state: () => ({ phase: accessStatus === 'guest' ? 'guest' : 'ready', available: accessStatus === 'authorized', targetAccountId: 'acct_fixture', operations: [] }) },
     isAccountSessionCurrent: session => session?.uid === pairedSession.uid && session.sessionKey === pairedSession.sessionKey,
@@ -194,7 +198,7 @@ test('unknown response after a successful claim is not retried or treated as an 
 
 test('a failed server acknowledgement is not treated as a known rejected claim', async t => {
   const f = await fixture(t), a = joiner(f, 'A'); await a.prepare(); let posts = 0;
-  a.transport.claimRoom = async () => { posts++; throw Object.assign(new Error('Save acknowledgement failed'), { status: 503, code: 'RECOVERY_SAVE_FAILED' }); };
+  a.transport.claimRoom = async input => { input.accountTokenAtClaim(); posts++; throw Object.assign(new Error('Save acknowledgement failed'), { status: 503, code: 'RECOVERY_SAVE_FAILED' }); };
   const reads = a.stats.inspectCalls; await a.submit(); await a.submit();
   assert.equal(posts, 1); assert.equal(a.stats.inspectCalls, reads + 1);
   assert.match(a.nodes.get('#joinSeatStatus').textContent, /could not.*confirm/i);
@@ -253,7 +257,7 @@ for (const waitAt of ['inspection', 'account token']) test(`navigation during ${
   const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
   const gate = deferred(), entered = deferred();
   if (waitAt === 'inspection') { const inspect = a.transport.inspectRoom; a.transport.inspectRoom = async () => { const result = await inspect(); entered.resolve(); await gate.promise; return result; }; }
-  else { a.setAccountAccess('authorized'); a.context.currentAccountToken = async () => { entered.resolve(); await gate.promise; return null; }; }
+  else { a.stats.groupBinding = true; a.setAccountAccess('authorized'); a.context.currentAccountToken = async () => { entered.resolve(); await gate.promise; return null; }; }
   const pending = a.submit(); await entered.promise; a.navigate('landing'); a.navigate('joinSeatView'); gate.resolve(); await pending;
   assert.equal(a.stats.claimCalls, 0); assert.equal(a.shown.length, 0); assert.equal(a.errors.length, 0);
 });
@@ -263,6 +267,10 @@ for (const failure of ['blocked', 'token failure']) test(`${failure} account ass
   a.setAccountAccess(failure === 'blocked' ? 'blocked' : 'authorized');
   let tokens = 0;
   a.context.currentAccountToken = async () => { tokens++; throw Object.assign(new Error('Synthetic recovery failure.'), { code: 'ACCOUNT_RECOVERY_BLOCKED' }); };
+  if (failure === 'token failure') {
+    await assert.rejects(a.context.personalAccountToken(a.context.currentPersonalAccess()), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+    a.setAccountAccess('blocked');
+  }
   await a.submit();
   assert.equal(a.shown.length, 1); assert.equal(a.stats.claimCalls, 1);
   assert.equal(tokens, failure === 'blocked' ? 0 : 1);
@@ -294,6 +302,7 @@ for (const waitAt of ['inspection', 'account token', 'conflict refresh']) test(`
   const gate = deferred(), entered = deferred(); t.after(() => gate.resolve());
   if (waitAt === 'account token') {
     let first = true;
+    a.stats.groupBinding = true;
     a.setAccountAccess('authorized');
     a.context.currentAccountToken = async () => { if (first) { first = false; entered.resolve(); await gate.promise; } return null; };
   } else {

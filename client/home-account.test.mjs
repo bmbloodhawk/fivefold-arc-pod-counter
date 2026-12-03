@@ -54,7 +54,8 @@ function accountFixture(t, providerSignOut = async () => {}) {
     } });
   context.accountRecovery = recovery;
   runInContext(['accountRecoveryError', 'currentPersonalAccess', 'isPersonalLeaseCurrent', 'retireAccountView',
-    'retirePrivateSettings', 'retirePersonalAccount', 'discoverPersonalAccount', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + source, context);
+    'retirePrivateSettings', 'retirePersonalAccount', 'applyAccountObservation', 'discoverPersonalAccount',
+    'currentSeatAssociation', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + source, context);
   reader.subscribeInvalidation(context.retirePersonalAccount);
   t.after(() => { recovery.dispose(); reader.dispose(); });
   return {
@@ -160,7 +161,7 @@ test('reopening Sign in hides profile settings while preserving either saved int
       pendingSeatAssociation: null, accountRecovery: { state: () => ({ phase: 'guest', operations: [], targetAccountId: null, available: false }) },
       $: selector => elements[selector.slice(1)] ||= element(),
     });
-    runInContext(sourceFunction('renderAccountRecovery') + '\n' + openSignInSource, context);
+    runInContext(['currentSeatAssociation', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + openSignInSource, context);
     context.openSignIn();
     for (const name of profileFields) assert.equal(context[name].hidden, true, `${name} must stay out of Sign in`);
     assert.equal(context.myGamesDialog.open, true);

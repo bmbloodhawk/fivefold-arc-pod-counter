@@ -125,7 +125,8 @@ test('connection status does not duplicate the pod code from the waiting lobby',
 test('a successfully created pod cannot be reported as a connection error during rendering', () => {
   const creation = app.slice(app.indexOf("$('#createForm').addEventListener('submit'"), app.indexOf("$('#joinForm').addEventListener"));
   assert.match(creation, /result = await transport\.createRoom\([\s\S]*?catch \(error\) \{\s*if \(creation\.foreground[^\n]*showError\(error\);\s*return;\s*}\s*finally \{/);
-  assert.match(creation, /if \(result\.ignored\) return;\s*if \(creation\.foreground\) showSharedGame\(result\.snapshot\);/);
+  const confirmed = creation.slice(creation.indexOf('if (result.ignored) return;'));
+  assert.match(confirmed, /if \(creation\.foreground\) showSharedGame\(result\.snapshot\);[\s\S]*?await competitionHub\.tableCreated\(creation\.code, creation\.group\)\.catch\(/);
   assert.ok(creation.indexOf('showSharedGame(result.snapshot)') > creation.indexOf('} finally {'), 'rendering stays outside the creation request catch');
 });
 
