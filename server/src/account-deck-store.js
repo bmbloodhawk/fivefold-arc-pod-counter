@@ -59,7 +59,8 @@ function colors(value) {
 const ROW_REQUIRED = ['deckId', 'commanderName', 'favorite', 'createdAt', 'updatedAt'];
 const ROW_OPTIONAL = ['commanderNames', 'commanderColors', 'name', 'colors', 'notes', 'archived'];
 function metadata(value, target, legacy = false) {
-  fields(value, ROW_REQUIRED, ROW_OPTIONAL);
+  fields(value, legacy ? ROW_REQUIRED.filter(key => key !== 'favorite') : ROW_REQUIRED,
+    legacy ? [...ROW_OPTIONAL, 'favorite'] : ROW_OPTIONAL);
   if (value.deckId !== id(target)) throw invalid();
   const names = value.commanderNames;
   if (names !== undefined) {
@@ -74,7 +75,11 @@ function metadata(value, target, legacy = false) {
   }
   if (value.colors !== undefined) colors(value.colors);
   for (const [key, max] of [['name', 120], ['notes', 500]]) if (value[key] !== undefined && value[key] !== null) text(value[key], max);
-  if (typeof value.favorite !== 'boolean' || value.archived !== undefined && typeof value.archived !== 'boolean') throw invalid();
+  for (const key of ['favorite', 'archived']) {
+    // The existing writer permits null; RTDB omits it. Legacy reads preserve either shape.
+    if (legacy && value[key] == null || key === 'archived' && value[key] === undefined) continue;
+    if (typeof value[key] !== 'boolean') throw invalid();
+  }
   revision(value.createdAt); revision(value.updatedAt);
   return value;
 }
@@ -99,10 +104,12 @@ function decode(raw, accountId) {
     revision(value.revision);
     const stored = value.decks ?? {}, closedDecks = value.closedDecks ?? {};
     if (!plain(stored) || !plain(closedDecks)) throw corrupt();
-    const decks = Object.fromEntries(Object.entries(stored).map(([key, json]) => {
-      id(key); if (typeof json !== 'string') throw corrupt();
-      return [key, metadata(detached(JSON.parse(json)), key)];
-    }));
+    const entries = Object.entries(stored);
+    for (const [key, json] of entries) { id(key); if (typeof json !== 'string') throw corrupt(); }
+    // detached() has validated all own data descriptors. Bound the ACTUAL stored strings
+    // before parsing: legal JSON whitespace must not disappear from the storage budget.
+    if (Buffer.byteLength(JSON.stringify(stored), 'utf8') > ACCOUNT_DECK_LIMITS.bytes) throw corrupt();
+    const decks = Object.fromEntries(entries.map(([key, json]) => [key, metadata(detached(JSON.parse(json)), key)]));
     for (const [key, marker] of Object.entries(closedDecks)) if (id(key) && marker !== true) throw corrupt();
     const current = { format: 'envelope', schemaVersion: 1, accountId, revision: value.revision, closed: value.closed, decks, closedDecks };
     bounds(current); return current;

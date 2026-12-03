@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountDeckStore, accountDeckPath, ACCOUNT_DECK_LIMITS } from '../src/account-deck-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
+import { AccountHistory } from '../src/account-history.js';
 import { firebaseShape, startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 
 const A = 'acct_owner', B = 'acct_other', X = 'deck_A', Y = 'deck_B';
@@ -333,3 +334,72 @@ test('byte guard measures actual JSON-string rows rather than smaller decoded me
   const f = fixture(initial); await assert.rejects(f.decks.read(A), code('INVALID_DECK_STATE'));
   await assert.rejects(f.decks.closeDeck(A, 'deck_0', 4), code('INVALID_DECK_STATE')); assert.equal(f.raw(), initial);
 });
+
+
+// Lead correction: bound the actual descriptor-validated stored strings BEFORE JSON parsing.
+test('oversized stored JSON whitespace fails visibly without rewriting or claiming closure', async () => {
+  const initial = envelope({ [X]: row() });
+  initial.decks[X] = ' '.repeat(ACCOUNT_DECK_LIMITS.bytes) + initial.decks[X];
+  assert.ok(Buffer.byteLength(JSON.stringify(initial.decks)) > ACCOUNT_DECK_LIMITS.bytes);
+  assert.ok(Buffer.byteLength(JSON.stringify(encodedBodyMap({ [X]: row() }))) < ACCOUNT_DECK_LIMITS.bytes);
+  const f = fixture(initial);
+  const results = [];
+  for (const action of [() => f.decks.read(A), () => f.decks.closeDeck(A, X, 4), () => f.decks.purgeClosedDeck(A, X),
+    () => f.decks.closeAccount(A, 4), () => f.decks.purgeClosedAccount(A), () => create(f.decks, Y, 4),
+    () => patch(f.decks, X, 4, { notes: 'edited' })]) {
+    results.push(await action().then(() => 'accepted', error => error.code));
+  }
+  assert.deepEqual(results, Array(7).fill('INVALID_DECK_STATE'));
+  assert.equal(f.raw(), initial); assert.equal(f.writes(), 0);
+});
+function encodedBodyMap(decks) {
+  return Object.fromEntries(Object.entries(decks).map(([key, body]) => [key, JSON.stringify(body)]));
+}
+test('raw string byte guard follows own-data validation and never executes a map accessor', async () => {
+  let executed = 0; const initial = envelope();
+  Object.defineProperty(initial.decks, X, { enumerable: true, get() { executed++; return ' '.repeat(ACCOUNT_DECK_LIMITS.bytes); } });
+  const f = fixture(initial); await assert.rejects(f.decks.read(A), code('INVALID_DECK_STATE'));
+  await assert.rejects(f.decks.closeDeck(A, X, 4), code('INVALID_DECK_STATE'));
+  assert.equal(executed, 0); assert.equal(f.writes(), 0);
+});
+for (const flags of [{ favorite: null, archived: null }, { favorite: null }, { archived: null },
+  { favorite: null, archived: true }, { favorite: false, archived: null }, {}]) {
+  test(`legacy optional flags remain exactly observed ${JSON.stringify(flags)}`, async () => {
+    const metadata = row(); delete metadata.favorite; Object.assign(metadata, flags);
+    const initial = { [X]: metadata }, f = fixture(initial), observed = await f.decks.read(A);
+    assert.equal(observed.format, 'legacy'); assert.equal(observed.revision, null);
+    assert.deepEqual(observed.decks, initial);
+    for (const key of ['favorite', 'archived']) {
+      assert.equal(Object.hasOwn(observed.decks[X], key), Object.hasOwn(metadata, key));
+      assert.equal(observed.decks[X][key], metadata[key]);
+    }
+    await assert.rejects(create(f.decks, Y, 0), code('DECK_CONVERSION_REQUIRED'));
+    assert.equal(f.raw(), initial); assert.equal(f.writes(), 0);
+  });
+}
+test('actual legacy writer null-flag update stays readable after native RTDB omits both fields', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const storage = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  storage.accessToken = async () => 'local-fixture-only';
+  const history = new AccountHistory({ store: storage, createId: () => 'A', now: () => 1234 });
+  await history.createDeck(A, { commanderName: 'A', colors: ['R'] });
+  const updated = await history.updateDeck(A, X, { favorite: null, archived: null });
+  assert.equal(updated.favorite, null); assert.equal(updated.archived, null);
+  const raw = rest.read(accountDeckPath(A));
+  assert.equal(Object.hasOwn(raw[X], 'favorite'), false); assert.equal(Object.hasOwn(raw[X], 'archived'), false);
+  const decks = new AccountDeckStore({ store: storage }), beforeCalls = rest.calls.length;
+  const observed = await decks.read(A);
+  assert.equal(observed.format, 'legacy'); assert.equal(observed.revision, null); assert.deepEqual(observed.decks, raw);
+  await assert.rejects(decks.closeDeck(A, X, 0), code('DECK_CONVERSION_REQUIRED'));
+  assert.equal(rest.calls.slice(beforeCalls).some(call => call.method !== 'GET'), false);
+  assert.deepEqual(rest.read(accountDeckPath(A)), raw);
+});
+for (const flags of [{ favorite: null }, { favorite: false, archived: null }, {}]) {
+  test(`writable envelopes remain strict despite legacy flag compatibility ${JSON.stringify(flags)}`, async () => {
+    const body = row(); delete body.favorite; Object.assign(body, flags);
+    const f = fixture(); await assert.rejects(create(f.decks, X, 4, body), code('INVALID_DECK_REQUEST')); assert.equal(f.calls(), 0);
+    const stored = fixture(envelope({ [X]: body }));
+    await assert.rejects(stored.decks.read(A), code('INVALID_DECK_STATE'));
+    await assert.rejects(stored.decks.closeDeck(A, X, 4), code('INVALID_DECK_STATE')); assert.equal(stored.writes(), 0);
+  });
+}
