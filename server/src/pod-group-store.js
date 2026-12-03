@@ -257,6 +257,38 @@ export class PodGroupStore {
     try { await this.#stillOpen(scope, found.key); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
     return saved?.state === 'published' ? view(saved) : null;
   }
+  // Owned export may retain a saved staged body. Missing body material is an
+  // observation, never proof that this registered target was never saved.
+  async readOwned(input) {
+    const scope = checkedScope(input), id = idFor(scope);
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) return { state: 'body-unobserved', id, placement: { id, key: null } };
+    const found = placement(raw, id);
+    if (found.state === 'erased') return null;
+    const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
+    const saved = body === null ? null : record(body, scope.podId, found.key);
+    const afterRaw = await io(() => this.store.read(locatorPath(scope)));
+    if (afterRaw === null) throw corrupt();
+    const after = placement(afterRaw, id);
+    if (after.state === 'erased') return null;
+    if (after.key !== found.key) throw corrupt();
+    const observed = { id, key: found.key };
+    if (saved === null) return { state: 'body-unobserved', id, placement: observed };
+    if (saved.state === 'erased') return null;
+    if (saved.id !== id || saved.ownerId !== scope.ownerId || saved.createRequestId !== scope.createRequestId
+      || saved.kind !== scope.kind) throw corrupt();
+    return { state: saved.state, entry: view(saved), placement: observed };
+  }
+  async isOwnedRetained(input, original) {
+    const scope = checkedScope(input);
+    if (!exact(original, ['id', 'key']) || original.id !== idFor(scope)) throw invalid();
+    if (original.key !== null) return this.isRetained(scope, original);
+    // With no original locator, a later open placement still permits only the
+    // fixed no-body observation. Do not fetch or infer any newly saved payload.
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) return true;
+    return placement(raw, original.id).state !== 'erased';
+  }
   // Known-ID resolution is trusted internal composition, not a user DTO.
   async resolvePublished(podId, id) {
     const value = captureGroupId({ podId, id }), path = `${root(value.podId)}/locators/${value.id}.json`;

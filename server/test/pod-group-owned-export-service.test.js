@@ -186,7 +186,7 @@ for (const phase of ['list', 'payload', 'final-account', 'final-metadata']) {
   test(`author closing during ${phase} wait denies the whole owned page`, { timeout: 5000 }, async t => {
     const f = await fixture(); await f.publish(); let reads = 0;
     const held = phase === 'list' ? holdOnce(t, f.registry, 'listAuthor')
-      : phase === 'payload' ? holdOnce(t, f.registry, 'readPublished')
+      : phase === 'payload' ? holdOnce(t, f.registry, 'readOwned')
         : phase === 'final-account' ? holdOnce(t, f.accountHistory, 'isAccountAvailable', () => ++reads === 2)
           : holdOnce(t, f.store, 'read', path => path.includes('/locators/') && ++reads === 3);
     const running = f.exportPage(), rejected = assert.rejects(running, closed); await held.entered;
@@ -223,7 +223,7 @@ for (const removal of ['point', 'Pod']) {
 
 test('Pod closure and point erasure during held payload resolution omit rows without refilling', { timeout: 5000 }, async t => {
   const f = await fixture(), scopes = sameBucket(f, 3); for (const value of scopes) await f.publish(value);
-  const held = holdOnce(t, f.registry, 'readPublished'); const running = f.exportPage({ limit: 1 }); await held.entered;
+  const held = holdOnce(t, f.registry, 'readOwned'); const running = f.exportPage({ limit: 1 }); await held.entered;
   try { await f.point.erase(scopes[0]); } finally { held.release(); }
   const result = await running; assert.deepEqual(result.data.entries, []); assert.ok(result.data.nextCursor);
   assert.equal(f.store.pages.length, 1);
@@ -235,10 +235,11 @@ test('literal candidate and returned point ownership mismatches fail before fore
     if (source === 'candidate') {
       const list = f.registry.listAuthor.bind(f.registry);
       f.registry.listAuthor = async (...args) => { const page = await list(...args); page.items[0].ownerId = f.accounts.bob; return page; };
-      f.registry.readPublished = () => assert.fail('Foreign candidate reached body work.');
+      f.registry.readOwned = () => assert.fail('Foreign candidate reached body work.');
     } else {
-      const read = f.registry.readPublished.bind(f.registry);
-      f.registry.readPublished = async (...args) => ({ ...await read(...args), ownerId: f.accounts.bob, content: { text: 'PRIVATE_OTHER_AUTHOR' } });
+      const read = f.registry.readOwned.bind(f.registry);
+      f.registry.readOwned = async (...args) => { const observed = await read(...args);
+        return { ...observed, entry: { ...observed.entry, ownerId: f.accounts.bob, content: { text: 'PRIVATE_OTHER_AUTHOR' } } }; };
     }
     await assert.rejects(f.exportPage(), safe(503));
   }
@@ -288,7 +289,10 @@ test('one physical page defaults to twenty and continues through staged, registe
     else await f.publish(scopes[n]);
   }
   await f.point.erase(scopes[20]); f.store.pages = [];
-  const first = await f.exportPage(); assert.deepEqual(first.data.entries, []); assert.ok(first.data.nextCursor);
+  const first = await f.exportPage();
+  assert.deepEqual(first.data.entries.map(entry => entry.state), [...Array(10).fill('body-unobserved'), ...Array(10).fill('staged')]);
+  assert.deepEqual(first.data.entries.map(entry => entry.id), scopes.slice(0, 20).map(value => 'message_' + digest(value)));
+  assert.ok(first.data.nextCursor);
   assert.equal(f.store.pages.length, 1); assert.equal(f.store.pages[0].limit, 20);
   const second = await f.exportPage({ cursor: first.data.nextCursor });
   assert.equal(second.data.entries.length, 4); assert.equal(second.data.nextCursor, null); assert.equal(f.store.pages.length, 2);
@@ -298,7 +302,7 @@ test('empty filtered pages and short hash buckets preserve the original physical
   const f = await fixture(); const a = f.scope('register_only'), b = f.scope('published_next');
   assert.notEqual(bucket(a), bucket(b));
   const ordered = [a, b].sort((x, y) => bucket(x) < bucket(y) ? -1 : 1);
-  await f.registry.register(ordered[0]); await f.publish(ordered[1]);
+  await f.registry.stage(ordered[0], { text: 'Removed physical anchor' }); await f.point.erase(ordered[0]); await f.publish(ordered[1]);
   const first = await f.exportPage({ limit: 20 }); assert.deepEqual(first.data.entries, []); assert.ok(first.data.nextCursor);
   assert.equal((await f.exportPage({ cursor: first.data.nextCursor })).data.entries.length, 1);
   assert.equal(f.store.pages.length, 2);
@@ -384,4 +388,242 @@ test('after final account observations the service performs metadata checks with
     return original(path);
   };
   held.release(); assert.equal((await running).data.entries[0].id, entry.id);
+});
+
+
+// Staged export adds only observed saved bytes or explicit no-body observations.
+test('staged owned export preserves an actual saved staged message without publishing or membership work', async () => {
+  const f = await fixture(), value = f.scope('staged_saved_0001');
+  const staged = await f.registry.stage(value, { text: 'Saved staged bytes\n  remain exact ' });
+  const before = structuredClone(f.store.values);
+  f.store.write = f.store.update = () => assert.fail('Staged export wrote or published.');
+  for (const method of ['identity', 'readScope', 'member']) f.competitions[method] = () => assert.fail('Staged export queried membership.');
+  const result = await f.exportPage();
+  assert.deepEqual(result.data.entries, [{ id: staged.id, podId: value.podId, kind: 'message',
+    createdAt: staged.createdAt, updatedAt: staged.updatedAt, revision: 1, content: { text: 'Saved staged bytes\n  remain exact ' }, state: 'staged' }]);
+  assert.deepEqual(f.store.values, before);
+});
+
+test('staged owned export distinguishes a registered target with no observed body without inventing saved fields', async () => {
+  const f = await fixture(), value = f.scope('registered_only_0001'); await f.registry.register(value);
+  const result = await f.exportPage();
+  assert.deepEqual(result.data.entries, [{ id: 'message_' + digest(value), podId: value.podId, kind: 'message', state: 'body-unobserved' }]);
+  for (const secret of [value.ownerId, value.createRequestId, 'createRequestId', 'bodyDigest', 'requests', 'entries/', 'locators/']) {
+    assert.equal(JSON.stringify(result.data).includes(secret), false);
+  }
+});
+
+test('staged owned export preserves one physical mixed published staged and registration-only order', async () => {
+  const f = await fixture(), scopes = sameBucket(f, 3);
+  const published = await f.publish(scopes[0]);
+  const staged = await f.registry.stage(scopes[1], { text: 'Retained repair stage' }); await f.registry.register(scopes[2]);
+  f.store.pages = [];
+  const result = await f.exportPage({ limit: 3 });
+  assert.deepEqual(result.data.entries.map(entry => entry.id), [published.id, staged.id, 'message_' + digest(scopes[2])]);
+  assert.deepEqual(result.data.entries.map(entry => entry.state), [undefined, 'staged', 'body-unobserved']);
+  assert.equal(f.store.pages.length, 1); assert.equal(f.store.pages[0].limit, 3); assert.equal(result.data.nextCursor, null);
+});
+
+
+test('staged owned export recovers actual saved bytes after a lost stage-body acknowledgement and keeps exact create retry viable', async () => {
+  const f = await fixture(), value = f.scope('staged_lost_body_0001', f.accounts.alice, f.pods[0].id, 'meetup');
+  const body = meetup('  Saved stage title '), update = f.store.update.bind(f.store); let lost = false;
+  f.store.update = async (path, change) => { const result = await update(path, change);
+    if (!lost && path.includes('/entries/')) { lost = true; return undefined; } return result; };
+  await assert.rejects(f.registry.stage(value, body), safe(503));
+  const exported = (await allPages(f))[0]; assert.equal(exported.state, 'staged'); assert.deepEqual(exported.content, body);
+  const retry = await f.registry.stage(value, body); assert.equal(retry.revision, 1); assert.equal(retry.id, exported.id);
+  await f.registry.publish(value, 1);
+  const published = (await allPages(f))[0]; assert.equal(published.state, undefined);
+  assert.deepEqual(Object.keys(published).sort(), ['content', 'createdAt', 'id', 'kind', 'podId', 'revision', 'updatedAt']);
+});
+
+test('staged owned export reports interrupted locator admission as body-unobserved without creating or reconstructing a body', async () => {
+  const f = await fixture(), value = f.scope('staged_lost_locator_0001'), update = f.store.update.bind(f.store); let lost = false;
+  f.store.update = async (path, change) => { const result = await update(path, change);
+    if (!lost && path.includes('/locators/')) { lost = true; throw new Error('PRIVATE_LOST_ACK'); } return result; };
+  await assert.rejects(f.registry.stage(value, { text: 'Caller only, not saved' }), safe(503));
+  const before = structuredClone(f.store.values);
+  const result = await f.exportPage();
+  assert.deepEqual(result.data.entries, [{ id: 'message_' + digest(value), podId: value.podId, kind: 'message', state: 'body-unobserved' }]);
+  assert.equal(JSON.stringify(result.data).includes('Caller only'), false); assert.deepEqual(f.store.values, before);
+});
+
+test('staged owned export no-body observation stays truthful when a first body is saved during final account waits', { timeout: 10000 }, async t => {
+  for (const located of [false, true]) {
+    const f = await fixture(), value = f.scope(`staged_late_body_${located}`); await f.registry.register(value);
+    if (located) {
+      const update = f.store.update.bind(f.store); let armed = true;
+      f.store.update = async (path, change) => { if (armed && path.includes('/entries/')) { armed = false; throw new Error('PRIVATE_INTERRUPTED_STAGE'); } return update(path, change); };
+      await assert.rejects(f.registry.stage(value, { text: 'Eventually saved' }), safe(503));
+    }
+    let reads = 0; const held = holdOnce(t, f.accountHistory, 'isAccountAvailable', () => ++reads === 2);
+    const running = f.exportPage(); await held.entered;
+    const staged = await f.registry.stage(value, { text: 'Eventually saved' });
+    const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/')); return read(path); };
+    held.release(); const result = await running;
+    assert.deepEqual(result.data.entries, [{ id: staged.id, podId: value.podId, kind: 'message', state: 'body-unobserved' }]);
+    f.store.read = read; assert.equal((await f.exportPage()).data.entries[0].state, 'staged');
+  }
+});
+
+for (const state of ['staged', 'body-unobserved']) {
+  for (const removal of ['point', 'Pod', 'author']) {
+    test(`staged owned export ${state} observes late ${removal} closure without new body reads or refill`, { timeout: 5000 }, async t => {
+      const f = await fixture(), scopes = sameBucket(f, 2);
+      if (state === 'staged') await f.registry.stage(scopes[0], { text: 'PRIVATE_LATE_STAGE' });
+      else await f.registry.register(scopes[0]);
+      await f.publish(scopes[1]); f.store.pages = []; let reads = 0;
+      const held = holdOnce(t, f.accountHistory, 'isAccountAvailable', () => ++reads === 2);
+      const running = f.exportPage({ limit: 1 }); const rejected = removal === 'author' ? assert.rejects(running, closed) : null;
+      await held.entered;
+      if (removal === 'point') await f.point.erase(scopes[0]);
+      if (removal === 'Pod') await f.registry.closePod(scopes[0].podId);
+      if (removal === 'author') await f.registry.closeAuthor(f.accounts.alice);
+      const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/')); return read(path); };
+      held.release();
+      if (rejected) await rejected;
+      else { const result = await running; assert.deepEqual(result.data.entries, []); assert.ok(result.data.nextCursor); }
+      assert.equal(f.store.pages.length, 1);
+    });
+  }
+}
+
+test('staged owned export preserves former-member stage bytes and registrations while excluding another literal author', async () => {
+  const f = await fixture(), ownStage = f.scope('staged_former_0001'), ownRegistration = f.scope('staged_former_0002', f.accounts.alice, f.pods[1].id);
+  const staged = await f.registry.stage(ownStage, { text: 'My retained staged text' }); await f.registry.register(ownRegistration);
+  await f.registry.stage(f.scope('staged_foreign_0001', f.accounts.bob), { text: 'PRIVATE_FOREIGN_STAGE' });
+  await f.competitions.podMemberAction(f.accounts.alice, f.pods[0].id, { action: 'leave' });
+  const member = (await f.competitions.getPod(f.accounts.bob, f.pods[1].id)).members.find(row => row.name === 'Alice');
+  await f.competitions.podMemberAction(f.accounts.bob, f.pods[1].id, { action: 'remove', targetId: member.id });
+  await f.competitions.eraseAccount(f.accounts.alice);
+  for (const name of ['identity', 'readScope', 'member']) f.competitions[name] = () => assert.fail('Retained export required current membership.');
+  const result = await allPages(f);
+  assert.deepEqual(result.map(entry => entry.id).sort(), [staged.id, 'message_' + digest(ownRegistration)].sort());
+  assert.equal(JSON.stringify(result).includes('PRIVATE_FOREIGN_STAGE'), false);
+});
+
+test('staged owned export rejects malformed point observations and unavailable reads without manufacturing no-body success', async () => {
+  for (const damage of ['undefined', 'foreign-id', 'wrong-placement', 'unknown-state', 'extra-fields']) {
+    const f = await fixture(), value = f.scope('staged_corrupt_0001'); await f.registry.stage(value, { text: 'Saved stage' });
+    const read = f.registry.readOwned.bind(f.registry);
+    f.registry.readOwned = async (...args) => { const observed = await read(...args);
+      if (damage === 'undefined') throw undefined;
+      if (damage === 'foreign-id') observed.entry.id = 'message_' + 'f'.repeat(64);
+      if (damage === 'wrong-placement') observed.placement.key = `i_0000000000001001_${observed.entry.id}`;
+      if (damage === 'unknown-state') observed.state = 'missing';
+      if (damage === 'extra-fields') observed.privateContext = 'PRIVATE_SOURCE';
+      return observed; };
+    await assert.rejects(f.exportPage(), safe(503));
+  }
+});
+
+test('staged owned export fails safely when a retained placement changes after final account waits', { timeout: 10000 }, async t => {
+  for (const state of ['staged', 'body-unobserved']) {
+    const f = await fixture(), value = f.scope(`staged_changed_${state}`);
+    if (state === 'staged') await f.registry.stage(value, { text: 'Saved stage' });
+    else {
+      await f.registry.register(value);
+      const staged = await f.point.stage(value, { text: 'Temporarily saved' });
+      f.store.values.delete(`pod-group-v1/${value.podId}/entries/${key(staged)}.json`);
+    }
+    let reads = 0; const held = holdOnce(t, f.accountHistory, 'isAccountAvailable', () => ++reads === 2);
+    const running = f.exportPage(), rejected = assert.rejects(running, safe(503)); await held.entered;
+    const original = f.store.values.get(locator(value)); f.store.values.set(locator(value), { ...original, key: original.key.replace('0000000000001000', '0000000000001001') });
+    held.release(); await rejected;
+  }
+});
+
+test('staged owned export consumes its one-use batch before final metadata reentry and keeps original stage snapshot', { timeout: 5000 }, async t => {
+  const f = await fixture(), value = f.scope('staged_one_use_0001'); await f.registry.stage(value, { text: 'Original stage' });
+  const batch = await f.registry.prepareOwnedExport(f.accounts.alice), read = f.store.read.bind(f.store); let reentry, attempted = false;
+  f.store.read = async path => { if (!attempted) { attempted = true; reentry = assert.rejects(f.registry.finalizeOwnedExport(f.accounts.alice, batch), safe(400)); } return read(path); };
+  const result = await f.registry.finalizeOwnedExport(f.accounts.alice, batch); await reentry;
+  assert.equal(result.entries[0].content.text, 'Original stage'); assert.equal(result.entries[0].state, 'staged');
+});
+
+
+test('staged owned export rejects every unknown falsy read outcome instead of hiding saved bytes', async () => {
+  for (const outcome of [undefined, false, 0, '']) {
+    const f = await fixture(); await f.registry.stage(f.scope('staged_falsy_0001'), { text: 'Saved bytes must not silently disappear' });
+    f.registry.readOwned = async () => outcome;
+    await assert.rejects(f.exportPage(), safe(503));
+  }
+});
+
+test('staged owned export distinguishes author-only interrupted enrollment from validated two-sided registration with physical continuation', async () => {
+  const f = await fixture(), scopes = sameBucket(f, 2), update = f.store.update.bind(f.store); let armed = true;
+  f.store.update = async (path, change) => {
+    if (armed && path.startsWith(`pod-group-registry-v1/${scopes[0].podId}/buckets/`)) { armed = false; throw new Error('PRIVATE_PEER_ENROLLMENT_INTERRUPTION'); }
+    return update(path, change);
+  };
+  await assert.rejects(f.registry.register(scopes[0]), safe(503));
+  await f.registry.register(scopes[1]); f.store.pages = [];
+  const first = await f.exportPage({ limit: 1 }); assert.deepEqual(first.data.entries, []); assert.ok(first.data.nextCursor);
+  const second = await f.exportPage({ limit: 1, cursor: first.data.nextCursor });
+  assert.deepEqual(second.data.entries, [{ id: 'message_' + digest(scopes[1]), podId: scopes[1].podId, kind: 'message', state: 'body-unobserved' }]);
+  assert.equal(second.data.nextCursor, null); assert.equal(f.store.pages.length, 2);
+});
+
+test('staged owned export rejects an unknown final retention acknowledgement', async t => {
+  const f = await fixture(); await f.registry.stage(f.scope('staged_retention_ack'), { text: 'Saved staged bytes' });
+  const original = PodGroupStore.prototype.isOwnedRetained; t.after(() => { PodGroupStore.prototype.isOwnedRetained = original; });
+  PodGroupStore.prototype.isOwnedRetained = async () => undefined;
+  await assert.rejects(f.exportPage(), safe(503));
+});
+
+
+test('staged owned export native independent adapters recover saved stage after lost ACK and keep a fixed snapshot through concurrent publication', { timeout: 15000 }, async t => {
+  const database = await startCompetitionRestFixture(); t.after(() => database.close());
+  const adapter = (fetchImpl = fetch) => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture', fetchImpl });
+    store.accessToken = async () => 'local-fixture-only'; return store; };
+  const writer = adapter(), reader = adapter(), history = new AccountHistory({ store: writer, createId: () => 'native_stage_owner' });
+  const readerHistory = new AccountHistory({ store: reader }), owner = await history.ensureAccount('native-stage');
+  const value = { podId: 'pod_native_stage_export', ownerId: owner, createRequestId: 'native_staged_saved', kind: 'meetup' };
+  let lost = false;
+  const uncertain = new PodGroupRegistry({ store: adapter(async (url, options) => {
+    const response = await fetch(url, options);
+    if (!lost && options?.method === 'PUT' && new URL(url).pathname.includes('/entries/') && response.ok) {
+      lost = true; await response.arrayBuffer(); throw new Error('PRIVATE_NATIVE_LOST_STAGE_ACK');
+    }
+    return response;
+  }), now: () => 1000 });
+  const content = meetup('Native staged bytes'); await assert.rejects(uncertain.stage(value, content), safe(503));
+  const left = new PodGroupRegistry({ store: writer, now: () => 1000 }), right = new PodGroupRegistry({ store: reader });
+  const { PodGroupOwnedExportService } = await import('../src/pod-group-owned-export-service.js');
+  const service = new PodGroupOwnedExportService({ accountHistory: readerHistory, registry: right });
+  const first = await service.exportPage('native-stage', owner); assert.equal(first.data.entries[0].state, 'staged'); assert.deepEqual(first.data.entries[0].content, content);
+  let reads = 0; const held = holdOnce(t, readerHistory, 'isAccountAvailable', () => ++reads === 2);
+  const running = service.exportPage('native-stage', owner); await held.entered; await left.publish(value, 1);
+  const read = reader.read.bind(reader); reader.read = async path => { assert.ok(!path.includes('/entries/'), 'Native export acquired fresh body after final account wait.'); return read(path); };
+  held.release(); const snapshot = await running; assert.equal(snapshot.data.entries[0].state, 'staged'); assert.deepEqual(snapshot.data.entries[0].content, content);
+  reader.read = read; const published = await service.exportPage('native-stage', owner);
+  assert.equal(published.data.entries[0].state, undefined);
+  assert.deepEqual(Object.keys(published.data.entries[0]).sort(), ['content', 'createdAt', 'id', 'kind', 'podId', 'revision', 'updatedAt']);
+  const pages = database.calls.filter(call => call.path.endsWith('/refs.json'));
+  assert.ok(pages.length >= 3 && pages.every(call => call.query && call.returnedEntries <= 21));
+  assert.ok(!database.calls.some(call => call.method === 'GET' && call.path.endsWith('/entries.json')));
+});
+
+test('staged owned export native held first-body PUT reports only an observation and real independent erasure wins with REST412', { timeout: 15000 }, async t => {
+  const entered = deferred(), gate = deferred(); t.after(() => gate.release()); let held = false;
+  const database = await startCompetitionRestFixture({ beforeConditionalPut: async ({ path }) => {
+    if (!held && path.includes('/entries/')) { held = true; entered.release(); await gate.promise; }
+  } }); t.after(() => database.close());
+  const adapter = () => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture' });
+    store.accessToken = async () => 'local-fixture-only'; return store; };
+  const writer = adapter(), reader = adapter(), history = new AccountHistory({ store: writer, createId: () => 'native_unobserved_owner' });
+  const owner = await history.ensureAccount('native-unobserved'), value = { podId: 'pod_native_unobserved', ownerId: owner, createRequestId: 'native_held_first_body', kind: 'message' };
+  const left = new PodGroupRegistry({ store: writer, now: () => 1000 }), right = new PodGroupRegistry({ store: reader });
+  const { PodGroupOwnedExportService } = await import('../src/pod-group-owned-export-service.js');
+  const service = new PodGroupOwnedExportService({ accountHistory: new AccountHistory({ store: reader }), registry: right });
+  const staging = left.stage(value, { text: 'Not committed before the held PUT' });
+  const rejected = assert.rejects(staging, { code: 'GROUP_CONTENT_ERASED' }); await entered.promise;
+  const observation = await service.exportPage('native-unobserved', owner);
+  assert.deepEqual(observation.data.entries, [{ id: 'message_' + digest(value), podId: value.podId, kind: 'message', state: 'body-unobserved' }]);
+  try { await new PodGroupStore({ store: reader }).erase(value); } finally { gate.release(); }
+  await rejected; assert.ok(database.conflicts > 0, 'Independent erasure must produce a real conditional REST412.');
+  assert.deepEqual((await service.exportPage('native-unobserved', owner)).data.entries, []);
+  const saved = database.read(`pod-group-v1/${value.podId}/entries.json`); assert.deepEqual(Object.values(saved), [{ schemaVersion: 1, state: 'erased' }]);
+  assert.equal(JSON.stringify(saved).includes('Not committed'), false);
 });

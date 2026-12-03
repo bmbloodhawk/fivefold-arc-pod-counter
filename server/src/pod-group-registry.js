@@ -213,6 +213,7 @@ export class PodGroupRegistry {
   async publish(input, revision) { const { scope: value } = captureGroupPublication(input, revision); return this.#withBoth(value, () => this.#point.publish(value, revision)); }
   async revise(input, change, original) { const { scope: value, change: edit, placement } = captureGroupChange(input, change, original); return this.#withBoth(value, () => this.#point.revise(value, edit, placement)); }
   async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
+  async readOwned(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readOwned(value)); }
   async resolvePublished(id, recordId) {
     const value = captureGroupId({ podId: id, id: recordId }), key = pod(value.podId);
     await this.#available(key);
@@ -416,14 +417,29 @@ export class PodGroupRegistry {
       for (const candidate of page.items) {
         const value = scope(candidate);
         if (value.ownerId !== owner) throw corrupt();
-        let entry;
-        try { entry = await this.readPublished(value); }
+        let observed;
+        try { observed = await this.readOwned(value); }
         catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') continue; throw error; }
-        if (!entry) continue;
-        if (entry.ownerId !== owner) throw corrupt();
-        const saved = ownedEntry(value, entry);
+        if (observed === null) continue;
+        if (!plain(observed)) throw corrupt();
+        const id = `${value.kind === 'meetup' ? 'plan' : 'message'}_${refKey(value).slice(4)}`;
+        if (!exact(observed.placement, ['id', 'key']) || observed.placement.id !== id) throw corrupt();
+        let saved;
+        if (observed.state === 'body-unobserved') {
+          if (!exact(observed, ['state', 'id', 'placement']) || observed.id !== id) throw corrupt();
+          if (observed.placement.key !== null) {
+            try { captureGroupRemoval(value, observed.placement); } catch { throw corrupt(); }
+          }
+          saved = { id, podId: value.podId, kind: value.kind, state: 'body-unobserved' };
+        } else {
+          if (!exact(observed, ['state', 'entry', 'placement']) || !['published', 'staged'].includes(observed.state)
+            || observed.entry?.ownerId !== owner || observed.entry.id !== id) throw corrupt();
+          saved = ownedEntry(value, observed.entry);
+          if (observed.placement.key !== `i_${String(saved.createdAt).padStart(16, '0')}_${saved.id}`) throw corrupt();
+          if (observed.state === 'staged') saved.state = 'staged';
+        }
         candidates.push({ scope: value, entry: saved,
-          placement: { id: saved.id, key: `i_${String(saved.createdAt).padStart(16, '0')}_${saved.id}` } });
+          placement: { id, key: observed.placement.key } });
       }
       const handle = Object.freeze(Object.create(null));
       this.#ownedBatches.set(handle, { owner, candidates, nextCursor: page.nextCursor });
@@ -441,7 +457,9 @@ export class PodGroupRegistry {
       for (const candidate of batch.candidates) {
         try {
           await this.#assertBoth(candidate.scope);
-          if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) continue;
+          const retained = await io(() => this.#point.isOwnedRetained(candidate.scope, candidate.placement));
+          if (retained === false) continue;
+          if (retained !== true) throw corrupt();
           await this.#assertBoth(candidate.scope);
           entries.push(candidate.entry);
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
