@@ -96,6 +96,7 @@ export function createCompetitionHub(adapter) {
     void run(() => action(form, event.currentTarget), event.submitter);
   });
   const accountAccess = () => adapter.getAccountAccess?.();
+  const entrantCapability = scopeId => guests[scopeId]?.guestToken ?? null;
   const sameSeat = original => {
     const now = session();
     return now.code === original.code && now.seatId === original.seatId
@@ -149,14 +150,37 @@ export function createCompetitionHub(adapter) {
     bind('#hubSignIn', () => signInThen(resume)); return false;
   }
   function rememberGuest(event) {
-    if (event.guestToken) {
-      guests[event.id] = { id: event.id, name: event.name, guestToken: event.guestToken };
-      writeLocal(guestsKey, guests);
-    } else if (event.kind === 'tournament' && guests[event.id]) {
+    if (!event.guestToken && event.kind !== 'tournament') return;
+    const next = event.guestToken || null;
+    if (pending?.id === event.id && entrantCapability(event.id) !== next) pending.entrantChanged = true;
+    let savedGuests;
+    try { savedGuests = JSON.parse(localStorage.getItem(guestsKey) || '{}'); } catch { /* Entry still works in this view. */ }
+    if (savedGuests && (savedGuests[event.id]?.guestToken ?? null) !== next) {
+      let storedConflict = false;
+      try {
+        const stored = JSON.parse(sessionStorage.getItem(pendingKey));
+        if (stored?.id === event.id && !stored.entrantChanged) {
+          storedConflict = true;
+          // A reload must see the retired group choice before it can see the new entrant.
+          const retired = JSON.stringify({ ...stored, entrantChanged: true });
+          sessionStorage.setItem(pendingKey, retired);
+          if (sessionStorage.getItem(pendingKey) !== retired) throw new Error();
+        }
+      } catch {
+        if (storedConflict || pending?.id === event.id) throw new Error('Could not update the pending group on this device. Retry the entrant link.');
+        savedGuests = null;
+      }
+    }
+    if (next) {
+      guests[event.id] = { id: event.id, name: event.name, guestToken: next };
+      if (savedGuests) savedGuests[event.id] = guests[event.id];
+    } else {
       // An explicit account entry uses that account's permissions and statistics.
       // Previous guest results remain a separate host-managed entrant.
-      delete guests[event.id]; writeLocal(guestsKey, guests);
+      delete guests[event.id];
+      if (savedGuests) delete savedGuests[event.id];
     }
+    if (savedGuests) writeLocal(guestsKey, savedGuests);
   }
   const route = (kind, id, suffix = '') => `${kind}/${encodeURIComponent(id)}${suffix ? '/' + suffix : ''}`;
   const freshness = (interval = 15000, receivedAt = Date.now()) => {
@@ -834,7 +858,11 @@ export function createCompetitionHub(adapter) {
     const binding = pending?.forRoomCode === current.code ? pending : null;
     if (seatRetry && binding) return;
     const scopeId = binding?.id || roomScopes.get(current.code);
-    const capability = scopeId && guests[scopeId]?.guestToken;
+    const capability = entrantCapability(scopeId);
+    if (binding?.entrantChanged) {
+      const error = Object.assign(new Error('The event entrant changed. Choose the group again before starting.'), { code: 'TABLE_SETUP_CHANGED' });
+      setupStatus.hidden = false; setupStatus.textContent = error.message; throw error;
+    }
     if (seatRetry && capability) return;
     const lease = retryLease || (!capability ? accountAccess() : null);
     const retryCurrent = () => !seatRetry || (adapter.getPendingSeatAssociation?.() === seatRetry && seatRetry.code === current.code
@@ -850,7 +878,8 @@ export function createCompetitionHub(adapter) {
       setupStatus.hidden = false; setupStatus.textContent = error.message; throw error;
     }
     const epoch = authEpoch;
-    const currentSetup = () => epoch === authEpoch && sameSeat(current) && pendingRevision === revision && retryCurrent()
+    const currentSetup = () => entrantCapability(scopeId) === capability && (capability !== null || epoch === authEpoch)
+      && !binding?.entrantChanged && sameSeat(current) && pendingRevision === revision && retryCurrent()
       && (lease?.status !== 'authorized' || adapter.isAccountAccessCurrent?.(lease));
     if (syncing && syncing.current()) {
       const previous = syncing; const result = await previous.promise;

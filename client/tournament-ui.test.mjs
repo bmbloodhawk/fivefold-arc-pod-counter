@@ -383,7 +383,7 @@ function setupContext({ released = false } = {}) {
     enabled: true, syncing: null, observation: null, contextAttempt: null, authEpoch: 0, retrySetup: null,
     session: () => ({ code: 'OLD111', seatId: 0, connectionId: 'connection_one', snapshot: { lifecycle: { status: 'lobby' } } }),
     setupObservationKey: () => 'setup', contextObservationKey: () => 'context', clearTimeout() {},
-    pending: null, pendingRevision: 0, roomScopes: new Map(), context: null,
+    pending: null, pendingRevision: 0, guests: {}, roomScopes: new Map(), context: null,
     async request(path) {
       requests.push(path);
       if (path === 'tables/claim' && released) throw Object.assign(new Error('This Table was replaced.'), { code: 'EVENT_TABLE_RELEASED' });

@@ -103,17 +103,17 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   });
   const start = appSource.indexOf('// Account recovery host.');
   if (start >= 0) runInContext(appSource.slice(start, appSource.indexOf('// End account recovery host.', start)), context);
-  runInContext(['finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
+  runInContext(appStatement('let decksDialogOpening =') + '\n' + ['finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
   runInContext(appStatement("myGamesDialog.addEventListener('close'") + '\n' + appStatement("myGamesDialog.addEventListener('cancel'"), context);
   t.after(async () => { controller.dispose(); reader.dispose(); backend.server.closeAllConnections(); await new Promise(resolve => backend.server.close(resolve)); });
   return { context, history, store, storage, requests, order, reader, auth, nodes, backend, origin,
     switchUser(user) { auth.currentUser = user; next(user); } };
 }
 
-function actualHub(f, transport, onCompetitionContext = () => {}) {
+function actualHub(f, transport, onCompetitionContext = () => {}, location = { hash: '', pathname: '/', search: '' }) {
   const doc = { hidden: false, querySelector: selector => f.context.$(selector), addEventListener() {} };
   const context = createContext({ ...model, ...spectator, document: doc, window: { addEventListener() {} },
-    localStorage: f.storage, sessionStorage: f.context.sessionStorage, location: { hash: '', pathname: '/', search: '' }, history: { replaceState() {} },
+    localStorage: f.storage, sessionStorage: f.context.sessionStorage, location, history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh, AbortController, URLSearchParams, crypto, TextEncoder,
     setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
     fetch: f.context.fetch,
@@ -288,6 +288,64 @@ test('mounted Settings prepare still retires A when its fresh observation settle
   assert.equal(f.context.accountPreferredName.value, ''); assert.equal(f.context.$('#saveAccountPreferencesButton').hidden, true);
   assert.equal(f.context.currentPersonalAccess().targetAccountId, b);
   assert.equal(f.order.includes('confirm'), false); assert.equal(f.requests.some(r => r.method === 'DELETE'), false);
+});
+
+for (const surface of ['Profile', 'My Decks']) for (const transition of [
+  'observed guest', 'sampled guest', 'acknowledged', 'guest then B', 'guest then rejection',
+  'reopened after guest', 'opened during pending', 'reopened before acknowledgement', 'direct B',
+]) test(`mounted sign-out acknowledges only the original ${surface}: ${transition}`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  f.context.myGamesDialog.open = false; f.context.myDecksDialog.open = false;
+  f.context.deckEditorOpen = false; f.context.showDeckLibrary = () => {}; f.context.showMyDecks = async () => {};
+  runInContext(appFunction('openMyDecks') + '\n' + appFunction('signOut'), f.context);
+  runInContext(appStatement("myDecksDialog.addEventListener('close'"), f.context);
+  const profile = surface === 'Profile', dialog = profile ? f.context.myGamesDialog : f.context.myDecksDialog;
+  function openOrigin() {
+    if (profile) dialog.showModal();
+    else f.context.openMyDecks();
+  }
+  if (transition !== 'opened during pending') openOrigin();
+  const acknowledgement = Promise.withResolvers();
+  f.context.signOutAccount = () => acknowledgement.promise;
+  const actualSignOut = f.context.signOut; let pending;
+  f.context.signOut = () => (pending = actualSignOut());
+  const button = profile && dialog.open ? 'signOutButton' : 'homeSignOutButton';
+  runInContext(appStatement(button + ".addEventListener('click'"), f.context); f.context[button].click();
+  if (transition === 'sampled guest') f.auth.currentUser = null;
+  else if (transition === 'opened during pending') openOrigin();
+  else if (transition === 'reopened before acknowledgement') { dialog.close(); openOrigin(); }
+  else if (!['acknowledged', 'direct B'].includes(transition)) f.switchUser(null);
+  assert.equal(dialog.open, true, 'Provider notification alone must not close an origin before acknowledgement.');
+  if (transition === 'reopened after guest') { dialog.close(); openOrigin(); }
+  if (['direct B', 'guest then B'].includes(transition)) {
+    f.switchUser({ uid: 'next', getIdToken: async () => 'next-token' });
+    f.context.myGamesStatus.textContent = 'Replacement status'; f.context.signOutButton.disabled = true;
+  }
+  if (transition === 'guest then rejection') acknowledgement.reject(new Error('Provider refused'));
+  else acknowledgement.resolve();
+  await pending;
+  assert.equal(dialog.open, !['observed guest', 'sampled guest', 'acknowledged'].includes(transition));
+  if (['direct B', 'guest then B'].includes(transition)) {
+    assert.equal(f.context.myGamesStatus.textContent, 'Replacement status'); assert.equal(f.context.signOutButton.disabled, true);
+  }
+});
+
+for (const change of ['current', 'reopened Profile', 'new provider without notification']) test(`sign-out rechecks its origin after a held guest acknowledgement read: ${change}`, async t => {
+  const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
+  f.context.myDecksDialog.open = false;
+  const provider = Promise.withResolvers(), entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const read = f.context.currentAccountSession;
+  f.context.currentAccountSession = async () => {
+    const guest = await read(); assert.equal(guest, null);
+    entered.resolve(); await release.promise; return guest;
+  };
+  f.context.signOutAccount = () => provider.promise;
+  runInContext(appFunction('signOut'), f.context);
+  const pending = f.context.signOut(); f.switchUser(null); provider.resolve(); await entered.promise;
+  if (change === 'reopened Profile') { f.context.myGamesDialog.close(); f.context.myGamesDialog.showModal(); }
+  if (change === 'new provider without notification') f.auth.currentUser = { uid: 'next', getIdToken: async () => 'next-token' };
+  release.resolve(); await pending;
+  assert.equal(f.context.myGamesDialog.open, change !== 'current');
 });
 
 for (const outcome of ['failure', 'success']) test(`mounted Sign out ${outcome} after Profile Close and reopen releases account controls`, async t => {
@@ -1078,14 +1136,14 @@ for (const recovery of ['held', 'failed']) test(`actual app create/Start, real h
   release.resolve(); await discovery;
 });
 
-async function mountedGroupTable(t) {
+async function mountedGroupTable(t, location) {
   const f = await mounted(t);
   await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
   const previous = { fetch: globalThis.fetch, localStorage: globalThis.localStorage, EventSource: globalThis.EventSource };
   globalThis.fetch = f.context.fetch; globalThis.localStorage = f.storage; globalThis.EventSource = LoopbackEventSource;
   const host = new RealtimeAdapter({ apiBase: f.origin }), otherSeat = new RealtimeAdapter({ apiBase: f.origin });
   t.after(() => { host.disconnect(); otherSeat.disconnect(); Object.assign(globalThis, previous); });
-  const hub = actualHub(f, host); await hub.init();
+  const hub = actualHub(f, host, undefined, location); await hub.init();
   Object.assign(f.context.dom, { lobby: element(), game: element(), intermission: element(), localSimulation: { checked: false } });
   f.context.dom.views = [f.context.dom.lobby, f.context.dom.landing];
   Object.assign(f.context, {
@@ -1121,7 +1179,7 @@ async function mountedGroupTable(t) {
     });
     return { entered: entered.promise, release: release.resolve };
   }
-  return { ...f, host, hub, group, ready, holdResponse, starts: () => f.requests.filter(row => row.url.endsWith('/start-game')) };
+  return { ...f, host, otherSeat, hub, group, ready, holdResponse, starts: () => f.requests.filter(row => row.url.endsWith('/start-game')) };
 }
 
 test('mounted Start keeps the exact conflicting group across a second Start', async t => {
@@ -1183,4 +1241,104 @@ for (const replacement of [false, true]) test(`created Table binds with original
   assert.deepEqual(f.context.savedRooms, [f.host.roomCode]);
   assert.equal(f.hub.__pendingForTest(), replacement ? group : null);
   if (replacement) assert.match(f.context.$('#competitionSetupStatus').textContent, /recovery|group.*changed/i);
+});
+
+for (const change of ['same entrant', 'replacement entrant', 'replacement before Start dispatch', 'personal sign-out', 'personal becomes entrant',
+  'marker write rejected', 'marker write ignored', 'marker read unavailable', 'no stored pending'])
+test('assigned guest host keeps exact entrant authority through mounted Start: ' + change, async t => {
+  const location = new URL('http://fixture.local/');
+  const f = await mountedGroupTable(t, location); await f.ready();
+  t.after(() => f.context.$('#competitionDialog').dispatch('cancel'));
+  async function post(path, body, headers = { authorization: 'Bearer owner-token' }) {
+    const response = await f.context.fetch('/api/competitions/' + path, {
+      method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body),
+    });
+    assert.equal(response.ok, true, 'Fixture POST ' + path + ' returned ' + response.status);
+    return response.json();
+  }
+  const event = await post('tournaments', { name: 'Guest-hosted Table', displayName: 'Organizer', rounds: 1, preferredSize: 2 });
+  const route = 'tournament/' + event.id;
+  const invite = await post(route + '/invites', {});
+  const entrants = [];
+  for (const name of ['First entrant', 'Second entrant']) {
+    const accountEntry = change === 'personal becomes entrant' && !entrants.length;
+    entrants.push(await post('join', { token: invite.token, displayName: name, requestId: crypto.randomUUID() }, accountEntry ? undefined : {}));
+  }
+  const personal = change === 'personal becomes entrant';
+  assert.equal(entrants.filter(row => row.guestToken).length, personal ? 1 : 2);
+  assert.equal(new Set(entrants.map(row => row.me)).size, 2);
+  assert.equal(new Set(entrants.map(row => row.guestToken)).size, 2);
+  const draft = await post(route + '/rounds/prepare', {});
+  const seated = await post(route + '/rounds/seating', { roundId: draft.rounds[0].id, baseVersion: draft.version,
+    tables: [entrants.map(row => row.me)] });
+  const playing = await post(route + '/rounds/start', { roundId: seated.rounds[0].id, baseVersion: seated.version });
+  const assignment = playing.rounds[0].assignments[0], [first, second] = entrants;
+  assert.equal(assignment.hostId, first.me);
+  async function openEntrant(entrant, blocked = false) {
+    const priorReads = f.requests.length;
+    location.hash = new URLSearchParams({ event: event.id, guest: entrant.guestToken }).toString();
+    await f.hub.init();
+    const reads = f.requests.slice(priorReads).filter(row => row.url.endsWith('/' + route));
+    assert.equal(reads.length, blocked ? 1 : 2, 'Only a remembered entry can open the event screen.');
+    assert.equal(reads.every(row => row.headers['x-event-token'] === entrant.guestToken && !row.headers.authorization), true);
+    assert.equal(JSON.parse(f.storage.getItem('fivefold-arc:event-access'))[event.id].guestToken === (blocked ? first : entrant).guestToken, true);
+    assert.equal(f.context.$('#competitionTitle').textContent, blocked ? 'Invite unavailable' : event.name);
+  }
+  if (!personal) await openEntrant(first);
+  const pending = { kind: 'tournament', id: event.id, name: event.name, assignmentId: assignment.id, forRoomCode: f.host.roomCode };
+  f.hub.__setPendingForTest(pending);
+  const held = f.holdResponse('/api/competitions/tables/bind');
+  const checked = Promise.withResolvers(), dispatch = Promise.withResolvers();
+  if (change === 'replacement before Start dispatch') {
+    const beforeStart = f.hub.beforeStart;
+    f.hub.beforeStart = async () => { const guard = await beforeStart(); checked.resolve(); await dispatch.promise; return guard; };
+    t.after(() => dispatch.resolve());
+  }
+  const starting = f.context.startGame();
+  await held.entered;
+  // The original bind has committed. Link the other assigned seat before the acknowledgement reaches the app.
+  await post('tables/claim', { code: f.host.roomCode }, { 'x-event-token': second.guestToken, 'x-connection-id': f.otherSeat.connectionId });
+  f.hub.observeTable(f.host.snapshot);
+  if (change === 'replacement before Start dispatch') { held.release(); await checked.promise; }
+  const markerBlocked = change.startsWith('marker');
+  const pendingKey = 'fivefold-arc:pending-competition', storage = f.context.sessionStorage;
+  if (markerBlocked || change === 'no stored pending') {
+    if (change === 'no stored pending') storage.removeItem(pendingKey);
+    const getItem = storage.getItem.bind(storage), setItem = storage.setItem.bind(storage);
+    storage.getItem = key => {
+      if (key === pendingKey && change === 'marker read unavailable') throw new Error('Synthetic session storage denial.');
+      return getItem(key);
+    };
+    storage.setItem = (key, value) => {
+      if (key !== pendingKey) return setItem(key, value);
+      if (change === 'marker write ignored') return;
+      throw new Error('Synthetic pending write denial.');
+    };
+    t.after(() => { storage.getItem = getItem; storage.setItem = setItem; });
+  }
+  if (change === 'personal sign-out') f.switchUser(null);
+  else {
+    await openEntrant(change === 'same entrant' ? first : second, markerBlocked);
+    if (markerBlocked) await openEntrant(second, true);
+  }
+  held.release(); dispatch.resolve(); await starting;
+  const replaced = personal || markerBlocked || change === 'no stored pending' || change.startsWith('replacement');
+  assert.equal(f.starts().length, replaced ? 0 : 1, 'Only the initiating entrant can release the actual Start POST.');
+  const binds = f.requests.filter(row => row.url.endsWith('/tables/bind'));
+  assert.equal(binds.length, 1, 'Observing a replacement entrant cannot rebind the pending group automatically.');
+  assert.equal(binds.every(row => personal ? Boolean(row.headers.authorization) && !row.headers['x-event-token']
+    : row.headers['x-event-token'] === first.guestToken && !row.headers.authorization), true);
+  if (personal || change === 'replacement entrant') {
+    assert.equal(f.hub.__pendingForTest(), pending);
+    f.context.$('#competitionDialog').dispatch('cancel');
+    const reloaded = actualHub(f, f.host); await reloaded.init();
+    reloaded.observeTable(f.host.snapshot);
+    await assert.rejects(reloaded.beforeStart(), { code: 'TABLE_SETUP_CHANGED' });
+    assert.equal(f.requests.filter(row => row.url.endsWith('/tables/bind')).length, 1);
+    assert.equal(reloaded.__pendingForTest().id, pending.id);
+    const stored = f.context.sessionStorage.getItem('fivefold-arc:pending-competition');
+    for (const entrant of entrants.filter(row => row.guestToken)) assert.equal(stored.includes(entrant.guestToken), false);
+  }
+  if (replaced) assert.equal(f.context.errors[0]?.code, 'TABLE_SETUP_CHANGED');
+  else { assert.equal(f.hub.__pendingForTest(), null); assert.deepEqual(f.context.errors, []); assert.equal(f.host.snapshot.turn.gameStarted, true); }
 });

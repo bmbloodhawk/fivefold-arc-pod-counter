@@ -329,6 +329,7 @@ function retirePersonalAccount({ clearPrivate = true } = {}) {
   accountHostEpoch++; accountDiscovery = null; accountAdmission = null; personalSession = null;
   retireAccountView(); accountRecovery.retire(); resetAwardProfile();
   if (clearPrivate) {
+    if (signOutAttempt) signOutAttempt.retiredEpoch = accountHostEpoch;
     discoveredTarget = null; signOutAttempt = null; signOutInFlight = false;
     clearPrivateDeckState(); clearAccountAppearance(); myGamesContent.hidden = true;
     exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true;
@@ -1256,6 +1257,7 @@ async function showMyGames() {
   } catch (error) { if (currentProfile()) myGamesStatus.textContent = error?.message || 'Your games are not available yet.'; }
 }
 let deckEditorOpen = false;
+let decksDialogOpening = 0;
 let deckLibraryRequest = 0;
 function renderDeckLibrary() {
   renderSavedDeckLibrary({ content: myDecksContent, status: myDecksStatus }, {
@@ -1294,6 +1296,7 @@ function closeMyDecks() {
   else myDecksDialog.close();
 }
 function openMyDecks() {
+  decksDialogOpening++;
   if (deckEditorOpen) resetDeckEditorDraft();
   showDeckLibrary({ focus: false });
   void showMyDecks();
@@ -1663,6 +1666,10 @@ function clearAccountAppearance() {
 async function signOut() {
   if (signOutInFlight) return;
   const retiringSession = personalSession, retiringTarget = discoveredTarget, attempt = {};
+  const profileOpening = myGamesDialog.open ? profileLoadAttempt : null;
+  const decksOpening = myDecksDialog.open ? decksDialogOpening : null;
+  const ownsProfile = () => profileOpening !== null && myGamesDialog.open && profileOpening === profileLoadAttempt;
+  const ownsDecks = () => decksOpening !== null && myDecksDialog.open && decksOpening === decksDialogOpening;
   signOutAttempt = attempt; signOutInFlight = true;
   signOutButton.disabled = true; homeSignOutButton.disabled = true; homeSignOutButton.textContent = 'Signing out…';
   homeAccountMessage.hidden = true; homeAccountMessage.textContent = '';
@@ -1674,10 +1681,18 @@ async function signOut() {
   try {
     await signOutAccount();
     if (retiringSession) isAccountSessionCurrent(retiringSession);
-    if (!currentIntent()) return;
-    const closeProfile = currentView();
-    retirePersonalAccount();
-    if (closeProfile && myGamesDialog.open) myGamesDialog.close(); if (myDecksDialog.open) myDecksDialog.close();
+    if (currentIntent()) {
+      retirePersonalAccount();
+    } else {
+      // Provider sign-out can retire the origin before its promise resolves.
+      // Only its exact retirement followed by a verified guest may close it.
+      if (!retiringSession || attempt.retiredEpoch !== accountHostEpoch || personalSession || (!ownsProfile() && !ownsDecks())) return;
+      if (await currentAccountSession() !== null) return;
+      isAccountSessionCurrent(retiringSession);
+      if (attempt.retiredEpoch !== accountHostEpoch) return;
+    }
+    if (ownsProfile()) myGamesDialog.close();
+    if (ownsDecks()) myDecksDialog.close();
   } catch (error) {
     if (!currentIntent()) return;
     if (retiringSession && isAccountSessionCurrent(retiringSession)) {
