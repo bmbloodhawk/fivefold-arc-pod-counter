@@ -31,16 +31,24 @@ function fields(input, required, optional = []) {
     || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key))) throw invalid();
   return input;
 }
-const row = (entry, accountId) => ({ id: entry.id, kind: entry.kind, isMine: entry.ownerId === accountId,
-  createdAt: entry.createdAt, updatedAt: entry.updatedAt, revision: entry.revision, content: structuredClone(entry.content) });
+const unavailableAuthor = 'Pod member unavailable';
+const formerAuthor = 'Former Pod member';
+const isFormer = member => member.status === 'left' || member.status === 'removed';
+function row(entry, accountId, admin) {
+  const isMine = entry.ownerId === accountId;
+  const edit = isMine && entry.revision < 128;
+  return { id: entry.id, kind: entry.kind, isMine, createdAt: entry.createdAt, updatedAt: entry.updatedAt,
+    revision: entry.revision, content: structuredClone(entry.content), author: { label: entry.author.label },
+    actions: { edit, cancel: edit && entry.kind === 'meetup' && entry.content.status === 'scheduled', remove: isMine || admin } };
+}
 
 // Unused internal boundary. The caller supplies a VERIFIED provider subject.
 // These are finite source observations, not an atomic permission/storage commit.
 export class PodGroupService {
   constructor({ accountHistory, competitions, registry } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
-    if (['identity', 'readScope', 'member'].some(key => typeof competitions?.[key] !== 'function')
-      || ['prepareMemberHistory', 'prepareMemberMutation', 'finalizeMemberResponse', 'resolvePublished', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
+    if (['identity', 'readScope', 'member', 'participantDirectory', 'name'].some(key => typeof competitions?.[key] !== 'function')
+      || ['prepareMemberHistory', 'prepareMemberMutation', 'projectMemberAuthors', 'finalizeMemberResponse', 'resolvePublished', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
       throw new TypeError('Group service requires current Pod authority and registered content.');
     }
     this.competitions = competitions; this.registry = registry;
@@ -52,17 +60,87 @@ export class PodGroupService {
     const scope = await this.competitions.readScope('pod', podId);
     // Scope I/O can outlive closure or replacement of the canonical identity.
     if (await this.competitions.identity(accountId) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
-    this.competitions.member(scope, identityId, { admin: literalOwner !== undefined && literalOwner !== accountId });
+    const member = this.competitions.member(scope, identityId, { admin: literalOwner !== undefined && literalOwner !== accountId });
+    return { scope, member };
+  }
+
+  async #authorIdentity(owner) {
+    try { return await this.competitions.identity(owner); }
+    catch (error) {
+      if (error?.status === 403 && ['COMPETITION_ACCESS', 'IDENTITY_CLOSED'].includes(error.code)) return null;
+      throw error;
+    }
+  }
+
+  async #captureAuthors(owners, requester, { scope, member: viewer }) {
+    const witnesses = new Map();
+    const participants = [];
+    const roster = Object.values(scope.members);
+    for (const owner of owners) {
+      const identityId = await this.#authorIdentity(owner);
+      if (owner === requester && identityId !== viewer.identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      const member = identityId && roster.find(row => row.kind === 'member' && row.identityId === identityId);
+      const witness = { identityId: null, participantId: null, label: null };
+      if (member && (member.status === 'active' || isFormer(member))) {
+        witness.identityId = identityId;
+        witness.participantId = member.id;
+        participants.push(member.id);
+      }
+      witnesses.set(owner, witness);
+    }
+    if (participants.length) {
+      const directory = await this.competitions.participantDirectory(scope, null, participants);
+      for (const witness of witnesses.values()) {
+        if (!witness.participantId) continue;
+        if (!Object.hasOwn(directory.identities, witness.identityId)) {
+          witness.identityId = null;
+          witness.participantId = null;
+          continue;
+        }
+        const member = scope.members[witness.participantId];
+        const alias = directory.aliases[`${scope.id}_${member.id}`];
+        if (alias?.identityId === witness.identityId && typeof alias.name === 'string' && alias.name.length) {
+          witness.label = this.competitions.name(directory, scope.id, member);
+        }
+      }
+    }
+    return witnesses;
+  }
+
+  async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester) {
+    const labels = new Map();
+    for (const [owner, witness] of witnesses) {
+      const member = scope.members[witness.participantId];
+      // identity() exposes only the mapping. Never resolve another alias after
+      // the account waits, even if the account now maps to a different identity.
+      let label = unavailableAuthor;
+      if (witness.identityId !== null || owner === requester) {
+        const currentIdentity = await this.#authorIdentity(owner);
+        if (owner === requester && currentIdentity !== viewer.identityId) throw denyRequester();
+        if (currentIdentity && currentIdentity === witness.identityId && member?.kind === 'member'
+          && member.identityId === currentIdentity && (member.status === 'active' || isFormer(member))) {
+          label = witness.label ?? (isFormer(member) ? formerAuthor : unavailableAuthor);
+        }
+      }
+      labels.set(owner, label);
+    }
+    return labels;
   }
 
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
-    const observe = controls.observe ?? (current => this.#member(current, podId));
+    let viewerIdentity;
+    const observe = controls.observe ?? (async current => {
+      const checked = await this.#member(current, podId);
+      viewerIdentity ??= checked.member.identityId;
+      if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      return checked;
+    });
     const asFailure = error => {
       const safe = safeFailure(error);
       if (purpose === 'remove' && safe.status === 503) safe.message = 'Removal may have applied. Check the same item before retrying its removal.';
       return safe;
     };
-    let accountId, result, failure, failed = false;
+    let accountId, result, finalMembership, failure, failed = false;
     try {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
         accountId = current;
@@ -70,34 +148,43 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        await observe(current);
+        const membership = await observe(current);
         if (sourceFailed) throw sourceFailure;
-        return data;
+        if (purpose === 'remove') return data;
+        return this.registry.projectMemberAuthors(current, podId, purpose, data,
+          owners => this.#captureAuthors(owners, current, membership));
       });
       result = completed.data;
     } catch (error) { failure = asFailure(error); failed = true; }
     if (accountId !== undefined) {
       try {
         // AccountHistory final observations also await. Recheck membership after them.
-        await observe(accountId);
+        finalMembership = await observe(accountId);
       } catch (error) {
         if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = asFailure(error); failed = true; }
       }
     }
     if (failed) throw failure;
+    // A later Pod retention error cannot override an observed requester denial.
+    let finalAccessFailure;
+    const denyRequester = () => {
+      finalAccessFailure = safeFailure({ code: 'COMPETITION_ACCESS' });
+      return finalAccessFailure;
+    };
     // Account and trailing canonical-member observations have finished. Finalize
     // the original response using metadata only; never fetch fresh payload here.
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
-      : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result); }
+      : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester)); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.
-      const safe = asFailure(error);
+      const safe = finalAccessFailure ?? asFailure(error);
       throw purpose === 'remove' && safe.status === 400 ? asFailure({ code: 'GROUP_CONTENT_STORAGE' }) : safe;
     }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
-    return { targetAccountId: accountId, data: format(result, accountId) };
+    return { targetAccountId: accountId, data: format(result, accountId, finalMembership.member.role === 'admin') };
   }
 
   async #history(subject, target, input, capture) {
@@ -105,7 +192,7 @@ export class PodGroupService {
     const { podId, ...page } = input;
     const options = captureGroupHistory(podId, page);
     return this.#run(subject, target, podId, capture, 'history', accountId => this.registry.prepareMemberHistory(accountId, podId, options),
-      (saved, accountId) => ({ podId, entries: saved.entries.map(entry => row(entry, accountId)), nextCursor: saved.nextCursor }));
+      (saved, accountId, admin) => ({ podId, entries: saved.entries.map(entry => row(entry, accountId, admin)), nextCursor: saved.nextCursor }));
   }
   async open(subject, input) { return this.#history(subject, undefined, input, true); }
   async history(subject, target, input) { return this.#history(subject, target, input, false); }
@@ -121,7 +208,7 @@ export class PodGroupService {
       await this.#member(accountId, podId);
       const published = await this.registry.publish(scope, staged.revision);
       return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
-    }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
+    }, (saved, accountId, admin) => ({ podId, entry: row(saved, accountId, admin) }));
   }
 
   async #reviseById(subject, target, input, cancel) {
@@ -152,7 +239,7 @@ export class PodGroupService {
       await this.#member(accountId, captured.podId);
       const revised = await this.registry.revise(operation.scope, operation.change, operation.placement);
       return this.registry.prepareMemberMutation(accountId, 'revise', operation.scope, revised);
-    }, (saved, accountId) => ({ podId: captured.podId, entry: row(saved, accountId) }));
+    }, (saved, accountId, admin) => ({ podId: captured.podId, entry: row(saved, accountId, admin) }));
   }
   async reviseOwnById(subject, target, input) { return this.#reviseById(subject, target, input, false); }
   async cancelOwnById(subject, target, input) { return this.#reviseById(subject, target, input, true); }
@@ -207,6 +294,6 @@ export class PodGroupService {
       await this.#member(accountId, podId);
       const revised = await this.registry.revise(scope, captured.change);
       return this.registry.prepareMemberMutation(accountId, 'revise', scope, revised);
-    }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
+    }, (saved, accountId, admin) => ({ podId, entry: row(saved, accountId, admin) }));
   }
 }

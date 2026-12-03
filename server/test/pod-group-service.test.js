@@ -41,7 +41,7 @@ class MemoryStore extends MemoryAccountHistoryStore {
 const meetup = (title = 'Friday Commander') => ({ title, startsAt: 1_900_000_000_000,
   timeZone: 'America/Los_Angeles', place: { kind: 'public-venue', label: 'Local game shop' }, status: 'scheduled' });
 const input = (podId, request = 'create_0001', text = 'Hello Pod') => ({ podId, kind: 'message', createRequestId: request, content: { text } });
-const keys = ['content', 'createdAt', 'id', 'isMine', 'kind', 'revision', 'updatedAt'];
+const keys = ['actions', 'author', 'content', 'createdAt', 'id', 'isMine', 'kind', 'revision', 'updatedAt'];
 const unavailable = error => error?.status === 503 && error.code === 'GROUP_SERVICE_UNAVAILABLE'
   && !String(error.message).includes('PRIVATE');
 const denied = error => error?.status === 403 && error.code === 'COMPETITION_ACCESS';
@@ -1332,4 +1332,296 @@ test('individual removal native drain wins over a held concurrent edit without a
   assert.ok(database.conflicts > 0, 'Removal/edit race did not exercise native REST 412.');
   assert.equal(await new PodGroupStore({ store: writer() }).resolvePublished(pod.id, target.id), null);
   const page = await left.history('owner', account, { podId: pod.id }); assert.deepEqual(page.data.entries.map(row => row.id), [survivor.data.entry.id]);
+});
+
+// Author labels and action hints use request-local canonical Pod context only.
+const labelActions = (edit, cancel, remove) => ({ edit, cancel, remove });
+async function labelAlias(f, subject, name, podId = f.pod.id) {
+  const identityId = await f.competitions.identity(f.accounts[subject]);
+  const scope = await f.competitions.readScope('pod', podId), member = Object.values(scope.members).find(row => row.identityId === identityId);
+  await f.competitions.setAlias(identityId, podId, member.id, name);
+  return { identityId, memberId: member.id };
+}
+
+test('author labels show actual Pod aliases on create and history without crossing distinct Pod names', async () => {
+  const f = await fixture(); await labelAlias(f, 'bob', 'Bob at Friday');
+  const first = await f.create('bob', 'label_first_pod');
+  assert.deepEqual(first.data.entry.author, { label: 'Bob at Friday' });
+  const secondPod = await f.competitions.createPod(f.accounts.bob, { name: 'Second Pod', displayName: 'Bob at Sunday' });
+  const second = await f.service.create('bob', f.accounts.bob, input(secondPod.id, 'label_second_pod'));
+  assert.deepEqual(second.data.entry.author, { label: 'Bob at Sunday' });
+  const page = await f.history('alice'); assert.equal(page.data.entries[0].id, first.data.entry.id);
+  assert.deepEqual(page.data.entries[0].author, { label: 'Bob at Friday' });
+  assert.equal(JSON.stringify(page).includes('Bob at Sunday'), false);
+});
+
+test('author labels action hints use actual author and current admin roles without granting edit or host authority', async () => {
+  const f = await fixture(), message = await f.create('bob', 'label_role_message'), plan = await idMeetup(f, 'bob', 'label_role_plan');
+  assert.deepEqual(message.data.entry.actions, labelActions(true, false, true));
+  assert.deepEqual(plan.actions, labelActions(true, true, true));
+  const admin = await f.history('alice'), ordinary = await f.history('carol');
+  for (const row of admin.data.entries) assert.deepEqual(row.actions, labelActions(false, false, true));
+  for (const row of ordinary.data.entries) assert.deepEqual(row.actions, labelActions(false, false, false));
+  const cancelled = await f.service.cancelOwnById('bob', f.accounts.bob, idArgs(f, plan.id, { requestId: 'label_cancel_plan' }));
+  assert.deepEqual(cancelled.data.entry.actions, labelActions(true, false, true));
+  await assert.rejects(f.service.cancelOwnById('alice', f.accounts.alice, idArgs(f, plan.id)), idSafe([404]));
+});
+async function labelDeleteAlias(f, subject) {
+  const identityId = await f.competitions.identity(f.accounts[subject]), scope = await f.competitions.readScope('pod', f.pod.id);
+  const member = Object.values(scope.members).find(row => row.identityId === identityId);
+  await f.competitions.changeDirectory(directory => { delete directory.aliases[`${f.pod.id}_${member.id}`]; return directory; });
+  return { identityId, memberId: member.id };
+}
+
+for (const status of ['left', 'removed']) {
+  test(`author labels preserve an available ${status} author's Pod alias and independent retained content`, async () => {
+    const f = await fixture(), entry = (await f.create('bob', 'label_former_keep', 'Retained authored body')).data.entry;
+    const author = await labelAlias(f, 'bob', 'Retained Bob alias');
+    if (status === 'left') await f.leave('bob');
+    else await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'remove', targetId: author.memberId });
+    const row = (await f.history('alice')).data.entries.find(row => row.id === entry.id);
+    assert.deepEqual(row.author, { label: 'Retained Bob alias' }); assert.equal(row.content.text, 'Retained authored body');
+    assert.deepEqual(row.actions, labelActions(false, false, true));
+  });
+}
+
+for (const status of ['active', 'left', 'removed']) {
+  test(`author labels use an honest ${status} missing-alias fallback without inferring deletion`, async () => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, author = await labelDeleteAlias(f, 'bob');
+    if (status === 'left') await f.leave('bob');
+    if (status === 'removed') await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'remove', targetId: author.memberId });
+    const row = (await f.history('alice')).data.entries.find(row => row.id === entry.id);
+    assert.deepEqual(row.author, { label: status === 'active' ? 'Pod member unavailable' : 'Former Pod member' });
+    assert.equal(row.author.label.includes('Deleted'), false);
+  });
+}
+
+for (const missing of ['closed', 'missing-profile', 'missing-mapping']) {
+  test(`author labels do not recover aliases for a ${missing} canonical identity`, async () => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, author = await labelAlias(f, 'bob', 'PRIVATE_RETIRED_ALIAS');
+    if (missing === 'closed') await f.competitions.eraseAccount(f.accounts.bob);
+    else await f.competitions.changeDirectory(directory => {
+      if (missing === 'missing-profile') delete directory.identities[author.identityId];
+      else for (const key of Object.keys(directory.accounts)) if (directory.accounts[key] === author.identityId) delete directory.accounts[key];
+      return directory;
+    });
+    const before = structuredClone(f.store.values), page = await f.history('alice'), row = page.data.entries.find(row => row.id === entry.id);
+    assert.deepEqual(row.author, { label: 'Pod member unavailable' }); privateFree(page);
+    assert.deepEqual(f.store.values, before, 'Label lookup repaired or created identity/profile data.');
+  });
+}
+
+for (const failure of [new Error('PRIVATE_ALIAS_STORAGE'), false, undefined]) {
+  test(`author labels fail safely on ${failure === undefined ? 'undefined' : failure === false ? 'falsy' : 'private'} alias-source failure instead of inferring deletion`, async () => {
+    const f = await fixture(); await f.create('bob'); const before = structuredClone(f.store.values);
+    f.competitions.participantDirectory = async () => { throw failure; };
+    await assert.rejects(f.history('alice'), idSafe([503])); assert.deepEqual(f.store.values, before);
+  });
+}
+test('author labels suppress a captured alias when canonical identity closes during the label read', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry; await labelAlias(f, 'bob', 'PRIVATE_CAPTURED_ALIAS');
+  const held = holdOnce(f.competitions, 'participantDirectory', () => true, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.history('alice'); await held.entered;
+  try { await f.competitions.eraseAccount(f.accounts.bob); } finally { held.release(); }
+  const page = await running, row = page.data.entries.find(row => row.id === entry.id);
+  assert.deepEqual(row.author, { label: 'Pod member unavailable' }); privateFree(page);
+});
+
+test('author labels suppress known late identity loss and never enrich a body or name after account gates', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry; await labelAlias(f, 'bob', 'PRIVATE_LATE_ALIAS');
+  const held = lateResponseGate(t, f, 'account'), running = f.history('alice'); await held.entered;
+  try { await f.competitions.eraseAccount(f.accounts.bob); } finally { held.release(); }
+  const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'Late attribution fetched a body.'); return read(path); };
+  f.competitions.name = () => assert.fail('Late attribution fetched a fresh name.');
+  f.competitions.participantDirectory = () => assert.fail('Late attribution fetched a fresh alias directory.');
+  const page = await running; assert.deepEqual(page.data.entries.find(row => row.id === entry.id).author, { label: 'Pod member unavailable' }); privateFree(page);
+});
+
+test('author labels keep a captured alias across a late rename without fetching the replacement name', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry; await labelAlias(f, 'bob', 'Captured Pod alias');
+  const held = lateResponseGate(t, f, 'account'), running = f.history('alice'); await held.entered;
+  try { await labelAlias(f, 'bob', 'PRIVATE_REPLACEMENT_ALIAS'); } finally { held.release(); }
+  f.competitions.name = () => assert.fail('Late rename triggered fresh name work.');
+  f.competitions.participantDirectory = () => assert.fail('Late rename triggered alias enrichment.');
+  const page = await running; assert.deepEqual(page.data.entries.find(row => row.id === entry.id).author, { label: 'Captured Pod alias' }); privateFree(page);
+});
+
+test('author labels downgrade foreign removal hints after admin demotion during the final account wait', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry; await removalAdmin(f);
+  const held = lateResponseGate(t, f, 'account'), running = f.history('carol'); await held.entered;
+  try { await removalAdmin(f, 'carol', false); } finally { held.release(); }
+  const row = (await running).data.entries.find(row => row.id === entry.id);
+  assert.deepEqual(row.author, { label: 'Bob' }); assert.deepEqual(row.actions, labelActions(false, false, false));
+});
+
+test('author labels remain bounded to distinct authors on one physical page without refill', async () => {
+  const f = await fixture(), created = [];
+  for (let index = 0; index < 23; index++) { f.tick(); created.push((await f.create(index < 20 ? 'bob' : 'carol', `label_bound_${String(index).padStart(3, '0')}`)).data.entry); }
+  const directory = f.competitions.participantDirectory.bind(f.competitions), name = f.competitions.name.bind(f.competitions), requested = []; let names = 0;
+  f.competitions.participantDirectory = async (scope, auth, participants) => { requested.push([...participants]); return directory(scope, auth, participants); };
+  f.competitions.name = (...args) => { names++; return name(...args); }; f.store.pages = [];
+  const page = await f.history('alice', { limit: 20 });
+  assert.deepEqual(page.data.entries.map(row => row.id), created.slice(0, 20).map(row => row.id)); assert.ok(page.data.nextCursor);
+  assert.equal(f.store.pages.length, 1); assert.equal(names, 1, 'Repeated rows repeated canonical name work.');
+  assert.equal(requested.length, 1); assert.equal(requested[0].length, 1, 'The bounded page requested off-page or duplicate authors.');
+  assert.ok(page.data.entries.every(row => row.author.label === 'Bob'));
+});
+
+test('author labels preserve physical continuation when a captured author closes without refilling from later rows', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('bob', 'label_closed_first'); f.tick(); const next = await f.create('carol', 'label_survivor_next');
+  const held = lateResponseGate(t, f, 'account'), running = f.history('alice', { limit: 1 }); await held.entered;
+  try { await f.registry.closeAuthor(f.accounts.bob); } finally { held.release(); }
+  f.store.pages = []; const page = await running;
+  assert.deepEqual(page.data.entries, []); assert.ok(page.data.nextCursor); assert.equal(f.store.pages.length, 0);
+  const later = await f.history('alice', { limit: 1, cursor: page.data.nextCursor }); assert.equal(later.data.entries[0].id, next.data.entry.id);
+  assert.deepEqual(later.data.entries[0].author, { label: 'Carol' });
+});
+test('author labels formerly missing alias does not retain Former after a rejoin during final account waits', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry; await labelDeleteAlias(f, 'bob'); await f.leave('bob');
+  const held = lateResponseGate(t, f, 'account'), running = f.history('alice'); await held.entered;
+  try { await f.competitions.joinPod(f.accounts.bob, f.invite.token, { displayName: 'PRIVATE_REJOIN_ALIAS' }); } finally { held.release(); }
+  f.competitions.name = () => assert.fail('A late rejoin acquired a new name.'); f.competitions.participantDirectory = () => assert.fail('A late rejoin acquired aliases.');
+  const page = await running; assert.deepEqual(page.data.entries.find(row => row.id === entry.id).author, { label: 'Pod member unavailable' }); privateFree(page);
+});
+
+test('author labels late fixed-identity observation denies requester closure with mixed own and foreign rows', { timeout: 5000 }, async () => {
+  const f = await fixture(); await f.create('alice', 'label_requester_own'); await f.create('bob', 'label_requester_foreign');
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry), identity = f.competitions.identity.bind(f.competitions); let armed = false, erased = false;
+  f.registry.finalizeMemberResponse = (...args) => { armed = true; return finalize(...args); };
+  f.competitions.identity = async (accountId, ...args) => {
+    if (armed && !erased && accountId === f.accounts.alice) { erased = true; await f.competitions.eraseAccount(accountId); }
+    return identity(accountId, ...args);
+  };
+  await assert.rejects(f.history('alice'), denied); assert.equal(erased, true);
+});
+async function labelScopedFixture(t) {
+  const { CompetitionIdentityStore } = await import('../src/competition-identity-store.js'), { PodGroupService } = await import('../src/pod-group-service.js');
+  const database = await startCompetitionRestFixture(); t.after(() => database.close());
+  const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  store.accessToken = async () => 'local-fixture-only'; let sequence = 0;
+  const accountHistory = new AccountHistory({ store, createId: () => `label_account${++sequence}` }), accounts = {};
+  for (const subject of ['alice', 'bob', 'carol']) accounts[subject] = await accountHistory.ensureAccount(subject);
+  const identities = new CompetitionIdentityStore({ store, createId: () => `label_identity${++sequence}` });
+  const competitions = new Competitions({ store, identityStore: identities, createId: () => `label_pod${++sequence}` });
+  const pod = await competitions.createPod(accounts.alice, { name: 'Scoped labels Pod', displayName: 'Alice' }), invite = await competitions.invite(accounts.alice, 'pod', pod.id);
+  for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject === 'bob' ? 'Bob' : 'Carol' });
+  const registry = new PodGroupRegistry({ store, now: () => 1000 }), point = new PodGroupStore({ store }), service = new PodGroupService({ accountHistory, competitions, registry });
+  return { database, store, accounts, accountHistory, identities, competitions, pod, invite, registry, point, service,
+    create: (subject, request = 'label_scoped_01') => service.create(subject, accounts[subject], input(pod.id, request)),
+    history: (subject = 'alice', options = {}) => service.history(subject, accounts[subject], { podId: pod.id, ...options }),
+    leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
+}
+
+test('author labels scoped native mode resolves only requested Pod aliases with the real identity store', { timeout: 20000 }, async t => {
+  const f = await labelScopedFixture(t), author = await labelAlias(f, 'bob', 'Scoped Friday Bob');
+  const otherPod = await f.competitions.createPod(f.accounts.bob, { name: 'Scoped second Pod', displayName: 'PRIVATE_SCOPED_OTHER_ALIAS' });
+  const first = await f.create('bob', 'label_scoped_first'); await f.create('bob', 'label_scoped_second');
+  const scopeProfile = f.identities.scopeProfile.bind(f.identities), profiles = [];
+  f.identities.scopeProfile = async (...args) => { profiles.push(structuredClone(args)); return scopeProfile(...args); }; f.database.calls.splice(0);
+  const page = await f.history('alice'); assert.equal(page.data.entries.length, 2); assert.equal(page.data.entries[0].id, first.data.entry.id);
+  for (const row of page.data.entries) { assert.deepEqual(row.author, { label: 'Scoped Friday Bob' }); assert.deepEqual(row.actions, labelActions(false, false, true));
+    assert.deepEqual(Object.keys(row.author), ['label']); assert.deepEqual(Object.keys(row.actions).sort(), ['cancel', 'edit', 'remove']); }
+  const names = profiles.filter(([, , participants]) => participants.length > 0);
+  assert.deepEqual(names, [[author.identityId, f.pod.id, [author.memberId]]]);
+  assert.equal(f.database.calls.some(call => call.path.endsWith('/competitions/directory.json')), false);
+  assert.equal(JSON.stringify(page).includes(otherPod.id), false); privateFree(page);
+});
+
+test('author labels scoped native mode retains former aliases and uses honest missing or closed identity fallbacks', { timeout: 20000 }, async t => {
+  const f = await labelScopedFixture(t), author = await labelAlias(f, 'bob', 'Scoped retained Bob'), entry = (await f.create('bob')).data.entry;
+  await f.leave('bob'); assert.deepEqual((await f.history()).data.entries[0].author, { label: 'Scoped retained Bob' });
+  await f.store.update(`competitions-v2/identities/${author.identityId}.json`, current => {
+    const next = structuredClone(current); delete next.aliases[f.pod.id][author.memberId]; return next;
+  });
+  assert.deepEqual((await f.history()).data.entries[0].author, { label: 'Former Pod member' });
+  await f.identities.eraseAccount(f.accounts.bob);
+  const page = await f.history(), row = page.data.entries.find(row => row.id === entry.id);
+  assert.deepEqual(row.author, { label: 'Pod member unavailable' }); assert.equal(JSON.stringify(page).includes('Scoped retained Bob'), false);
+});
+
+test('author labels scoped native mode suppresses captured aliases after erasure during final account waits', { timeout: 20000 }, async t => {
+  const f = await labelScopedFixture(t), entry = (await f.create('bob')).data.entry; await labelAlias(f, 'bob', 'PRIVATE_SCOPED_CAPTURED_ALIAS');
+  const held = lateResponseGate(t, f, 'account'), running = f.history(); await held.entered;
+  try { await f.identities.eraseAccount(f.accounts.bob); } finally { held.release(); }
+  const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'Scoped late label finalization fetched a body.'); return read(path); };
+  f.competitions.participantDirectory = () => assert.fail('Scoped finalization requested aliases.'); f.competitions.name = () => assert.fail('Scoped finalization selected a new name.');
+  const page = await running; assert.deepEqual(page.data.entries.find(row => row.id === entry.id).author, { label: 'Pod member unavailable' }); privateFree(page);
+});
+
+test('author labels scoped native profile outages remain failures rather than deleted-player evidence', { timeout: 20000 }, async t => {
+  const f = await labelScopedFixture(t); await f.create('bob');
+  for (const failure of [new Error('PRIVATE_SCOPED_PROFILE'), false, undefined]) {
+    f.identities.scopeProfile = async () => { throw failure; }; await assert.rejects(f.history(), idSafe([503]));
+  }
+});
+async function labelWitness(f) {
+  const identityId = await f.competitions.identity(f.accounts.bob), scope = await f.competitions.readScope('pod', f.pod.id);
+  const participantId = Object.values(scope.members).find(row => row.identityId === identityId).id;
+  return { identityId, participantId, label: 'Bob' };
+}
+
+test('author labels projected handles bind requester Pod purpose and registry before alias acquisition and burn attempts', async () => {
+  const f = await fixture(); await f.create('bob'); const witness = await labelWitness(f);
+  for (const binding of ['requester', 'Pod', 'purpose']) {
+    const raw = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    await assert.rejects(f.registry.projectMemberAuthors(binding === 'requester' ? f.accounts.alice : f.accounts.bob,
+      binding === 'Pod' ? 'pod_other' : f.pod.id, binding === 'purpose' ? 'create' : 'history', raw, () => assert.fail('Wrong binding acquired aliases.')), { status: 400 });
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', raw), { status: 400 });
+  }
+  const raw = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id), acquire = owners => new Map(owners.map(owner => [owner, witness]));
+  await assert.rejects(new PodGroupRegistry({ store: f.store }).projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', raw, acquire), { status: 400 });
+  const projected = await f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', raw, acquire);
+  assert.deepEqual(Object.keys(projected), []); assert.equal(JSON.stringify(projected), '{}');
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', raw), { status: 400 });
+  await assert.rejects(new PodGroupRegistry({ store: f.store }).finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected, () => new Map()), { status: 400 });
+  const result = await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected, fixed => new Map([...fixed].map(([owner]) => [owner, 'Bob'])));
+  assert.deepEqual(result.entries[0].author, { label: 'Bob' });
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected), { status: 400 });
+});
+
+test('author labels projection consumes before alias awaits and rejects reentry or replay after failure', { timeout: 5000 }, async t => {
+  for (const fail of [false, true]) {
+    const f = await fixture(); await f.create('bob'); const witness = await labelWitness(f), raw = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    const entered = deferred(), gate = deferred(); t.after(() => gate.resolve());
+    const running = f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', raw, async owners => {
+      entered.resolve(); await gate.promise; if (fail) throw new Error('PRIVATE_ACQUIRE'); return new Map(owners.map(owner => [owner, witness]));
+    }), rejected = fail ? assert.rejects(running, error => error.message === 'PRIVATE_ACQUIRE') : null; await entered.promise;
+    await assert.rejects(f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', raw, () => assert.fail('Projection reentry acquired aliases.')), { status: 400 });
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', raw), { status: 400 }); gate.resolve();
+    if (fail) await rejected; else {
+      const projected = await running; await assert.rejects(f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', projected, () => assert.fail('A projected handle acquired twice.')), { status: 400 });
+      await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected), { status: 400 });
+    }
+  }
+});
+
+test('author labels projected finalization cannot introduce replacement names or omit mandatory confirmation including empty pages', async () => {
+  for (const empty of [false, true]) {
+    const f = await fixture(); if (!empty) await f.create('bob'); const witness = await labelWitness(f);
+    const acquire = owners => new Map(owners.map(owner => [owner, witness]));
+    const raw = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', raw, () => assert.fail('Unprojected response confirmed authors.')), { status: 400 });
+    const fresh = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id), projected = await f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', fresh, acquire);
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected), { status: 400 });
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', projected, () => new Map()), { status: 400 });
+    if (!empty) {
+      const candidate = await f.registry.projectMemberAuthors(f.accounts.bob, f.pod.id, 'history', await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id), acquire);
+      await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', candidate,
+        fixed => new Map([...fixed].map(([owner]) => [owner, 'PRIVATE_NEW_NAME']))), idSafe([503]));
+      await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', candidate), { status: 400 });
+    }
+  }
+});
+test('author labels late requester authority denial outranks concurrent registry Pod closure', async () => {
+  const f = await fixture(); await f.create('alice', 'label_precedence_own', 'PRIVATE_REQUESTER_BODY'); await f.create('bob', 'label_precedence_other', 'PRIVATE_OTHER_BODY');
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry), identity = f.competitions.identity.bind(f.competitions); let armed = false, erased = false;
+  f.registry.finalizeMemberResponse = (...args) => { armed = true; return finalize(...args); };
+  f.competitions.identity = async (accountId, ...args) => {
+    if (armed && !erased && accountId === f.accounts.alice) {
+      erased = true; await f.competitions.eraseAccount(accountId); await f.registry.closePod(f.pod.id);
+    }
+    return identity(accountId, ...args);
+  };
+  await assert.rejects(f.history('alice'), error => { privateFree(error); return denied(error) && !String(error.message).includes('PRIVATE'); });
+  assert.equal(erased, true);
 });

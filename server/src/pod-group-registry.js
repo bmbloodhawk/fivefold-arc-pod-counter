@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { cleanText, competitionId } from './competition-values.js';
 import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval } from './pod-group-store.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -107,6 +108,36 @@ function ownedEntry(value, entry) {
   try { content = captureGroupStage(value, entry.content).content; } catch { throw corrupt(); }
   return { id: entry.id, podId: value.podId, kind: value.kind, createdAt: entry.createdAt,
     updatedAt: entry.updatedAt, revision: entry.revision, content };
+}
+const genericAuthorLabels = new Set(['Former Pod member', 'Pod member unavailable']);
+function authorWitness(value) {
+  if (!exact(value, ['identityId', 'participantId', 'label'])) throw corrupt();
+  try {
+    if (value.label !== null && cleanText(value.label, 'Author label') !== value.label) throw corrupt();
+    if (value.identityId === null && value.participantId === null) {
+      if (value.label !== null) throw corrupt();
+    } else {
+      competitionId(value.identityId); competitionId(value.participantId);
+      if (!value.identityId.startsWith('identity_') || !value.participantId.startsWith('member_')) throw corrupt();
+    }
+  } catch { throw corrupt(); }
+  return { identityId: value.identityId, participantId: value.participantId, label: value.label };
+}
+function authorWitnesses(owners, acquired) {
+  if (!(acquired instanceof Map) || acquired.size !== owners.length || owners.some(owner => !acquired.has(owner))) throw corrupt();
+  return new Map(owners.map(owner => [owner, authorWitness(acquired.get(owner))]));
+}
+function confirmedAuthorLabels(authors, confirmed) {
+  if (!(confirmed instanceof Map) || confirmed.size !== authors.size) throw corrupt();
+  const labels = new Map();
+  for (const [owner, witnessed] of authors) {
+    if (!confirmed.has(owner)) throw corrupt();
+    const label = confirmed.get(owner);
+    // Final observations may suppress captured names, never acquire new ones.
+    if (typeof label !== 'string' || (label !== witnessed.label && !genericAuthorLabels.has(label))) throw corrupt();
+    labels.set(owner, label);
+  }
+  return labels;
 }
 // Cleanup enrollment only. Callers still supply verified identity, current source
 // admission and permissions; neither registry membership nor a scope ID grants them.
@@ -313,24 +344,45 @@ export class PodGroupRegistry {
     if (value.ownerId !== requester || entry?.ownerId !== requester) throw corrupt();
     return this.#prepareMember(requester, value.podId, purpose, [{ scope: value, entry }]);
   }
-  async finalizeMemberResponse(requester, id, purpose, handle) {
+  async projectMemberAuthors(requester, id, purpose, handle, acquire) {
+    const batch = this.#memberBatches.get(handle);
+    if (!batch) throw invalid();
+    // Projection consumes its source before any validation, callback or await.
+    this.#memberBatches.delete(handle);
+    if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose
+      || batch.authors !== undefined || typeof acquire !== 'function') throw invalid();
+    const owners = [...new Set(batch.candidates.map(candidate => candidate.scope.ownerId))];
+    const authors = authorWitnesses(owners, await acquire([...owners]));
+    const projected = Object.freeze(Object.create(null));
+    this.#memberBatches.set(projected, { ...batch, authors });
+    return projected;
+  }
+  async finalizeMemberResponse(requester, id, purpose, handle, confirmAuthors) {
     const batch = this.#memberBatches.get(handle);
     if (!batch) throw invalid();
     // Every recognized attempt consumes the handle, including invalid bindings,
     // failed I/O and reentry while its first finalizer is still awaiting storage.
     this.#memberBatches.delete(handle);
-    if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose) throw invalid();
+    if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose
+      || batch.authors === undefined && confirmAuthors !== undefined) throw invalid();
     const key = pod(id);
     await this.#available(key);
     let result, failure, failed = false;
     try {
+      let labels;
+      if (batch.authors !== undefined) {
+        if (typeof confirmAuthors !== 'function') throw invalid();
+        const witnesses = new Map([...batch.authors].map(([owner, value]) => [owner, { ...value }]));
+        labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses));
+      }
       const entries = [];
       for (const candidate of batch.candidates) {
         try {
           await this.#assertBoth(candidate.scope);
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) continue;
           await this.#assertBoth(candidate.scope);
-          entries.push(candidate.entry);
+          entries.push(labels === undefined ? candidate.entry
+            : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
       if (purpose === 'history') result = { entries, nextCursor: batch.nextCursor };
