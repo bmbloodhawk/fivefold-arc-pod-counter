@@ -122,6 +122,14 @@ export function captureGroupChange(input, change, original) {
   }
   return captured;
 }
+// Individual controls always carry their original placement; unlike raw
+// revision compatibility, omitted evidence must never select another path.
+export function captureGroupRemoval(input, original) {
+  const scope = checkedScope(input);
+  if (!exact(original, ['id', 'key']) || original.id !== idFor(scope)
+    || parsedKey(original.key)?.id !== original.id) throw invalid();
+  return { scope, placement: { id: original.id, key: original.key } };
+}
 function pageOptions(podId, input) {
   if (!podKey(podId) || !plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'direction'].includes(key))) throw invalid();
   const { limit = 20, cursor = null, direction = 'asc' } = input;
@@ -147,6 +155,7 @@ export function captureGroupHistory(podId, input = {}) {
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
 export class PodGroupStore {
+  #removalReceipts = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function' || typeof now !== 'function') {
       throw new TypeError('Group content requires conditional read/update, bounded key pages and a clock.');
@@ -278,6 +287,79 @@ export class PodGroupStore {
     if (found.state === 'erased') return false;
     if (found.key !== key) throw corrupt();
     return true;
+  }
+  // A raw retained enrollment supplies the literal scope. An open point also
+  // needs current published evidence; a closed point supplies only an exact
+  // retained-key drain route, never a claim of prior publication.
+  async resolveRemoval(input, id) { return this.#resolveRemoval(input, id); }
+  async #resolveRemoval(input, id, expectedKey) {
+    const scope = checkedScope(input), requested = captureGroupId({ podId: scope.podId, id });
+    if (requested.id !== idFor(scope) || requested.kind !== scope.kind) throw invalid();
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) { if (expectedKey !== undefined) throw corrupt(); return null; }
+    const found = placement(raw, requested.id);
+    // A required original placement cannot follow a later locator to any
+    // replacement body, even when that new key is otherwise well shaped.
+    if (expectedKey !== undefined && found.key !== expectedKey) throw corrupt();
+    if (found.state === 'erased') return found.key ? { id: requested.id, key: found.key } : null;
+    const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
+    const saved = body === null ? null : record(body, scope.podId, found.key);
+    if (saved?.state !== 'published') return null;
+    if (saved.id !== requested.id || saved.ownerId !== scope.ownerId
+      || saved.createRequestId !== scope.createRequestId || saved.kind !== scope.kind) throw corrupt();
+    const afterRaw = await io(() => this.store.read(locatorPath(scope)));
+    if (afterRaw === null) throw corrupt();
+    const after = placement(afterRaw, requested.id);
+    if (after.key !== found.key) throw corrupt();
+    return { id: requested.id, key: found.key };
+  }
+  async removePublished(input, original) {
+    const { scope, placement: retained } = captureGroupRemoval(input, original);
+    // Re-admit immediately before dispatch, still pinned to the supplied key.
+    const admitted = await this.#resolveRemoval(scope, retained.id, retained.key);
+    if (!admitted) throw unavailable();
+    if (admitted.key !== retained.key) throw corrupt();
+    const closed = await this.#change(locatorPath(scope), current => {
+      if (current === null) throw corrupt();
+      const found = placement(current, retained.id);
+      if (found.key !== retained.key) throw corrupt();
+      return { schemaVersion: 1, state: 'erased', key: retained.key };
+    }, value => placement(value, retained.id));
+    if (closed.state !== 'erased' || closed.key !== retained.key) throw corrupt();
+    await this.#change(bodyPath(scope.podId, retained.key), current => {
+      if (current === null) throw corrupt();
+      const saved = record(current, scope.podId, retained.key);
+      if (saved.state !== 'erased') {
+        if (saved.state !== 'published') throw unavailable();
+        if (saved.id !== retained.id || saved.ownerId !== scope.ownerId
+          || saved.createRequestId !== scope.createRequestId || saved.kind !== scope.kind) throw corrupt();
+      }
+      return tombstone();
+    }, value => {
+      if (!exact(value, ['schemaVersion', 'state']) || value.schemaVersion !== 1 || value.state !== 'erased') throw corrupt();
+      return tombstone();
+    });
+    // Only a strict drain ACK mints this payload-free, point-instance proof.
+    const receipt = Object.freeze(Object.create(null));
+    this.#removalReceipts.set(receipt, { scope, placement: retained });
+    return receipt;
+  }
+  async finalizeRemoval(input, original, receipt) {
+    const witnessed = this.#removalReceipts.get(receipt);
+    if (!witnessed) throw invalid();
+    // Consume before validating bindings, I/O, failures or synchronous reentry.
+    this.#removalReceipts.delete(receipt);
+    const { scope, placement: retained } = captureGroupRemoval(input, original);
+    if (JSON.stringify(scope) !== JSON.stringify(witnessed.scope)
+      || retained.id !== witnessed.placement.id || retained.key !== witnessed.placement.key) throw invalid();
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) throw corrupt();
+    const found = placement(raw, retained.id);
+    if (found.state !== 'erased' || found.key !== retained.key) throw corrupt();
+    // The strict tombstone ACK above proves the drain. All canonical body
+    // writers reject that absorbing state; the same terminal fence preserves
+    // it through late authority waits without fetching body data again.
+    return { removed: true };
   }
   async erase(input) {
     const scope = checkedScope(input), id = idFor(scope);

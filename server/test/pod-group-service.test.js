@@ -957,3 +957,379 @@ for (const method of ['reviseOwnById', 'cancelOwnById']) for (const witness of [
     assert.deepEqual(f.store.values.get(path), staged); assert.equal(f.store.values.get(path).requests.r_id_meetup_create, true);
   });
 }
+
+// Individual removal is deliberately independent of revision/edit controls.
+const removalArgs = (f, id, extra = {}) => ({ podId: f.pod.id, id, ...extra });
+function removalPaths(f, id) {
+  const locator = `pod-group-v1/${f.pod.id}/locators/${id}.json`, placement = f.store.values.get(locator);
+  return { locator, body: `pod-group-v1/${f.pod.id}/entries/${placement.key}.json`, key: placement.key };
+}
+async function removalAdmin(f, subject = 'carol', enabled = true) {
+  const member = (await f.competitions.getPod(f.accounts.alice, f.pod.id)).members.find(row => row.name === (subject === 'carol' ? 'Carol' : 'Bob'));
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'admin', targetId: member.id, enabled });
+  return member.id;
+}
+async function freshRemovalService(f) {
+  const { PodGroupService } = await import('../src/pod-group-service.js');
+  return new PodGroupService({ accountHistory: f.accountHistory, competitions: f.competitions, registry: new PodGroupRegistry({ store: f.store, now: () => 1000 }) });
+}
+function removalLateAccountGate(t, f, id) {
+  const paths = removalPaths(f, id), held = holdOnce(f.accountHistory, 'isAccountAvailable', () => f.store.values.get(paths.body)?.state === 'erased', true);
+  t.after(() => { held.release(); held.restore(); }); return held;
+}
+const removedReceipt = (f, subject, id) => ({ targetAccountId: f.accounts[subject], data: { podId: f.pod.id, id, removed: true } });
+
+test('individual removal author receipt fences and drains one current contribution while retaining both raw enrollments', async () => {
+  const f = await fixture(), own = await f.create('bob', 'remove_owned_01', 'PRIVATE_REMOVED_TEXT');
+  const other = await f.create('alice', 'remove_other_01', 'Independent author');
+  const sameAuthor = await f.create('bob', 'remove_owned_02', 'Independent contribution');
+  const plan = await idMeetup(f), rawRefs = new Map([...f.store.values].filter(([path]) => path.startsWith('pod-group-registry-v1/')));
+  const paths = removalPaths(f, own.data.entry.id);
+  assert.deepEqual(await f.service.remove('bob', f.accounts.bob, removalArgs(f, own.data.entry.id)), removedReceipt(f, 'bob', own.data.entry.id));
+  assert.deepEqual(f.store.values.get(paths.locator), { schemaVersion: 1, state: 'erased', key: paths.key });
+  assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+  assert.deepEqual(new Map([...f.store.values].filter(([path]) => path.startsWith('pod-group-registry-v1/'))), rawRefs);
+  assert.deepEqual((await f.history()).data.entries.map(row => row.id).sort(), [other.data.entry.id, sameAuthor.data.entry.id, plan.id].sort());
+  assert.deepEqual(await (await freshRemovalService(f)).remove('bob', f.accounts.bob, removalArgs(f, own.data.entry.id)), removedReceipt(f, 'bob', own.data.entry.id));
+  await f.service.remove('bob', f.accounts.bob, removalArgs(f, plan.id));
+  assert.equal(await f.point.readPublished(f.scope('bob', 'id_meetup_create', 'meetup')), null);
+  assert.equal((await f.create('bob', 'remove_after_01', 'Author remains usable')).data.entry.content.text, 'Author remains usable');
+});
+
+test('individual removal accepts a current canonical admin but denies another ordinary member and preserves author-only edits', async () => {
+  const f = await fixture(), plan = await idMeetup(f), other = await f.create('alice', 'remove_admin_other');
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.service.remove('carol', f.accounts.carol, removalArgs(f, plan.id)), denied);
+  await assert.rejects(f.service.remove('bob', f.accounts.bob, removalArgs(f, other.data.entry.id)), denied);
+  for (const method of ['reviseOwnById', 'cancelOwnById']) await assert.rejects(f.service[method]('alice', f.accounts.alice,
+    idArgs(f, plan.id, method === 'reviseOwnById' ? { content: meetup('PRIVATE_ADMIN_EDIT') } : {})), idSafe([404]));
+  assert.deepEqual(f.store.values, before);
+  assert.deepEqual(await f.service.remove('alice', f.accounts.alice, removalArgs(f, plan.id)), removedReceipt(f, 'alice', plan.id));
+  assert.equal((await f.point.readPublished(f.scope('alice', 'remove_admin_other'))).id, other.data.entry.id);
+});
+
+test('individual removal strictly bounds the known-ID DTO and requires an existing frozen target', async () => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, before = structuredClone(f.store.values);
+  await assert.rejects(f.service.remove('bob', undefined, removalArgs(f, entry.id)), { code: 'ACCOUNT_TARGET_REQUIRED' });
+  const existingAccount = f.accountHistory.existingAccount;
+  f.accountHistory.existingAccount = () => assert.fail('Malformed removal reached account reads.');
+  try {
+    for (const extra of [{ expectedRevision: 1 }, { requestId: 'PRIVATE_RETRY' }, { content: { text: 'PRIVATE_BODY' } },
+      { ownerId: f.accounts.bob }, { createRequestId: 'PRIVATE_CREATE' }, { kind: 'message' }, { role: 'admin' },
+      { id: 'message_bad' }, { id: '../PRIVATE' }, { id: undefined }, { podId: 'invalid' }]) {
+      await assert.rejects(f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id, extra)), idSafe([400]));
+    }
+    for (const value of [null, [], {}, { id: entry.id }, { podId: f.pod.id }]) await assert.rejects(f.service.remove('bob', f.accounts.bob, value), idSafe([400]));
+  } finally { f.accountHistory.existingAccount = existingAccount; }
+  await assert.rejects(f.service.remove('', f.accounts.bob, removalArgs(f, entry.id)), idSafe([400]));
+  await assert.rejects(f.service.remove('stranger', f.accounts.stranger, removalArgs(f, entry.id)), denied);
+  assert.deepEqual(f.store.values, before);
+});
+
+test('individual removal rejects unknown unpublished foreign-Pod and missing raw scope without creating a fence', async () => {
+  for (const reason of ['unknown', 'staged', 'foreign-Pod', 'missing-ref', 'marker-only']) {
+    const f = await fixture(), entry = (await f.create('bob', 'remove_known_01')).data.entry; let id = entry.id, podId = f.pod.id;
+    if (reason === 'unknown') id = 'message_' + '0'.repeat(64);
+    if (reason === 'staged') id = (await f.registry.stage(f.scope('bob', 'remove_staged_01'), { text: 'Unpublished original' })).id;
+    if (reason === 'foreign-Pod') podId = (await f.competitions.createPod(f.accounts.alice, { name: 'Other Pod', displayName: 'Alice' })).id;
+    if (reason === 'missing-ref') {
+      const path = [...f.store.values.keys()].find(path => path.startsWith(`pod-group-registry-v1/${f.pod.id}/buckets/`));
+      f.store.values.delete(path);
+    }
+    if (reason === 'marker-only') assert.equal((await f.registry.eraseAuthor(f.accounts.bob)).erased, true);
+    const before = structuredClone(f.store.values);
+    await assert.rejects(f.service.remove('alice', f.accounts.alice, { podId, id }), idSafe([404]));
+    assert.deepEqual(f.store.values, before);
+  }
+});
+
+test('individual removal detaches the target DTO before the first account wait', { timeout: 5000 }, async t => {
+  const f = await fixture(), first = (await f.create('bob', 'remove_detach_01')).data.entry, second = (await f.create('bob', 'remove_detach_02')).data.entry;
+  const args = removalArgs(f, first.id), held = holdOnce(f.accountHistory, 'existingAccount'); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.remove('bob', f.accounts.bob, args); await held.entered;
+  args.id = second.id; args.podId = 'pod_changed'; held.release();
+  assert.deepEqual(await running, removedReceipt(f, 'bob', first.id));
+  assert.equal((await f.point.readPublished(f.scope('bob', 'remove_detach_02'))).id, second.id);
+});
+
+for (const loss of ['demotion', 'leave', 'removed', 'identity', 'account']) {
+  test(`individual removal observes ${loss} during held lookup and dispatches no unauthorized erase`, { timeout: 5000 }, async t => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, memberId = await removalAdmin(f);
+    const paths = removalPaths(f, entry.id), before = [structuredClone(f.store.values.get(paths.locator)), structuredClone(f.store.values.get(paths.body))];
+    const held = holdOnce(f.store, 'read', path => path === paths.locator, true); t.after(() => { held.release(); held.restore(); });
+    const update = f.store.update.bind(f.store); let dispatches = 0;
+    f.store.update = async (path, change) => { if (path === paths.locator || path === paths.body) dispatches++; return update(path, change); };
+    const running = f.service.remove('carol', f.accounts.carol, removalArgs(f, entry.id));
+    const rejected = assert.rejects(running, loss === 'account' ? changed : denied); await held.entered;
+    try {
+      if (loss === 'demotion') await removalAdmin(f, 'carol', false);
+      if (loss === 'leave') await f.leave('carol');
+      if (loss === 'removed') await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'remove', targetId: memberId });
+      if (loss === 'identity') await f.competitions.eraseAccount(f.accounts.carol);
+      if (loss === 'account') { await f.accountHistory.deleteAccount('carol'); await f.accountHistory.ensureAccount('carol'); }
+    } finally { held.release(); }
+    await rejected; assert.equal(dispatches, 0);
+    assert.deepEqual([f.store.values.get(paths.locator), f.store.values.get(paths.body)], before);
+  });
+}
+
+for (const loss of ['demotion', 'leave', 'identity', 'account']) {
+  test(`individual removal observes ${loss} after committed drain in the final account wait without implying rollback`, { timeout: 5000 }, async t => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry; await removalAdmin(f);
+    const paths = removalPaths(f, entry.id), held = removalLateAccountGate(t, f, entry.id);
+    const running = f.service.remove('carol', f.accounts.carol, removalArgs(f, entry.id));
+    const rejected = assert.rejects(running, loss === 'account' ? changed : denied); await held.entered;
+    try {
+      assert.equal(f.store.values.get(paths.locator).state, 'erased'); assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+      if (loss === 'demotion') await removalAdmin(f, 'carol', false);
+      if (loss === 'leave') await f.leave('carol');
+      if (loss === 'identity') await f.competitions.eraseAccount(f.accounts.carol);
+      if (loss === 'account') { await f.accountHistory.deleteAccount('carol'); await f.accountHistory.ensureAccount('carol'); }
+    } finally { held.release(); }
+    await rejected;
+    assert.deepEqual(await (await freshRemovalService(f)).remove('bob', f.accounts.bob, removalArgs(f, entry.id)), removedReceipt(f, 'bob', entry.id));
+  });
+}
+
+for (const failure of [new Error('PRIVATE_REMOVE_FAILURE'), false, undefined]) {
+  test(`individual removal safely rebuilds ${failure === undefined ? 'undefined' : failure === false ? 'falsy' : 'private'} lookup failure and retains authority precedence`, { timeout: 10000 }, async t => {
+    for (const loss of ['stable', 'demotion', 'account']) {
+      const f = await fixture(), entry = (await f.create('bob')).data.entry; await removalAdmin(f);
+      const resolve = f.registry.resolveRemoval.bind(f.registry), entered = deferred(), gate = deferred(); t.after(() => gate.resolve());
+      f.registry.resolveRemoval = async (...args) => { await resolve(...args); entered.resolve(); await gate.promise; throw failure; };
+      const running = f.service.remove('carol', f.accounts.carol, removalArgs(f, entry.id));
+      const rejected = assert.rejects(running, loss === 'account' ? changed : loss === 'demotion' ? denied : idSafe([503])); await entered.promise;
+      try { if (loss === 'demotion') await removalAdmin(f, 'carol', false);
+        if (loss === 'account') { await f.accountHistory.deleteAccount('carol'); await f.accountHistory.ensureAccount('carol'); } }
+      finally { gate.resolve(); }
+      await rejected;
+      assert.equal((await f.point.readPublished(f.scope('bob'))).id, entry.id);
+    }
+  });
+}
+
+for (const lost of ['locator', 'body']) {
+  test(`individual removal resumes a lost ${lost} ACK through a fresh instance and repeats exact completion`, async () => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id);
+    const update = f.store.update.bind(f.store); let lose = true;
+    f.store.update = async (path, change) => { const result = await update(path, change);
+      if (lose && path === paths[lost]) { lose = false; return undefined; } return result; };
+    await assert.rejects(f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), idSafe([503]));
+    assert.equal(f.store.values.get(paths.locator).state, 'erased');
+    if (lost === 'locator') assert.equal(f.store.values.get(paths.body).state, 'published');
+    else assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+    assert.deepEqual(await (await freshRemovalService(f)).remove('bob', f.accounts.bob, removalArgs(f, entry.id)), removedReceipt(f, 'bob', entry.id));
+    assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+    assert.deepEqual(await f.service.remove('alice', f.accounts.alice, removalArgs(f, entry.id)), removedReceipt(f, 'alice', entry.id));
+  });
+}
+
+test('individual removal checks exact final fence after account waits and performs no new body or name enrichment', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, held = removalLateAccountGate(t, f, entry.id);
+  const running = f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)); await held.entered;
+  const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'Removal reread a body after final account waits.'); return read(path); };
+  f.competitions.name = () => assert.fail('Removal enriched a name after final gates.'); held.release();
+  assert.deepEqual(await running, removedReceipt(f, 'bob', entry.id));
+});
+
+test('individual removal refuses a changed terminal locator after the late account wait', { timeout: 5000 }, async t => {
+  for (const damage of ['open', 'missing', 'different-key']) {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id), held = removalLateAccountGate(t, f, entry.id);
+    const running = f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), rejected = assert.rejects(running, idSafe([503])); await held.entered;
+    try {
+      if (damage === 'open') f.store.values.set(paths.locator, { schemaVersion: 1, state: 'open', key: paths.key });
+      if (damage === 'missing') f.store.values.delete(paths.locator);
+      if (damage === 'different-key') f.store.values.set(paths.locator, { schemaVersion: 1, state: 'erased', key: `i_0000000000001001_${entry.id}` });
+    } finally { held.release(); }
+    await rejected;
+  }
+});
+
+for (const evidence of ['omitted', 'undefined', 'changed-key', 'changed-owner', 'changed-Pod']) {
+  test(`individual removal rejects ${evidence} resolution evidence before dispatch`, async () => {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, resolve = f.registry.resolveRemoval.bind(f.registry);
+    f.registry.resolveRemoval = async (...args) => { const found = await resolve(...args);
+      if (evidence === 'omitted') delete found.placement;
+      if (evidence === 'undefined') found.placement = undefined;
+      if (evidence === 'changed-key') found.placement.key = `i_0000000000001001_${entry.id}`;
+      if (evidence === 'changed-owner') found.scope.ownerId = f.accounts.alice;
+      if (evidence === 'changed-Pod') found.scope.podId = 'pod_substituted';
+      return found; };
+    const remove = f.registry.removePublished.bind(f.registry), before = structuredClone(f.store.values); let dispatches = 0;
+    f.registry.removePublished = async (...args) => { dispatches++; return remove(...args); };
+    await assert.rejects(f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), idSafe([503]));
+    if (evidence !== 'changed-key') assert.equal(dispatches, 0); assert.deepEqual(f.store.values, before);
+  });
+}
+
+test('individual removal pins its original retained key across the last canonical role wait', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id);
+  const resolve = f.registry.resolveRemoval.bind(f.registry); let resolved = false;
+  f.registry.resolveRemoval = async (...args) => { const found = await resolve(...args); resolved = true; return found; };
+  const held = holdOnce(f.competitions, 'readScope', () => resolved, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), rejected = assert.rejects(running, idSafe([503])); await held.entered;
+  const replacementKey = `i_0000000000001001_${entry.id}`;
+  f.store.values.set(paths.locator, { schemaVersion: 1, state: 'open', key: replacementKey }); const before = structuredClone(f.store.values);
+  held.release(); await rejected; assert.deepEqual(f.store.values, before);
+});
+
+test('individual removal does not turn an open staged replacement into a new removal fence', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id);
+  const resolve = f.registry.resolveRemoval.bind(f.registry); let resolved = false;
+  f.registry.resolveRemoval = async (...args) => { const found = await resolve(...args); resolved = true; return found; };
+  const held = holdOnce(f.competitions, 'readScope', () => resolved, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), rejected = assert.rejects(running, idSafe([404])); await held.entered;
+  f.store.values.get(paths.body).state = 'staged'; const before = structuredClone(f.store.values);
+  held.release(); await rejected; assert.deepEqual(f.store.values, before);
+});
+
+async function preparedRemoval(f, entry) {
+  const found = await f.registry.resolveRemoval(f.pod.id, entry.id), receipt = await f.registry.removePublished(found.scope, found.placement);
+  return { found, receipt, batch: await f.registry.prepareMemberRemoval(f.accounts.bob, found.scope, found.placement, receipt) };
+}
+
+test('individual removal finalization binds requester Pod purpose and exact registry and burns recognized failures', async () => {
+  for (const binding of ['requester', 'Pod', 'purpose']) {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, { batch } = await preparedRemoval(f, entry);
+    assert.deepEqual(Object.keys(batch), []); assert.equal(JSON.stringify(batch), '{}');
+    await assert.rejects(f.registry.finalizeMemberRemoval(binding === 'requester' ? f.accounts.alice : f.accounts.bob,
+      binding === 'Pod' ? 'pod_other' : f.pod.id, binding === 'purpose' ? 'history' : 'remove', batch), { status: 400 });
+    await assert.rejects(f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { status: 400 });
+  }
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, { batch } = await preparedRemoval(f, entry);
+  await assert.rejects(new PodGroupRegistry({ store: f.store }).finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { status: 400 });
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', batch), { status: 400 });
+  assert.deepEqual(await f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { podId: f.pod.id, id: entry.id, removed: true });
+  await assert.rejects(f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { status: 400 });
+  const history = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+  await assert.rejects(f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', history), { status: 400 });
+  assert.deepEqual(await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', history), { entries: [], nextCursor: null });
+});
+
+test('individual removal finalization consumes before awaits and rejects reentry and failed observation replay', { timeout: 5000 }, async t => {
+  for (const fail of [false, true]) {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, { batch } = await preparedRemoval(f, entry), paths = removalPaths(f, entry.id);
+    const held = holdOnce(f.store, 'read', path => path === paths.locator); t.after(() => { held.release(); held.restore(); });
+    const running = f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), rejected = fail ? assert.rejects(running, idSafe([503])) : null; await held.entered;
+    await assert.rejects(f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { status: 400 });
+    if (fail) f.store.values.delete(paths.locator); held.release();
+    if (fail) await rejected; else assert.deepEqual(await running, { podId: f.pod.id, id: entry.id, removed: true });
+    await assert.rejects(f.registry.finalizeMemberRemoval(f.accounts.bob, f.pod.id, 'remove', batch), { status: 400 });
+  }
+});
+
+test('individual removal point seam requires exact placement and an opaque same-instance one-use drain receipt', async () => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, value = f.scope('bob'), original = await f.point.resolveRemoval(value, entry.id), before = structuredClone(f.store.values);
+  for (const witness of [undefined, null, {}, { id: entry.id }, { id: entry.id, key: original.key, extra: true }]) await assert.rejects(f.point.removePublished(value, witness), idSafe([400, 503]));
+  assert.deepEqual(f.store.values, before);
+  const receipt = await f.point.removePublished(value, original); assert.deepEqual(Object.keys(receipt), []); assert.equal(JSON.stringify(receipt), '{}');
+  await assert.rejects(new PodGroupStore({ store: f.store }).finalizeRemoval(value, original, receipt), { status: 400 });
+  await assert.rejects(f.point.finalizeRemoval(value, original, { removed: true }), { status: 400 });
+  assert.deepEqual(await f.point.finalizeRemoval(value, original, receipt), { removed: true });
+  await assert.rejects(f.point.finalizeRemoval(value, original, receipt), { status: 400 });
+  const again = await f.point.removePublished(value, original);
+  await assert.rejects(f.point.finalizeRemoval(value, { id: entry.id, key: `i_0000000000001001_${entry.id}` }, again), { status: 400 });
+  await assert.rejects(f.point.finalizeRemoval(value, original, again), { status: 400 });
+});
+
+test('individual removal retains raw whole-author and whole-Pod cleanup and other Pod and author usability', async () => {
+  const f = await fixture(), first = (await f.create('bob', 'remove_cleanup_01')).data.entry;
+  await f.create('bob', 'remove_cleanup_02'); await f.create('alice', 'remove_cleanup_03');
+  const otherPod = await f.competitions.createPod(f.accounts.alice, { name: 'Independent Pod', displayName: 'Alice' });
+  const other = await f.service.create('alice', f.accounts.alice, input(otherPod.id, 'remove_other_pod', 'Independent Pod body'));
+  await f.service.remove('bob', f.accounts.bob, removalArgs(f, first.id));
+  let completed = false; for (let count = 0; count < 10; count++) if ((await f.registry.eraseAuthor(f.accounts.bob)).erased) { completed = true; break; }
+  assert.equal(completed, true); assert.equal(await f.point.readPublished(f.scope('bob', 'remove_cleanup_02')), null);
+  assert.equal((await f.history('alice')).data.entries.length, 1);
+  completed = false; for (let count = 0; count < 10; count++) if ((await f.registry.erasePod(f.pod.id)).erased) { completed = true; break; }
+  assert.equal(completed, true);
+  const page = await f.service.history('alice', f.accounts.alice, { podId: otherPod.id }); assert.equal(page.data.entries[0].id, other.data.entry.id);
+  assert.equal((await f.service.create('alice', f.accounts.alice, input(otherPod.id, 'remove_post_cleanup', 'Still usable'))).data.entry.content.text, 'Still usable');
+});
+
+test('individual removal independent native conditional writers retain exact completion after a real 412 race', { timeout: 20000 }, async t => {
+  const { PodGroupService } = await import('../src/pod-group-service.js'); let armed = false, puts = 0;
+  const gate = deferred(); t.after(() => gate.resolve());
+  const database = await startCompetitionRestFixture({ beforeConditionalPut: async ({ path }) => {
+    if (armed && path.includes('/locators/') && ++puts <= 2) { if (puts === 2) gate.resolve(); await gate.promise; }
+  } }); t.after(() => database.close());
+  const writer = () => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture' }); store.accessToken = async () => 'local-fixture-only'; return store; };
+  const leftStore = writer(), rightStore = writer(); let sequence = 0;
+  const history = new AccountHistory({ store: leftStore, createId: () => `rem_native${++sequence}` }), account = await history.ensureAccount('owner');
+  const domain = new Competitions({ store: leftStore, createId: () => `rem_pod${++sequence}` }), pod = await domain.createPod(account, { name: 'Removal race Pod', displayName: 'Owner' });
+  const service = (store, accounts) => new PodGroupService({ accountHistory: accounts, competitions: new Competitions({ store }), registry: new PodGroupRegistry({ store, now: () => 1000 }) });
+  const left = service(leftStore, history), right = service(rightStore, new AccountHistory({ store: rightStore }));
+  const created = await left.create('owner', account, input(pod.id, 'remove_native_create', 'PRIVATE_NATIVE_REMOVED')); armed = true;
+  const target = { podId: pod.id, id: created.data.entry.id }, expected = { targetAccountId: account, data: { ...target, removed: true } };
+  const results = await Promise.all([left.remove('owner', account, target), right.remove('owner', account, target)]);
+  assert.deepEqual(results, [expected, expected]); assert.ok(database.conflicts > 0, 'Native removal did not exercise an independent REST 412.');
+  const bodies = database.read(`pod-group-v1/${pod.id}/entries.json`); assert.deepEqual(Object.values(bodies), [{ schemaVersion: 1, state: 'erased' }]);
+  assert.equal((await right.history('owner', account, { podId: pod.id })).data.entries.length, 0);
+});
+
+test('individual removal committed source failures retain fresh demotion leave and account denial precedence', { timeout: 15000 }, async t => {
+  for (const failure of [new Error('PRIVATE_COMMITTED_REMOVE'), false, undefined]) for (const loss of ['demotion', 'leave', 'account']) {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry; await removalAdmin(f);
+    const paths = removalPaths(f, entry.id), remove = f.registry.removePublished.bind(f.registry), entered = deferred(), gate = deferred(); t.after(() => gate.resolve());
+    f.registry.removePublished = async (...args) => { await remove(...args); entered.resolve(); await gate.promise; throw failure; };
+    const running = f.service.remove('carol', f.accounts.carol, removalArgs(f, entry.id)), rejected = assert.rejects(running, loss === 'account' ? changed : denied); await entered.promise;
+    try {
+      assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+      if (loss === 'demotion') await removalAdmin(f, 'carol', false);
+      if (loss === 'leave') await f.leave('carol');
+      if (loss === 'account') { await f.accountHistory.deleteAccount('carol'); await f.accountHistory.ensureAccount('carol'); }
+    } finally { gate.resolve(); }
+    await rejected; assert.equal(f.store.values.get(paths.locator).state, 'erased');
+    assert.deepEqual(await (await freshRemovalService(f)).remove('bob', f.accounts.bob, removalArgs(f, entry.id)), removedReceipt(f, 'bob', entry.id));
+  }
+});
+
+test('individual removal malformed returned drain receipts remain pending after physical completion', async () => {
+  for (const malformed of [undefined, null, { removed: true }]) {
+    const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id), remove = f.registry.removePublished.bind(f.registry);
+    f.registry.removePublished = async (...args) => { await remove(...args); return malformed; };
+    await assert.rejects(f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), error => idSafe([503])(error)
+      && /may have applied/i.test(error.message) && /same item/i.test(error.message));
+    assert.equal(f.store.values.get(paths.locator).state, 'erased'); assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
+    assert.deepEqual(await (await freshRemovalService(f)).remove('bob', f.accounts.bob, removalArgs(f, entry.id)), removedReceipt(f, 'bob', entry.id));
+  }
+});
+
+test('individual removal rechecks its exact terminal fence after the trailing canonical member wait', { timeout: 5000 }, async t => {
+  const f = await fixture(), entry = (await f.create('bob')).data.entry, paths = removalPaths(f, entry.id);
+  const available = f.accountHistory.isAccountAvailable.bind(f.accountHistory); let postDrainAccounts = 0;
+  f.accountHistory.isAccountAvailable = async (...args) => { const result = await available(...args);
+    if (f.store.values.get(paths.body)?.state === 'erased') postDrainAccounts++; return result; };
+  const held = holdOnce(f.competitions, 'readScope', () => postDrainAccounts >= 2, true); t.after(() => { held.release(); held.restore(); });
+  const running = f.service.remove('bob', f.accounts.bob, removalArgs(f, entry.id)), rejected = assert.rejects(running, idSafe([503])); await held.entered;
+  assert.equal(postDrainAccounts, 2); assert.equal(f.store.values.get(paths.locator).state, 'erased');
+  f.store.values.set(paths.locator, { schemaVersion: 1, state: 'open', key: paths.key });
+  const read = f.store.read.bind(f.store); f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'Removal enriched a body after the trailing member gate.'); return read(path); };
+  held.release(); await rejected;
+});
+
+test('individual removal native drain wins over a held concurrent edit without a revision or rollback promise', { timeout: 20000 }, async t => {
+  const { PodGroupService } = await import('../src/pod-group-service.js'); let armed = false, puts = 0, lostEditAck = false;
+  const entered = deferred(), gate = deferred(); t.after(() => gate.resolve());
+  const database = await startCompetitionRestFixture({ beforeConditionalPut: async ({ path }) => {
+    if (armed && path.includes('/entries/') && ++puts <= 2) { if (puts === 1) entered.resolve(); if (puts === 2) gate.resolve(); await gate.promise; }
+  } }); t.after(() => database.close());
+  const writer = (fetchImpl = fetch) => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture', fetchImpl }); store.accessToken = async () => 'local-fixture-only'; return store; };
+  const leftStore = writer(), rightStore = writer(async (url, options) => { const response = await fetch(url, options);
+    if (armed && !lostEditAck && options?.method === 'PUT' && new URL(url).pathname.includes('/entries/') && response.ok) {
+      lostEditAck = true; await response.arrayBuffer(); throw new Error('PRIVATE_NATIVE_EDIT_ACK'); } return response; });
+  let sequence = 0; const history = new AccountHistory({ store: leftStore, createId: () => `rem_edit${++sequence}` }), account = await history.ensureAccount('owner');
+  const domain = new Competitions({ store: leftStore, createId: () => `rem_editpod${++sequence}` }), pod = await domain.createPod(account, { name: 'Removal edit race Pod', displayName: 'Owner' });
+  const service = (store, accounts) => new PodGroupService({ accountHistory: accounts, competitions: new Competitions({ store }), registry: new PodGroupRegistry({ store, now: () => 1000 }) });
+  const left = service(leftStore, history), right = service(rightStore, new AccountHistory({ store: rightStore }));
+  const created = await left.create('owner', account, input(pod.id, 'remove_native_race', 'Original canonical body'));
+  const survivor = await left.create('owner', account, input(pod.id, 'remove_native_kept', 'Independent canonical body')); armed = true;
+  const target = { podId: pod.id, id: created.data.entry.id };
+  const editing = right.reviseOwnById('owner', account, { ...target, requestId: 'remove_race_edit', expectedRevision: 1, content: { text: 'PRIVATE_CONCURRENT_REVISION' } });
+  const editResult = Promise.allSettled([editing]); await entered.promise;
+  const removed = await left.remove('owner', account, target); assert.deepEqual(removed, { targetAccountId: account, data: { ...target, removed: true } });
+  const [edited] = await editResult; assert.equal(edited.status, 'rejected'); assert.ok([409, 503].includes(edited.reason.status)); privateFree(edited.reason);
+  assert.ok(database.conflicts > 0, 'Removal/edit race did not exercise native REST 412.');
+  assert.equal(await new PodGroupStore({ store: writer() }).resolvePublished(pod.id, target.id), null);
+  const page = await left.history('owner', account, { podId: pod.id }); assert.deepEqual(page.data.entries.map(row => row.id), [survivor.data.entry.id]);
+});

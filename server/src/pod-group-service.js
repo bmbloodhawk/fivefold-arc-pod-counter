@@ -1,5 +1,5 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange } from './pod-group-store.js';
+import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval } from './pod-group-store.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -46,43 +46,56 @@ export class PodGroupService {
     this.competitions = competitions; this.registry = registry;
   }
 
-  async #member(accountId, podId) {
+  async #member(accountId, podId, literalOwner) {
     const identityId = await this.competitions.identity(accountId);
     // Canonical readScope can complete existing deleted-Pod directory repair.
     const scope = await this.competitions.readScope('pod', podId);
     // Scope I/O can outlive closure or replacement of the canonical identity.
     if (await this.competitions.identity(accountId) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
-    this.competitions.member(scope, identityId);
+    this.competitions.member(scope, identityId, { admin: literalOwner !== undefined && literalOwner !== accountId });
   }
 
-  async #run(subject, target, podId, capture, purpose, operation, format) {
+  async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
+    const observe = controls.observe ?? (current => this.#member(current, podId));
+    const asFailure = error => {
+      const safe = safeFailure(error);
+      if (purpose === 'remove' && safe.status === 503) safe.message = 'Removal may have applied. Check the same item before retrying its removal.';
+      return safe;
+    };
     let accountId, result, failure, failed = false;
     try {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
         accountId = current;
-        await this.#member(current, podId);
+        await observe(current);
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        await this.#member(current, podId);
+        await observe(current);
         if (sourceFailed) throw sourceFailure;
         return data;
       });
       result = completed.data;
-    } catch (error) { failure = safeFailure(error); failed = true; }
+    } catch (error) { failure = asFailure(error); failed = true; }
     if (accountId !== undefined) {
       try {
         // AccountHistory final observations also await. Recheck membership after them.
-        await this.#member(accountId, podId);
+        await observe(accountId);
       } catch (error) {
-        if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = safeFailure(error); failed = true; }
+        if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = asFailure(error); failed = true; }
       }
     }
     if (failed) throw failure;
     // Account and trailing canonical-member observations have finished. Finalize
     // the original response using metadata only; never fetch fresh payload here.
-    try { result = await this.registry.finalizeMemberResponse(accountId, podId, purpose, result); }
-    catch (error) { throw safeFailure(error); }
+    try { result = controls.finalize
+      ? await controls.finalize(accountId, result)
+      : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result); }
+    catch (error) {
+      // This handle was prepared internally from a valid public request. An
+      // invalid final receipt is an unknown source outcome, not a caller error.
+      const safe = asFailure(error);
+      throw purpose === 'remove' && safe.status === 400 ? asFailure({ code: 'GROUP_CONTENT_STORAGE' }) : safe;
+    }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
     return { targetAccountId: accountId, data: format(result, accountId) };
   }
@@ -143,6 +156,45 @@ export class PodGroupService {
   }
   async reviseOwnById(subject, target, input) { return this.#reviseById(subject, target, input, false); }
   async cancelOwnById(subject, target, input) { return this.#reviseById(subject, target, input, true); }
+  async remove(subject, target, input) {
+    fields(input, ['podId', 'id']);
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    const captured = captureGroupId(input);
+    let literalScope;
+    const observe = current => this.#member(current, captured.podId, literalScope?.ownerId);
+    return this.#run(subject, target, captured.podId, false, 'remove', async accountId => {
+      const found = await this.registry.resolveRemoval(captured.podId, captured.id, async value => {
+        try {
+          literalScope = captureGroupScope(value);
+          if (literalScope.podId !== captured.podId || literalScope.kind !== captured.kind) throw new TypeError();
+        } catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
+        await observe(accountId);
+      });
+      if (!found) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+      let operation;
+      try {
+        operation = captureGroupRemoval(found.scope, found.placement);
+        if (operation.scope.podId !== captured.podId || operation.scope.kind !== captured.kind || operation.placement.id !== captured.id
+          || literalScope && JSON.stringify(operation.scope) !== JSON.stringify(literalScope)) throw new TypeError();
+        literalScope = operation.scope;
+      } catch { throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' }); }
+      // Lookup can outlive account replacement. Observe the same frozen target
+      // again before the final fresh author/admin gate and source dispatch.
+      const completed = await this.authority.run(subject, target, { capture: false }, async current => {
+        await observe(current);
+        let receipt, failure, failed = false;
+        try { receipt = await this.registry.removePublished(operation.scope, operation.placement); }
+        catch (error) { failure = error; failed = true; }
+        await observe(current);
+        if (failed) throw failure;
+        return this.registry.prepareMemberRemoval(current, operation.scope, operation.placement, receipt);
+      });
+      return completed.data;
+    }, saved => ({ podId: saved.podId, id: saved.id, removed: saved.removed }), {
+      observe,
+      finalize: (current, handle) => this.registry.finalizeMemberRemoval(current, captured.podId, 'remove', handle),
+    });
+  }
   async reviseOwn(subject, target, input) {
     fields(input, ['podId', 'kind', 'createRequestId', 'requestId', 'expectedRevision', 'content']);
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });

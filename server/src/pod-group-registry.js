@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId } from './pod-group-store.js';
+import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval } from './pod-group-store.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -114,6 +114,7 @@ export class PodGroupRegistry {
   #point;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
+  #removalBatches = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
@@ -197,6 +198,61 @@ export class PodGroupRegistry {
     await this.#available(key);
     if (failed) throw failure;
     return result;
+  }
+  // A known ID hashes the existing literal scope. Use only its exact Pod slot;
+  // cleanup markers route namespace work but cannot establish an author's rights.
+  async resolveRemoval(id, recordId, authorize) {
+    const value = captureGroupId({ podId: id, id: recordId }), key = pod(value.podId);
+    if (authorize !== undefined && typeof authorize !== 'function') throw invalid();
+    await this.#available(key);
+    let result, failure, failed = false;
+    try {
+      const referenceId = `ref_${value.id.slice(value.id.indexOf('_') + 1)}`, part = bucketKey(referenceId);
+      const before = await this.#head(key);
+      if (before?.buckets?.[part]) {
+        const slot = await this.#bucket(key, part), raw = slot?.refs?.[referenceId];
+        if (raw && raw.state !== 'erased') {
+          const found = scope(raw);
+          if (found.podId !== key || found.kind !== value.kind || refKey(found) !== referenceId) throw corrupt();
+          await this.#assertBoth(found);
+          // Let the source boundary retain the literal owner even if later point
+          // I/O fails. This callback conveys no durable or copied permission hint.
+          if (authorize) await authorize(structuredClone(found));
+          const original = await this.#point.resolveRemoval(found, value.id);
+          if (original) {
+            let captured;
+            try { captured = captureGroupRemoval(found, original); } catch { throw corrupt(); }
+            await this.#assertBoth(found);
+            result = captured;
+          }
+        }
+      }
+    } catch (error) { failure = error; failed = true; }
+    await this.#available(key);
+    if (failed) throw failure;
+    return result ?? null;
+  }
+  async removePublished(input, original) {
+    const { scope: value, placement } = captureGroupRemoval(input, original);
+    return this.#withBoth(value, () => this.#point.removePublished(value, placement));
+  }
+  prepareMemberRemoval(requester, input, original, receipt) {
+    if (!ownerId(requester)) throw invalid();
+    const { scope: value, placement } = captureGroupRemoval(input, original);
+    const handle = Object.freeze(Object.create(null));
+    this.#removalBatches.set(handle, { requester, podId: value.podId, purpose: 'remove', scope: value, placement, receipt });
+    return handle;
+  }
+  async finalizeMemberRemoval(requester, id, purpose, handle) {
+    const batch = this.#removalBatches.get(handle);
+    if (!batch) throw invalid();
+    this.#removalBatches.delete(handle);
+    if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose) throw invalid();
+    await this.#withBoth(batch.scope, async () => {
+      const result = await this.#point.finalizeRemoval(batch.scope, batch.placement, batch.receipt);
+      if (!exact(result, ['removed']) || result.removed !== true) throw corrupt();
+    });
+    return { podId: id, id: batch.placement.id, removed: true };
   }
   async #historyEntry(value) {
     try { return await this.readPublished(value); }
