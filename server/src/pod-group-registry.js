@@ -113,6 +113,7 @@ function ownedEntry(value, entry) {
 export class PodGroupRegistry {
   #point;
   #ownedBatches = new WeakMap();
+  #memberBatches = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
@@ -184,7 +185,7 @@ export class PodGroupRegistry {
     try { return await this.readPublished(value); }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') return null; throw error; }
   }
-  async history(id, input = {}) {
+  async #historyResponse(id, input = {}) {
     const key = pod(id), options = captureGroupHistory(key, input);
     await this.#available(key);
     let result, failure, failed = false;
@@ -202,16 +203,75 @@ export class PodGroupRegistry {
       }
       const entries = [];
       for (const candidate of resolved) {
-        try { await this.#assertBoth(candidate.scope); entries.push(candidate.entry); }
+        try { await this.#assertBoth(candidate.scope); entries.push(candidate); }
         catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
-      result = { entries, nextCursor };
+      result = { candidates: entries, nextCursor };
     } catch (error) { failure = error; failed = true; }
     await this.#available(key);
     if (failed) throw failure;
     return result;
   }
 
+  async history(id, input = {}) {
+    const page = await this.#historyResponse(id, input);
+    return { entries: page.candidates.map(candidate => candidate.entry), nextCursor: page.nextCursor };
+  }
+  #prepareMember(requester, podId, purpose, candidates, nextCursor = null) {
+    if (!ownerId(requester)) throw invalid();
+    const handle = Object.freeze(Object.create(null));
+    const saved = candidates.map(candidate => {
+      const value = scope(candidate.scope), entry = ownedEntry(value, candidate.entry);
+      return { scope: value, entry: { ...entry, ownerId: value.ownerId },
+        placement: { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
+    });
+    this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor });
+    return handle;
+  }
+  async prepareMemberHistory(requester, id, input = {}) {
+    if (!ownerId(requester)) throw invalid();
+    const key = pod(id), options = captureGroupHistory(key, input);
+    const page = await this.#historyResponse(key, options);
+    return this.#prepareMember(requester, key, 'history', page.candidates, page.nextCursor);
+  }
+  prepareMemberMutation(requester, purpose, input, entry) {
+    if (!['create', 'revise'].includes(purpose) || !ownerId(requester)) throw invalid();
+    const value = scope(input);
+    if (value.ownerId !== requester || entry?.ownerId !== requester) throw corrupt();
+    return this.#prepareMember(requester, value.podId, purpose, [{ scope: value, entry }]);
+  }
+  async finalizeMemberResponse(requester, id, purpose, handle) {
+    const batch = this.#memberBatches.get(handle);
+    if (!batch) throw invalid();
+    // Every recognized attempt consumes the handle, including invalid bindings,
+    // failed I/O and reentry while its first finalizer is still awaiting storage.
+    this.#memberBatches.delete(handle);
+    if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose) throw invalid();
+    const key = pod(id);
+    await this.#available(key);
+    let result, failure, failed = false;
+    try {
+      const entries = [];
+      for (const candidate of batch.candidates) {
+        try {
+          await this.#assertBoth(candidate.scope);
+          if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) continue;
+          await this.#assertBoth(candidate.scope);
+          entries.push(candidate.entry);
+        } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      if (purpose === 'history') result = { entries, nextCursor: batch.nextCursor };
+      else {
+        if (entries.length !== 1) throw Object.assign(new Error('The change may have been saved, but its content is no longer available. Check its status before retrying the original request.'),
+          { status: 409, code: 'GROUP_RESPONSE_UNAVAILABLE' });
+        result = entries[0];
+      }
+    } catch (error) { failure = error; failed = true; }
+    // A closed Pod denies even an empty page or a failed row observation.
+    await this.#available(key);
+    if (failed) throw failure;
+    return result;
+  }
   async assertAuthorAvailable(owner) { await this.#available(author(owner)); }
   async #withAuthor(owner, operation) {
     const key = author(owner);

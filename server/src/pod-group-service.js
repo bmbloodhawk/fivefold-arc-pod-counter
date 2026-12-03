@@ -6,7 +6,7 @@ const plain = value => value && typeof value === 'object' && !Array.isArray(valu
 const statusByCode = {
   ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
   COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
-  GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503,
+  GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503, GROUP_RESPONSE_UNAVAILABLE: 409,
   GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_CONFLICT: 409, GROUP_CONTENT_ERASED: 409,
   GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_STORAGE: 503, GROUP_CONTENT_LIMIT: 409,
   GROUP_REGISTRY_INPUT: 400, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503, GROUP_REGISTRY_LIMIT: 409,
@@ -22,7 +22,8 @@ function safeFailure(error) {
   try { code = error?.code; } catch { /* Dependency errors are not response data. */ }
   if (typeof code !== 'string' || !Object.hasOwn(statusByCode, code)) code = 'GROUP_SERVICE_UNAVAILABLE';
   const status = statusByCode[code];
-  return Object.assign(new Error(messages[status]), { status, code });
+  return Object.assign(new Error(code === 'GROUP_RESPONSE_UNAVAILABLE'
+    ? 'The change may have been saved, but its content is no longer available. Check its status before retrying the original request.' : messages[status]), { status, code });
 }
 const invalid = () => safeFailure({ code: 'GROUP_SERVICE_INPUT' });
 function fields(input, required, optional = []) {
@@ -39,7 +40,7 @@ export class PodGroupService {
   constructor({ accountHistory, competitions, registry } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     if (['identity', 'readScope', 'member'].some(key => typeof competitions?.[key] !== 'function')
-      || ['history', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
+      || ['prepareMemberHistory', 'prepareMemberMutation', 'finalizeMemberResponse', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
       throw new TypeError('Group service requires current Pod authority and registered content.');
     }
     this.competitions = competitions; this.registry = registry;
@@ -54,7 +55,7 @@ export class PodGroupService {
     this.competitions.member(scope, identityId);
   }
 
-  async #run(subject, target, podId, capture, operation, format) {
+  async #run(subject, target, podId, capture, purpose, operation, format) {
     let accountId, result, failure, failed = false;
     try {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
@@ -78,6 +79,10 @@ export class PodGroupService {
       }
     }
     if (failed) throw failure;
+    // Account and trailing canonical-member observations have finished. Finalize
+    // the original response using metadata only; never fetch fresh payload here.
+    try { result = await this.registry.finalizeMemberResponse(accountId, podId, purpose, result); }
+    catch (error) { throw safeFailure(error); }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
     return { targetAccountId: accountId, data: format(result, accountId) };
   }
@@ -86,7 +91,7 @@ export class PodGroupService {
     fields(input, ['podId'], ['limit', 'cursor', 'direction']);
     const { podId, ...page } = input;
     const options = captureGroupHistory(podId, page);
-    return this.#run(subject, target, podId, capture, () => this.registry.history(podId, options),
+    return this.#run(subject, target, podId, capture, 'history', accountId => this.registry.prepareMemberHistory(accountId, podId, options),
       (saved, accountId) => ({ podId, entries: saved.entries.map(entry => row(entry, accountId)), nextCursor: saved.nextCursor }));
   }
   async open(subject, input) { return this.#history(subject, undefined, input, true); }
@@ -97,11 +102,12 @@ export class PodGroupService {
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const { podId, kind, createRequestId, content } = input;
     const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target }, content);
-    return this.#run(subject, target, podId, false, async accountId => {
+    return this.#run(subject, target, podId, false, 'create', async accountId => {
       const scope = { ...captured.scope, ownerId: accountId };
       const staged = await this.registry.stage(scope, captured.content);
       await this.#member(accountId, podId);
-      return this.registry.publish(scope, staged.revision);
+      const published = await this.registry.publish(scope, staged.revision);
+      return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
     }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
   }
 
@@ -110,12 +116,13 @@ export class PodGroupService {
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const { podId, kind, createRequestId, requestId, expectedRevision, content } = input;
     const captured = captureGroupChange({ podId, kind, createRequestId, ownerId: target }, { requestId, expectedRevision, content });
-    return this.#run(subject, target, podId, false, async accountId => {
+    return this.#run(subject, target, podId, false, 'revise', async accountId => {
       const scope = { ...captured.scope, ownerId: accountId };
       // An uncertain create can leave a staged record. Keep its exact retry viable.
       if (!await this.registry.readPublished(scope)) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
       await this.#member(accountId, podId);
-      return this.registry.revise(scope, captured.change);
+      const revised = await this.registry.revise(scope, captured.change);
+      return this.registry.prepareMemberMutation(accountId, 'revise', scope, revised);
     }, (saved, accountId) => ({ podId, entry: row(saved, accountId) }));
   }
 }

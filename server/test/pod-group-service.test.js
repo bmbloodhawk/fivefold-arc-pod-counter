@@ -164,8 +164,8 @@ test('a leave observed while stage is held prevents publication without erasing 
 test('final membership loss suppresses held source success, private failure and falsy failure', { timeout: 10000 }, async () => {
   for (const outcome of ['success', new Error('PRIVATE_SOURCE'), undefined, null, false, 0, '']) {
     const f = await fixture(); await f.create('alice');
-    const original = f.registry.history.bind(f.registry), entered = deferred(), release = deferred();
-    f.registry.history = async (...args) => {
+    const original = f.registry.prepareMemberHistory.bind(f.registry), entered = deferred(), release = deferred();
+    f.registry.prepareMemberHistory = async (...args) => {
       const value = await original(...args); entered.resolve(); await release.promise;
       if (outcome !== 'success') throw outcome;
       return value;
@@ -194,8 +194,8 @@ test('a leave during final account observation is caught by the trailing members
 test('final account loss takes precedence over source results and a later member denial', { timeout: 10000 }, async () => {
   for (const sourceFails of [false, true]) {
     const f = await fixture(); await f.create('alice');
-    const original = f.registry.history.bind(f.registry), entered = deferred(), release = deferred();
-    f.registry.history = async (...args) => {
+    const original = f.registry.prepareMemberHistory.bind(f.registry), entered = deferred(), release = deferred();
+    f.registry.prepareMemberHistory = async (...args) => {
       const result = await original(...args); entered.resolve(); await release.promise;
       if (sourceFails) throw new Error('PRIVATE_SOURCE');
       return result;
@@ -216,8 +216,8 @@ test('a closed or changed competition identity during the final scope wait suppr
     { outcome: 'success', erase: false },
   ]) {
     const f = await fixture(); await f.create('alice', 'identity_0001', 'Retained member content');
-    const source = f.registry.history.bind(f.registry);
-    f.registry.history = async (...args) => {
+    const source = f.registry.prepareMemberHistory.bind(f.registry);
+    f.registry.prepareMemberHistory = async (...args) => {
       const result = await source(...args);
       if (variant.outcome !== 'success') throw variant.outcome;
       return result;
@@ -430,7 +430,7 @@ test('malformed content or enrollment and dependency outages fail safely instead
     } else if (damage === 'registry') {
       const path = [...f.store.values.keys()].find(path => path.includes('/author_') && path.endsWith('/head.json'));
       f.store.values.set(path, { corrupt: 'PRIVATE_REGISTRY' });
-    } else f.registry.history = async () => { throw damage === 'outage' ? new Error('PRIVATE_OUTAGE') : false; };
+    } else f.registry.prepareMemberHistory = async () => { throw damage === 'outage' ? new Error('PRIVATE_OUTAGE') : false; };
     await assert.rejects(f.history('bob'), error => { assert.equal(error.status, 503); privateFree({ message: error.message }); return true; });
   }
 });
@@ -474,4 +474,224 @@ test('independent localhost REST adapters share a canonical plan and observe sou
   await rightDomain.podMemberAction(bob, pod.id, { action: 'leave' });
   await assert.rejects(left.history('bob', bob, { podId: pod.id }), denied);
   assert.equal((await left.history('alice', alice, { podId: pod.id })).data.entries.length, 1);
+});
+
+const lateResponseUnavailable = error => error?.status === 409 && error.code === 'GROUP_RESPONSE_UNAVAILABLE'
+  && !String(error.message).includes('PRIVATE') && !JSON.stringify(error).includes('PRIVATE');
+function lateResponseGate(t, f, phase, scopeRead = 3) {
+  let reads = 0;
+  const held = phase === 'account'
+    ? holdOnce(f.accountHistory, 'isAccountAvailable', () => ++reads === 2, true)
+    : holdOnce(f.competitions, 'readScope', () => ++reads === scopeRead, true);
+  t.after(() => { held.release(); held.restore(); });
+  return held;
+}
+function persistedResponseRecord(f, id) {
+  return [...f.store.values].find(([path, value]) => path.includes('/entries/') && value?.id === id)?.[1];
+}
+
+for (const phase of ['account', 'member']) {
+  test(`late response history filters erased author data during final ${phase} wait and preserves survivors and cursor`, { timeout: 5000 }, async t => {
+    const f = await fixture();
+    const first = await f.create('alice', 'late_history_a', 'PRIVATE_REMOVED_HISTORY'); f.tick();
+    const survivor = await f.create('bob', 'late_history_b', 'Independent survivor'); f.tick();
+    await f.create('carol', 'late_history_c', 'Physical next page'); f.store.pages = [];
+    const held = lateResponseGate(t, f, phase);
+    const running = f.history('bob', { limit: 2, direction: 'asc' }); await held.entered;
+    try {
+      if (phase === 'account') await f.point.erase(f.scope('alice', 'late_history_a'));
+      else await f.registry.closeAuthor(f.accounts.alice);
+    } finally { held.release(); }
+    const result = await running;
+    assert.deepEqual(result.data.entries.map(entry => entry.id), [survivor.data.entry.id]);
+    assert.ok(!result.data.entries.some(entry => entry.id === first.data.entry.id));
+    privateFree(result); assert.ok(result.data.nextCursor);
+    assert.equal(f.store.pages.length, 1); assert.equal(f.store.pages[0].limit, 2);
+    assert.equal((await f.history('bob', { limit: 2, direction: 'asc', cursor: result.data.nextCursor })).data.entries[0].content.text, 'Physical next page');
+  });
+}
+
+for (const phase of ['account', 'member']) {
+  test(`late response create with an already published write rejects erased cached text after final ${phase} wait`, { timeout: 5000 }, async t => {
+    const f = await fixture(), request = 'late_create_0001', held = lateResponseGate(t, f, phase, 4);
+    const running = f.create('bob', request, 'PRIVATE_PUBLISHED_CREATE');
+    const rejected = assert.rejects(running, lateResponseUnavailable); await held.entered;
+    try {
+      const published = await f.point.readPublished(f.scope('bob', request));
+      assert.equal(published.revision, 1); assert.equal(published.content.text, 'PRIVATE_PUBLISHED_CREATE');
+      const persisted = persistedResponseRecord(f, published.id);
+      assert.equal(persisted.state, 'published'); assert.equal(persisted.requests[`r_${request}`], true);
+      await f.point.erase(f.scope('bob', request));
+    } finally { held.release(); }
+    await rejected; assert.equal(await f.point.readPublished(f.scope('bob', request)), null);
+  });
+}
+
+for (const phase of ['account', 'member']) {
+  test(`late response revision with a committed retry record rejects erased cached text after final ${phase} wait`, { timeout: 5000 }, async t => {
+    const f = await fixture(), createRequestId = 'late_revise_create', requestId = 'late_revise_0001';
+    const original = await f.create('bob', createRequestId, 'Original retained text'); f.tick();
+    const held = lateResponseGate(t, f, phase, 4);
+    const running = f.service.reviseOwn('bob', f.accounts.bob, { podId: f.pod.id, kind: 'message', createRequestId,
+      requestId, expectedRevision: 1, content: { text: 'PRIVATE_COMMITTED_REVISION' } });
+    const rejected = assert.rejects(running, lateResponseUnavailable); await held.entered;
+    try {
+      const published = await f.point.readPublished(f.scope('bob', createRequestId));
+      assert.equal(published.id, original.data.entry.id); assert.equal(published.revision, 2);
+      assert.equal(published.content.text, 'PRIVATE_COMMITTED_REVISION');
+      const persisted = persistedResponseRecord(f, published.id);
+      assert.equal(persisted.requests[`r_${createRequestId}`], true); assert.equal(persisted.requests[`r_${requestId}`], true);
+      await f.point.erase(f.scope('bob', createRequestId));
+    } finally { held.release(); }
+    await rejected; assert.equal(await f.point.readPublished(f.scope('bob', createRequestId)), null);
+  });
+}
+
+
+test('member response handles bind requester Pod and purpose and burn wrong-binding attempts', async () => {
+  const f = await fixture(); await f.create('bob');
+  for (const [requester, podId, purpose] of [[f.accounts.alice, f.pod.id, 'history'], [f.accounts.bob, 'pod_other', 'history'],
+    [f.accounts.bob, f.pod.id, 'create'], [f.accounts.bob, f.pod.id, 'revise'], [f.accounts.bob, f.pod.id, 'export']]) {
+    const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    assert.deepEqual(Object.keys(handle), []);
+    await assert.rejects(f.registry.finalizeMemberResponse(requester, podId, purpose, handle), { status: 400 });
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), { status: 400 });
+  }
+  const entry = await f.point.readPublished(f.scope('bob'));
+  const mutation = f.registry.prepareMemberMutation(f.accounts.bob, 'create', f.scope('bob'), entry);
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'revise', mutation), { status: 400 });
+  await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'create', mutation), { status: 400 });
+});
+
+test('member response handles reject cross-instance export and public-result forgery without stealing other handles', async () => {
+  const f = await fixture(); await f.create('bob'); const other = new PodGroupRegistry({ store: f.store });
+  const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+  await assert.rejects(other.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), { status: 400 });
+  assert.equal((await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle)).entries.length, 1);
+  const owned = await f.registry.prepareOwnedExport(f.accounts.bob);
+  const publicPage = await f.registry.history(f.pod.id);
+  for (const forged of [{}, publicPage, owned, null]) {
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', forged), { status: 400 });
+  }
+  assert.equal((await f.registry.finalizeOwnedExport(f.accounts.bob, owned)).entries.length, 1);
+});
+
+test('member response finalization consumes before its first await and rejects concurrent reuse', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('bob'); const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+  const held = holdOnce(f.store, 'read', path => path === `pod-group-registry-v1/${f.pod.id}/head.json`, true);
+  t.after(() => { held.release(); held.restore(); });
+  const running = f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle); await held.entered;
+  try { await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), { status: 400 }); }
+  finally { held.release(); }
+  assert.equal((await running).entries.length, 1);
+});
+
+test('member response finalization rejects synchronous reentry from a metadata dependency', async () => {
+  const f = await fixture(); await f.create('bob'); const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+  const read = f.store.read.bind(f.store); let attempted = false, reentry;
+  f.store.read = async path => {
+    if (!attempted) { attempted = true; reentry = assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), { status: 400 }); }
+    return read(path);
+  };
+  assert.equal((await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle)).entries.length, 1); await reentry;
+});
+
+test('member response metadata failure is safe and permanently consumes the handle', async () => {
+  for (const failure of [new Error('PRIVATE_METADATA'), false, undefined]) {
+    const f = await fixture(); await f.create('bob'); const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    const read = f.store.read.bind(f.store);
+    f.store.read = async path => { if (path.includes('/locators/')) throw failure; return read(path); };
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), error => error.status === 503 && !error.message.includes('PRIVATE'));
+    await assert.rejects(f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle), { status: 400 });
+  }
+});
+
+test('member response Pod closure overrides private and falsy held metadata failures', { timeout: 10000 }, async t => {
+  for (const failure of [new Error('PRIVATE_METADATA'), false]) {
+    const f = await fixture(); await f.create('bob'); const handle = await f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id);
+    const entered = deferred(), gate = deferred(), read = f.store.read.bind(f.store); let held = false;
+    t.after(() => gate.resolve());
+    f.store.read = async path => { if (!held && path.includes('/locators/')) { held = true; entered.resolve(); await gate.promise; throw failure; } return read(path); };
+    const running = f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', handle);
+    const rejected = assert.rejects(running, error => error.code === 'GROUP_REGISTRY_CLOSED' && !error.message.includes('PRIVATE'));
+    await entered.promise; try { await f.registry.closePod(f.pod.id); } finally { gate.resolve(); } await rejected;
+  }
+});
+
+test('member response mutation batches detach exact scope and entry and reject literal foreign ownership', async () => {
+  const f = await fixture(); await f.create('bob', 'detached_response', 'Detached retained text');
+  const value = f.scope('bob', 'detached_response'), entry = await f.point.readPublished(value);
+  const handle = f.registry.prepareMemberMutation(f.accounts.bob, 'create', value, entry);
+  value.podId = 'pod_changed'; value.ownerId = f.accounts.alice; entry.content.text = 'PRIVATE_CHANGED_CALLER'; entry.ownerId = f.accounts.alice;
+  const final = await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'create', handle);
+  assert.equal(final.content.text, 'Detached retained text');
+  const original = f.scope('bob', 'detached_response'), published = await f.point.readPublished(original);
+  for (const [requester, scope, point] of [[f.accounts.alice, original, published], [f.accounts.bob, original, { ...published, ownerId: f.accounts.alice }]]) {
+    assert.throws(() => f.registry.prepareMemberMutation(requester, 'create', scope, point), error => [400, 503].includes(error.status) && !error.message.includes('PRIVATE'));
+  }
+  assert.throws(() => f.registry.prepareMemberMutation(f.accounts.bob, 'history', original, published), { status: 400 });
+});
+
+test('late response history retains an empty physical continuation after author closure without refill', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('alice', 'empty_late_0001', 'PRIVATE_REMOVED'); f.tick();
+  await f.create('bob', 'empty_late_0002', 'Next physical row'); f.store.pages = [];
+  const held = lateResponseGate(t, f, 'account'), running = f.history('bob', { limit: 1 }); await held.entered;
+  try { await f.registry.closeAuthor(f.accounts.alice); } finally { held.release(); }
+  const result = await running; assert.deepEqual(result.data.entries, []); assert.ok(result.data.nextCursor); assert.equal(f.store.pages.length, 1);
+  assert.equal((await f.history('bob', { limit: 1, cursor: result.data.nextCursor })).data.entries[0].content.text, 'Next physical row');
+});
+
+for (const phase of ['account', 'member']) {
+  test(`late response finalization after ${phase} gate uses metadata without new payload reads`, { timeout: 10000 }, async t => {
+    for (const operation of ['history', 'create', 'revise']) {
+      const f = await fixture(); if (operation !== 'create') await f.create('bob', 'metadata_original', 'Retained original');
+      const held = lateResponseGate(t, f, phase, operation === 'history' ? 3 : 4);
+      const running = operation === 'history' ? f.history('bob') : operation === 'create' ? f.create('bob', 'metadata_created', 'Retained create')
+        : f.service.reviseOwn('bob', f.accounts.bob, { podId: f.pod.id, kind: 'message', createRequestId: 'metadata_original',
+          requestId: 'metadata_revised', expectedRevision: 1, content: { text: 'Retained revision' } });
+      await held.entered; const read = f.store.read.bind(f.store);
+      f.store.read = async path => { assert.ok(!path.includes('/entries/'), 'Fresh payload read after final authority waits.'); return read(path); };
+      held.release(); const result = await running; assert.equal(result.data.entries?.length ?? result.data.entry.revision, operation === 'revise' ? 2 : 1);
+    }
+  });
+}
+
+test('late response native independent adapters filter real point erasure during final account wait', { timeout: 15000 }, async t => {
+  const { PodGroupService } = await import('../src/pod-group-service.js');
+  const database = await startCompetitionRestFixture(); t.after(() => database.close());
+  const writer = () => { const store = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture' });
+    store.accessToken = async () => 'local-fixture-only'; return store; };
+  const leftStore = writer(), rightStore = writer(); let sequence = 0;
+  const leftHistory = new AccountHistory({ store: leftStore, createId: () => `response_native${++sequence}` }), rightHistory = new AccountHistory({ store: rightStore });
+  const alice = await leftHistory.ensureAccount('alice'), bob = await leftHistory.ensureAccount('bob');
+  const domain = new Competitions({ store: leftStore, createId: () => `response_pod${++sequence}` });
+  const pod = await domain.createPod(alice, { name: 'Native response Pod', displayName: 'Alice' });
+  const invite = await domain.invite(alice, 'pod', pod.id); await domain.joinPod(bob, invite.token, { displayName: 'Bob' });
+  const left = new PodGroupRegistry({ store: leftStore, now: () => 1000 }), right = new PodGroupRegistry({ store: rightStore });
+  const target = { podId: pod.id, ownerId: alice, createRequestId: 'native_response', kind: 'message' };
+  await left.stage(target, { text: 'PRIVATE_NATIVE_REMOVED' }); await left.publish(target, 1);
+  const service = new PodGroupService({ accountHistory: rightHistory, competitions: new Competitions({ store: rightStore }), registry: right });
+  let reads = 0; const held = holdOnce(rightHistory, 'isAccountAvailable', () => ++reads === 2, true); t.after(() => { held.release(); held.restore(); });
+  const running = service.history('bob', bob, { podId: pod.id }); await held.entered;
+  try { await new PodGroupStore({ store: leftStore }).erase(target); } finally { held.release(); }
+  const result = await running; assert.deepEqual(result.data.entries, []); privateFree(result);
+});
+
+test('member history preparation detaches caller paging before its first metadata await', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('alice', 'capture_page_a', 'First row'); f.tick(); await f.create('bob', 'capture_page_b', 'Second row');
+  const options = { limit: 1, direction: 'asc', cursor: null };
+  const held = holdOnce(f.store, 'read', path => path === `pod-group-registry-v1/${f.pod.id}/head.json`, true);
+  t.after(() => { held.release(); held.restore(); });
+  const preparing = f.registry.prepareMemberHistory(f.accounts.bob, f.pod.id, options); await held.entered;
+  options.limit = 20; options.direction = 'desc'; options.cursor = 'PRIVATE_CHANGED_CURSOR'; held.release();
+  const result = await f.registry.finalizeMemberResponse(f.accounts.bob, f.pod.id, 'history', await preparing);
+  assert.deepEqual(result.entries.map(entry => entry.content.text), ['First row']); assert.ok(result.nextCursor);
+});
+
+test('late response requester author closure filters only its rows while another author remains readable', { timeout: 5000 }, async t => {
+  const f = await fixture(); await f.create('bob', 'requester_closed', 'PRIVATE_REQUESTER_TEXT'); f.tick();
+  await f.create('alice', 'other_retained', 'Independent author survives');
+  const held = lateResponseGate(t, f, 'account'), running = f.history('bob'); await held.entered;
+  try { await f.registry.closeAuthor(f.accounts.bob); } finally { held.release(); }
+  const result = await running; assert.deepEqual(result.data.entries.map(entry => entry.content.text), ['Independent author survives']); privateFree(result);
 });
