@@ -26,7 +26,7 @@ export function createCompetitionHub(adapter) {
   const beginEntry = id => { const generation = (entryGenerations.get(id) || 0) + 1; entryGenerations.set(id, generation); return generation; };
   let guests = readLocal(guestsKey) || {}, pending = readLocal(pendingKey, sessionStorage);
   let pendingRevision = 0;
-  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podFeedEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podChallengesEnabled = false, podFeedEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
   let inviteScanner = null, inviteScanVideo = null, inviteScanEpoch = 0;
   const stopInviteScanner = () => {
     inviteScanEpoch++; inviteScanner?.stop(inviteScanVideo); inviteScanVideo = null;
@@ -399,6 +399,10 @@ export function createCompetitionHub(adapter) {
     }
     try {
       const options = { root, podId: pod.id, showBack: false, isForeground: current, onBack, onUnavailable };
+      if (selected === 'messages' && podChallengesEnabled) {
+        options.challengeContext = { viewerMemberId: pod.me,
+          members: pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name })) };
+      }
       mounted = selected === 'feed' ? adapter.mountPodFeed(options) : adapter.mountPodConversation(options);
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch {
@@ -1085,7 +1089,7 @@ export function createCompetitionHub(adapter) {
     if (fragment?.viewerToken) draw('Private event board', '<p>Opening this private read-only view…</p>');
     try {
       const config = await request('config', { noAccount: true, viewAware: false });
-      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podFeedEnabled = config.podFeedEnabled === true;
+      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true;
       document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
       if (navigation !== navigationEpoch) return;
       if (!enabled) { if (fragment) draw('Invites unavailable', '<p>Pods and tournaments are not enabled on this server.</p>'); return; }

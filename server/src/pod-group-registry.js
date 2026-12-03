@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { cleanText, competitionId } from './competition-values.js';
 import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
+import { createPlanParticipation } from './pod-plan-participation.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -23,9 +24,12 @@ const io = async operation => { try { return await operation(); } catch (error) 
 const terminal = () => ({ schemaVersion: 1, state: 'closed' });
 const removed = (namespace, id, peer) => ({ state: 'erased', peer, binding: hash({ namespace, id, peer }) });
 const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key, map[key]]));
+// Reuse the point's exact private input/binding schema; registry admission and
+// lifecycle authority remain separate from the point's state transitions.
+const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
-  try { return captureGroupScope(input); } catch { throw invalid(); }
+  try { return input?.kind === 'plan-participation' ? participation.owned(input) : captureGroupScope(input); } catch { throw invalid(); }
 }
 export function captureMemberLive(input, entry = false) {
   if (typeof entry !== 'boolean' || !plain(input) || !['conversation', 'feed'].includes(input.surface)
@@ -115,7 +119,23 @@ function ownedOptions(owner, input) {
   cursor(internal, key);
   return { limit, cursor: internal };
 }
-function ownedEntry(value, entry) {
+function invitations(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > 32) throw corrupt();
+  const result = value.map(item => {
+    if (!exact(item, ['memberId', 'planRevision']) || !/^member_[A-Za-z0-9_-]{1,93}$/.test(item.memberId)
+      || !Number.isInteger(item.planRevision) || item.planRevision < 1 || item.planRevision > 128) throw corrupt();
+    return { memberId: item.memberId, planRevision: item.planRevision };
+  });
+  if (new Set(result.map(item => item.memberId)).size !== result.length) throw corrupt();
+  return result;
+}
+function participantEntry(value, entry) {
+  if (!exact(entry, ['state', 'version', 'planRevision']) || !['available', 'interested', 'declined', 'withdrawn'].includes(entry.state)
+    || !Number.isSafeInteger(entry.version) || entry.version < 1 || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128) throw corrupt();
+  return { kind: value.kind, podId: value.podId, planId: value.planId, memberId: value.memberId,
+    state: entry.state, version: entry.version, planRevision: entry.planRevision };
+}
+function ownedEntry(value, entry, includeInvitations = false) {
   if (entry.ownerId !== value.ownerId || entry.kind !== value.kind
     || entry.id !== groupIdForScope(value) || entry.parentId !== value.parentId
     || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || entry.createdAt > 8_640_000_000_000_000
@@ -124,7 +144,8 @@ function ownedEntry(value, entry) {
   let content;
   try { content = captureGroupStage(value, entry.content).content; } catch { throw corrupt(); }
   return { id: entry.id, podId: value.podId, kind: value.kind, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), createdAt: entry.createdAt,
-    updatedAt: entry.updatedAt, revision: entry.revision, content };
+    updatedAt: entry.updatedAt, revision: entry.revision, content,
+    ...(includeInvitations && value.kind === 'meetup' && Object.hasOwn(entry, 'invitations') ? { invitations: invitations(entry.invitations) } : {}) };
 }
 const genericAuthorLabels = new Set(['Former Pod member', 'Pod member unavailable']);
 function authorWitness(value) {
@@ -163,6 +184,8 @@ export class PodGroupRegistry {
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
   #removalBatches = new WeakMap();
+  #participationResults = new WeakMap();
+  #participationBatches = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
@@ -243,6 +266,82 @@ export class PodGroupRegistry {
   async revise(input, change, original) { const { scope: value, change: edit, placement } = captureGroupChange(input, change, original); return this.#withBoth(value, () => this.#point.revise(value, edit, placement)); }
   async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
   async readOwned(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readOwned(value)); }
+  async #participantPlan(value, original) {
+    if (!exact(original, ['id', 'key']) || original.id !== value.planId) throw invalid();
+    const found = await this.resolvePublished(value.podId, value.planId);
+    if (!found) throw unavailableContent();
+    const pinned = captureGroupRemoval(found.scope, original);
+    if (found.scope.kind !== 'meetup' || found.entry.kind !== 'meetup' || found.entry.revision !== value.planRevision
+      || found.entry.content.status !== 'scheduled' || pinned.placement.key !== found.placement.key) throw closed();
+    return { planScope: scope(found.scope), placement: pinned.placement };
+  }
+  async #participantScope(value, token) {
+    token = participation.binding(token);
+    const key = pod(value.podId), part = bucketKey(token.referenceId), before = await this.#head(key);
+    if (!before || before.state !== 'active' || !before.buckets[part]) throw closed();
+    const row = await this.#bucket(key, part), literal = row?.refs?.[token.referenceId];
+    if (!literal || literal.state === 'erased' || literal.kind !== 'plan-participation' || literal.planId !== value.planId
+      || literal.memberId !== value.memberId || literal.podId !== key || !participation.sameBinding(participation.ownerBinding(literal), token)) throw closed();
+    await this.#assertBoth(literal); return literal;
+  }
+  async #withParticipant(proof, operation) {
+    await this.#assertBoth(proof.planScope);
+    if (proof.recipientScope) await this.#assertBoth(proof.recipientScope);
+    let result, failure, failed = false;
+    try { result = await operation(); } catch (error) { failure = error; failed = true; }
+    await this.#assertBoth(proof.planScope);
+    if (proof.recipientScope) await this.#assertBoth(proof.recipientScope);
+    if (failed) throw failure; return result;
+  }
+  #participantResult(value, proof, result) {
+    if (!exact(result, ['state', 'version']) || !['none', 'available', 'invited', 'interested', 'declined', 'withdrawn'].includes(result.state)
+      || !Number.isSafeInteger(result.version) || result.version < 0) throw corrupt();
+    const saved = { state: result.state, version: result.version };
+    this.#participationResults.set(saved, { ...proof, input: value, result: { ...saved } }); return saved;
+  }
+  async readPlanParticipant(input, original) {
+    const value = participation.capture(input), proof = await this.#participantPlan(value, original);
+    const observed = await this.#withParticipant(proof, () => this.#point.inspectPlanParticipant(value, proof.placement));
+    if (!exact(observed, ['state', 'version', 'binding'])) throw corrupt();
+    proof.binding = observed.binding === null ? null : participation.binding(observed.binding);
+    proof.recipientScope = proof.binding ? await this.#participantScope(value, proof.binding) : null;
+    return this.#withParticipant(proof, () => this.#participantResult(value, proof, { state: observed.state, version: observed.version }));
+  }
+  async changePlanParticipant(input, original, recipientOwnerId) {
+    const captured = participation.capture(input, true), value = participation.capture(Object.fromEntries(Object.entries(captured).filter(([key]) => !['operation', 'expectedVersion', 'requestId'].includes(key))));
+    const proof = await this.#participantPlan(value, original);
+    if (captured.operation === 'allow') {
+      if (!ownerId(recipientOwnerId)) throw invalid();
+      proof.recipientScope = participation.owned({ kind: 'plan-participation', podId: value.podId, planId: value.planId, memberId: value.memberId, ownerId: recipientOwnerId });
+      await this.register(proof.recipientScope); proof.binding = participation.ownerBinding(proof.recipientScope);
+    } else {
+      const observed = await this.#withParticipant(proof, () => this.#point.inspectPlanParticipant(value, proof.placement));
+      if (!exact(observed, ['state', 'version', 'binding']) || observed.binding === null) throw closed();
+      proof.binding = participation.binding(observed.binding); proof.recipientScope = await this.#participantScope(value, proof.binding);
+      if (recipientOwnerId !== undefined && recipientOwnerId !== proof.recipientScope.ownerId) throw invalid();
+    }
+    const result = await this.#withParticipant(proof, () => this.#point.changePlanParticipant(captured, proof.placement, proof.binding));
+    return this.#participantResult(captured, proof, result);
+  }
+  prepareMemberPlanParticipant(requester, purpose, input, original, result) {
+    const proof = this.#participationResults.get(result); if (!proof) throw invalid();
+    this.#participationResults.delete(result);
+    if (!ownerId(requester) || !['read', 'change'].includes(purpose) || JSON.stringify(proof.input) !== JSON.stringify(participation.capture(input, purpose === 'change'))
+      || !exact(original, ['id', 'key']) || original.id !== proof.placement.id || original.key !== proof.placement.key) throw invalid();
+    const handle = Object.freeze(Object.create(null)); this.#participationBatches.set(handle, { ...proof, requester, purpose }); return handle;
+  }
+  async finalizeMemberPlanParticipant(requester, purpose, input, handle) {
+    const proof = this.#participationBatches.get(handle); if (!proof) throw invalid();
+    this.#participationBatches.delete(handle);
+    if (proof.requester !== requester || proof.purpose !== purpose || JSON.stringify(proof.input) !== JSON.stringify(participation.capture(input, purpose === 'change'))) throw invalid();
+    const value = participation.capture(Object.fromEntries(Object.entries(proof.input).filter(([key]) => !['operation', 'expectedVersion', 'requestId'].includes(key))));
+    // Finish enrollment observations before the single final point confirmation,
+    // so their waits cannot hide a newer plan or participant-slot change.
+    await this.#assertBoth(proof.planScope);
+    if (proof.recipientScope) await this.#assertBoth(proof.recipientScope);
+    if (await this.#point.confirmPlanParticipant(value, proof.placement, proof.result, proof.binding) !== true) throw corrupt();
+    return { ...proof.result };
+  }
   async resolvePublished(id, recordId, parentId) {
     const value = captureGroupId({ podId: id, id: recordId, ...(parentId === undefined ? {} : { parentId }) }), key = pod(value.podId);
     await this.#available(key);
@@ -579,6 +678,25 @@ export class PodGroupRegistry {
     if (failed) throw failure;
     return result;
   }
+  async #ownedInvitations(value, entry, witnesses) {
+    if (!Object.hasOwn(entry, 'invitations')) {
+      if (witnesses !== undefined) throw corrupt();
+      return undefined;
+    }
+    const selected = invitations(entry.invitations);
+    if (!Array.isArray(witnesses) || witnesses.length !== selected.length) throw corrupt();
+    const retained = [];
+    for (let index = 0; index < selected.length; index++) {
+      const invitation = selected[index], witness = witnesses[index];
+      if (!exact(witness, ['memberId', 'planRevision', 'binding']) || witness.memberId !== invitation.memberId || witness.planRevision !== invitation.planRevision) throw corrupt();
+      const binding = participation.binding(witness.binding);
+      try {
+        const recipientScope = await this.#participantScope({ podId: value.podId, planId: entry.id, memberId: invitation.memberId }, binding);
+        retained.push({ scope: recipientScope, binding, invitation });
+      } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+    }
+    return retained;
+  }
   async prepareOwnedExport(owner, input = {}) {
     const captured = ownedOptions(owner, input);
     return this.#withAuthor(owner, async () => {
@@ -588,6 +706,19 @@ export class PodGroupRegistry {
       for (const candidate of page.items) {
         const value = scope(candidate);
         if (value.ownerId !== owner) throw corrupt();
+        if (value.kind === 'plan-participation') {
+          let observed;
+          try { observed = await this.#withBoth(value, () => this.#point.readOwnedPlanParticipant(value)); }
+          catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') continue; throw error; }
+          if (observed === null) continue;
+          if (!exact(observed, ['entry', 'binding', 'planScope', 'placement'])) throw corrupt();
+          const planScope = scope(observed.planScope), binding = participation.binding(observed.binding);
+          if (planScope.kind !== 'meetup' || planScope.podId !== value.podId || groupIdForScope(planScope) !== value.planId
+            || !participation.sameBinding(binding, participation.ownerBinding(value))) throw corrupt();
+          const placement = captureGroupRemoval(planScope, observed.placement).placement;
+          try { await this.#assertBoth(planScope); } catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') continue; throw error; }
+          candidates.push({ scope: value, planScope, binding, placement, entry: participantEntry(value, observed.entry) }); continue;
+        }
         let observed;
         try { observed = await this.readOwned(value); }
         catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') continue; throw error; }
@@ -603,13 +734,19 @@ export class PodGroupRegistry {
           }
           saved = { id, podId: value.podId, kind: value.kind, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), state: 'body-unobserved' };
         } else {
-          if (!exact(observed, ['state', 'entry', 'placement']) || !['published', 'staged'].includes(observed.state)
+          if (!exact(observed, ['state', 'entry', 'placement', ...(Object.hasOwn(observed, 'invitationWitnesses') ? ['invitationWitnesses'] : [])]) || !['published', 'staged'].includes(observed.state)
             || observed.entry?.ownerId !== owner || observed.entry.id !== id) throw corrupt();
-          saved = ownedEntry(value, observed.entry);
+          saved = ownedEntry(value, observed.entry, true);
           if (observed.placement.key !== `i_${String(saved.createdAt).padStart(16, '0')}_${saved.id}`) throw corrupt();
           if (observed.state === 'staged') saved.state = 'staged';
         }
-        candidates.push({ scope: value, entry: saved,
+        const invitationWitnesses = value.kind === 'meetup' && observed.state !== 'body-unobserved'
+          ? await this.#ownedInvitations(value, saved, observed.invitationWitnesses) : undefined;
+        if (invitationWitnesses !== undefined) {
+          if (invitationWitnesses.length) saved.invitations = invitationWitnesses.map(witness => witness.invitation);
+          else delete saved.invitations;
+        }
+        candidates.push({ scope: value, entry: saved, invitationWitnesses,
           placement: { id, key: observed.placement.key } });
       }
       const handle = Object.freeze(Object.create(null));
@@ -628,11 +765,37 @@ export class PodGroupRegistry {
       for (const candidate of batch.candidates) {
         try {
           await this.#assertBoth(candidate.scope);
-          const retained = await io(() => this.#point.isOwnedRetained(candidate.scope, candidate.placement));
+          if (candidate.planScope) await this.#assertBoth(candidate.planScope);
+          const retained = await io(() => candidate.scope.kind === 'plan-participation'
+            ? this.#point.isPlanParticipantRetained(candidate.scope, candidate.placement, candidate.binding)
+            : this.#point.isOwnedRetained(candidate.scope, candidate.placement));
           if (retained === false) continue;
           if (retained !== true) throw corrupt();
           await this.#assertBoth(candidate.scope);
-          entries.push(candidate.entry);
+          if (candidate.planScope) await this.#assertBoth(candidate.planScope);
+          let entry = candidate.entry;
+          if (candidate.invitationWitnesses !== undefined) {
+            const retainedInvitations = [];
+            for (const witness of candidate.invitationWitnesses) {
+              try {
+                await this.#assertBoth(witness.scope);
+                const retained = await io(() => this.#point.isPlanParticipantRetained(witness.scope, candidate.placement, witness.binding));
+                if (retained === false) continue;
+                if (retained !== true) throw corrupt();
+                await this.#assertBoth(witness.scope); retainedInvitations.push(witness.invitation);
+              } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+            }
+            entry = { ...entry }; delete entry.invitations;
+            if (retainedInvitations.length) entry.invitations = retainedInvitations;
+            // Recipient metadata can await after the plan's first retention
+            // observation. Never return its cached body if that plan was removed.
+            await this.#assertBoth(candidate.scope);
+            const planRetained = await io(() => this.#point.isOwnedRetained(candidate.scope, candidate.placement));
+            if (planRetained === false) continue;
+            if (planRetained !== true) throw corrupt();
+            await this.#assertBoth(candidate.scope);
+          }
+          entries.push(entry);
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
       const position = cursor(batch.nextCursor, author(owner));
@@ -681,7 +844,7 @@ export class PodGroupRegistry {
     for (const id of selected) {
       const value = snapshot.refs[id];
       if (value.state !== 'erased') {
-        const acknowledgement = await io(() => this.#point.erase(value));
+        const acknowledgement = await io(() => value.kind === 'plan-participation' ? this.#point.erasePlanParticipant(value) : this.#point.erase(value));
         if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
       }
       // Even an erased marker retains a route to the other witness: its worker

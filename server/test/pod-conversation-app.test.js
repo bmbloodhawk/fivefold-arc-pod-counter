@@ -37,7 +37,7 @@ async function fixture(t) {
     const { server } = createRealtimeServer({
       appEnv: 'staging', autoRecoverRooms: false, accountHistory,
       accountVerifier: { verify: async token => {
-        if (!['alice', 'bob', 'outsider'].includes(token)) throw Object.assign(new Error('Unauthorized'), { status: 401 });
+        if (!['alice', 'bob', 'carol', 'outsider'].includes(token)) throw Object.assign(new Error('Unauthorized'), { status: 401 });
         return { providerSubject: token };
       } },
       competitionStore, competitionEraser, podContentPrivacy: privacy, podConversationEnabled: true, ...options,
@@ -56,7 +56,8 @@ async function fixture(t) {
     };
     return Object.assign(request, { origin });
   }
-  return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id, databaseCalls: database.calls };
+  return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id, databaseCalls: database.calls,
+    joinMember: (account, displayName) => competitionEraser.joinPod(account, invite.token, { displayName }) };
 }
 
 test('App mounts the actual conversation only with working privacy and checks the current member', async t => {
@@ -309,4 +310,56 @@ test('mounted foreground delivery projects a new row for each viewer and closes 
     assert.deepEqual(await frame(), { type: 'closed' });
     assert.equal((await reader.read()).done, true);
   } finally { abort.abort(); }
+});
+
+test('Mounted private invitations stay on one meetup and recipient erasure leaves the organizer plan', async t => {
+  const f = await fixture(t);
+  const request = await f.open({ podChallengesEnabled: true });
+  assert.equal((await request(config)).data.podChallengesEnabled, true);
+  const carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(carol, 'Carol');
+  const outsider = await f.accountHistory.ensureAccount('outsider');
+  const client = (uid, targetAccountId) => {
+    const lease = { status: 'authorized', uid, targetAccountId, sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+    return createPodGroupRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+      getAccountToken: async () => uid, fetchImpl: (path, init) => fetch(request.origin + path, init) }).open(f.pod);
+  };
+  const organizer = client('alice', f.alice), recipient = client('bob', f.bob);
+  await Promise.all([organizer.opened, recipient.opened]);
+  const { data: { entry } } = await organizer.create({ kind: 'meetup', createRequestId: randomUUID(), content: {
+    title: 'Friday Commander', startsAt: 1_900_000_000_000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'public-venue', label: 'Shop' }, status: 'scheduled' } });
+  const path = conversation(f.pod, 'plans/' + entry.id + '/challenge/');
+  const post = (adapter, route, token, input) => adapter(path + route, { method: 'POST', token, input });
+  const rev = { planRevision: entry.revision };
+  const off = await f.open();
+  assert.equal((await post(off, 'state', 'bob', { ...rev, targetAccountId: f.bob })).status, 404);
+  const initial = (await recipient.challengeState(entry.id, rev)).data;
+  assert.equal(initial.state, 'none');
+  const target = { ...rev, memberId: initial.memberId };
+  const change = (handle, scope, operation, expectedVersion) => handle.changeChallenge(entry.id,
+    { ...scope, operation, expectedVersion, requestId: randomUUID() });
+  await change(recipient, rev, 'allow', 0);
+  assert.equal((await organizer.challengeState(entry.id, target)).data.state, 'available');
+  await change(organizer, target, 'invite', 1);
+  const interest = { ...rev, operation: 'interested', expectedVersion: 2, requestId: randomUUID() };
+  const received = await recipient.changeChallenge(entry.id, interest);
+  assert.deepEqual((await recipient.changeChallenge(entry.id, interest)).data, received.data);
+  assert.equal((await organizer.challengeState(entry.id, target)).data.state, 'interested');
+  assert.equal((await post(request, 'state', 'outsider', { ...rev, targetAccountId: outsider })).status, 403);
+  assert.equal((await post(request, 'state', 'carol', { ...target, targetAccountId: carol })).status, 403);
+  assert.equal((await post(request, 'change', 'carol', { ...interest, memberId: initial.memberId, targetAccountId: carol })).status, 403);
+  const publicPage = await request(conversation(f.pod, 'history'), { method: 'POST', token: 'carol', input: { targetAccountId: carol } });
+  assert.equal(publicPage.data.data.entries[0].id, entry.id);
+  assert.doesNotMatch(JSON.stringify(publicPage.data), /interested|plan-participation|memberId|invited|actorKey/);
+  assert.equal((await change(recipient, rev, 'withdraw', 3)).data.state, 'withdrawn');
+  // Roll back exposure on the compatible reader/eraser with consent and replies already stored.
+  const exported = await off('/api/account/export/pod-content', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob } });
+  assert.equal(exported.status, 200);
+  assert.match(JSON.stringify(exported.data.data.entries), /withdrawn/);
+  assert.equal((await off('/api/account', { method: 'DELETE', token: 'bob',
+    input: { deletionId: randomUUID(), targetAccountId: f.bob } })).status, 204);
+  const survivor = (await organizer.history()).data.entries[0];
+  assert.deepEqual(survivor, entry);
+  recipient.close(); organizer.close();
 });

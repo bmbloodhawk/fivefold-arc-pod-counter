@@ -42,6 +42,7 @@ class ViewNode extends ViewEvents {
   set innerHTML(value) { if (value !== '') throw new Error('View fixture forbids HTML interpretation.'); this.replaceChildren(); } get innerHTML() { return this.textContent; }
   append(...nodes) { for (let node of nodes) { if (typeof node === 'string') { const text = new ViewNode('#text', this.ownerDocument); text.textContent = node; node = text; } node.remove(); node.parentNode = this; this.children.push(node); } }
   appendChild(node) { this.append(node); return node; }
+  insertBefore(node, reference) { if (reference === null) return this.appendChild(node); node.remove(); const index = this.children.indexOf(reference); if (index < 0) throw new Error('Missing reference'); this.children.splice(index, 0, node); node.parentNode = this; return node; }
   prepend(...nodes) { const old = [...this.children]; this.replaceChildren(...nodes, ...old); }
   replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this._text = ''; this.append(...nodes); }
   remove() { if (this.parentNode) { const index = this.parentNode.children.indexOf(this); if (index >= 0) this.parentNode.children.splice(index, 1); this.parentNode = null; } }
@@ -495,4 +496,51 @@ test('conversation explicit page reads retain intervening stream rows and older-
   const created = f.root.querySelectorAll('article').find(el => el.dataset.entryId === viewId('message', 'c'));
   viewButton(created, 'Remove').click(); await settleView(); streams[0].onEntry(viewEntry('c', 'Own older-page send'));
   assert.equal(f.root.querySelectorAll('article').some(el => el.dataset.entryId === viewId('message', 'c')), false); mounted.close();
+});
+
+test('Private meetup controls load only the chosen row and clear a late reply after account switch', async () => {
+  const row = viewEntry('a', 'Friday plan', { kind: 'meetup', isMine: false }), f = viewFixture([row]);
+  const waiting = deferredView(); let reads = 0;
+  f.handle.challengeState = async (id, options) => { reads++; assert.equal(id, row.id); assert.deepEqual(options, { planRevision: row.revision }); return waiting.promise; };
+  const mounted = f.mount({ challengeContext: { viewerMemberId: 'member_b', members: [] } }); await mounted.ready;
+  assert.equal(reads, 0);
+  viewButton(f.root, 'Private invitation').click();
+  assert.equal(reads, 1);
+  f.setCurrent(false);
+  waiting.resolve({ data: { state: 'invited', version: 2, memberId: 'member_b' } }); await settleView();
+  assert.equal(f.root.textContent, ''); assert.equal(f.calls.close, 1);
+});
+
+test('An organizer picks one active player before the private invitation lookup', async () => {
+  const row = viewEntry('a', 'Friday plan', { kind: 'meetup', isMine: true }), f = viewFixture([row]);
+  const reads = [], writes = [];
+  f.handle.challengeState = async (id, options) => { reads.push([id, options]); return { data: { memberId: options.memberId, state: 'available', version: 1 } }; };
+  f.handle.changeChallenge = async (id, input) => { writes.push([id, input]); return { data: { memberId: input.memberId, state: 'invited', version: 2 } }; };
+  const mounted = f.mount({ challengeContext: { viewerMemberId: 'member_a', members: [{ id: 'member_b', name: 'Bob' }] } }); await mounted.ready;
+  viewButton(f.root, 'Invite a player').click();
+  assert.equal(reads.length, 0);
+  const pick = f.root.querySelector('select[name="challengeMember"]'); pick.value = 'member_b'; pick.dispatchEvent({ type: 'change' }); await settleView();
+  assert.deepEqual(reads, [[row.id, { planRevision: row.revision, memberId: 'member_b' }]]);
+  viewButton(f.root, 'Send invitation').click(); assert.match(f.root.textContent, /Updating private invitation/); await settleView();
+  assert.deepEqual(writes, [[row.id, { planRevision: row.revision, memberId: 'member_b', operation: 'invite', expectedVersion: 1, requestId: 'view_request_1' }]]);
+  assert.match(f.root.textContent, /Invitation sent/); mounted.close();
+});
+
+test('A private ambiguous reply offers the same attempt in its own panel and clears on revised history', async () => {
+  const row = viewEntry('a', 'Friday plan', { kind: 'meetup', isMine: false }), f = viewFixture([row]);
+  f.handle.challengeState = async () => ({ data: { memberId: 'member_b', state: 'invited', version: 2 } });
+  let writes = 0;
+  f.handle.changeChallenge = async () => { writes++; throw Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' }); };
+  f.behavior.retry = async () => ({ data: { memberId: 'member_b', state: 'interested', version: 3 } });
+  const mounted = f.mount({ challengeContext: { viewerMemberId: 'member_b', members: [] } }); await mounted.ready;
+  viewButton(f.root, 'Private invitation').click(); await settleView();
+  viewButton(f.root, 'Interested').click(); await settleView();
+  const panel = f.root.querySelector('fieldset'); assert.match(panel.textContent, /may have applied/);
+  const again = viewButton(panel, 'Retry same invitation update'); assert.equal(again.hidden, false); again.click();
+  assert.match(panel.textContent, /Retrying the same private invitation update/); await settleView();
+  assert.match(panel.textContent, /You marked yourself interested/); assert.equal(writes, 1); assert.equal(f.calls.retry.length, 1);
+  f.behavior.history = async () => viewDTO([{ ...row, revision: row.revision + 1, content: { ...row.content, startsAt: row.content.startsAt + 3600000 } }]);
+  viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.equal(f.root.querySelector('fieldset'), null); assert.doesNotMatch(f.root.textContent, /You marked yourself interested/);
+  mounted.close();
 });

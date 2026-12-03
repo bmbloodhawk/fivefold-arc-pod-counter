@@ -2187,7 +2187,7 @@ function createPodConversationAdmission(now = Date.now) {
     if (minute !== current) { minute = current; total = 0; bySubject.clear(); }
     if (total >= 1200) return false;
     const budget = bySubject.get(subject) ?? { read: 0, write: 0 };
-    const category = ['open', 'history', 'subscribe'].includes(operation) ? 'read' : 'write';
+    const category = ['open', 'history', 'subscribe', 'challengeState'].includes(operation) ? 'read' : 'write';
     const limit = category === 'read' ? 60 : 20;
     if (budget[category] >= limit) return false;
     budget[category]++;
@@ -2282,6 +2282,7 @@ export function createRealtimeServer(options = {}) {
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const personalExportAuthority = podContentExport ? new ExistingAccountAuthority({ accountHistory }) : null;
   const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
+  const challengeEnabled = conversationEnabled && options.podChallengesEnabled === true;
   const feedEnabled = options.podFeedEnabled === true && podPrivacyReady && Boolean(competitions);
   const podConversation = conversationEnabled || feedEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
@@ -2417,7 +2418,7 @@ export function createRealtimeServer(options = {}) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await podLive.route(req, res, url)) return;
-          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled,
+          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
           if (conversation) {
@@ -2431,7 +2432,7 @@ export function createRealtimeServer(options = {}) {
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled });
+          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled });
         }
         return await roomJson(res, response.status, response.data);
       }

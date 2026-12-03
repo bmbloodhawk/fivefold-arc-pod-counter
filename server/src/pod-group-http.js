@@ -51,7 +51,18 @@ const edit = { operation: 'edit', method: 'PATCH', serviceMethod: 'reviseOwnById
 const cancel = { operation: 'cancel', method: 'POST', serviceMethod: 'cancelOwnById', required: ['targetAccountId', 'requestId', 'expectedRevision'] };
 const remove = { operation: 'remove', method: 'DELETE', serviceMethod: 'remove', required: ['targetAccountId'] };
 
+const participation = { operation: 'challengeState', method: 'POST', serviceMethod: 'challengeState',
+  required: ['targetAccountId', 'planRevision'], optional: ['memberId'] };
+const changeParticipation = { ...participation, operation: 'changeChallenge', serviceMethod: 'changeChallenge',
+  required: [...participation.required, 'operation', 'expectedVersion', 'requestId'] };
+const challengeStates = Object.freeze({ allow: 'available', invite: 'invited', interested: 'interested', decline: 'declined', withdraw: 'withdrawn' });
+const isMemberId = value => typeof value === 'string' && /^member_[A-Za-z0-9_-]{1,93}$/.test(value);
+
 function match(parts, method) {
+  if (parts.length === 4 && parts[0] === 'plans' && /^plan_[a-f0-9]{64}$/.test(parts[1]) && parts[2] === 'challenge') {
+    if (parts[3] === 'state') return participation;
+    if (parts[3] === 'change') return changeParticipation;
+  }
   if (parts.length === 1) {
     if (parts[0] === 'open') return open;
     if (parts[0] === 'history') return history;
@@ -98,6 +109,14 @@ function capture(route, { podId, id, parentId, feed }, body) {
   const { targetAccountId: target, ...input } = body;
   const context = parentId ? { podId, parentId } : { podId };
   if (route.operation !== 'open' && !accountId(target)) throw new TypeError();
+  if (route === participation || route === changeParticipation) {
+    if (!Number.isInteger(input.planRevision) || input.planRevision < 1 || input.planRevision > 128
+      || Object.hasOwn(input, 'memberId') && !isMemberId(input.memberId)) throw new TypeError();
+    if (route === changeParticipation && (typeof input.operation !== 'string' || !Object.hasOwn(challengeStates, input.operation)
+      || !Number.isSafeInteger(input.expectedVersion) || input.expectedVersion < 0
+      || typeof input.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(input.requestId))) throw new TypeError();
+    return { target, input: { podId, planId: id, ...input }, challenge: { ...input } };
+  }
   if (route.operation === 'open' || route.operation === 'history') {
     capturePage(feed, podId, parentId, input);
     return { target, input: { ...context, ...input } };
@@ -160,13 +179,22 @@ function validPageRow(entry, { podId, feed, parentId }) {
   return memberRow(podId, entry, feed, parentId);
 }
 
-function publicResult(route, { target, podId, id, expectedEntry, limit, direction, feed, parentId }, value) {
+function publicResult(route, { target, podId, id, expectedEntry, challenge, limit, direction, feed, parentId }, value) {
   // Detach the JSON result before inspecting it. A later change to a source
   // object cannot add fields between validation and HTTP serialization.
   const result = structuredClone(value);
   if (!fields(result, ['targetAccountId', 'data']) || !accountId(result.targetAccountId)
     || route.operation !== 'open' && result.targetAccountId !== target || result.data?.podId !== podId) throw new TypeError();
   const { data } = result;
+  if (challenge) {
+    if (!fields(data, ['podId', 'planId', 'planRevision', 'memberId', 'state', 'version'])
+      || data.planId !== id || data.planRevision !== challenge.planRevision || !isMemberId(data.memberId)
+      || challenge.memberId && data.memberId !== challenge.memberId || !Number.isSafeInteger(data.version) || data.version < 0
+      || !['none', ...Object.values(challengeStates)].includes(data.state)
+      || route === changeParticipation && (data.state !== challengeStates[challenge.operation]
+        || data.version !== challenge.expectedVersion + 1)) throw new TypeError();
+    return result;
+  }
   const identity = parentId ? ['podId', 'parentId'] : ['podId'];
   if (data.parentId !== parentId) throw new TypeError();
   if (route.operation === 'open' || route.operation === 'history') {
@@ -189,7 +217,7 @@ function publicResult(route, { target, podId, id, expectedEntry, limit, directio
 
 // Feed and Conversation share transport gates. Their route-specific captures
 // and receipt checks keep their kinds and physical pages separate.
-export async function podGroupRoute({ req, url, enabled, feedEnabled, verifySubject, readBody, admit, service }) {
+export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, verifySubject, readBody, admit, service }) {
   const path = prefix.exec(url.pathname);
   if (!path && !prefix.test(req.url ?? '')) return null;
   const feed = path?.[2] === 'feed';
@@ -198,7 +226,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, verifySubj
   const podId = path[1], parts = url.pathname.slice(path[0].length).split('/');
   if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
   const route = (feed ? matchFeed : match)(parts, req.method);
-  if (!route) return missing();
+  if (!route || (route === participation || route === changeParticipation) && challengeEnabled !== true) return missing();
   if (route.method !== req.method) return error(405, 'GROUP_HTTP_METHOD', 'Unsupported conversation method.');
   if (typeof verifySubject !== 'function' || typeof readBody !== 'function' || typeof admit !== 'function'
     || typeof service?.[route.serviceMethod] !== 'function') return unavailable();
@@ -233,9 +261,9 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, verifySubj
   try { captured = capture(route, point, body); }
   catch { return invalid(); }
   // Receipt expectations are private to the router across service I/O.
-  const context = { ...point, target: captured.target, expectedEntry: captured.expectedEntry,
+  const context = { ...point, target: captured.target, expectedEntry: captured.expectedEntry, challenge: captured.challenge,
     limit: captured.input.limit, direction: captured.input.direction };
-  const mutation = route.operation !== 'open' && route.operation !== 'history';
+  const mutation = route.operation !== 'open' && route.operation !== 'history' && route !== participation;
   let value;
   try {
     value = route.operation === 'open' ? await service[route.serviceMethod](subject, captured.input)

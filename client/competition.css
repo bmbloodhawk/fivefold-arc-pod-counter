@@ -122,6 +122,10 @@
 .pod-group-view .pod-group-pagination > button { flex: 0 1 auto; inline-size: fit-content; min-inline-size: min(100%, 5rem); }
 .pod-group-view form { display: grid; gap: 12px; min-inline-size: 0; margin: 0; padding: 12px; border: 1px solid var(--muted); border-radius: 10px; }
 .pod-group-view label { display: grid; gap: 6px; min-width: 0; }
+.pod-plan-invitation { display: grid; gap: .6rem; min-inline-size: 0; margin: .75rem 0 0; padding: .75rem; border: 1px solid var(--line); border-radius: 8px; }
+.pod-plan-invitation legend { padding-inline: .25rem; font-weight: 700; }
+.pod-plan-invitation [aria-live] { display: flex; flex-wrap: wrap; gap: .5rem; }
+.pod-plan-invitation [aria-live] p { flex-basis: 100%; }
 .pod-group-view textarea { min-height: 7rem; resize: vertical; }
 .pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
 

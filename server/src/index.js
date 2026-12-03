@@ -80,6 +80,7 @@ const { server, service, competitions, competitionTables } = createRealtimeServe
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
+  podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
   podFeedEnabled: podPrivacyRequired && podFeedMode === 'on',
 });
 const competitionRecovery = competitions ? new CompetitionRecovery({ domain: competitions, tables: competitionTables }) : null;

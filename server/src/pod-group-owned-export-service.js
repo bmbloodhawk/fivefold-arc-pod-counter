@@ -27,12 +27,15 @@ function captureOptions(input) {
   } catch { throw safeSourceFailure({ code: 'GROUP_EXPORT_INPUT' }); }
 }
 const row = entry => {
+  if (entry.kind === 'plan-participation') return { kind: entry.kind, podId: entry.podId, planId: entry.planId, memberId: entry.memberId,
+    state: entry.state, version: entry.version, planRevision: entry.planRevision };
   const parent = entry.kind === 'comment' ? { parentId: entry.parentId } : {};
   if (entry.state === 'body-unobserved') return { id: entry.id, podId: entry.podId, kind: entry.kind, ...parent, state: 'body-unobserved' };
   if (entry.state !== undefined && entry.state !== 'staged') throw safeSourceFailure({ code: 'GROUP_EXPORT_UNAVAILABLE' });
   return { id: entry.id, podId: entry.podId, kind: entry.kind, ...parent, createdAt: entry.createdAt,
     updatedAt: entry.updatedAt, revision: entry.revision, content: structuredClone(entry.content),
-    ...(entry.state === 'staged' ? { state: 'staged' } : {}) };
+    ...(entry.state === 'staged' ? { state: 'staged' } : {}),
+    ...(entry.kind === 'meetup' && Object.hasOwn(entry, 'invitations') ? { invitations: structuredClone(entry.invitations) } : {}) };
 };
 
 // Unused owned-content reader. A trusted caller verifies the provider subject

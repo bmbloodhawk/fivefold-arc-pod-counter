@@ -191,6 +191,125 @@ export class PodGroupService {
     return { targetAccountId: accountId, data: format(result, accountId, finalMembership.member.role === 'admin') };
   }
 
+  async #challengeIdentities(ids) {
+    if (this.competitions.identityStore) {
+      for (const id of new Set(ids)) if (!await this.competitions.identityStore.profile(id)) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      return;
+    }
+    // Known identities point directly to their hashed account binding. Never
+    // search accounts backwards or acquire aliases to authorize a recipient.
+    const directory = await this.competitions.directory();
+    for (const id of new Set(ids)) {
+      const profile = directory.identities[id];
+      if (!profile) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      const key = profile.accountKey;
+      if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+      if (directory.closed[key] || directory.accounts[key] !== id) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+    }
+  }
+
+  async #challenge(subject, target, input, change) {
+    fields(input, ['podId', 'planId', 'planRevision', ...(change ? ['operation', 'expectedVersion', 'requestId'] : [])], ['memberId']);
+    const { podId, planId, planRevision, memberId, operation, expectedVersion, requestId } = input;
+    const organizer = Object.hasOwn(input, 'memberId');
+    const id = captureGroupId({ podId, id: planId });
+    if (id.kind !== 'meetup' || !Number.isInteger(planRevision) || planRevision < 1 || planRevision > 128
+      || organizer && (typeof memberId !== 'string' || !/^member_[A-Za-z0-9_-]{1,93}$/.test(memberId))
+      || change && (!['allow', 'invite', 'interested', 'decline', 'withdraw'].includes(operation)
+        || !Number.isSafeInteger(expectedVersion) || expectedVersion < 0 || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(requestId))) throw invalid();
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    if (change && (organizer ? operation !== 'invite' : operation === 'invite')) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+    const denied = () => safeFailure({ code: 'COMPETITION_ACCESS' });
+    const epoch = member => {
+      const value = member?.membershipRevision === undefined ? 0 : member.membershipRevision;
+      if (!Number.isSafeInteger(value) || value < 0) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+      return value;
+    };
+    const active = member => member?.kind === 'member' && member.status === 'active';
+    let viewer, initialScope, literalScope, placement, binding, context;
+    const checkViewer = checked => {
+      const value = { identity: checked.member.identityId, id: checked.member.id, epoch: epoch(checked.member) };
+      if (!viewer) { viewer = value; initialScope = checked.scope; }
+      else if (viewer.identity !== value.identity || viewer.id !== value.id || viewer.epoch !== value.epoch) throw denied();
+    };
+    const checkMembers = scope => {
+      const host = scope.members[binding.hostId], recipient = scope.members[binding.memberId];
+      if (!active(host) || host.identityId !== binding.hostIdentity || epoch(host) !== binding.hostEpoch
+        || !active(recipient) || recipient.identityId !== binding.memberIdentity || epoch(recipient) !== binding.memberEpoch) throw denied();
+    };
+    const observe = async current => {
+      const checked = await this.#member(current, podId); checkViewer(checked);
+      if (!literalScope) return;
+      try {
+        const hostIdentity = await this.competitions.identity(literalScope.ownerId);
+        const host = Object.values(checked.scope.members).find(row => row.identityId === hostIdentity);
+        const recipient = checked.scope.members[organizer ? memberId : viewer.id];
+        if (!active(host) || !active(recipient) || host.id === recipient.id || hostIdentity === recipient.identityId
+          || organizer && (literalScope.ownerId !== current || viewer.identity !== hostIdentity)
+          || !organizer && (literalScope.ownerId === current || recipient.identityId !== viewer.identity)) throw denied();
+        const next = { hostId: host.id, hostIdentity, hostEpoch: epoch(host), memberId: recipient.id,
+          memberIdentity: recipient.identityId, memberEpoch: epoch(recipient) };
+        if (!binding) {
+          binding = next;
+          // A held plan lookup cannot adopt a membership that rejoined while it waited.
+          checkMembers(initialScope);
+          context = Object.freeze({ podId, planId, planRevision, memberId: binding.memberId, hostEpoch: binding.hostEpoch, memberEpoch: binding.memberEpoch,
+            ...(change ? { operation, expectedVersion, requestId } : {}) });
+        } else if (Object.keys(binding).some(key => binding[key] !== next[key])) throw denied();
+        await this.#challengeIdentities([hostIdentity, recipient.identityId]);
+        if (await this.competitions.identity(literalScope.ownerId) !== hostIdentity) throw denied();
+        const final = await this.#member(current, podId); checkViewer(final); checkMembers(final.scope);
+      } finally {
+        // Requester closure outranks an interrupted foreign identity observation.
+        if (await this.competitions.identity(current) !== viewer.identity) throw denied();
+      }
+    };
+    let accountId, result, failure, failed = false;
+    const purpose = change ? 'change' : 'read';
+    try {
+      const completed = await this.authority.run(subject, target, { capture: false }, async current => {
+        accountId = current; await observe(current);
+        try {
+          const found = await this.registry.resolvePublished(podId, planId);
+          if (!found) throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+          if (found.scope.podId !== podId || found.scope.kind !== 'meetup' || found.entry.id !== planId || found.entry.kind !== 'meetup'
+            || found.entry.ownerId !== found.scope.ownerId || found.placement?.id !== planId || typeof found.placement.key !== 'string') throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+          literalScope = captureGroupScope(found.scope); placement = Object.freeze({ ...found.placement });
+          await observe(current);
+          if (found.entry.revision !== planRevision) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
+          if (found.entry.content.status !== 'scheduled') throw safeFailure({ code: 'GROUP_CONTENT_ERASED' });
+          // Lookup waits cannot authorize a write to a replaced frozen account.
+          const executed = await this.authority.run(subject, target, { capture: false }, async actor => {
+            await observe(actor);
+            let saved, sourceFailure, sourceFailed = false;
+            try { saved = change ? await this.registry.changePlanParticipant(context, placement, !organizer && operation === 'allow' ? actor : undefined)
+              : await this.registry.readPlanParticipant(context, placement); }
+            catch (error) { sourceFailure = error; sourceFailed = true; }
+            await observe(actor);
+            if (sourceFailed) throw sourceFailure;
+            return this.registry.prepareMemberPlanParticipant(actor, purpose, context, placement, saved);
+          });
+          return executed.data;
+        } catch (error) { await observe(current); throw error; }
+      });
+      result = completed.data;
+    } catch (error) { failure = safeFailure(error); failed = true; }
+    if (accountId !== undefined) {
+      try { await observe(accountId); }
+      catch (error) { if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = safeFailure(error); failed = true; } }
+    }
+    if (failed) throw failure;
+    try { result = await this.registry.finalizeMemberPlanParticipant(accountId, purpose, context, result); }
+    catch (error) { const safe = safeFailure(error); throw safe.status === 400 ? safeFailure({ code: 'GROUP_CONTENT_STORAGE' }) : safe; }
+    if (!plain(result) || Object.keys(result).length !== 2 || !['none', 'available', 'invited', 'interested', 'declined', 'withdrawn'].includes(result.state)
+      || !Number.isSafeInteger(result.version) || result.version < 0) throw safeFailure({ code: 'GROUP_CONTENT_STORAGE' });
+    const concealed = organizer && ['none', 'declined', 'withdrawn'].includes(result.state);
+    return { targetAccountId: accountId, data: { podId, planId, planRevision, memberId: binding.memberId,
+      state: concealed ? 'none' : result.state, version: concealed ? 0 : result.version } };
+  }
+  async challengeState(subject, target, input) { return this.#challenge(subject, target, input, false); }
+  async changeChallenge(subject, target, input) { return this.#challenge(subject, target, input, true); }
+
   async #history(subject, target, input, capture) {
     fields(input, ['podId'], ['limit', 'cursor', 'direction']);
     const { podId, ...page } = input;

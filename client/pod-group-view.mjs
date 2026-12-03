@@ -56,11 +56,12 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, unsubscribe, observer, subscription;
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0;
+  let invitation = null;
   const incoming = new Map(), removedIds = new Set();
   function node(tag, value, className) {
     const el = doc.createElement(tag);
@@ -94,6 +95,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (mounted.get(root) === owner) mounted.delete(root);
     for (const form of forms) for (const el of Object.values(form.inputs)) el.value = '';
     forms.clear(); entries = []; recent = []; trail = []; edit = action = uncertain = null; rowControls.length = 0;
+    invitation?.panel.replaceChildren(); invitation = null;
     delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
     section.replaceChildren(); section.remove();
@@ -177,8 +179,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function controls() {
     if (!live()) return;
     const busy = !ready || reading || Boolean(action);
+    if (invitation) {
+      for (const el of invitation.panel.querySelectorAll('button,select')) disable(el, busy || Boolean(uncertain) && el !== invitation.retry);
+      invitation.retry.hidden = !uncertain || uncertain.invitation !== invitation;
+    }
     disable(refresh, busy); disable(older, busy || !nextCursor); disable(newer, busy || trail.length === 1);
-    retry.hidden = !uncertain; disable(retry, busy);
+    retry.hidden = !uncertain || Boolean(uncertain.invitation); disable(retry, busy);
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
     for (const form of forms) disable(form.submit, busy || Boolean(uncertain));
   }
@@ -282,6 +288,90 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     endEdit(); edit = makeForm(row.kind, row); editor.append(edit.form);
     (edit.inputs.text ?? edit.inputs.title).focus(); controls();
   }
+  function openInvitation(row, trigger) {
+    const panel = node('fieldset', undefined, 'pod-plan-invitation');
+    panel.append(node('legend', 'Private invitation'));
+    invitation?.panel.remove();
+    const output = node('div'), notice = node('p');
+    notice.setAttribute('role', 'status');
+    const selected = { row, panel, output, notice, member: null, read: 0 };
+    selected.retry = button('Retry same invitation update', () => {
+      if (invitation === selected && uncertain?.invitation === selected) run(uncertain, true);
+    });
+    selected.retry.hidden = true;
+    invitation = selected;
+    output.setAttribute('aria-live', 'polite'); output.tabIndex = -1;
+    const here = () => live() && invitation === selected;
+    function show(data) {
+      if (!here()) return;
+      if (data.memberId !== (row.isMine ? selected.member : challengeContext.viewerMemberId)) {
+        output.replaceChildren(node('p', 'This invitation is unavailable.'));
+        return;
+      }
+      const restoreFocus = output.contains(doc.activeElement);
+      const labels = row.isMine ? {
+        none: 'No invitation available.', available: 'This player allows an invitation for this meetup.',
+        invited: 'Invitation sent.', interested: 'This player is interested.',
+      } : {
+        none: 'Allow this organizer to invite you to this version of the meetup.',
+        available: 'You allow an invitation for this meetup.', invited: 'The organizer invited you to this meetup.',
+        interested: 'You marked yourself interested.', declined: 'You declined the invitation.', withdrawn: 'You withdrew.',
+      };
+      output.replaceChildren(node('p', labels[data.state] ?? 'No invitation available.'));
+      const choices = row.isMine
+        ? (data.state === 'available' ? [['invite', 'Send invitation']] : [])
+        : ({
+          none: [['allow', 'Allow invitation']], declined: [['allow', 'Allow invitation']], withdrawn: [['allow', 'Allow invitation']],
+          available: [['withdraw', 'Withdraw permission']], invited: [['interested', 'Interested'], ['decline', 'Decline'], ['withdraw', 'Withdraw']],
+          interested: [['withdraw', 'Withdraw']],
+        }[data.state] ?? []);
+      for (const [operation, label] of choices) {
+        const el = button(label, () => {
+          if (!here() || action || uncertain || reading || !output.contains(el)) return;
+          const input = { planRevision: row.revision, ...(row.isMine ? { memberId: selected.member } : {}),
+            operation, expectedVersion: data.version, requestId: createId() };
+          run({ operation: 'changeChallenge', invitation: selected, send: () => handle.changeChallenge(row.id, input), received: show });
+        });
+        output.append(el);
+      }
+      if (restoreFocus) output.focus({ preventScroll: true });
+    }
+    async function check() {
+      if (!here() || action || uncertain || reading) return;
+      const generation = ++selected.read;
+      notice.textContent = ''; output.replaceChildren();
+      if (row.isMine && !selected.member) return;
+      output.textContent = 'Checking invitation…';
+      try {
+        const result = await handle.challengeState(row.id, { planRevision: row.revision, ...(row.isMine ? { memberId: selected.member } : {}) });
+        if (here() && generation === selected.read) show(result.data);
+      } catch {
+        if (here() && generation === selected.read) output.textContent = 'Could not check this invitation.';
+      }
+    }
+    if (row.isMine) {
+      const label = node('label', 'Player in this Pod');
+      const picker = select([['', 'Choose a player'], ...challengeContext.members.map(member => [member.id, member.name])]);
+      picker.name = 'challengeMember';
+      picker.addEventListener('change', () => {
+        if (!here() || action || uncertain || reading) return;
+        selected.member = challengeContext.members.some(member => member.id === picker.value) ? picker.value : null;
+        void check();
+      });
+      label.append(picker); panel.append(label);
+    }
+    panel.append(output, notice, selected.retry, node('p', 'Interest does not reserve a place or a table seat.'), button('Check invitation', check),
+      button('Close invitation', () => {
+        if (here() && !reading && !action && !uncertain) {
+          invitation = null; panel.remove();
+          rowControls.find(el => el.dataset.entryId === row.id && el.textContent === trigger.textContent)?.focus();
+        }
+      }));
+    trigger.closest('article').append(panel);
+    if (row.isMine) panel.querySelector('select').focus();
+    else { panel.tabIndex = -1; panel.focus(); void check(); }
+  }
+
   function drawRows() {
     if (!live()) return;
     const scroll = list.scrollTop, hostScroll = root.scrollTop, focused = doc.activeElement;
@@ -291,6 +381,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     rowControls.length = 0;
     const rows = recent.length ? [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt
       || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)) : entries;
+    if (invitation && !rows.some(row => row.id === invitation.row.id && row.revision === invitation.row.revision && row.content.status === 'scheduled')) {
+      if (uncertain?.invitation === invitation || action?.invitation === invitation) { unavailable(); return; }
+      invitation.panel.remove(); invitation = null;
+    }
+    const panelArticle = invitation?.panel.closest('article');
     const nodes = rows.map(row => {
       const item = node('article'); item.dataset.entryId = row.id;
       item.append(node('strong', row.author.label));
@@ -307,17 +402,32 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const actions = node('div', undefined, 'pod-group-actions');
       function addAction(label, operation) {
         const el = button(label, () => {
-          if (!reading && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation();
+          if (!reading && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation(el);
         });
         el.dataset.entryId = row.id; actions.append(el); rowControls.push(el);
+      }
+      if (challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
+        addAction(row.isMine ? 'Invite a player' : 'Private invitation', trigger => openInvitation(row, trigger));
       }
       if (row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
       if (row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && row.actions.cancel) addAction('Cancel meetup', () => run({ operation: 'cancel',
         send: () => handle.cancel(row.id, { requestId: createId(), expectedRevision: row.revision }) }));
       if (row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
-      item.append(actions); return item;
+      item.append(actions);
+      if (invitation?.row.id === row.id && panelArticle?.parentNode === list) {
+        // Keep the open picker and its focused control connected during a live update.
+        for (const child of [...panelArticle.children]) if (child !== invitation.panel) child.remove();
+        for (const child of [...item.children]) panelArticle.insertBefore(child, invitation.panel);
+        return panelArticle;
+      }
+      return item;
     });
-    list.replaceChildren(...(nodes.length ? nodes : [node('p', 'No posts on this page.')]));
+    if (panelArticle && nodes.includes(panelArticle)) {
+      for (const old of [...list.children]) if (old !== panelArticle) old.remove();
+      const index = nodes.indexOf(panelArticle);
+      for (const item of nodes.slice(0, index)) list.insertBefore(item, panelArticle);
+      list.append(...nodes.slice(index + 1));
+    } else list.replaceChildren(...(nodes.length ? nodes : [node('p', 'No posts on this page.')]));
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
     if (live()) {
       list.scrollTop = scroll; root.scrollTop = hostScroll;
@@ -344,6 +454,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || (uncertain && (!again || job !== uncertain))) return;
     action = job; controls();
+    if (job.invitation) job.invitation.notice.textContent = again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
     let revealId;
     if (job.operation === 'create') {
       status.textContent = again ? 'Retrying the same request…' : 'Sending…';
@@ -354,6 +465,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const result = await (again ? handle.retry() : job.send());
       if (!live() || action !== job) return;
       uncertain = null;
+      if (job.operation === 'changeChallenge') {
+        if (job.invitation === invitation) job.received(result.data);
+        if (live() && invitation === job.invitation) job.invitation.notice.textContent = 'Private invitation updated.';
+        return;
+      }
       if (job.operation === 'remove') {
         rememberRemoved(result.data.id);
         entries = entries.filter(row => row.id !== result.data.id);
@@ -376,9 +492,14 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       delivery.textContent = ''; delivery.hidden = true;
       if (error?.code === 'POD_GROUP_UNKNOWN' || (again && (error?.code === 'POD_GROUP_UNAVAILABLE'
         || error?.code === 'GROUP_ROUTE_UNAVAILABLE' || error?.code?.startsWith('GROUP_HTTP_')))) {
-        uncertain = job; status.textContent = 'The change may have applied. Refresh to check, or retry the same request.';
+        uncertain = job;
+        if (job.invitation) job.invitation.notice.textContent = 'The update may have applied. You can retry the same invitation update.';
+        else status.textContent = 'The change may have applied. Refresh to check, or retry the same request.';
       } else {
         uncertain = null;
+        if (job.invitation && invitation === job.invitation) {
+          invitation.output.replaceChildren(); invitation.notice.textContent = 'Choose Check invitation for the current response.'; return;
+        }
         status.textContent = error?.code === 'POD_GROUP_INPUT' ? 'Check the fields and try again.'
           : 'Check the current conversation before making another change.';
       }

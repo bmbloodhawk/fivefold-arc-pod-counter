@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createPlanParticipation } from './pod-plan-participation.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -20,6 +21,7 @@ const corrupt = () => new GroupError('STORAGE', 503, 'Group content could not be
 const full = () => new GroupError('LIMIT', 409, 'That group content reached its revision storage limit.');
 const io = async operation => { try { return await operation(); } catch (error) { throw error instanceof GroupError ? error : corrupt(); } };
 const tombstone = () => ({ schemaVersion: 1, state: 'erased' });
+const participants = createPlanParticipation({ hash, invalid, conflict, erased, corrupt, full });
 
 function checkedScope(input) {
   if (!exact(input, ['podId', 'ownerId', 'createRequestId', 'kind', ...(input?.kind === 'comment' ? ['parentId'] : [])])) throw invalid();
@@ -77,7 +79,7 @@ function content(kind, input) {
 }
 function record(raw, podId, key) {
   if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'erased') return tombstone();
-  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest', ...(raw?.kind === 'comment' ? ['parentId'] : [])];
+  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest', ...(raw?.kind === 'comment' ? ['parentId'] : []), ...(raw?.kind === 'meetup' && Object.hasOwn(raw, 'participation') ? ['participation'] : [])];
   if (!exact(raw, fields) || raw.schemaVersion !== 1 || !['staged', 'published'].includes(raw.state)) throw corrupt();
   try {
     const scope = checkedScope({ podId, ownerId: raw.ownerId, createRequestId: raw.createRequestId, kind: raw.kind, ...(raw.kind === 'comment' ? { parentId: raw.parentId } : {}) });
@@ -92,11 +94,12 @@ function record(raw, podId, key) {
       revision: raw.revision, lastRequestId: raw.lastRequestId,
       requests: Object.fromEntries(Object.keys(raw.requests).sort().map(request => [request, true])), content: content(scope.kind, raw.content) };
     if (raw.bodyDigest !== bodyDigest(canonical, podId)) throw corrupt();
-    return { ...canonical, bodyDigest: raw.bodyDigest };
+    if (Object.hasOwn(raw, 'participation') && raw.state !== 'published') throw corrupt();
+    return { ...canonical, bodyDigest: raw.bodyDigest, ...(Object.hasOwn(raw, 'participation') ? { participation: participants.map(raw.participation) } : {}) };
   } catch { throw corrupt(); }
 }
 function bodyDigest(value, podId) {
-  const { state, bodyDigest: ignored, ...body } = value;
+  const { state, bodyDigest: ignored, participation: privateMetadata, ...body } = value;
   return hash({ podId, ...body, requests: Object.fromEntries(Object.keys(body.requests).sort().map(key => [key, true])) });
 }
 const sealed = (value, podId) => ({ ...value, bodyDigest: bodyDigest(value, podId) });
@@ -442,6 +445,111 @@ export class PodGroupStore {
     if (saved.state === 'erased' || saved.lastRequestId !== requestId || saved.revision !== expectedRevision + 1 || !sameContent(saved.content, savedContent)) throw corrupt();
     await this.#stillOpen(scope, found.key); return view(saved);
   }
+  #planPlacement(input, original) {
+    if (!exact(original, ['id', 'key']) || original.id !== input.planId || parsedKey(original.key)?.id !== input.planId) throw invalid();
+    return { id: original.id, key: original.key };
+  }
+  async #planLocator(input, original) {
+    const raw = await io(() => this.store.read(postLocatorPath(input.podId, input.planId)));
+    if (raw === null) throw unavailable();
+    const found = placement(raw, input.planId);
+    if (found.state === 'erased') throw erased();
+    if (original && found.key !== original.key) throw corrupt();
+    return found;
+  }
+  #scheduledPlan(raw, input, key) {
+    if (raw === null) throw unavailable();
+    const saved = record(raw, input.podId, key);
+    if (saved.state === 'erased') throw erased();
+    if (saved.kind !== 'meetup' || saved.id !== input.planId) throw corrupt();
+    if (saved.state !== 'published') throw unavailable();
+    if (saved.revision !== input.planRevision || saved.content.status !== 'scheduled') throw conflict();
+    return saved;
+  }
+  async inspectPlanParticipant(input, original) {
+    const value = participants.capture(input), fixed = this.#planPlacement(value, original);
+    await this.#planLocator(value, fixed);
+    const saved = this.#scheduledPlan(await io(() => this.store.read(bodyPath(value.podId, fixed.key))), value, fixed.key);
+    await this.#planLocator(value, fixed);
+    const selected = saved.participation?.[participants.key(value.memberId)];
+    return { ...participants.observe(selected, value), binding: selected?.state !== 'erased' ? selected?.binding ?? null : null };
+  }
+  async readPlanParticipant(input, original) {
+    const { state, version } = await this.inspectPlanParticipant(input, original); return { state, version };
+  }
+  async changePlanParticipant(input, original, binding) {
+    const value = participants.capture(input, true), fixed = this.#planPlacement(value, original);
+    await this.#planLocator(value, fixed);
+    const saved = await this.#change(bodyPath(value.podId, fixed.key), current => {
+      const plan = this.#scheduledPlan(current, value, fixed.key);
+      return { ...plan, participation: participants.change(plan.participation ?? {}, value, binding) };
+    }, raw => record(raw, value.podId, fixed.key));
+    await this.#planLocator(value, fixed);
+    return participants.observe(saved.participation[participants.key(value.memberId)], value);
+  }
+  async confirmPlanParticipant(input, original, expected, binding) {
+    const value = participants.capture(input), fixed = this.#planPlacement(value, original);
+    if (!exact(expected, ['state', 'version']) || !Number.isSafeInteger(expected.version) || expected.version < 0
+      || !['none', 'available', 'invited', 'interested', 'declined', 'withdrawn'].includes(expected.state)) throw invalid();
+    if (binding !== undefined && binding !== null) binding = participants.binding(binding);
+    await this.#planLocator(value, fixed);
+    const path = bodyPath(value.podId, fixed.key).slice(0, -5);
+    const state = await io(() => this.store.read(path + '/state.json'));
+    const revision = await io(() => this.store.read(path + '/revision.json'));
+    const status = await io(() => this.store.read(path + '/content/status.json'));
+    const raw = await io(() => this.store.read(path + '/participation/' + participants.key(value.memberId) + '.json'));
+    const slot = raw === null ? null : participants.slot(raw, participants.key(value.memberId));
+    const finalRevision = await io(() => this.store.read(path + '/revision.json'));
+    await this.#planLocator(value, fixed);
+    if (state === 'erased' || slot?.state === 'erased') throw erased();
+    if (!['published', 'staged'].includes(state) || !Number.isInteger(revision) || revision < 1 || revision > 128
+      || !Number.isInteger(finalRevision) || finalRevision < 1 || finalRevision > 128 || !['scheduled', 'cancelled'].includes(status)) throw corrupt();
+    if (state !== 'published' || revision !== value.planRevision || finalRevision !== value.planRevision || status !== 'scheduled') throw conflict();
+    const observed = participants.observe(slot, value);
+    if (observed.state !== expected.state || observed.version !== expected.version || binding && !participants.sameBinding(slot?.binding, binding)) throw conflict();
+    return true;
+  }
+  async readOwnedPlanParticipant(input) {
+    const value = participants.owned(input), token = participants.ownerBinding(value);
+    let found; try { found = await this.#planLocator(value); } catch (error) { if (['GROUP_CONTENT_UNAVAILABLE', 'GROUP_CONTENT_ERASED'].includes(error.code)) return null; throw error; }
+    const raw = await io(() => this.store.read(bodyPath(value.podId, found.key)));
+    if (raw === null) return null;
+    const saved = record(raw, value.podId, found.key);
+    if (saved.state === 'erased') return null;
+    const selected = saved.participation?.[participants.key(value.memberId)];
+    if (!selected || selected.state === 'erased' || !participants.sameBinding(selected.binding, token)) return null;
+    try { await this.#planLocator(value, found); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
+    return { entry: { ...selected.self }, binding: token,
+      planScope: checkedScope({ podId: value.podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: 'meetup' }), placement: { id: value.planId, key: found.key } };
+  }
+  async isPlanParticipantRetained(input, original, binding) {
+    const value = participants.owned(input), fixed = this.#planPlacement(value, original), token = participants.ownerBinding(value);
+    if (!participants.sameBinding(participants.binding(binding), token)) throw invalid();
+    try { await this.#planLocator(value, fixed); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return false; throw error; }
+    const raw = await io(() => this.store.read(bodyPath(value.podId, fixed.key).slice(0, -5) + '/participation/' + participants.key(value.memberId) + '.json'));
+    const selected = raw === null ? null : participants.slot(raw, participants.key(value.memberId));
+    try { await this.#planLocator(value, fixed); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return false; throw error; }
+    return Boolean(selected && selected.state !== 'erased' && participants.sameBinding(selected.binding, token));
+  }
+  async erasePlanParticipant(input) {
+    const value = participants.owned(input), token = participants.ownerBinding(value);
+    let found; try { found = await this.#planLocator(value); } catch (error) { if (['GROUP_CONTENT_UNAVAILABLE', 'GROUP_CONTENT_ERASED'].includes(error.code)) return { erased: true }; throw error; }
+    if (await io(() => this.store.read(bodyPath(value.podId, found.key))) === null) return { erased: true };
+    await this.#change(bodyPath(value.podId, found.key), current => {
+      if (current === null) return null;
+      const saved = record(current, value.podId, found.key); if (saved.state === 'erased') return current;
+      const slots = saved.participation ?? {}, id = participants.key(value.memberId), selected = slots[id];
+      if (selected?.state === 'erased' || selected && !participants.sameBinding(selected.binding, token)) return current;
+      // Slots, including erased fences, never shrink. A full canonical map
+      // permanently excludes this absent member; the exact no-op CAS/ACK proves
+      // the same bound that a delayed Allow must recheck after its 412 retry.
+      if (!selected && Object.keys(slots).length === 32) return current;
+      return { ...saved, participation: { ...slots, [id]: { state: 'erased', version: selected?.version ?? 0 } } };
+    }, raw => raw === null ? null : record(raw, value.podId, found.key));
+    try { await this.#planLocator(value, found); }
+    catch (error) { if (error.code !== 'GROUP_CONTENT_ERASED') throw error; }
+    return { erased: true };
+  }
   async readPublished(input) {
     const scope = checkedScope(input), raw = await io(() => this.store.read(locatorPath(scope)));
     if (raw === null) return null;
@@ -473,7 +581,12 @@ export class PodGroupStore {
     if (saved.state === 'erased') return null;
     if (saved.id !== id || saved.ownerId !== scope.ownerId || saved.createRequestId !== scope.createRequestId
       || saved.kind !== scope.kind) throw corrupt();
-    return { state: saved.state, entry: view(saved), placement: observed };
+    const entry = view(saved);
+    const invited = saved.kind === 'meetup' ? Object.values(saved.participation ?? {}).filter(slot => slot.state !== 'erased' && slot.invitation) : [];
+    if (invited.length) entry.invitations = invited.map(slot => ({ ...slot.invitation }));
+    return { state: saved.state, entry, placement: observed, ...(invited.length ? {
+      invitationWitnesses: invited.map(slot => ({ ...slot.invitation, binding: { ...slot.binding } })),
+    } : {}) };
   }
   async isOwnedRetained(input, original) {
     const scope = checkedScope(input);

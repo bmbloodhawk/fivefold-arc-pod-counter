@@ -53,15 +53,25 @@ function cursorPosition(cursor, target) {
 }
 
 function validEntry(entry) {
+  if (entry?.kind === 'plan-participation') {
+    if (!fields(entry, ['kind', 'podId', 'planId', 'memberId', 'state', 'version', 'planRevision'])
+      || !/^member_[A-Za-z0-9_-]{1,93}$/.test(entry.memberId) || !['available', 'interested', 'declined', 'withdrawn'].includes(entry.state)
+      || !Number.isSafeInteger(entry.version) || entry.version < 1 || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128) return false;
+    return captureGroupId({ podId: entry.podId, id: entry.planId }).kind === 'meetup';
+  }
   const identity = entry?.kind === 'comment' ? ['id', 'podId', 'kind', 'parentId'] : ['id', 'podId', 'kind'];
-  if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content'])) return false;
+  if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content', ...(entry?.kind === 'meetup' ? ['invitations'] : [])])) return false;
   const { id, podId, kind, createdAt, updatedAt, revision, content, state } = entry;
   const point = kind === 'comment' ? { podId, id, parentId: entry.parentId } : { podId, id };
   if (captureGroupId(point).kind !== kind) return false;
   if (state === 'body-unobserved') return fields(entry, [...identity, 'state']);
   if (Object.hasOwn(entry, 'state') && state !== 'staged') return false;
-  if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state'])
+  if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state', ...(kind === 'meetup' ? ['invitations'] : [])])
     || !time(createdAt) || !time(updatedAt) || updatedAt < createdAt) return false;
+  if (Object.hasOwn(entry, 'invitations') && (!Array.isArray(entry.invitations) || !entry.invitations.length || entry.invitations.length > 32
+    || entry.invitations.some(item => !fields(item, ['memberId', 'planRevision']) || !/^member_[A-Za-z0-9_-]{1,93}$/.test(item.memberId)
+      || !Number.isInteger(item.planRevision) || item.planRevision < 1 || item.planRevision > 128)
+    || new Set(entry.invitations.map(item => item.memberId)).size !== entry.invitations.length)) return false;
   // Reuse the point schema for content and revision bounds without dispatching a change.
   captureGroupIdChange(point, { requestId: 'export_receipt', expectedRevision: revision, content });
   return true;
@@ -74,7 +84,8 @@ function publicReceipt(value, target, limit, previous) {
     || !fields(result.data, ['entries', 'nextCursor'])) throw new TypeError();
   const { entries, nextCursor } = result.data;
   if (!Array.isArray(entries) || entries.length > limit
-    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.id)).size !== entries.length) throw new TypeError();
+    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === 'plan-participation'
+      ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
   const next = cursorPosition(nextCursor, target);
   if (next && previous && (next.bucket < previous.bucket || next.bucket === previous.bucket
     && (next.after === null || previous.after !== null && next.after <= previous.after))) throw new TypeError();

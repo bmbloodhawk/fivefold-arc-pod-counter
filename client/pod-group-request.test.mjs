@@ -464,3 +464,26 @@ test('foreground reconnect opens only the event stream and leaves manual history
     assert.equal(f.opened.isCurrent(), false); assert.equal(f.denied.length, 1); assert.equal(f.requests.length, 3);
   } finally { f.opened.close(); }
 });
+
+test('Private invitation ambiguity retries the frozen plan, player and version; account switch discards a held response', async t => {
+  const f = await requestFixture(t), client = f.makeClient('alice');
+  const handle = client.controller.open(f.pod.id); await handle.opened;
+  const planId = 'plan_' + 'd'.repeat(64), input = { memberId: 'member_bob', operation: 'invite',
+    planRevision: 3, expectedVersion: 11, requestId: 'private_invite_11' };
+  const reply = { targetAccountId: f.accounts.alice, data: { podId: f.pod.id, planId, planRevision: 3, memberId: 'member_bob', state: 'invited', version: 12 } };
+  const gate = pending(), reached = pending(); const before = client.network.length;
+  client.setFetch(async () => { reached.resolve(); await gate.promise; return Response.json({ ...reply, data: { ...reply.data, memberId: 'member_other' } }); });
+  const saving = handle.changeChallenge(planId, input); await reached.promise;
+  input.memberId = 'member_other'; input.planRevision = 4; input.requestId = 'replacement_attempt';
+  await assert.rejects(handle.retry(), codeIs('POD_GROUP_BUSY'));
+  gate.resolve(); await assert.rejects(saving, codeIs('POD_GROUP_UNKNOWN'));
+  assert.equal(client.network.length, before + 1);
+  client.setFetch(async () => Response.json(reply));
+  assert.deepEqual(await handle.retry(), reply);
+  assert.equal(client.network.at(-1).body, client.network.at(-2).body);
+  const wait = pending(), started = pending();
+  client.setFetch(async () => { started.resolve(); await wait.promise; return Response.json(reply); });
+  const reading = handle.challengeState(planId, { planRevision: 3, memberId: 'member_bob' }); await started.promise;
+  client.host.rotate({ uid: 'bob', targetAccountId: f.accounts.bob });
+  wait.resolve(); await assert.rejects(reading, codeIs('POD_GROUP_STALE')); assert.equal(handle.isCurrent(), false);
+});

@@ -58,6 +58,8 @@ function pageInput(podId, value, open) {
     || !validCursor(cursor, podId, direction) || Object.values(value).includes(undefined)) throw invalid();
   return { ...value };
 }
+const privateStates = Object.freeze({ allow: 'available', invite: 'invited', interested: 'interested', decline: 'declined', withdraw: 'withdrawn' });
+const memberId = value => typeof value === 'string' && /^member_[A-Za-z0-9_-]{1,93}$/.test(value);
 function capture(podId, target, operation, id, input) {
   if (!podKey(podId)) throw invalid();
   const base = '/api/competitions/pods/' + podId + '/conversation';
@@ -65,6 +67,15 @@ function capture(podId, target, operation, id, input) {
   if (operation === 'open' || operation === 'history') {
     path = '/' + operation;
     payload = pageInput(podId, input, operation === 'open');
+  } else if (operation === 'challengeState' || operation === 'changeChallenge') {
+    const change = operation === 'changeChallenge';
+    if (!entryKey(id) || !id.startsWith('plan_') || !fields(input,
+      change ? ['planRevision', 'operation', 'expectedVersion', 'requestId'] : ['planRevision'], ['memberId'])
+      || !revision(input.planRevision) || 'memberId' in input && !memberId(input.memberId)
+      || change && (typeof input.operation !== 'string' || !Object.hasOwn(privateStates, input.operation) || !Number.isSafeInteger(input.expectedVersion)
+        || input.expectedVersion < 0 || !requestKey(input.requestId))) throw invalid();
+    payload = input;
+    path = '/plans/' + id + '/challenge/' + (change ? 'change' : 'state');
   } else if (operation === 'create') {
     if (!fields(input, ['kind', 'createRequestId', 'content']) || !requestKey(input.createRequestId)) throw invalid();
     path = '/entries';
@@ -107,7 +118,13 @@ function receipt(state, call, status, value) {
   if (status !== (operation === 'create' ? 201 : 200) || !fields(value, ['targetAccountId', 'data'])
     || value.targetAccountId !== state.target || value.data?.podId !== state.podId) throw invalid();
   const data = value.data;
-  if (operation === 'open' || operation === 'history') {
+  if (operation === 'challengeState' || operation === 'changeChallenge') {
+    if (!fields(data, ['podId', 'planId', 'planRevision', 'memberId', 'state', 'version'])
+      || data.planId !== id || data.planRevision !== payload.planRevision || !memberId(data.memberId)
+      || payload.memberId && data.memberId !== payload.memberId || !Number.isSafeInteger(data.version) || data.version < 0
+      || !['none', ...Object.values(privateStates)].includes(data.state) || operation === 'changeChallenge'
+      && (data.version !== payload.expectedVersion + 1 || data.state !== privateStates[payload.operation])) throw invalid();
+  } else if (operation === 'open' || operation === 'history') {
     if (!fields(data, ['podId', 'entries', 'nextCursor']) || !Array.isArray(data.entries)
       || data.entries.length > (payload.limit ?? 20) || !validCursor(data.nextCursor, state.podId, payload.direction ?? 'asc')) throw invalid();
     for (const row of data.entries) memberRow(row);
@@ -317,7 +334,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
     if (!state.ready) throw new RequestError('POD_GROUP_BUSY');
     let call;
     try { call = prepare(state, operation, id, input); } finally { requireCurrent(state); }
-    if (operation === 'history' || operation === 'comments') return send(state, call);
+    if (operation === 'history' || operation === 'comments' || operation === 'challengeState') return send(state, call);
     if (state.attempt) throw new RequestError('POD_GROUP_BUSY');
     const attempt = { call, inFlight: true, unknown: false };
     state.attempt = attempt;
@@ -457,7 +474,11 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
         createComment: (parentId, input) => start(state, 'createComment', parentId, input),
         editComment: (parentId, id, input) => start(state, 'editComment', { parentId, id }, input),
         removeComment: (parentId, id) => start(state, 'removeComment', { parentId, id }, {}),
-      } : { cancel: (id, input) => start(state, 'cancel', id, input) }),
+      } : {
+        cancel: (id, input) => start(state, 'cancel', id, input),
+        challengeState: (id, input) => start(state, 'challengeState', id, input),
+        changeChallenge: (id, input) => start(state, 'changeChallenge', id, input),
+      }),
       remove: (id, input = {}) => start(state, 'remove', id, input),
       retry: () => retry(state),
       isCurrent() {

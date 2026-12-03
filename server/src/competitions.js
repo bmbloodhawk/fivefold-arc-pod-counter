@@ -463,7 +463,10 @@ export class Competitions {
         throw competitionError('An admin must send you a new invite to return.', 403, 'ADMIN_READMISSION_REQUIRED');
       }
       if (existing) {
-        if (existing.status !== 'active') existing.role = 'member';
+        if (existing.status !== 'active') {
+          existing.role = 'member';
+          existing.membershipRevision = state.version + 1;
+        }
         existing.status = 'active';
       }
       else state.members[candidateId] = { id: candidateId, identityId, kind: 'member', role: 'member', status: 'active', joinedAt: this.now() };
