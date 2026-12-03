@@ -17,20 +17,28 @@ export function registrationFeedback(error, passwordStatus) {
   return { field: null, message: 'We couldn’t complete account creation. Please try again.' };
 }
 
-export async function saveRegistrationPreferredName(token, name, fetchImpl = fetch) {
+export async function saveRegistrationPreferredName(token, name, fetchImpl = fetch, isCurrent = () => true) {
+  const guard = () => { if (!isCurrent()) throw Object.assign(new Error('The account session changed.'), { code: 'ACCOUNT_SESSION_CHANGED' }); };
   const headers = { authorization: `Bearer ${token}` };
+  guard();
   const current = await fetchImpl('/api/account/preferences', { headers });
+  guard();
   if (!current.ok) throw new Error('Preferred name could not be loaded.');
   const { preferences } = await current.json();
+  guard();
   if (!preferences || typeof preferences !== 'object' || Array.isArray(preferences)) throw new Error('Preferred name settings were unavailable.');
+  const body = JSON.stringify({ ...preferences, preferredName: name });
+  guard();
   const saved = await fetchImpl('/api/account/preferences', {
     method: 'PUT', headers: { ...headers, 'content-type': 'application/json' },
-    body: JSON.stringify({ ...preferences, preferredName: name }),
+    body,
   });
+  guard();
   if (!saved.ok) throw new Error('Preferred name could not be saved.');
 }
 
-export function createAccountScreen({ root, register, complete, savePreferredName, validatePassword, onBack, onPendingChange, onBackgroundError }) {
+export function createAccountScreen({ root, register, complete, savePreferredName, validatePassword, onBack, onPendingChange, onBackgroundError,
+  captureSession, isSessionCurrent, ensureAccount }) {
   const get = id => root.querySelector(`#${id}`);
   const form = get('registerForm'), title = get('registerTitle'), email = get('registerEmail'), password = get('registerPassword');
   const name = get('registerDisplayName'), agreement = get('registerAgreement'), submit = get('registerSubmit'), back = get('registerBack');
@@ -39,7 +47,11 @@ export function createAccountScreen({ root, register, complete, savePreferredNam
     email: { input: email, error: get('registerEmailError'), errorId: 'registerEmailError', hint: '' },
     password: { input: password, error: get('registerPasswordError'), errorId: 'registerPasswordError', hint: 'registerPasswordHelp' },
   };
-  let pending = false, createdToken = null;
+  let pending = false, createdToken = null, createdSession = null, capture, nameAttempted = false, generation = 0;
+  const current = attempt => {
+    if (attempt !== generation) return false;
+    try { return (!createdSession || !isSessionCurrent || isSessionCurrent(createdSession)) && attempt === generation; } catch { return false; }
+  };
 
   function clearErrors() {
     status.hidden = true; status.textContent = ''; announcer.textContent = '';
@@ -72,36 +84,65 @@ export function createAccountScreen({ root, register, complete, savePreferredNam
   }
   async function submitRegistration(event) {
     event.preventDefault();
-    if (pending || (!createdToken && !form.reportValidity())) return;
+    const attempt = generation;
+    if (!current(attempt) || pending || (!createdToken && !form.reportValidity())) return;
     clearErrors(); setPending(true);
+    if (!current(attempt)) return;
     status.textContent = createdToken ? 'Opening your account…' : 'Creating your account…'; status.hidden = false; announcer.textContent = status.textContent;
     const submittedPassword = password.value, preferredName = name.value.trim();
     try {
       if (!createdToken) {
         try {
-          createdToken = await register(email.value.trim(),submittedPassword);
+          const token = await register(email.value.trim(),submittedPassword);
+          if (!current(attempt)) return;
+          createdToken = token;
           if (!createdToken) throw new Error('Registration did not return a session.');
         } catch (error) {
+          if (!current(attempt)) return;
           let passwordStatus;
           if (['auth/weak-password','auth/password-does-not-meet-requirements'].includes(error?.code)) {
             try { passwordStatus = await validatePassword?.(submittedPassword); } catch { /* A policy lookup failure must still allow retry. */ }
           }
-          setPending(false); showError(registrationFeedback(error,passwordStatus)); return;
+          if (!current(attempt)) return;
+          setPending(false);
+          if (current(attempt)) showError(registrationFeedback(error,passwordStatus));
+          return;
         }
         password.value = ''; maskPassword();
-        if (preferredName) {
-          try { await savePreferredName(createdToken,preferredName); }
-          catch {
-            showError({ field: null, message: 'Your account was created, but your display name wasn’t saved. You can add it in Profile. Choose Continue to play.',
-              backgroundMessage: 'Your account was created, but your display name wasn’t saved. Sign in to continue; you can add your name in Profile.' });
-            return;
-          }
-        }
       }
-      try { await complete(createdToken); createdToken = null; }
-      catch { showError({ field: null, message: 'Your account was created, but we couldn’t finish opening it. Try Continue again, or go back to sign in.',
+      let lease;
+      try {
+        if (captureSession) {
+          const token = createdToken;
+          capture ||= Promise.resolve().then(() => current(attempt) ? captureSession(token) : null);
+          const session = await capture;
+          if (!current(attempt)) return;
+          if (!session || !isSessionCurrent?.(session)) return;
+          if (attempt !== generation) return;
+          createdSession = session;
+        }
+        if (!current(attempt)) return;
+        if (ensureAccount) lease = await ensureAccount(createdSession, { explicitSetup: true });
+        if (!current(attempt)) return;
+      } catch {
+        if (current(attempt)) showError({ field: null, message: 'Your account was created, but saved profile setup could not be confirmed. Try Continue again, or go back to sign in.',
+          backgroundMessage: 'Your account was created, but saved profile setup could not be confirmed. Sign in again to continue.' });
+        return;
+      }
+      if (!nameAttempted && preferredName) {
+        nameAttempted = true;
+        try { await savePreferredName(createdToken,preferredName,lease); }
+        catch {
+          if (current(attempt)) showError({ field: null, message: 'Your account was created, but your display name wasn’t saved. You can add it in Profile. Choose Continue to play.',
+            backgroundMessage: 'Your account was created, but your display name wasn’t saved. Sign in to continue; you can add your name in Profile.' });
+          return;
+        }
+        if (!current(attempt)) return;
+      }
+      try { await complete(createdToken,lease); if (current(attempt)) { createdToken = null; createdSession = null; capture = null; } }
+      catch { if (current(attempt)) showError({ field: null, message: 'Your account was created, but we couldn’t finish opening it. Try Continue again, or go back to sign in.',
         backgroundMessage: 'Your account was created, but we couldn’t finish opening it. Sign in again to continue.' }); }
-    } finally { setPending(false); }
+    } finally { if (current(attempt)) setPending(false); }
   }
   form.addEventListener('submit',submitRegistration);
   toggle.addEventListener('click',() => {
@@ -120,9 +161,15 @@ export function createAccountScreen({ root, register, complete, savePreferredNam
   }
   return {
     get pending() { return pending; },
+    hasCapturedSession() { return Boolean(createdSession); },
+    retire() {
+      generation++; createdToken = null; createdSession = null; capture = null; nameAttempted = false;
+      password.value = ''; maskPassword(); setPending(false);
+    },
     open(initialEmail = '') {
       if (pending) return;
-      createdToken = null; email.value = initialEmail; password.value = ''; name.value = ''; agreement.checked = false;
+      generation++; createdToken = null; createdSession = null; capture = null; nameAttempted = false;
+      email.value = initialEmail; password.value = ''; name.value = ''; agreement.checked = false;
       clearErrors(); maskPassword(); setPending(false); title.focus();
     },
   };

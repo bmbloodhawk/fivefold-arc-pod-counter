@@ -1,26 +1,65 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { createContext, runInContext } from 'node:vm';
+import { Script, createContext, runInContext } from 'node:vm';
+import { createAccountSessionReader } from './account-auth.js';
+import { createAccountDeletionRecovery } from './account-deletion-recovery.js';
 
 const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
 const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
 const source = app.slice(app.indexOf('async function signOut()'), app.indexOf('function openSignIn('));
+function sourceFunction(name) {
+  const match = new RegExp(`(?:async )?function ${name}\\(`).exec(app);
+  assert.ok(match, `actual function ${name}`);
+  for (let end = app.indexOf('}', match.index); end >= 0; end = app.indexOf('}', end + 1)) {
+    const value = app.slice(match.index, end + 1);
+    try { new Script(`(${value})`); return value; } catch { /* Complete function. */ }
+  }
+  assert.fail(`complete function ${name}`);
+}
+const element = () => ({ hidden: false, disabled: false, textContent: '', value: '', checked: false,
+  replaceChildren() {}, append() {}, addEventListener() {}, classList: { replace() {} } });
 
-function accountFixture(signOutAccount = async () => {}) {
-  const element = () => ({ hidden: false, disabled: false, textContent: '' });
+function accountFixture(t, providerSignOut = async () => {}) {
+  const auth = { currentUser: { uid: 'home-owner', getIdToken: async () => 'home-token' } };
+  let emit;
+  const reader = createAccountSessionReader({ load: async () => ({ auth,
+    subscribe(next) { emit = next; next(auth.currentUser); return () => {}; } }) });
+  const nodes = new Map(), records = new Map();
+  const storage = { get length() { return records.size; }, key: index => [...records.keys()][index] ?? null,
+    getItem: key => records.get(key) ?? null, setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
   const context = createContext({
     accountSignedInStatus: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     signInButton: element(), myGamesButton: element(), myDecksButton: element(), signOutButton: element(),
-    myGamesStatus: element(), myGamesDialog: { open: false }, myDecksDialog: { open: false },
-    homeAccountSignedIn: false, signOutInFlight: false, awardProfileEpoch: 0,
+    myGamesStatus: element(), myGamesContent: element(), exportAccountButton: element(), deleteAccountButton: element(),
+    myGamesDialog: { open: false }, myDecksDialog: { open: false },
+    homeAccountSignedIn: false, signOutInFlight: false, signOutAttempt: null, awardProfileEpoch: 0,
+    accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null, accountDeleteTask: null,
+    accountDiscovery: null, accountAdmission: null, personalSession: null, discoveredTarget: 'acct_home_owner',
+    pendingSeatAssociation: null, registration: { hasCapturedSession: () => false, retire() {} }, discoveryReads: 0,
+    currentAccountSession: () => reader.currentSession(), restoredAccountSession: () => reader.restoredSession(),
+    isAccountSessionCurrent: value => reader.isCurrent(value),
+    $: selector => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); },
     selectedDeckId: 'saved-deck', setupDecks: ['saved-deck'], savedDecks: ['saved-deck'],
-    resetAwardProfile() { context.awardProfileEpoch++; }, clearAccountAppearance() {}, clearPrivateDeckState() {}, competitionHub: { authChanged() {} },
-    signOutAccount,
+    resetAwardProfile() { context.awardProfileEpoch++; }, clearAccountAppearance() {},
+    clearPrivateDeckState() { context.selectedDeckId = ''; context.setupDecks = []; context.savedDecks = []; }, competitionHub: { authChanged() {} },
+    async signOutAccount() { await providerSignOut(); auth.currentUser = null; emit(null); },
   });
-  runInContext(source, context);
+  const recovery = createAccountDeletionRecovery({ storage, getSession: context.currentAccountSession,
+    getRestoredSession: context.restoredAccountSession, isSessionCurrent: context.isAccountSessionCurrent,
+    fetchImpl: async url => {
+      assert.equal(url, '/api/account/deletion-context', 'Home reacquires authority through strict read-only discovery.');
+      context.discoveryReads++;
+      return Response.json({ context: { targetAccountId: 'acct_home_owner', available: true, pendingDeletions: [] } });
+    } });
+  context.accountRecovery = recovery;
+  runInContext(['accountRecoveryError', 'currentPersonalAccess', 'isPersonalLeaseCurrent', 'retireAccountView',
+    'retirePrivateSettings', 'retirePersonalAccount', 'discoverPersonalAccount', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + source, context);
+  reader.subscribeInvalidation(context.retirePersonalAccount);
+  t.after(() => { recovery.dispose(); reader.dispose(); });
   return {
     context,
+    ready: () => context.discoverPersonalAccount({ restore: true }),
     render: signedIn => context.renderHomeAccount(signedIn),
     signOut: () => context.signOut(),
   };
@@ -36,8 +75,8 @@ test('Home initially shows signed-out status and a visible disabled sign-out but
   assert.match(button, /\bdisabled\b/);
 });
 
-test('guest and signed-in Home keep account status and sign out visible', () => {
-  const account = accountFixture();
+test('guest and signed-in Home keep account status and sign out visible', t => {
+  const account = accountFixture(t);
   for (const signedIn of [false, true, false]) {
     account.render(signedIn);
     const view = account.context;
@@ -51,11 +90,12 @@ test('guest and signed-in Home keep account status and sign out visible', () => 
   }
 });
 
-test('signing out waits for completion, blocks repeats, then restores guest Home', async () => {
+test('signing out waits for completion, blocks repeats, then restores guest Home', async t => {
   let finish;
   const pending = new Promise(resolve => { finish = resolve; });
   let calls = 0;
-  const account = accountFixture(() => { calls++; return pending; });
+  const account = accountFixture(t, () => { calls++; return pending; });
+  await account.ready();
   account.render(true);
   const attempt = account.signOut();
   assert.equal(account.context.accountSignedInStatus.textContent, 'Signed in');
@@ -76,11 +116,13 @@ test('signing out waits for completion, blocks repeats, then restores guest Home
   assert.equal(account.context.homeAccountMessage.hidden, true);
 });
 
-test('failed sign-out stays signed in, shows a Home error, and allows retry', async () => {
+test('failed sign-out stays signed in, shows a Home error, and allows retry', async t => {
   let calls = 0;
-  const account = accountFixture(async () => {
+  const account = accountFixture(t, async () => {
     if (++calls === 1) throw new Error('Connection unavailable. Try again.');
   });
+  await account.ready();
+  const oldLease = account.context.currentPersonalAccess(), priorDiscovery = account.context.discoveryReads;
   account.render(true);
   await account.signOut();
   assert.equal(account.context.accountSignedInStatus.textContent, 'Signed in');
@@ -90,6 +132,10 @@ test('failed sign-out stays signed in, shows a Home error, and allows retry', as
   assert.equal(account.context.homeAccountMessage.textContent, 'Connection unavailable. Try again.');
   assert.equal(account.context.myGamesStatus.textContent, account.context.homeAccountMessage.textContent);
   assert.equal(account.context.selectedDeckId, 'saved-deck');
+  assert.equal(account.context.isPersonalLeaseCurrent(oldLease), false);
+  assert.ok(account.context.discoveryReads > priorDiscovery, 'The same-owner failure reacquires fresh strict authority.');
+  assert.equal(account.context.currentPersonalAccess().status, 'authorized');
+  assert.notEqual(account.context.currentPersonalAccess().hostEpoch, oldLease.hostEpoch);
   await account.signOut();
   assert.equal(calls, 2);
   assert.equal(account.context.accountSignedInStatus.textContent, 'Signed out');
@@ -111,8 +157,10 @@ test('reopening Sign in hides profile settings while preserving either saved int
       accountPreferences: { interfaceStyle: style },
       localStorage: { setItem() { throw new Error('Opening Sign in must not write preferences'); } },
       myGamesDialog: { open: false, querySelector() { return {}; }, showModal() { this.open = true; } },
+      pendingSeatAssociation: null, accountRecovery: { state: () => ({ phase: 'guest', operations: [], targetAccountId: null, available: false }) },
+      $: selector => elements[selector.slice(1)] ||= element(),
     });
-    runInContext(openSignInSource, context);
+    runInContext(sourceFunction('renderAccountRecovery') + '\n' + openSignInSource, context);
     context.openSignIn();
     for (const name of profileFields) assert.equal(context[name].hidden, true, `${name} must stay out of Sign in`);
     assert.equal(context.myGamesDialog.open, true);

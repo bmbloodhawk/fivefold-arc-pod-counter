@@ -1,4 +1,4 @@
-import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent } from './account-auth.js';
+import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent } from './account-auth.js?v=8';
 
 const ROOT = '/api/account/deletion-context';
 const PREFIX = 'fivefold-arc:account-deletion:v1:';

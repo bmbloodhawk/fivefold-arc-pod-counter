@@ -15,6 +15,11 @@ const retrySource = app.match(/^\$\('#joinSeatRetryButton'\).*$/m)?.[0] || '';
 const helperSource = app.split('\n').filter(line => /^function commander(NamesFromForm|ColorsFromFields)\(/.test(line)).join('\n');
 const viewStart = app.indexOf('function showView(view)');
 const viewSource = app.slice(viewStart, app.indexOf('\n}', viewStart) + 2);
+const accountSource = app.slice(app.indexOf('function currentPersonalAccess()'), app.indexOf('function retireAccountView('))
+  + app.slice(app.indexOf('async function personalAccountToken('), app.indexOf('async function personalFetch('))
+  + app.slice(app.indexOf('function renderAccountRecovery()'), app.indexOf('function showAccountRecoveryError('))
+  + app.slice(app.indexOf('async function optionalSeatAccountAssociation()'), app.indexOf('// End account recovery host.'));
+const retryAssociationSource = app.match(/^\$\('#retryAccountAssociationButton'\).*$/m)?.[0] || '';
 const deferred = () => Promise.withResolvers();
 
 async function fixture(t, capacity = 3) {
@@ -37,10 +42,11 @@ function joiner(f, name, tokens = new Map()) {
   const fields = { name, joinCommanderCount: '2', commanderName0: `${name || 'Player'} Alpha`, commanderName1: `${name || 'Player'} Beta` };
   const errors = [], shown = [], nodes = new Map(), colors = ['R', 'G'];
   const stats = { step: 2, claimCalls: 0, inspectCalls: 0, deckLoads: 0, focused: null };
-  let submit;
+  let submit, accessStatus = 'guest';
+  const pairedSession = Object.freeze({ uid: 'fixture-player', token: 'fixture-paired-token', sessionKey: Object.freeze({}) });
   const node = key => {
     if (!nodes.has(key)) nodes.set(key, { value: '', hidden: true, disabled: false, textContent: '',
-      addEventListener(type, handler) { this[type] = handler; }, focus() { stats.focused = key; },
+      addEventListener(type, handler) { this[type] = handler; }, focus() { stats.focused = key; }, replaceChildren() {}, append() {},
       requestSubmit() { return submit({ preventDefault() {}, currentTarget: { fields } }); },
     });
     return nodes.get(key);
@@ -57,7 +63,9 @@ function joiner(f, name, tokens = new Map()) {
       const connectionId = (await f.call('/api/connections', { body: {} })).connectionId;
       const { code, accountToken, newSeatOnly, ...details } = input;
       const body = !newSeatOnly && tokens.has(details.seatId) ? { seatId: details.seatId, reclaimToken: tokens.get(details.seatId) } : details;
-      return f.call(`/api/rooms/${code}/claim`, { connectionId, body });
+      const result = await f.call(`/api/rooms/${code}/claim`, { connectionId, body });
+      if (result.snapshot) { transport.roomCode = code; transport.seatId = details.seatId; transport.sessionEpoch++; }
+      return result;
     },
   };
   const dom = { joinSeat: seat, joinName: node('#joinName'), joinDeck: node('#joinDeck'), joinSeatClaim: node('#joinSeatClaim'), joinCodeStatus: node('#joinCodeStatus'),
@@ -67,14 +75,23 @@ function joiner(f, name, tokens = new Map()) {
   dom.views = [dom.joinSeatView, dom.join, dom.landing, dom.game, dom.lobby, dom.intermission];
   const context = createContext({ $: node, $$: () => [], dom, transport, joinGameFormat: 'commander', joinSeatRecovery: null, joinSubmitAttempt: null, joinSetupRevision: 0, uncertainJoinTables: new Map(),
     selectedDeckId: '', state: null, pendingTableCreation: null, backgroundTableEpoch: null, activeTableRecoveryEpoch: null,
-    competitionHub: { clearPending() {} }, window: { scrollTo() {} }, dialLayout: { update() {} }, syncGameWakeLock() {}, clearActiveTable() {}, cancelActiveTableRecovery() {},
+    competitionHub: { clearPending() {}, authChanged() { stats.associationRetries = (stats.associationRetries || 0) + 1; } }, window: { scrollTo() {} }, dialLayout: { update() {} }, syncGameWakeLock() {}, clearActiveTable() {}, cancelActiveTableRecovery() {},
     FormData: class { constructor(form) { this.fields = form.fields; } get(key) { return this.fields[key]; } }, normaliseIdentity: values => values,
     updateFormatSetup() {}, loadSetupDecks() { stats.deckLoads++; dom.joinDeck.value = ''; }, showJoinStep(step) { stats.step = step; },
-    currentAccountToken: async () => null, showError(error) { errors.push({ message: error.message, code: error.code, status: error.status }); }, showSharedGame(snapshot) { shown.push(snapshot); },
+    personalSession: pairedSession, accountDeleteView: null, awardProfileEpoch: 0, accountHostEpoch: 0, accountViewGeneration: 0, pendingSeatAssociation: null,
+    accountRecovery: { currentAccess: () => ({ status: accessStatus, uid: pairedSession.uid, targetAccountId: 'acct_fixture' }),
+      state: () => ({ phase: accessStatus === 'guest' ? 'guest' : 'ready', available: accessStatus === 'authorized', targetAccountId: 'acct_fixture', operations: [] }) },
+    isAccountSessionCurrent: session => session?.uid === pairedSession.uid && session.sessionKey === pairedSession.sessionKey,
+    accountRecoveryError: code => Object.assign(new Error('Account linking requires recovery.'), { code }),
+    currentAccountToken: async () => null,
+    async currentAccountSession() { const token = await context.currentAccountToken(); return token ? Object.freeze({ ...pairedSession, token }) : null; },
+    async personalAccountLease() { return context.currentPersonalAccess(); },
+    showError(error) { errors.push({ message: error.message, code: error.code, status: error.status }); }, showSharedGame(snapshot) { shown.push(snapshot); },
   });
-  runInContext(viewSource + '\n' + joinSource + '\n' + helperSource + '\n' + nextSource + '\n' + submitSource + '\n' + retrySource, context);
+  runInContext(accountSource + '\n' + viewSource + '\n' + joinSource + '\n' + helperSource + '\n' + nextSource + '\n' + submitSource + '\n' + retrySource + '\n' + retryAssociationSource, context);
   const draft = () => JSON.stringify({ fields, colors, deck: dom.joinDeck.value, selectedDeckId: context.selectedDeckId });
   return { fields, errors, shown, nodes, dom, context, stats, transport, draft,
+    setAccountAccess(status) { accessStatus = status; },
     async prepare() { await runInContext('refreshJoinSeats()', context); node('#joinStepTwoNext').click(); node('#joinStepThreeNext').click(); dom.joinDeck.value = `${name || 'Player'}-deck`; context.selectedDeckId = dom.joinDeck.value; },
     submit: () => submit({ preventDefault() {}, currentTarget: { fields } }),
     async confirm(seatId) { seat.value = `P${seatId + 1}`; runInContext('renderJoinSeatClaim()', context); return node('#joinStepTwoNext').click(); },
@@ -236,9 +253,38 @@ for (const waitAt of ['inspection', 'account token']) test(`navigation during ${
   const f = await fixture(t), a = joiner(f, 'A'); await a.prepare();
   const gate = deferred(), entered = deferred();
   if (waitAt === 'inspection') { const inspect = a.transport.inspectRoom; a.transport.inspectRoom = async () => { const result = await inspect(); entered.resolve(); await gate.promise; return result; }; }
-  else a.context.currentAccountToken = async () => { entered.resolve(); await gate.promise; return null; };
+  else { a.setAccountAccess('authorized'); a.context.currentAccountToken = async () => { entered.resolve(); await gate.promise; return null; }; }
   const pending = a.submit(); await entered.promise; a.navigate('landing'); a.navigate('joinSeatView'); gate.resolve(); await pending;
   assert.equal(a.stats.claimCalls, 0); assert.equal(a.shown.length, 0); assert.equal(a.errors.length, 0);
+});
+
+for (const failure of ['blocked', 'token failure']) test(`${failure} account association joins the seat with a visible explicit recovery retry`, async t => {
+  const f = await fixture(t), a = joiner(f, 'Recovering player'); await a.prepare();
+  a.setAccountAccess(failure === 'blocked' ? 'blocked' : 'authorized');
+  let tokens = 0;
+  a.context.currentAccountToken = async () => { tokens++; throw Object.assign(new Error('Synthetic recovery failure.'), { code: 'ACCOUNT_RECOVERY_BLOCKED' }); };
+  await a.submit();
+  assert.equal(a.shown.length, 1); assert.equal(a.stats.claimCalls, 1);
+  assert.equal(tokens, failure === 'blocked' ? 0 : 1);
+  const pending = a.context.pendingSeatAssociation;
+  assert.ok(pending); assert.equal(pending.code, f.code); assert.equal(pending.seatId, a.transport.seatId);
+  assert.equal(a.nodes.get('#competitionSetupStatus').hidden, false);
+  assert.match(a.nodes.get('#competitionSetupStatus').textContent, /Account linking needs recovery/);
+  assert.equal(a.nodes.get('#retryAccountAssociationButton').hidden, false, 'A pending association needs a visible explicit retry.');
+  a.setAccountAccess('authorized');
+  a.nodes.get('#retryAccountAssociationButton').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(a.stats.associationRetries, 1); assert.equal(a.context.pendingSeatAssociation, pending);
+  assert.equal(a.stats.claimCalls, 1, 'Account retry must not re-submit the seat claim.');
+});
+
+test('saved-seat recovery does not request personal authority while account recovery is blocked', async t => {
+  const f = await fixture(t), a = joiner(f, 'Keep existing seat', new Map([[0, f.made.reclaimToken]]));
+  a.setAccountAccess('blocked');
+  a.context.currentAccountToken = () => assert.fail('The saved seat uses its own reclaim credential.');
+  await runInContext('refreshJoinSeats()', a.context);
+  assert.equal(a.shown.length, 1); assert.equal(a.context.pendingSeatAssociation, null);
+  assert.equal(f.service.room(f.code).seats[0].name, 'Host');
 });
 
 for (const waitAt of ['inspection', 'account token', 'conflict refresh']) test(`a new Table can be joined before an obsolete ${waitAt} resolves`, async t => {
@@ -248,6 +294,7 @@ for (const waitAt of ['inspection', 'account token', 'conflict refresh']) test(`
   const gate = deferred(), entered = deferred(); t.after(() => gate.resolve());
   if (waitAt === 'account token') {
     let first = true;
+    a.setAccountAccess('authorized');
     a.context.currentAccountToken = async () => { if (first) { first = false; entered.resolve(); await gate.promise; } return null; };
   } else {
     const inspect = a.transport.inspectRoom; let reads = 0;

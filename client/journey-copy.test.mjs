@@ -123,7 +123,10 @@ test('connection status does not duplicate the pod code from the waiting lobby',
 });
 
 test('a successfully created pod cannot be reported as a connection error during rendering', () => {
-  assert.match(app, /result = await transport\.createRoom\([\s\S]*?\);\s*}\s*catch \(error\) \{\s*if \(creation\.foreground\) showError\(error\);\s*return;\s*}\s*finally \{[\s\S]*?}\s*if \(result\.ignored\) return;\s*if \(creation\.foreground\) showSharedGame\(result\.snapshot\);/);
+  const creation = app.slice(app.indexOf("$('#createForm').addEventListener('submit'"), app.indexOf("$('#joinForm').addEventListener"));
+  assert.match(creation, /result = await transport\.createRoom\([\s\S]*?catch \(error\) \{\s*if \(creation\.foreground[^\n]*showError\(error\);\s*return;\s*}\s*finally \{/);
+  assert.match(creation, /if \(result\.ignored\) return;\s*if \(creation\.foreground\) showSharedGame\(result\.snapshot\);/);
+  assert.ok(creation.indexOf('showSharedGame(result.snapshot)') > creation.indexOf('} finally {'), 'rendering stays outside the creation request catch');
 });
 
 test('creating a table is distinct from starting a game', () => {
@@ -605,7 +608,7 @@ test('My decks opens the saved library before its separate editor and confirms c
 test('completed signed-in games save automatically without a final player action', () => {
   assert.match(app, /const saving = saveGameToHistory\(\{ automatic: true, gameKey: key \}\);/);
   assert.match(app, /automaticSavePromises\.set\(key, saving\);/);
-  assert.match(app, /if \(!token && !automatic\) token = await googleAccountToken\(\);/);
+  assert.match(app, /if \(!token && !automatic\) \{ const session = await acquireAccountSignIn\(googleAccountSession\);/);
   assert.match(app, /Game saved automatically/);
 });
 
@@ -638,20 +641,20 @@ test('email autofill remains in the dialog and can complete sign-in after Face I
   assert.match(app, /myGamesDialog\.querySelector\('button\[value="close"\]'\)\.addEventListener\('click', \(\) => myGamesDialog\.close\(\)\)/);
 });
 
-test('a saved account session enables account actions before preferences load', () => {
+test('a saved account session checks recovery before loading personal preferences', () => {
   assert.match(accountAuth, /export async function restoredAccountToken\(\)[\s\S]*onAuthStateChanged/);
-  assert.match(app, /async function restoreSavedAccountSession\(\) \{[\s\S]*const token = await restoredAccountToken\(\);[\s\S]*if \(!token\) return;[\s\S]*renderHomeAccount\(true\);/);
+  assert.match(app, /async function restoreSavedAccountSession\(\) \{[\s\S]*await personalAccountLease\(\{ restore: true \}\);[\s\S]*renderHomeAccount\(true\);/);
   assert.match(app, /if \(!appearancePreviewMode\) void restoreSavedAccountSession\(\);/);
-  assert.match(app, /if \(!token\) return;\s*if \(profileEpoch !== awardProfileEpoch\) return;\s*renderHomeAccount\(true\);\s*const response = await fetch\('\/api\/account\/preferences'/);
+  assert.match(app, /if \(!accountLease \|\| profileEpoch !== awardProfileEpoch\) return;\s*renderHomeAccount\(true\);\s*const response = await personalFetch\(accountLease, '\/api\/account\/preferences'/);
 });
 
 test('a completed account sign-in goes directly to the pod choice without loading the profile', () => {
-  assert.match(app, /async function finishAccountSignIn\(token\)/);
+  assert.match(app, /async function finishAccountSignIn\(token, registeredLease\)/);
   assert.match(app, /if \(!token\) throw new Error\('Sign-in did not return an account session\.'\);[\s\S]*?renderHomeAccount\(true\);/);
-  assert.match(app, /await loadSetupDecks\(\); myGamesDialog\.close\(\);/);
+  assert.match(app, /await loadSetupDecks\(\);\s*if \(!isPersonalLeaseCurrent\(accountLease\)\) return;\s*myGamesDialog\.close\(\);/);
   assert.match(app, /else showView\(dom\.landing\);/);
-  assert.match(app, /finishAccountSignIn\(await googleAccountToken\(\)\)/);
-  assert.match(app, /finishAccountSignIn\(await emailAccountToken\(accountEmail\.value, accountPassword\.value\)\)/);
+  assert.match(app, /finishAccountSignIn\(await acquireAccountSignIn\(googleAccountSession\)\)/);
+  assert.match(app, /finishAccountSignIn\(await acquireAccountSignIn\(\(\) => emailAccountSession\(accountEmail\.value, accountPassword\.value\)\)\)/);
   assert.doesNotMatch(app, /showMyGames\(true, true\)/);
 });
 

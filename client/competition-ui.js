@@ -94,17 +94,39 @@ export function createCompetitionHub(adapter) {
     event.preventDefault(); const form = new FormData(event.currentTarget);
     void run(() => action(form, event.currentTarget), event.submitter);
   });
-  async function token() { try { return await adapter.getAccountToken(); } catch { return null; } }
+  const accountAccess = () => adapter.getAccountAccess?.();
+  const recoveryBlocked = () => Object.assign(new Error('Account recovery needs attention. Open Profile, then retry this group action.'), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+  function checkAccountAccess(lease) {
+    if (!adapter.getAccountAccess) return;
+    if (!lease || !['guest', 'authorized'].includes(lease.status)) throw recoveryBlocked();
+    if (lease.status === 'authorized' && !adapter.isAccountAccessCurrent?.(lease)) throw Object.assign(new Error('Account changed. Retry this group action.'), { code: 'ACCOUNT_RECOVERY_STALE' });
+  }
+  async function token(lease = accountAccess()) {
+    checkAccountAccess(lease);
+    if (lease?.status === 'guest') return null;
+    let value;
+    try { value = await adapter.getAccountToken(lease); }
+    catch (error) { checkAccountAccess(lease); throw error; }
+    checkAccountAccess(lease);
+    if (lease?.status === 'authorized' && !value) throw recoveryBlocked();
+    return value;
+  }
   async function request(path, { body, method = body !== undefined ? 'POST' : 'GET', scopeId, guestToken, noAccount = false, connectionId, viewAware = true } = {}) {
     const epoch = authEpoch;
     const navigation = navigationEpoch;
     const capability = guestToken || (scopeId && guests[scopeId]?.guestToken);
-    const accountToken = !capability && !noAccount ? await token() : null;
-    const response = await fetch(`/api/competitions/${path}`, { method, cache: 'no-store', headers: {
+    const lease = !capability && !noAccount ? accountAccess() : null;
+    const personal = !capability && !noAccount;
+    const check = () => { if (personal) checkAccountAccess(lease); };
+    const accountToken = personal ? await token(lease) : null;
+    check();
+    let response, data;
+    try { response = await fetch(`/api/competitions/${path}`, { method, cache: 'no-store', headers: {
       ...(accountToken ? { authorization: `Bearer ${accountToken}` } : {}), ...(capability ? { 'x-event-token': capability } : {}),
       ...(connectionId ? { 'x-connection-id': connectionId } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-    const data = await response.json();
+      check(); data = await response.json(); check();
+    } catch (error) { check(); throw error; }
     if (viewAware && navigation !== navigationEpoch) throw Object.assign(new Error('This screen was closed or changed.'), { code: 'HUB_NAVIGATION_CHANGED' });
     if (!noAccount && !capability && epoch !== authEpoch) throw new Error('Account changed. Open this screen again.');
     if (!response.ok) throw Object.assign(new Error(data.message || data.error?.message || data.error || 'That request did not finish.'), { status: response.status, code: data.code });
@@ -228,8 +250,11 @@ export function createCompetitionHub(adapter) {
     stopInviteScanner();
     const navigation = navigationEpoch;
     const preview = await request('invite-preview', { body: { token: invite }, noAccount: true });
-    const signedIn = Boolean(await token());
+    const lease = accountAccess(), accountBlocked = lease?.status === 'blocked';
+    if (accountBlocked && preview.kind === 'pod') throw recoveryBlocked();
+    const signedIn = !accountBlocked && Boolean(await token(lease));
     const joinKey = [...new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(invite)))].map(byte => byte.toString(16).padStart(2, '0')).join('');
+    if (!accountBlocked) checkAccountAccess(lease);
     const requestId = joinIds[joinKey] ||= crypto.randomUUID();
     writeLocal(joinIdsKey, Object.fromEntries(Object.entries(joinIds).slice(-100)), sessionStorage);
     if (navigation !== navigationEpoch) return;
@@ -239,10 +264,11 @@ export function createCompetitionHub(adapter) {
     const entry = draft?.querySelector('[name=entry]')?.value;
     draw(`Join ${preview.name}`, `<p>Invited by ${escape(preview.inviter)}. ${preview.kind === 'pod' ? 'Joining shares your Pod games and rating with active members.' : 'This is a standalone tournament; guests can enter without an account.'}</p>
       <form id="hubJoinForm">${field('displayName', 'Your name', `required maxlength="80" autocomplete="nickname" value="${escape(displayName)}"`)}
-      ${preview.kind === 'tournament' && signedIn ? `<label class="select-field">Enter as<select name="entry"><option value="account">My signed-in account</option><option value="guest"${entry === 'guest' ? ' selected' : ''}>Guest for this event</option></select></label>` : ''}
+      ${accountBlocked ? '<p>Account recovery needs attention before using your account. You can explicitly choose guest entry for this tournament.</p>' : ''}
+      ${preview.kind === 'tournament' && (signedIn || accountBlocked) ? `<label class="select-field">Enter as<select name="entry" required>${accountBlocked ? '<option value="">Choose how to enter</option>' : ''}<option value="account">My signed-in account</option><option value="guest"${entry === 'guest' ? ' selected' : ''}>Guest for this event</option></select></label>` : ''}
       ${preview.kind === 'tournament' && signedIn && guests[preview.id] ? '<p class="competition-help">Your previous guest entry stays separate. An account entry starts or resumes that account’s points. The host can withdraw an unused guest entry.</p>' : ''}
-      <button class="primary-action" type="submit">${preview.kind === 'pod' && !signedIn ? 'Sign in to join' : preview.kind === 'tournament' && !signedIn ? 'Continue as guest' : 'Accept and join'}</button></form>
-      ${preview.kind === 'tournament' && !signedIn ? button('eventInviteSignIn', 'Sign in and join with my account') : ''}
+      <button class="primary-action" type="submit">${preview.kind === 'pod' && !signedIn ? 'Sign in to join' : preview.kind === 'tournament' && !signedIn && !accountBlocked ? 'Continue as guest' : 'Accept and join'}</button></form>
+      ${preview.kind === 'tournament' && !signedIn && !accountBlocked ? button('eventInviteSignIn', 'Sign in and join with my account') : ''}
       <p class="competition-help">${preview.kind === 'pod' ? 'You can leave later. Previous rating and game count are kept for your return.' : 'Points use the full finishing order: four players score 3, 2, 1, 0. Ties share points. If timed: finish this turn plus five total additional turns, then shared top places.'}</p>`, () => inviteForm(originKind || preview.kind));
     currentInvite = invite;
     bind('#eventInviteSignIn', () => {
@@ -250,10 +276,12 @@ export function createCompetitionHub(adapter) {
       signInThen(() => invitePreview(invite, name, originKind || preview.kind));
     });
     submit('#hubJoinForm', async form => {
-      if (preview.kind === 'pod' && !await token()) { signInThen(() => invitePreview(invite, String(form.get('displayName')))); return; }
+      if (accountBlocked && form.get('entry') !== 'guest') throw recoveryBlocked();
+      if (preview.kind === 'pod' && !await token(lease)) { signInThen(() => invitePreview(invite, String(form.get('displayName')))); return; }
       const navigation = navigationEpoch;
       const generation = beginEntry(preview.id);
-      const asGuest = preview.kind === 'tournament' && (form.get('entry') === 'guest' || !await token());
+      const asGuest = preview.kind === 'tournament' && (form.get('entry') === 'guest' || !await token(lease));
+      if (!asGuest) checkAccountAccess(lease);
       const result = await request('join', { body: { token: invite, displayName: form.get('displayName'), requestId }, noAccount: asGuest, viewAware: false });
       // Successful entry credentials must survive Close/Back or a lost UI transition.
       if (generation !== entryGenerations.get(preview.id)) return;
@@ -792,27 +820,56 @@ export function createCompetitionHub(adapter) {
     setPending({ ...link, forRoomCode: null }); close(() => adapter.createTable(link));
   }
   async function syncSetup(force = false) {
-    if (!enabled) return;
-    if (syncing) { const previous = syncing; await previous; if (syncing === previous) syncing = null; return force ? syncSetup(true) : undefined; }
     const current = session(); if (!current.code || !current.connectionId) return;
+    let intendedPending = pending;
+    const binding = pending?.forRoomCode === current.code ? pending : null;
+    const scopeId = binding?.id || roomScopes.get(current.code);
+    const capability = scopeId && guests[scopeId]?.guestToken;
+    const lease = !capability ? accountAccess() : null;
+    if (binding && !capability) {
+      try { checkAccountAccess(lease); }
+      catch (error) { setupStatus.hidden = false; setupStatus.textContent = `Group link needs attention: ${error.message}`; throw error; }
+    }
+    if (!enabled) {
+      if (!binding) return;
+      const error = Object.assign(new Error('Group setup is unavailable or still loading. Retry this group link before starting.'), { code: 'COMPETITION_SETUP_UNAVAILABLE' });
+      setupStatus.hidden = false; setupStatus.textContent = error.message; throw error;
+    }
+    const epoch = authEpoch;
+    const currentSetup = () => epoch === authEpoch && session().code === current.code
+      && session().connectionId === current.connectionId && pending === intendedPending
+      && (lease?.status !== 'authorized' || adapter.isAccountAccessCurrent?.(lease));
+    if (syncing && syncing.current()) {
+      const previous = syncing; await previous.promise;
+      if (syncing === previous) syncing = null;
+      return force ? syncSetup(true) : undefined;
+    }
     const key = setupObservationKey(current.snapshot, current.seatId, current.connectionId, authEpoch);
     const discovery = contextObservationKey(current.snapshot, current.seatId, current.connectionId, authEpoch);
     if (!discovery || (!key && !force)) return;
-    if (!force && key === observation && contextAttempt === discovery) return syncing;
-    observation = key; contextAttempt = discovery; const epoch = authEpoch;
+    if (!force && key === observation && contextAttempt === discovery) return syncing?.promise;
+    observation = key; contextAttempt = discovery;
     clearTimeout(retrySetup);
     const work = (async () => {
-      const scopeId = pending?.forRoomCode === current.code ? pending.id : roomScopes.get(current.code);
-      if (pending?.forRoomCode === current.code) {
-        setupStatus.textContent = `Linking this Table to ${pending.name}…`; setupStatus.hidden = false;
-        context = await request('tables/bind', { scopeId, connectionId: current.connectionId, body: { ...pending, code: current.code }, viewAware: false });
-        rememberRoom(current.code, pending.id); setPending(null);
-      } else context = await request(`tables/context?code=${encodeURIComponent(current.code)}`, { scopeId, connectionId: current.connectionId, viewAware: false });
-      if (epoch !== authEpoch || session().code !== current.code) return;
-      if (key && context.linked && context.canAccess && !context.released && !context.seatLinked) context = await request('tables/claim', { scopeId: context.id, connectionId: current.connectionId, body: { code: current.code }, viewAware: false });
-      if (epoch !== authEpoch || session().code !== current.code) return;
-      adapter.onCompetitionContext?.(context);
+      let result;
+      if (binding) {
+        setupStatus.textContent = `Linking this Table to ${binding.name}…`; setupStatus.hidden = false;
+        result = await request('tables/bind', { scopeId, connectionId: current.connectionId, body: { ...binding, code: current.code }, viewAware: false });
+        if (!currentSetup()) return;
+        rememberRoom(current.code, binding.id);
+        if (!currentSetup()) return;
+        setPending(null); intendedPending = null;
+      } else result = await request(`tables/context?code=${encodeURIComponent(current.code)}`, { scopeId, connectionId: current.connectionId,
+        noAccount: Boolean(lease && lease.status !== 'authorized'), viewAware: false });
+      if (!currentSetup()) return;
+      context = result;
+      if ((capability || !lease || lease.status === 'authorized') && key && context.linked && context.canAccess && !context.released && !context.seatLinked) {
+        result = await request('tables/claim', { scopeId: context.id, connectionId: current.connectionId, body: { code: current.code }, viewAware: false });
+        if (!currentSetup()) return;
+        context = result;
+      }
       if (context.canAccess) rememberRoom(current.code, context.id);
+      if (!currentSetup()) return;
       contextButton.hidden = false; contextButton.textContent = context.linked ? context.canAccess ? `Return to ${context.kind === 'pod' ? 'Pod' : 'tournament'}` : 'About this private Table' : 'Pods & tournaments';
       intermissionButton.hidden = !context.linked || !context.canAccess;
       intermissionButton.textContent = context.kind === 'tournament' ? 'Review tournament result' : 'Review Pod result';
@@ -822,17 +879,21 @@ export function createCompetitionHub(adapter) {
       setupStatus.hidden = !key || !setupStatus.textContent;
       const parent = document.querySelector(current.snapshot.lifecycle.status === 'intermission' ? '#intermissionPanel' : '#lobbyControls');
       if (parent && setupStatus.parentElement !== parent) parent.prepend(setupStatus);
+      adapter.onCompetitionContext?.(context);
+      if (!currentSetup()) return;
       // A host may finish linking just after a second phone joins. Retry only
       // while setup is open; never key a request to snapshot version or life.
       if (key && !context.linked) retrySetup = setTimeout(() => { if (setupObservationKey(session().snapshot, session().seatId, session().connectionId, authEpoch)) void syncSetup(true).catch(() => {}); }, 5000);
     })();
-    syncing = work;
+    const operation = { promise: work, current: currentSetup }; syncing = operation;
     try { await work; }
     catch (error) {
-      if (error.code === 'TABLE_ALREADY_LINKED') setPending(null);
+      if (!currentSetup()) throw error;
+      if (error.code === 'TABLE_ALREADY_LINKED' && binding && pending === binding) { setPending(null); intendedPending = null; }
+      if (!currentSetup()) throw error;
       setupStatus.hidden = !key; setupStatus.textContent = `Group link needs attention: ${error.message}`; throw error;
     }
-    finally { if (syncing === work) syncing = null; }
+    finally { if (syncing === operation) syncing = null; }
   }
   async function tableScreen() {
     const current = session();
@@ -932,12 +993,30 @@ export function createCompetitionHub(adapter) {
       const current = session(), key = setupObservationKey(snapshot, current.seatId, current.connectionId, authEpoch);
       const discovery = contextObservationKey(snapshot, current.seatId, current.connectionId, authEpoch);
       if (discovery) contextButton.hidden = false;
-      if (!syncing && key && key !== observation) void syncSetup().catch(() => {});
-      else if (!syncing && discovery && discovery !== contextAttempt) void syncSetup(true).catch(() => {});
+      const busy = syncing?.current();
+      if (!busy && key && key !== observation) void syncSetup().catch(() => {});
+      else if (!busy && discovery && discovery !== contextAttempt) void syncSetup(true).catch(() => {});
       if (!key) clearTimeout(retrySetup);
     },
-    async tableCreated(code) { if (pending) { setPending({ ...pending, forRoomCode: code }); await syncSetup(true); } },
-    async beforeStart() { if (pending && !pending.forRoomCode) setPending({ ...pending, forRoomCode: session().code }); await syncSetup(true); },
+    captureTableCreation() { return Object.freeze({ pending, epoch: authEpoch, access: accountAccess() }); },
+    async tableCreated(code, creation) {
+      if (creation && creation.pending !== pending) return;
+      if (creation && (creation.epoch !== authEpoch
+        || (creation.access?.status === 'authorized' && !adapter.isAccountAccessCurrent?.(creation.access)))) {
+        if (pending) { const error = recoveryBlocked(); setupStatus.hidden = false; setupStatus.textContent = error.message; throw error; }
+        return;
+      }
+      if (!pending) return;
+      if (pending.forRoomCode && pending.forRoomCode !== code) throw new Error('The pending group link belongs to another Table. Return to that Table or cancel it before retrying.');
+      if (!pending.forRoomCode) setPending({ ...pending, forRoomCode: code });
+      await syncSetup(true);
+    },
+    async beforeStart() {
+      const code = session().code;
+      if (!pending || (pending.forRoomCode && pending.forRoomCode !== code)) return;
+      if (!pending.forRoomCode) setPending({ ...pending, forRoomCode: code });
+      await syncSetup(true);
+    },
     clearPending() { setPending(null); },
     authChanged(signedIn, { restored = false } = {}) {
       stopInviteScanner();

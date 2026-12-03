@@ -68,8 +68,8 @@ export async function validateAccountPassword(password) {
 export function createAccountSessionReader({ load }) {
   let initialization, instance, unsubscribe, notification;
   let observedUser, observedUid, generation = 0, sessionKey;
-  let disposed = false, failure;
-  const waiting = new Set(), sessions = new WeakMap();
+  let disposed = false, failure, delivered = false, notifying = false;
+  const waiting = new Set(), sessions = new WeakMap(), invalidations = new Set();
   const sessionError = (code, message) => Object.assign(new Error(message), { code });
   const disposedError = () => sessionError('ACCOUNT_SESSION_DISPOSED', 'The account session reader is closed.');
   const changedError = () => sessionError('ACCOUNT_SESSION_CHANGED', 'The account session changed. Try again.');
@@ -82,10 +82,22 @@ export function createAccountSessionReader({ load }) {
     const cleanup = unsubscribe; unsubscribe = null;
     try { cleanup?.(); } catch { /* A closed reader must remain closed even if listener cleanup fails. */ }
   }
+  function notifyInvalidation() {
+    // A listener may synchronously check isCurrent; the changed incarnation is
+    // already installed, and nested observations need no second retirement.
+    if (!delivered || notifying) return;
+    notifying = true;
+    try {
+      for (const listener of [...invalidations]) {
+        if (invalidations.has(listener)) try { listener(); } catch { /* Host failures cannot revive credentials. */ }
+      }
+    } finally { notifying = false; }
+  }
   function fail(error) {
     if (disposed || failure) return;
     failure = error instanceof Error ? error : unavailableError();
     generation++; stopListening();
+    notifyInvalidation();
     for (const waiter of waiting) waiter.reject(failure);
     waiting.clear();
   }
@@ -94,6 +106,7 @@ export function createAccountSessionReader({ load }) {
     if (user !== observedUser || uid !== observedUid) {
       observedUser = user; observedUid = uid; generation++;
       sessionKey = Object.freeze({});
+      notifyInvalidation();
     }
     return uid;
   }
@@ -143,7 +156,7 @@ export function createAccountSessionReader({ load }) {
   }
   async function credentials(captured) {
     requireCurrent(captured);
-    if (captured.user == null) return null;
+    if (captured.user == null) { delivered = true; return null; }
     if (typeof captured.uid !== 'string' || !captured.uid || typeof captured.user.getIdToken !== 'function') throw unavailableError();
     let token;
     try { token = await captured.user.getIdToken(); }
@@ -152,12 +165,21 @@ export function createAccountSessionReader({ load }) {
     if (typeof token !== 'string' || !token) throw unavailableError();
     const session = Object.freeze({ uid: captured.uid, token, sessionKey: captured.sessionKey });
     sessions.set(session, captured);
+    delivered = true;
     return session;
   }
   return {
-    async currentSession() {
+    subscribeInvalidation(listener) {
+      active();
+      if (typeof listener !== 'function') throw new TypeError('An invalidation listener is required.');
+      invalidations.add(listener);
+      return () => invalidations.delete(listener);
+    },
+    async currentSession(...expected) {
       await initialize();
-      return credentials(snapshot(instance.currentUser));
+      const captured = snapshot(instance.currentUser);
+      if (expected.length && (expected.length !== 1 || !expected[0] || typeof expected[0] !== 'object' || expected[0] !== captured.user)) throw changedError();
+      return credentials(captured);
     },
     async restoredSession() {
       await initialize();
@@ -173,6 +195,7 @@ export function createAccountSessionReader({ load }) {
     dispose() {
       if (disposed) return;
       disposed = true; generation++; stopListening();
+      notifyInvalidation(); invalidations.clear();
       for (const waiter of waiting) waiter.reject(disposedError());
       waiting.clear();
     },
@@ -189,3 +212,18 @@ const accountSessionReader = createAccountSessionReader({ load: async () => {
 export async function currentAccountSession() { return accountSessionReader.currentSession(); }
 export async function restoredAccountSession() { return accountSessionReader.restoredSession(); }
 export function isAccountSessionCurrent(session) { return accountSessionReader.isCurrent(session); }
+export function subscribeAccountSessionInvalidation(listener) { return accountSessionReader.subscribeInvalidation(listener); }
+
+// A provider's credential belongs to its exact User object, even when a newer
+// session happens to return the same UID and token text.
+export async function googleAccountSession() {
+  const { GoogleAuthProvider, signInWithPopup } = await import("https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js");
+  const credential = await signInWithPopup(await firebaseAuth(), new GoogleAuthProvider());
+  return accountSessionReader.currentSession(credential.user);
+}
+
+export async function emailAccountSession(email, password, create = false) {
+  const { createUserWithEmailAndPassword, signInWithEmailAndPassword } = await import("https://www.gstatic.com/firebasejs/12.19.0/firebase-auth.js");
+  const credential = create ? await createUserWithEmailAndPassword(await firebaseAuth(), email, password) : await signInWithEmailAndPassword(await firebaseAuth(), email, password);
+  return accountSessionReader.currentSession(credential.user);
+}

@@ -6,12 +6,13 @@ import { rollPhysicalD20s, stopPhysicalD20s } from './dice-roll-3d.js?v=114';
 import { connectionPresentation } from './connection-state.js?v=1';
 import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
-import { currentAccountToken, emailAccountToken, googleAccountToken, restoredAccountToken, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=7';
-import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=1';
+import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
+import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=1';
+import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=11';
+import { createCompetitionHub } from './competition-ui.js?v=12';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -69,13 +70,17 @@ const tournamentRoundButton = $('#tournamentRoundButton');
 const returnToTournamentButton = $('#returnToTournamentButton');
 const competitionHub = createCompetitionHub({
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, snapshot: transport.snapshot }),
-  getAccountToken: currentAccountToken,
+  getAccountToken: personalAccountToken,
+  getAccountAccess: currentPersonalAccess,
+  isAccountAccessCurrent: isPersonalLeaseCurrent,
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),
   closeTableMenu: () => closeGameMenu(),
   returnToTable: () => { if (state) { showTableView(); render(); } },
   onCompetitionContext: value => {
     tournamentTableContext = value ? { ...value, code: transport.roomCode, receivedAt: Date.now() } : null;
+    if (pendingSeatAssociation?.code === transport.roomCode && value?.seatLinked) pendingSeatAssociation = null;
+    if (pendingSeatAssociation) renderSeatAccountAssociation();
     if (state) {
       if ([dom.game, dom.lobby, dom.intermission].some(view => !view.hidden)) showTableView();
       renderTurnFlow();
@@ -164,14 +169,18 @@ const accountSignedInStatus = $('#accountSignedInStatus');
 const homeSignOutButton = $('#homeSignOutButton');
 const homeAccountMessage = $('#homeAccountMessage');
 let homeAccountSignedIn = false;
-let signOutInFlight = false;
+let signOutInFlight = false; let signOutAttempt = null;
 const registrationView = $('#registerView');
 let registrationReturnView = null;
 const registration = createAccountScreen({
   root: registrationView,
-  register: (email, password) => emailAccountToken(email, password, true),
+  register: (email, password) => emailAccountSession(email, password, true),
   complete: finishAccountSignIn,
-  savePreferredName: saveRegistrationPreferredName,
+  captureSession: captureRegistrationSession,
+  isSessionCurrent: isAccountSessionCurrent,
+  ensureAccount: (session) => personalAccountLease({ session, explicitSetup: true }),
+  savePreferredName: (token, name, lease) => saveRegistrationPreferredName(lease.session.token, name,
+    (path, init) => personalFetch(lease, path, init), () => isPersonalLeaseCurrent(lease)),
   validatePassword: validateAccountPassword,
   onPendingChange(pending) {
     for (const button of [myGamesSignInButton, emailSignInButton, createAccountButton]) button.disabled = pending;
@@ -270,6 +279,193 @@ let stagingReviewSkins = [];
 let stagingReviewChoice;
 let dialPointer = null;
 let pendingIntermissionKey = null;
+// Account recovery host. Credentials and leases stay in memory; recovery owns durable intent pairs.
+let personalSession = null, accountDiscovery = null, accountAdmission = null, accountHostEpoch = 0;
+let discoveredTarget = null, accountViewGeneration = 0, accountDeleteView = null, accountDeleteTask = null, pendingSeatAssociation = null;
+let accountSignInIntent = null;
+const accountRecovery = createAccountDeletionRecovery({ storage: localStorage,
+  getSession: currentAccountSession, getRestoredSession: restoredAccountSession, isSessionCurrent: isAccountSessionCurrent,
+  onState(event) {
+    const view = accountDeleteView;
+    if (event.type === 'intent' && view && event.state.uid === view.uid && event.intent.targetAccountId === view.targetAccountId
+      && isAccountDeleteViewCurrent(view)) view.deletionId = event.intent.deletionId;
+  },
+});
+function accountRecoveryError(code = 'ACCOUNT_RECOVERY_BLOCKED') {
+  return Object.assign(new Error(code === 'ACCOUNT_RECOVERY_STALE' ? 'This account screen changed.' : 'Open Account recovery before using saved account data.'), { code });
+}
+function currentPersonalAccess() {
+  const access = accountRecovery.currentAccess();
+  if (access.status === 'guest') return { status: 'guest' };
+  if (access.status !== 'authorized' || !personalSession || !isAccountSessionCurrent(personalSession)
+    || access.uid !== personalSession.uid || accountDeleteView?.targetAccountId === access.targetAccountId)
+    return { status: 'blocked' };
+  return { ...access, session: personalSession, sessionKey: personalSession.sessionKey, profileEpoch: awardProfileEpoch,
+    hostEpoch: accountHostEpoch, viewGeneration: accountViewGeneration };
+}
+function isPersonalLeaseCurrent(lease) {
+  if (!lease || lease.status !== 'authorized' || lease.profileEpoch !== awardProfileEpoch || lease.hostEpoch !== accountHostEpoch
+    || lease.viewGeneration !== accountViewGeneration) return false;
+  const current = currentPersonalAccess();
+  return current.status === 'authorized' && current.uid === lease.uid && current.sessionKey === lease.sessionKey
+    && current.targetAccountId === lease.targetAccountId && lease.profileEpoch === awardProfileEpoch && lease.hostEpoch === accountHostEpoch;
+}
+function requirePersonalLease(lease) { if (!isPersonalLeaseCurrent(lease)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
+function retireAccountView(view = accountDeleteView) {
+  if (view && accountDeleteView !== view) return;
+  accountViewGeneration++; accountDeleteView = null; accountDeleteTask = null; accountRecovery.retireView();
+}
+function retirePrivateSettings() {
+  for (const id of ['accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField',
+    'accountInterfaceStyleField', 'accountPersonalSkinField', 'accountUsePersonalSkinField', 'accountSkinRewards', 'saveAccountPreferencesButton']) $('#'+id).hidden = true;
+  for (const id of ['accountPreferredName', 'accountDefaultRoundLimit', 'accountPersonalSkin']) $('#'+id).value = '';
+  $('#accountDefaultPlayerCount').value = '4'; $('#accountUsePersonalSkin').checked = false;
+}
+function retirePersonalAccount({ clearPrivate = true } = {}) {
+  accountHostEpoch++; accountDiscovery = null; accountAdmission = null; personalSession = null;
+  retireAccountView(); accountRecovery.retire(); resetAwardProfile();
+  if (clearPrivate) {
+    discoveredTarget = null; signOutAttempt = null; signOutInFlight = false;
+    clearPrivateDeckState(); clearAccountAppearance(); myGamesContent.hidden = true;
+    exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true;
+    retirePrivateSettings(); signOutButton.disabled = false; homeSignOutButton.textContent = 'Sign out';
+    myGamesStatus.textContent = 'Account session changed. Check account recovery to continue.';
+    renderHomeAccount(false); competitionHub.authChanged(false);
+    if (registration.hasCapturedSession()) registration.retire();
+  }
+  renderAccountRecovery();
+}
+subscribeAccountSessionInvalidation(retirePersonalAccount);
+async function captureRegistrationSession(token) {
+  if (token && typeof token === 'object') {
+    if (!isAccountSessionCurrent(token)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    return token;
+  }
+  const session = await currentAccountSession();
+  if (!session || session.token !== token || !isAccountSessionCurrent(session)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  return session;
+}
+async function acquireAccountSignIn(operation) {
+  const intent = { epoch: accountHostEpoch, generation: accountViewGeneration };
+  accountSignInIntent = intent;
+  const current = () => accountSignInIntent === intent && accountHostEpoch - intent.epoch >= 0
+    && accountHostEpoch - intent.epoch <= 1 && accountViewGeneration === intent.generation + accountHostEpoch - intent.epoch;
+  try {
+    const result = await operation();
+    if (!current()) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    const session = await captureRegistrationSession(result);
+    if (!current() || !isAccountSessionCurrent(session)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    return session;
+  } catch (error) {
+    // A provider failure grants no identity. Only the unchanged initiating view may display it.
+    if (accountSignInIntent !== intent || accountHostEpoch !== intent.epoch || accountViewGeneration !== intent.generation)
+      throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    throw error;
+  }
+}
+async function discoverPersonalAccount({ restore = false, session, fresh = false } = {}) {
+  const epoch = accountHostEpoch;
+  const paired = session || await (restore ? restoredAccountSession() : currentAccountSession());
+  if (epoch !== accountHostEpoch || (paired && !isAccountSessionCurrent(paired))) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  if (accountDiscovery && accountDiscovery.session?.uid === paired?.uid && accountDiscovery.session?.sessionKey === paired?.sessionKey) {
+    if (!fresh || accountDiscovery.pending) return accountDiscovery.promise;
+  }
+  const discovery = { session: paired, pending: true, promise: null };
+  discovery.promise = Promise.resolve().then(async () => {
+    const state = await accountRecovery.reconcile({ restore });
+    if (epoch !== accountHostEpoch || accountDiscovery !== discovery || (paired && !isAccountSessionCurrent(paired))) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    personalSession = paired;
+    if (discoveredTarget && discoveredTarget !== state.targetAccountId) {
+      retireAccountView(); resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings(); myGamesContent.hidden = true;
+      if (registration.hasCapturedSession()) registration.retire();
+      signOutAttempt = null; signOutInFlight = false; signOutButton.disabled = false; homeSignOutButton.textContent = 'Sign out';
+    }
+    discoveredTarget = state.targetAccountId; renderAccountRecovery(); return state;
+  }).finally(() => { if (accountDiscovery === discovery) discovery.pending = false; });
+  accountDiscovery = discovery;
+  return discovery.promise;
+}
+async function personalAccountLease({ session, explicitSetup = false, restore = true } = {}) {
+  const generation = accountViewGeneration, epoch = accountHostEpoch;
+  if (accountDeleteView && (!accountDeleteView.targetAccountId || accountDeleteView.targetAccountId === accountRecovery.state().targetAccountId)) throw accountRecoveryError();
+  const state = await discoverPersonalAccount({ restore, session, fresh: explicitSetup });
+  if (generation !== accountViewGeneration || epoch !== accountHostEpoch) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  if (state.phase === 'guest') return null;
+  if (explicitSetup && state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0) {
+    if (!accountAdmission) {
+      const paired = personalSession, epoch = accountHostEpoch, generation = accountViewGeneration;
+      const admission = Promise.resolve().then(async () => {
+        if (!paired || !isAccountSessionCurrent(paired) || epoch !== accountHostEpoch || generation !== accountViewGeneration) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+        const response = await fetch('/api/account/preferences', { cache: 'no-store', headers: { authorization: 'Bearer ' + paired.token } });
+        if (!isAccountSessionCurrent(paired) || epoch !== accountHostEpoch || generation !== accountViewGeneration) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+        if (!response.ok) throw accountRecoveryError();
+        await response.json();
+        if (!isAccountSessionCurrent(paired) || epoch !== accountHostEpoch || generation !== accountViewGeneration) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+        await discoverPersonalAccount({ session: paired, fresh: true });
+      }).finally(() => { if (accountAdmission === admission) accountAdmission = null; });
+      accountAdmission = admission;
+    }
+    await accountAdmission;
+  }
+  const access = currentPersonalAccess();
+  if (access.status !== 'authorized') { renderAccountRecovery(); throw accountRecoveryError(); }
+  return access;
+}
+async function personalAccountToken(lease) {
+  const access = lease || await personalAccountLease();
+  if (!access) return null;
+  requirePersonalLease(access);
+  const session = await currentAccountSession(); requirePersonalLease(access);
+  if (!session || session.uid !== access.uid || session.sessionKey !== access.sessionKey) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  personalSession = session; return session.token;
+}
+async function personalFetch(lease, path, init = {}) {
+  requirePersonalLease(lease);
+  try {
+    const response = await fetch(path, { ...init, cache: 'no-store' }); requirePersonalLease(lease);
+    return new Proxy(response, { get(target, key) {
+      if (key === 'json') return async () => { requirePersonalLease(lease); const value = await target.json(); requirePersonalLease(lease); return value; };
+      const value = Reflect.get(target, key, target); return typeof value === 'function' ? value.bind(target) : value;
+    } });
+  } catch (error) { requirePersonalLease(lease); throw error; }
+}
+function isAccountDeleteViewCurrent(view) {
+  return accountDeleteView === view && view.generation === accountViewGeneration && view.hostEpoch === accountHostEpoch
+    && view.profileEpoch === awardProfileEpoch && personalSession?.uid === view.uid && personalSession.sessionKey === view.sessionKey
+    && isAccountSessionCurrent(personalSession);
+}
+function renderAccountRecovery() {
+  const panel = $('#accountRecoveryPanel'), operations = $('#accountRecoveryOperations'), setup = $('#setupAccountButton');
+  const state = accountRecovery.state();
+  panel.hidden = !pendingSeatAssociation && (state.phase === 'guest' || (state.phase === 'ready' && state.available && state.operations.length === 0));
+  $('#retryAccountAssociationButton').hidden = !pendingSeatAssociation;
+  setup.hidden = !(state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0);
+  operations.replaceChildren();
+  for (const row of state.operations) {
+    const button = document.createElement('button'); button.type = 'button'; button.className = 'secondary-action';
+    button.textContent = row.status === 'pending' ? 'Resume account deletion' : 'Check and resume account deletion';
+    const intent = { ...row.intent };
+    button.addEventListener('click', () => { void resumeAccountDeletion(intent).catch(showAccountRecoveryError); }); operations.append(button);
+  }
+}
+function showAccountRecoveryError(error) {
+  if (error.accountView && isAccountDeleteViewCurrent(error.accountView)) if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message;
+}
+async function optionalSeatAccountAssociation() {
+  const lease = currentPersonalAccess();
+  if (lease.status === 'guest') return { token: null, pending: false };
+  if (lease.status !== 'authorized') return { token: null, pending: true };
+  try { return { token: await personalAccountToken(lease), pending: false }; }
+  catch { return { token: null, pending: true }; }
+}
+function renderSeatAccountAssociation() {
+  if (!pendingSeatAssociation || pendingSeatAssociation.code !== transport.roomCode) return;
+  $('#accountRecoveryPanel').hidden = false; $('#retryAccountAssociationButton').hidden = false;
+  const status = $('#competitionSetupStatus'); status.hidden = false;
+  status.textContent = 'Your Table seat is joined. Account linking needs recovery. Open your profile, then retry the account link.';
+}
+// End account recovery host.
+
 async function reconcileTableWriteError(error) {
   try {
     const result = await transport.refreshRoom();
@@ -484,14 +680,18 @@ function showAchievementUnlocks(gameKey) {
   dom.achievementDialog.showModal(); return true;
 }
 const appearanceCatchUp = createAppearanceCatchUp({
-  getToken: currentAccountToken,
+  getToken: personalAccountToken,
   async requestNotice(token) {
-    const response = await fetch('/api/account/appearance-catch-up', { headers: { authorization: `Bearer ${token}` } });
+    const lease = currentPersonalAccess();
+    if (lease.status !== 'authorized' || lease.session.token !== token) throw accountRecoveryError();
+    const response = await personalFetch(lease, '/api/account/appearance-catch-up', { headers: { authorization: `Bearer ${token}` } });
     if (!response.ok) throw new Error('Collection notice unavailable');
     return (await response.json()).notice;
   },
   async acknowledge(id, token) {
-    const response = await fetch('/api/account/appearance-catch-up/viewed', {
+    const lease = currentPersonalAccess();
+    if (lease.status !== 'authorized' || lease.session.token !== token) throw accountRecoveryError();
+    const response = await personalFetch(lease, '/api/account/appearance-catch-up/viewed', {
       method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ id }),
     });
     if (!response.ok) throw new Error('Collection notice acknowledgement unavailable');
@@ -554,13 +754,13 @@ function advanceEndGameFlow(key) {
 }
 async function loadSaveGameDecks() {
   const profileEpoch = awardProfileEpoch;
-  try { const token = await currentAccountToken(); if (!token || profileEpoch !== awardProfileEpoch) return; const response = await fetch('/api/account/decks', { headers: { authorization: `Bearer ${token}` } }); if (!response.ok) return; const { decks } = await response.json(); if (profileEpoch !== awardProfileEpoch) return; dom.saveGameDeck.innerHTML = `<option value="">No deck selected</option>${decks.map(deck => `<option value="${escapeHtml(deck.deckId)}">${escapeHtml([deck.commanderName, deck.name].filter(Boolean).join(' · '))}</option>`).join('')}`; } catch { /* Saving a game remains available without a deck. */ }
+  try { const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token || profileEpoch !== awardProfileEpoch) return; const response = await personalFetch(accountLease, '/api/account/decks', { headers: { authorization: `Bearer ${token}` } }); if (!response.ok) return; const { decks } = await response.json(); if (profileEpoch !== awardProfileEpoch) return; dom.saveGameDeck.innerHTML = `<option value="">No deck selected</option>${decks.map(deck => `<option value="${escapeHtml(deck.deckId)}">${escapeHtml([deck.commanderName, deck.name].filter(Boolean).join(' · '))}</option>`).join('')}`; } catch { /* Saving a game remains available without a deck. */ }
 }
 async function loadCommanderDecks(draft = commanderSetupDraft) {
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!token || draft !== commanderSetupDraft || !commanderSetupContextMatches(draft)) return;
-    const response = await fetch('/api/account/decks', { headers: { authorization: `Bearer ${token}` } });
+    const response = await personalFetch(accountLease, '/api/account/decks', { headers: { authorization: `Bearer ${token}` } });
     if (!response.ok) throw new Error('Saved decks could not load. You can enter commanders manually.');
     const { decks } = await response.json();
     if (draft !== commanderSetupDraft || !commanderSetupContextMatches(draft) || draft.saving) return;
@@ -576,7 +776,7 @@ async function loadCommanderDecks(draft = commanderSetupDraft) {
 function sortSetupDecks(decks) { return [...decks].sort((left, right) => Number(right.favorite) - Number(left.favorite) || String(left.name || left.commanderName || '').localeCompare(String(right.name || right.commanderName || ''), undefined, { sensitivity: 'base' })); }
 async function loadSetupDecks() {
   const profileEpoch = awardProfileEpoch;
-  try { const token = await currentAccountToken(); if (!token || profileEpoch !== awardProfileEpoch) return; const response = await fetch('/api/account/decks', { headers: { authorization: `Bearer ${token}` } }); if (!response.ok) return; const { decks } = await response.json(); if (profileEpoch !== awardProfileEpoch) return; setupDecks = sortSetupDecks(decks); const options = `<option value="">No deck selected</option>${setupDecks.map(deck => `<option value="${escapeHtml(deck.deckId)}">${escapeHtml(`${deck.favorite ? '★ ' : ''}${[deck.commanderName, deck.name, deck.colors?.join('')].filter(Boolean).join(' · ')}`)}</option>`).join('')}`; [dom.createDeck, dom.joinDeck].forEach(select => { select.innerHTML = options; select.value = ''; }); $('#joinSignInDeckButton').hidden = true; updateFormatSetup(); } catch {} }
+  try { const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token || profileEpoch !== awardProfileEpoch) return; const response = await personalFetch(accountLease, '/api/account/decks', { headers: { authorization: `Bearer ${token}` } }); if (!response.ok) return; const { decks } = await response.json(); if (profileEpoch !== awardProfileEpoch) return; setupDecks = sortSetupDecks(decks); const options = `<option value="">No deck selected</option>${setupDecks.map(deck => `<option value="${escapeHtml(deck.deckId)}">${escapeHtml(`${deck.favorite ? '★ ' : ''}${[deck.commanderName, deck.name, deck.colors?.join('')].filter(Boolean).join(' · ')}`)}</option>`).join('')}`; [dom.createDeck, dom.joinDeck].forEach(select => { select.innerHTML = options; select.value = ''; }); $('#joinSignInDeckButton').hidden = true; updateFormatSetup(); } catch {} }
 function renderVictory() {
   const result = state?.gameResult; const winner = winnerFromResult();
   const timedDraw = result?.reason === 'timed_draw';
@@ -738,9 +938,9 @@ async function loadPublishedSkinChoices() {
     void applySelectedAppearance();
   } catch { /* A skin catalog outage never blocks play. */ }
 }
-async function refreshAccountSkinChoices(token, profileEpoch) {
+async function refreshAccountSkinChoices(token, profileEpoch, accountLease) {
   try {
-    const response = await fetch('/api/account/skin-access', { headers: { authorization: 'Bearer ' + token } });
+    const response = await personalFetch(accountLease, '/api/account/skin-access', { headers: { authorization: 'Bearer ' + token } });
     if (!response.ok) return;
     const { access } = await response.json();
     if (profileEpoch !== awardProfileEpoch) return;
@@ -812,13 +1012,14 @@ async function applySelectedAppearance() {
     }
     const headers = {};
     const isEarned = earned.some(skin => skin.id === id);
+    let accountLease;
     if (isEarned) {
-      const token = await currentAccountToken();
+      accountLease = await personalAccountLease(); const token = accountLease?.session.token;
       if (generation !== appearanceRequestGeneration) return;
       if (!token) throw new Error();
       headers.authorization = 'Bearer ' + token;
     }
-    const response = await fetch('/api/game-skins/' + encodeURIComponent(id), { headers, cache: 'no-store' });
+    const response = await (isEarned ? personalFetch(accountLease, '/api/game-skins/' + encodeURIComponent(id), { headers, cache: 'no-store' }) : fetch('/api/game-skins/' + encodeURIComponent(id), { headers, cache: 'no-store' }));
     if (!response.ok) throw new Error();
     const { skin } = await response.json();
     if (generation !== appearanceRequestGeneration) return;
@@ -883,23 +1084,34 @@ function applyAccountPreferences(preferences, skins = []) {
   setInterfaceStyle(preferences.interfaceStyle, { persistAccount: false });
   void applySelectedAppearance();
 }
-async function finishAccountSignIn(token) {
+async function finishAccountSignIn(token, registeredLease) {
   if (!token) throw new Error('Sign-in did not return an account session.');
-  // A valid Firebase session enables account actions even if profile preferences are unavailable.
+  const generation = accountViewGeneration, epoch = accountHostEpoch;
+  const paired = registeredLease?.session || await captureRegistrationSession(token);
+  if (generation !== accountViewGeneration || epoch !== accountHostEpoch || !isAccountSessionCurrent(paired)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  if (registeredLease && !isPersonalLeaseCurrent(registeredLease)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   resetAwardProfile();
   const profileEpoch = awardProfileEpoch;
-  clearPrivateDeckState({ signedIn: true });
-  clearAccountAppearance();
-  renderHomeAccount(true);
+  clearPrivateDeckState({ signedIn: true }); clearAccountAppearance(); renderHomeAccount(true);
+  let accountLease;
+  try { accountLease = await personalAccountLease({ session: paired }); }
+  catch (error) { if (profileEpoch === awardProfileEpoch) { renderAccountRecovery(); if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; } throw error; }
+  if (!accountLease || profileEpoch !== awardProfileEpoch) return;
   try {
-    const preferencesResponse = await fetch('/api/account/preferences', { headers: { authorization: 'Bearer ' + token } });
-    if (preferencesResponse.ok) {
-      const { preferences, skins } = await preferencesResponse.json();
+    const response = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: 'Bearer ' + accountLease.session.token } });
+    if (response.ok) {
+      const { preferences, skins } = await response.json();
       if (profileEpoch !== awardProfileEpoch) return;
-      applyAccountPreferences(preferences, skins); if (preferences.preferredName) { dom.createName.value ||= preferences.preferredName; dom.joinName.value ||= preferences.preferredName; } const playerDefault = $(`input[name="playerCount"][value="${preferences.defaultPlayerCount || 4}"]`); if (playerDefault) playerDefault.checked = true; dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
+      applyAccountPreferences(preferences, skins);
+      if (preferences.preferredName) { dom.createName.value ||= preferences.preferredName; dom.joinName.value ||= preferences.preferredName; }
+      const playerDefault = $(`input[name="playerCount"][value="${preferences.defaultPlayerCount || 4}"]`);
+      if (playerDefault) playerDefault.checked = true;
+      dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     }
-  } catch { /* The signed-in play experience remains available. */ }
-  await loadSetupDecks(); myGamesDialog.close();
+  } catch { if (!isPersonalLeaseCurrent(accountLease)) return; }
+  await loadSetupDecks();
+  if (!isPersonalLeaseCurrent(accountLease)) return;
+  myGamesDialog.close();
   const returnTo = pendingSignInReturn; pendingSignInReturn = null;
   if (returnTo?.view === 'join' && $('#podCode').value.trim().toUpperCase() === returnTo.code) { showView(dom.joinSeatView); showJoinStep(returnTo.step); }
   else showView(dom.landing);
@@ -908,11 +1120,10 @@ async function finishAccountSignIn(token) {
 async function restoreSavedAccountSession() {
   const profileEpoch = awardProfileEpoch;
   try {
-    const token = await restoredAccountToken();
-    if (!token) return;
-    if (profileEpoch !== awardProfileEpoch) return;
+    const accountLease = await personalAccountLease({ restore: true });
+    if (!accountLease || profileEpoch !== awardProfileEpoch) return;
     renderHomeAccount(true);
-    const response = await fetch('/api/account/preferences', { headers: { authorization: `Bearer ${token}` } });
+    const response = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: 'Bearer ' + accountLease.session.token } });
     if (response.ok) {
       const { preferences, skins } = await response.json();
       if (profileEpoch !== awardProfileEpoch) return;
@@ -923,8 +1134,8 @@ async function restoreSavedAccountSession() {
       dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     }
     await loadSetupDecks();
-    competitionHub.authChanged(true, { restored: true });
-  } catch { /* A missing or expired Firebase session leaves guest play unchanged. */ }
+    if (isPersonalLeaseCurrent(accountLease)) competitionHub.authChanged(true, { restored: true });
+  } catch (error) { if (profileEpoch === awardProfileEpoch && error.code !== 'ACCOUNT_RECOVERY_STALE') { if (personalSession && isAccountSessionCurrent(personalSession)) renderHomeAccount(true); renderAccountRecovery(); } }
 }
 let profileLoadAttempt = 0;
 function prepareProfileLoading() {
@@ -938,22 +1149,22 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) profileLoadAttempt++; });
-myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; });
+myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; retireAccountView(); } });
+myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;
   const currentProfile = () => profileEpoch === awardProfileEpoch && attempt === profileLoadAttempt && myGamesDialog.open;
   prepareProfileLoading();
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentProfile()) return;
     if (!token) { myGamesDialog.close(); openSignIn(); return; }
-    const response = await fetch('/api/account/history', { headers: { authorization: `Bearer ${token}` } });
+    const response = await personalFetch(accountLease, '/api/account/history', { headers: { authorization: `Bearer ${token}` } });
     if (!currentProfile()) return;
     if (!response.ok) throw new Error('Your games are not available yet.');
     const history = (await response.json()).history;
     if (!currentProfile()) return;
-    const preferencesResponse = await fetch('/api/account/preferences', { headers: { authorization: `Bearer ${token}` } });
+    const preferencesResponse = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: `Bearer ${token}` } });
     if (!currentProfile()) return;
     const { preferences, skins } = preferencesResponse.ok ? await preferencesResponse.json() : { preferences: { preferredName: null, defaultPlayerCount: 4, defaultRoundLimitMinutes: null, interfaceStyle: 'dial', personalSkinId: null, usePersonalSkin: false } };
     if (!currentProfile()) return;
@@ -965,7 +1176,7 @@ async function showMyGames() {
     const achievements = history.achievements || []; const achievementSection = myGamesContent.querySelector(':scope > section:nth-of-type(2)'); achievementSection.querySelector('h3').textContent = 'Achievements'; achievementSection.querySelector('p').textContent = achievements.length ? `You have uncovered ${achievements.length} achievement${achievements.length === 1 ? '' : 's'}. More await.` : 'Save a completed game to uncover your first achievement.'; if (achievements.length) { const rarities = ['common', 'uncommon', 'rare', 'epic', 'legendary']; const achievementFolder = (rarity) => achievements.filter(achievement => (achievement.rarity || 'common') === rarity); achievementSection.insertAdjacentHTML('beforeend', `<div class="achievement-folders" aria-label="Achievement rarity folders"><div class="achievement-rarity-tabs" role="tablist" aria-label="Achievement rarity">${rarities.map(rarity => { const items = achievementFolder(rarity); const unread = items.filter(item => item.isNew).length; return `<button type="button" role="tab" aria-selected="false" data-achievement-rarity-tab="${rarity}"><span>${achievementRarityMark(rarity)} ${achievementRarityLabel(rarity)}</span>${unread ? `<b class="achievement-new-mark" aria-label="${unread} new">${unread > 9 ? '9+' : unread}</b>` : ''}</button>`; }).join('')}</div><p class="achievement-folder-prompt">Choose a rarity to view the achievements you have uncovered.</p>${rarities.map(rarity => `<div class="achievement-folder" data-achievement-rarity-panel="${rarity}" hidden>${achievementFolder(rarity).map(achievement => achievementCardHtml(achievement, true)).join('') || `<p class="achievement-folder-empty">No ${achievementRarityLabel(rarity).toLowerCase()} achievements uncovered yet.</p>`}</div>`).join('')}</div>`); }
     const missionPanel = document.createElement('div');
     achievementSection.append(missionPanel);
-    mountExplorationCommission(missionPanel, history.explorationCommission, {getToken:currentAccountToken, isCurrent:currentProfile});
+    mountExplorationCommission(missionPanel, history.explorationCommission, {getToken:personalAccountToken, isCurrent:() => currentProfile() && isPersonalLeaseCurrent(accountLease)});
     myGamesDialog.querySelector('#myGamesTitle').textContent = 'My profile';
     const profileSections = [...myGamesContent.querySelectorAll(':scope > section')];
     const profileSettings = [accountPreferredNameField, accountDefaultPlayerCountField, accountDefaultRoundLimitField, accountInterfaceStyleField, accountPersonalSkinField, accountUsePersonalSkinField, saveAccountPreferencesButton, exportAccountButton, deleteAccountButton, signOutButton];
@@ -978,7 +1189,7 @@ async function showMyGames() {
     myGamesContent.insertAdjacentHTML('afterbegin', `<nav class="profile-tabs" aria-label="Profile sections">${profileTabs.map((tab, index) => `<button type="button" data-profile-tab="${tab.panel}"${index ? '' : ' aria-current="page"'}>${tab.label}</button>`).join('')}</nav>`);
     profileSections[1]?.querySelector('h3')?.replaceChildren('Achievements');
     myGamesContent.querySelectorAll('[data-profile-tab]').forEach(button => button.addEventListener('click', () => { const active = button.dataset.profileTab; profileSections.forEach((section, index) => { section.hidden = String(index) !== active; }); overviewProfileFields.forEach(item => { item.hidden = active !== '0'; }); profileSettings.forEach(item => { item.hidden = active !== 'settings'; }); accountSkinRewards.hidden = active !== 'settings' || !accountSkinChoices.length; myGamesContent.querySelectorAll('[data-profile-tab]').forEach(tab => { if (tab === button) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current'); }); }));
-    myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(button => button.addEventListener('click', async () => { const rarity = button.dataset.achievementRarityTab; myGamesContent.querySelectorAll('[data-achievement-rarity-panel]').forEach(panel => { panel.hidden = panel.dataset.achievementRarityPanel !== rarity; }); myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(tab => tab.setAttribute('aria-selected', String(tab === button))); myGamesContent.querySelector('.achievement-folder-prompt')?.setAttribute('hidden', ''); const marker = button.querySelector('.achievement-new-mark'); if (!marker) return; marker.remove(); try { const token = await currentAccountToken(); if (!token) return; const response = await fetch('/api/account/achievements/viewed', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ rarity }) }); if (!response.ok) throw new Error('Achievement view could not be saved.'); } catch { button.insertAdjacentHTML('beforeend', '<b class="achievement-new-mark" aria-label="New achievements">New</b>'); } }));
+    myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(button => button.addEventListener('click', async () => { const rarity = button.dataset.achievementRarityTab; myGamesContent.querySelectorAll('[data-achievement-rarity-panel]').forEach(panel => { panel.hidden = panel.dataset.achievementRarityPanel !== rarity; }); myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(tab => tab.setAttribute('aria-selected', String(tab === button))); myGamesContent.querySelector('.achievement-folder-prompt')?.setAttribute('hidden', ''); const marker = button.querySelector('.achievement-new-mark'); if (!marker) return; marker.remove(); try { const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token) return; const response = await personalFetch(accountLease, '/api/account/achievements/viewed', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ rarity }) }); if (!response.ok) throw new Error('Achievement view could not be saved.'); } catch { button.insertAdjacentHTML('beforeend', '<b class="achievement-new-mark" aria-label="New achievements">New</b>'); } }));
     myGamesContent.hidden = false;
     if (currentProfile()) void appearanceCatchUp.check();
     $('#gameHistorySearch')?.addEventListener('input', event => { const query = event.currentTarget.value.trim().toLowerCase(); $$('#gameHistoryList [data-history-game]').forEach(item => { item.hidden = Boolean(query) && !item.textContent.toLowerCase().includes(query); }); });
@@ -1035,16 +1246,19 @@ async function showMyDecks(signIn = false, currentRequest = () => true) {
   myDecksContent.hidden = true; addDeckButton.disabled = true; deckSearch.disabled = true; myDecksSignInButton.hidden = true;
   if (!deckEditorOpen) myDecksStatus.textContent = signIn ? 'Signing in…' : 'Loading your decks…';
   try {
-    const token = signIn ? await googleAccountToken() : await currentAccountToken();
-    if (!currentProfile()) return;
-    if (!token) { resetAwardProfile(); clearPrivateDeckState(); return; }
+    let signedSession;
+    if (signIn) signedSession = await acquireAccountSignIn(googleAccountSession);
+    if (!currentRequest()) return;
     if (signIn) {
       resetAwardProfile();
       clearPrivateDeckState({ signedIn: true });
       profileEpoch = awardProfileEpoch;
       request = ++deckLibraryRequest;
     }
-    const response = await fetch('/api/account/decks?archived=all', { headers: { authorization: 'Bearer ' + token } });
+    const accountLease = await personalAccountLease({ session: signedSession }); const token = accountLease?.session.token;
+    if (!currentProfile()) return;
+    if (!token) { resetAwardProfile(); clearPrivateDeckState(); return; }
+    const response = await personalFetch(accountLease, '/api/account/decks?archived=all', { headers: { authorization: 'Bearer ' + token } });
     if (!currentProfile()) return;
     if (!response.ok) throw new Error('Your decks are not available yet.');
     const decks = (await response.json()).decks;
@@ -1179,7 +1393,7 @@ async function createDeck() {
   };
   createDeckButton.disabled = true;
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentSave() || !token) return;
     let names = commanderNames, colors = draft.colors;
     let commanderColors = draft.commanderColors.length === names.length ? draft.commanderColors
@@ -1205,7 +1419,7 @@ async function createDeck() {
     }
     if (!currentSave()) return;
     const body = { commanderNames: names, commanderColors, name: draft.name, colors, notes: draft.notes, favorite: draft.favorite };
-    const response = await fetch(draft.deckId ? `/api/account/decks/${encodeURIComponent(draft.deckId)}` : '/api/account/decks', {
+    const response = await personalFetch(accountLease, draft.deckId ? `/api/account/decks/${encodeURIComponent(draft.deckId)}` : '/api/account/decks', {
       method: draft.deckId ? 'PATCH' : 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
     if (!currentSave()) return;
@@ -1228,9 +1442,9 @@ async function saveAccountPreferences() {
   const profileEpoch = awardProfileEpoch;
   const preferences = { preferredName: accountPreferredName.value, defaultPlayerCount: Number(accountDefaultPlayerCount.value), defaultRoundLimitMinutes: accountDefaultRoundLimit.value || null, interfaceStyle, personalSkinId: accountPersonalSkin.value || null, usePersonalSkin: accountUsePersonalSkin.checked };
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!token || profileEpoch !== awardProfileEpoch) return;
-    const response = await fetch('/api/account/preferences', { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(preferences) });
+    const response = await personalFetch(accountLease, '/api/account/preferences', { method: 'PUT', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(preferences) });
     if (profileEpoch !== awardProfileEpoch) return;
     if (!response.ok) throw new Error('Your preferences could not be saved yet.');
     const saved = (await response.json()).preferences;
@@ -1240,23 +1454,23 @@ async function saveAccountPreferences() {
     const preferredName = saved.preferredName || '';
     dom.createName.value ||= preferredName; dom.joinName.value ||= preferredName;
     myGamesStatus.textContent = preferredName ? `Saved. ${preferredName} will prefill your name when you create or join a pod.` : 'Preferences saved. Set a preferred name whenever you want new pods to prefill it.';
-  } catch (error) { if (profileEpoch === awardProfileEpoch) myGamesStatus.textContent = error?.message || 'Your preferences could not be saved yet.'; }
+  } catch (error) { if (profileEpoch === awardProfileEpoch && error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error?.message || 'Your preferences could not be saved yet.'; }
 }
 async function removeAccountItem(kind, id) {
-  const token = await currentAccountToken(); if (!token) return;
-  const response = await fetch(`/api/account/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } }); if (!response.ok) throw new Error('That item could not be removed.');
+  const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token) return;
+  const response = await personalFetch(accountLease, `/api/account/${kind}/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { authorization: `Bearer ${token}` } }); if (!response.ok) throw new Error('That item could not be removed.');
   if (kind === 'games') await showMyGames(); else await showMyDecks();
 }
-async function updateSavedDeck(deckId, changes) { const token = await currentAccountToken(); if (!token) return; const response = await fetch(`/api/account/decks/${encodeURIComponent(deckId)}`, { method: 'PATCH', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(changes) }); if (!response.ok) throw new Error('That deck could not be updated.'); await showMyDecks(); void loadSetupDecks(); }
+async function updateSavedDeck(deckId, changes) { const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token) return; const response = await personalFetch(accountLease, `/api/account/decks/${encodeURIComponent(deckId)}`, { method: 'PATCH', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(changes) }); if (!response.ok) throw new Error('That deck could not be updated.'); await showMyDecks(); void loadSetupDecks(); }
 async function exportDeckSummary(deckId) {
   const profileEpoch = awardProfileEpoch;
   const currentExport = () => profileEpoch === awardProfileEpoch;
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentExport() || !token) return;
     const [decksResponse, historyResponse] = await Promise.all([
-      fetch('/api/account/decks?archived=all', { headers: { authorization: `Bearer ${token}` } }),
-      fetch('/api/account/history', { headers: { authorization: `Bearer ${token}` } }),
+      personalFetch(accountLease, '/api/account/decks?archived=all', { headers: { authorization: `Bearer ${token}` } }),
+      personalFetch(accountLease, '/api/account/history', { headers: { authorization: `Bearer ${token}` } }),
     ]);
     if (!currentExport()) return;
     if (!decksResponse.ok || !historyResponse.ok) throw new Error('That deck summary is not available yet.');
@@ -1281,9 +1495,9 @@ async function exportAccountData() {
   const profileEpoch = awardProfileEpoch;
   const currentExport = () => profileEpoch === awardProfileEpoch;
   try {
-    const token = await currentAccountToken();
+    const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentExport() || !token) return;
-    const response = await fetch('/api/account/export', { headers: { authorization: `Bearer ${token}` } });
+    const response = await personalFetch(accountLease, '/api/account/export', { headers: { authorization: `Bearer ${token}` } });
     if (!currentExport()) return;
     if (!response.ok) throw new Error('Your data export is not available yet.');
     const data = await response.json();
@@ -1297,22 +1511,63 @@ async function exportAccountData() {
 }
 
 async function deleteAccountData() {
-  if (!window.confirm('Permanently delete your saved games, decks, and account data? Shared Pod/tournament results keep their numbers as Deleted member, with your name and account link removed. This cannot be undone.')) return;
-  resetAwardProfile();
-  const profileEpoch = awardProfileEpoch;
-  try {
-    const token = await currentAccountToken();
-    if (profileEpoch !== awardProfileEpoch) return;
-    if (!token) throw new Error('Sign in to delete your account data.');
-    const response = await fetch('/api/account', { method: 'DELETE', headers: { authorization: `Bearer ${token}` } });
-    if (profileEpoch !== awardProfileEpoch) return;
-    if (!response.ok) throw new Error('Your account data could not be deleted.');
-    // Retire work started while the provider request was pending as well.
-    resetAwardProfile();
-    clearPrivateDeckState();
-    exportAccountButton.hidden = true; deleteAccountButton.hidden = true; myGamesContent.hidden = true; myGamesStatus.textContent = 'Your saved account data has been deleted.';
+  if (accountDeleteTask) return accountDeleteTask;
+  retireAccountView(); resetAwardProfile();
+  const view = { generation: accountViewGeneration, hostEpoch: accountHostEpoch, profileEpoch: awardProfileEpoch,
+    uid: null, sessionKey: null, targetAccountId: discoveredTarget, profileTarget: discoveredTarget, deletionId: null };
+  accountDeleteView = view;
+  const task = Promise.resolve().then(async () => {
+    const session = await currentAccountSession();
+    if (view.generation !== accountViewGeneration || view.hostEpoch !== accountHostEpoch || !session || !isAccountSessionCurrent(session)) return;
+    personalSession = session; view.uid = session.uid; view.sessionKey = session.sessionKey;
+    if (accountDiscovery?.pending) await accountDiscovery.promise;
+    if (!isAccountDeleteViewCurrent(view)) return;
+    const handle = await accountRecovery.prepareDeletion();
+    if (!isAccountDeleteViewCurrent(view)) return;
+    if (view.targetAccountId && view.targetAccountId !== handle.targetAccountId) { retireAccountView(view); return; }
+    view.targetAccountId = handle.targetAccountId; view.profileTarget = handle.targetAccountId;
+    discoveredTarget = handle.targetAccountId;
+    accountDiscovery = { session, pending: false, promise: Promise.resolve(accountRecovery.state()) };
+    if (!window.confirm('Permanently delete your saved games, decks, and account data? Shared Pod/tournament results keep their numbers as Deleted member, with your name and account link removed. This cannot be undone.')) { retireAccountView(view); return; }
+    if (!isAccountDeleteViewCurrent(view)) return;
+    const result = await accountRecovery.confirmDeletion(handle);
+    applyAccountDeletionResult(view, result);
+  }).catch(error => { if (isAccountDeleteViewCurrent(view)) throw Object.assign(error, { accountView: view }); })
+    .finally(() => { if (accountDeleteTask === task) accountDeleteTask = null; });
+  accountDeleteTask = task; return task;
+}
+async function resumeAccountDeletion(intent) {
+  if (accountDeleteTask) return accountDeleteTask;
+  const generation = accountViewGeneration, epoch = accountHostEpoch, profileEpoch = awardProfileEpoch;
+  const state = await discoverPersonalAccount({ restore: true });
+  if (generation !== accountViewGeneration || epoch !== accountHostEpoch || profileEpoch !== awardProfileEpoch) return;
+  if (accountDeleteTask) return accountDeleteTask;
+  if (!personalSession || !state.operations.some(row => row.intent.deletionId === intent.deletionId && row.intent.targetAccountId === intent.targetAccountId)) throw accountRecoveryError();
+  retireAccountView();
+  if (state.targetAccountId === intent.targetAccountId) resetAwardProfile();
+  const view = { generation: accountViewGeneration, hostEpoch: accountHostEpoch, profileEpoch: awardProfileEpoch,
+    uid: personalSession.uid, sessionKey: personalSession.sessionKey, targetAccountId: intent.targetAccountId,
+    profileTarget: state.targetAccountId, deletionId: intent.deletionId };
+  accountDeleteView = view;
+  const task = accountRecovery.resumeDeletion(intent).then(result => applyAccountDeletionResult(view, result))
+    .catch(error => { if (isAccountDeleteViewCurrent(view)) throw Object.assign(error, { accountView: view }); })
+    .finally(() => { if (accountDeleteTask === task) accountDeleteTask = null; });
+  accountDeleteTask = task; return task;
+}
+function applyAccountDeletionResult(view, result) {
+  if (!isAccountDeleteViewCurrent(view) || !result.appliesToView || (view.deletionId && result.intent?.deletionId !== view.deletionId)
+    || result.intent?.targetAccountId !== view.targetAccountId) return;
+  if (result.status === 'complete' && view.profileTarget === view.targetAccountId) {
+    resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings();
+    exportAccountButton.hidden = true; deleteAccountButton.hidden = true; myGamesContent.hidden = true;
+    myGamesStatus.textContent = 'Your saved account data has been deleted.';
+    retireAccountView(view); discoveredTarget = null; accountDiscovery = null;
     competitionHub.authChanged(false);
-  } catch (error) { if (profileEpoch === awardProfileEpoch) throw error; }
+  } else {
+    if (view.profileTarget === view.targetAccountId) myGamesStatus.textContent = 'Deletion has not been confirmed. Use Account recovery to resume it.';
+    retireAccountView(view); accountDiscovery = null;
+  }
+  renderAccountRecovery();
 }
 function clearAccountAppearance() {
   accountPreferences = null;
@@ -1323,33 +1578,36 @@ function clearAccountAppearance() {
 }
 async function signOut() {
   if (signOutInFlight) return;
-  signOutInFlight = true;
-  signOutButton.disabled = true;
-  homeSignOutButton.disabled = true;
-  homeSignOutButton.textContent = 'Signing out…';
-  homeAccountMessage.hidden = true;
-  homeAccountMessage.textContent = '';
-  resetAwardProfile();
-  const profileEpoch = awardProfileEpoch;
+  const retiringSession = personalSession, retiringTarget = discoveredTarget, attempt = {};
+  signOutAttempt = attempt; signOutInFlight = true;
+  signOutButton.disabled = true; homeSignOutButton.disabled = true; homeSignOutButton.textContent = 'Signing out…';
+  homeAccountMessage.hidden = true; homeAccountMessage.textContent = '';
+  retirePersonalAccount({ clearPrivate: false });
+  const profileEpoch = awardProfileEpoch, hostEpoch = accountHostEpoch, generation = accountViewGeneration;
+  const currentIntent = () => signOutAttempt === attempt && profileEpoch === awardProfileEpoch
+    && hostEpoch === accountHostEpoch && generation === accountViewGeneration;
   try {
     await signOutAccount();
-    if (profileEpoch !== awardProfileEpoch) return;
-    resetAwardProfile();
-    clearPrivateDeckState();
-    clearAccountAppearance();
-    renderHomeAccount(false);
-    competitionHub.authChanged(false);
+    if (!currentIntent()) return;
+    retirePersonalAccount();
     if (myGamesDialog.open) myGamesDialog.close(); if (myDecksDialog.open) myDecksDialog.close();
   } catch (error) {
-    if (profileEpoch !== awardProfileEpoch) return;
+    if (!currentIntent()) return;
+    if (retiringSession && isAccountSessionCurrent(retiringSession)) {
+      try { await discoverPersonalAccount({ session: retiringSession, fresh: true }); } catch { /* Unconfirmed personal authority stays blocked. */ }
+      if (!currentIntent()) return;
+      const access = currentPersonalAccess();
+      if (access.status === 'authorized' && access.targetAccountId === retiringTarget) renderHomeAccount(true);
+      else { clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings(); myGamesContent.hidden = true; }
+    }
+    if (!currentIntent()) return;
     myGamesStatus.textContent = error?.message || 'Sign-out did not finish. Please try again.';
-    homeAccountMessage.textContent = myGamesStatus.textContent;
-    homeAccountMessage.hidden = false;
+    homeAccountMessage.textContent = myGamesStatus.textContent; homeAccountMessage.hidden = false;
   } finally {
-    signOutInFlight = false;
-    signOutButton.disabled = false;
-    homeSignOutButton.textContent = 'Sign out';
-    homeSignOutButton.disabled = !homeAccountSignedIn;
+    if (signOutAttempt === attempt) {
+      const ownsControls = currentIntent(); signOutAttempt = null; signOutInFlight = false;
+      if (ownsControls) { signOutButton.disabled = false; homeSignOutButton.textContent = 'Sign out'; homeSignOutButton.disabled = !homeAccountSignedIn; }
+    }
   }
 }
 function renderHomeAccount(signedIn) {
@@ -1362,14 +1620,14 @@ function renderHomeAccount(signedIn) {
   myDecksButton.disabled = !signedIn;
   signInButton.hidden = signedIn;
 }
-function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; myGamesDialog.showModal(); }
+function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
 let emailSignInInFlight = false;
 async function signInWithEmailPassword() {
   if (emailSignInInFlight) return;
   if (!accountEmail.value || !accountPassword.value) { myGamesStatus.textContent = 'Enter both your email and password to sign in.'; return; }
   emailSignInInFlight = true;
-  try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await emailAccountToken(accountEmail.value, accountPassword.value)); }
-  catch (error) { myGamesStatus.textContent = error?.message || 'Email sign-in did not work.'; }
+  try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await acquireAccountSignIn(() => emailAccountSession(accountEmail.value, accountPassword.value))); }
+  catch (error) { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error?.message || 'Email sign-in did not work.'; }
   finally { emailSignInInFlight = false; }
 }
 function openMyProfile() {
@@ -1482,7 +1740,7 @@ async function saveGameToHistory({ automatic = false, gameKey = victoryKey(state
   const deckId = selectedDeckForGame(gameKey) || null;
   const seatId = transport.seatId;
   const transportEpoch = transport.sessionEpoch;
-  const profileEpoch = awardProfileEpoch;
+  let profileEpoch = awardProfileEpoch;
   const sameSeat = () => state?.podCode === roomCode && transport.seatId === seatId
     && transport.sessionEpoch === transportEpoch && awardProfileEpoch === profileEpoch;
   const sameResult = () => sameSeat() && victoryKey(state?.gameResult) === gameKey;
@@ -1490,9 +1748,9 @@ async function saveGameToHistory({ automatic = false, gameKey = victoryKey(state
   dom.saveGameButton.disabled = true;
   dom.saveGameButton.textContent = 'Saving this game…';
   try {
-    let token = await currentAccountToken();
+    let accountLease = await personalAccountLease(); let token = accountLease?.session.token;
     if (!sameSeat()) return null;
-    if (!token && !automatic) token = await googleAccountToken();
+    if (!token && !automatic) { const session = await acquireAccountSignIn(googleAccountSession); if (transport.roomCode !== roomCode || transport.sessionEpoch !== transportEpoch || victoryKey(state?.gameResult) !== gameKey) return null; profileEpoch = awardProfileEpoch; accountLease = await personalAccountLease({ session }); token = accountLease?.session.token; }
     if (!sameSeat()) return null;
     if (!token) {
       if (sameResult()) {
@@ -1503,7 +1761,7 @@ async function saveGameToHistory({ automatic = false, gameKey = victoryKey(state
     }
     const connectionId = transport.connectionId;
     if (!connectionId) throw new Error('Reconnect to save this game');
-    const response = await fetch('/api/account/games', {
+    const response = await personalFetch(accountLease, '/api/account/games', {
       method: 'POST',
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-connection-id': connectionId },
       body: JSON.stringify({ roomCode, gameId, deckId }),
@@ -1519,7 +1777,7 @@ async function saveGameToHistory({ automatic = false, gameKey = victoryKey(state
     if (unlockedAchievements.length) {
       const updatesSkin = unlockedAchievements.some(award => award.unlockedSkinName ||
         accountSkinChoices.some(skin => skin.progress?.some(part => !part.earned && part.id === award.id)));
-      if (updatesSkin) void refreshAccountSkinChoices(token, profileEpoch);
+      if (updatesSkin) void refreshAccountSkinChoices(token, profileEpoch, accountLease);
       unlockedAchievementsByGame.set(gameKey, unlockedAchievements);
       if (dismissedVictoryKeys.has(gameKey) && !dom.victoryDialog.open) showAchievementUnlocks(gameKey);
     }
@@ -2358,7 +2616,7 @@ async function submitJoinForm(event) {
     if (!snapshot.seats[seatId] || (snapshot.seats[seatId].claimed && !reclaim)) {
       await recoverJoinSeatChoice(attempt, 'taken', ownerPlayerId, snapshot); return;
     }
-    const accountToken = await currentAccountToken().catch(() => null);
+    const association = await optionalSeatAccountAssociation(); const accountToken = association.token;
     if (!currentJoinAttempt(attempt)) return;
     if (uncertainJoinTables.has(code)) { showUnconfirmedJoin(code); return; }
     attempt.sent = true;
@@ -2369,6 +2627,7 @@ async function submitJoinForm(event) {
     if (uncertainJoinTables.get(code) === attempt) uncertainJoinTables.delete(code);
     attempt.sent = false;
     joinSeatRecovery = null; showSharedGame(result.snapshot);
+    if (association.pending) { pendingSeatAssociation = { code, seatId, sessionEpoch: transport.sessionEpoch }; renderSeatAccountAssociation(); }
     if (result.competitionWarning) showError(new Error(result.competitionWarning));
   } catch (error) {
     // A definitive rejection resolves this Table's attempt even after navigation.
@@ -3300,18 +3559,20 @@ $('#createForm').addEventListener('submit', async event => {
   if (roundLimitMinutes !== null && (!Number.isInteger(roundLimitMinutes) || roundLimitMinutes < 1 || roundLimitMinutes > 999)) { dom.roundLimitMinutes.focus(); return; }
   const config = { playerCount, seatCapacity, startingLife, gameFormat, ownerPlayerId, ownerName, ownerCommanderCount, ownerCommanderNames, ownerCommanderColors, roundLimitMinutes, tableSkinId };
   if (dom.localSimulation.checked) return beginLocalGame({ ...config, localSimulation: true, podCode: 'LOCAL' });
-  let result;
-  const creation = { foreground: true };
+  let result, skinAuthority;
+  const creation = { foreground: true, group: competitionHub.captureTableCreation() };
   pendingTableCreation = creation;
   createButton.disabled = true;
   createButton.textContent = 'Creating table…';
   createButton.scrollIntoView({ block: 'center' });
   try {
-    const accountToken = await accountTokenForSkin(tableSkinId);
+    skinAuthority = await accountTokenForSkin(tableSkinId);
     if (!creation.foreground) return;
-    result = await transport.createRoom({ accountToken, playerCount, seatCapacity, startingLife: config.startingLife, gameFormat, commanderCount: ownerCommanderCount, commanderNames: ownerCommanderNames, commanderColors: ownerCommanderColors, name: ownerName, roundLimitMinutes, tableSkinId });
+    if (skinAuthority.lease) requirePersonalLease(skinAuthority.lease);
+    result = await transport.createRoom({ accountToken: skinAuthority.token, playerCount, seatCapacity, startingLife: config.startingLife, gameFormat, commanderCount: ownerCommanderCount, commanderNames: ownerCommanderNames, commanderColors: ownerCommanderColors, name: ownerName, roundLimitMinutes, tableSkinId });
+    if (skinAuthority.lease && !isPersonalLeaseCurrent(skinAuthority.lease)) creation.foreground = false;
   } catch (error) {
-    if (creation.foreground) showError(error);
+    if (creation.foreground && error?.code !== 'ACCOUNT_RECOVERY_STALE' && (!skinAuthority?.lease || isPersonalLeaseCurrent(skinAuthority.lease))) showError(error);
     return;
   } finally {
     if (pendingTableCreation === creation) pendingTableCreation = null;
@@ -3321,7 +3582,7 @@ $('#createForm').addEventListener('submit', async event => {
   if (result.ignored) return;
   if (creation.foreground) showSharedGame(result.snapshot);
   else { backgroundTableEpoch = transport.sessionEpoch; state = stateFromSnapshot(result.snapshot); saveTable(); clearActiveTable({ code: state.podCode, seatId: transport.seatId }); renderSavedTables(); render(); }
-  try { await competitionHub.tableCreated(result.snapshot.code); } catch (error) { if (creation.foreground) showError(error); }
+  try { await competitionHub.tableCreated(result.snapshot.code, creation.group); } catch (error) { if (creation.foreground) showError(error); }
 });
 $('#joinForm').addEventListener('submit', submitJoinForm);
 $('#recoverPodButton').addEventListener('click', async () => { const code = latestRecoverableHostTable()?.code; if (!code) return showError(new Error('This phone does not have a saved host table to recover.')); try { const { snapshot } = await transport.restoreRoom(code); const host = snapshot.seats[snapshot.hostSeatId]; const result = await transport.claimRoom({ code, seatId: snapshot.hostSeatId, name: host.name, commanderCount: host.commanderCount, commanderNames: host.commanderNames, commanderColors: host.commanderColors }); showSharedGame(result.snapshot); } catch (error) { showError(error); } });
@@ -3452,7 +3713,7 @@ dom.eliminatePlayerForm.addEventListener('submit', event => { if (event.submitte
 // whole tap, then close the menu.
 dom.gameMenuBackdrop.addEventListener('pointerdown', event => event.stopPropagation());
 dom.gameMenuBackdrop.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closeGameMenu(); });
-dom.moreButton.addEventListener('click', () => { dom.gameMenu.hidden = !dom.gameMenu.hidden; dom.moreButton.setAttribute('aria-expanded', String(!dom.gameMenu.hidden)); }); dom.coinTossButton.addEventListener('click', () => { closeGameMenu(); tossCoin(); }); dom.editPlayerNameButton.addEventListener('click', openEditPlayerName); dom.editPlayerNameForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') { event.preventDefault(); void updatePlayerName(); } }); dom.declareWinnerButton.addEventListener('click', openDeclareWinner); dom.tossAgainButton.addEventListener('click', () => tossCoin()); dom.saveGameButton.addEventListener('click', event => { event.stopPropagation(); void saveGameToHistory(); }); myGamesButton.addEventListener('click', openMyProfile); myGamesSignInButton.addEventListener('click', async () => { try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await googleAccountToken()); } catch (error) { myGamesStatus.textContent = error?.message || 'Sign-in did not work.'; } }); $('#resetButton').addEventListener('click', () => { closeGameMenu(); openResetDialog(); }); dom.confirmResetButton.addEventListener('click', resetGame);
+dom.moreButton.addEventListener('click', () => { dom.gameMenu.hidden = !dom.gameMenu.hidden; dom.moreButton.setAttribute('aria-expanded', String(!dom.gameMenu.hidden)); }); dom.coinTossButton.addEventListener('click', () => { closeGameMenu(); tossCoin(); }); dom.editPlayerNameButton.addEventListener('click', openEditPlayerName); dom.editPlayerNameForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') { event.preventDefault(); void updatePlayerName(); } }); dom.declareWinnerButton.addEventListener('click', openDeclareWinner); dom.tossAgainButton.addEventListener('click', () => tossCoin()); dom.saveGameButton.addEventListener('click', event => { event.stopPropagation(); void saveGameToHistory(); }); myGamesButton.addEventListener('click', openMyProfile); myGamesSignInButton.addEventListener('click', async () => { try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await acquireAccountSignIn(googleAccountSession)); } catch (error) { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error?.message || 'Sign-in did not work.'; } }); $('#resetButton').addEventListener('click', () => { closeGameMenu(); openResetDialog(); }); dom.confirmResetButton.addEventListener('click', resetGame);
 myGamesDialog.querySelector('form').addEventListener('submit', event => { event.preventDefault(); if (!event.submitter && !emailSignInFields.hidden && accountEmail.value && accountPassword.value) void signInWithEmailPassword(); }); myGamesDialog.querySelector('button[value="close"]').addEventListener('click', () => myGamesDialog.close());
 emailSignInFields.addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing || emailSignInFields.hidden ||
@@ -3493,15 +3754,16 @@ deckSearch.addEventListener('input', renderDeckLibrary);
 deckSearch.addEventListener('search', renderDeckLibrary);
 myDecksSignInButton.addEventListener('click', () => showMyDecks(true)); saveAccountPreferencesButton.addEventListener('click', () => void saveAccountPreferences());
 async function accountTokenForSkin(id) {
-  if (!unlockedSkinChoices().some(skin => skin.id === id)) return null;
-  const token = await currentAccountToken();
+  if (!unlockedSkinChoices().some(skin => skin.id === id)) return { token: null, lease: null };
+  const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
   if (!token) throw new Error('Sign in to share an achievement skin.');
-  return token;
+  requirePersonalLease(accountLease); return { token, lease: accountLease };
 }
 dom.tableSkinMenu.addEventListener('change', async () => {
   if (!state || (!state.localSimulation && transport.seatId !== state.hostSeatId)) return;
   const table = state.podCode;
   const tableSkinId = dom.tableSkinMenu.value;
+  let skinAuthority;
   try {
     if (state.localSimulation) {
       state.tableSkinId = tableSkinId;
@@ -3509,11 +3771,15 @@ dom.tableSkinMenu.addEventListener('change', async () => {
       await applySelectedAppearance();
       render();
     } else {
-      const token = await accountTokenForSkin(tableSkinId);
+      skinAuthority = await accountTokenForSkin(tableSkinId);
       if (state?.podCode !== table || transport.seatId !== state.hostSeatId) return;
-      await transport.setTableSkin(tableSkinId, token);
+      if (skinAuthority.lease) requirePersonalLease(skinAuthority.lease);
+      await transport.setTableSkin(tableSkinId, skinAuthority.token);
     }
-  } catch (error) { showError(error); render(); }
+  } catch (error) {
+    if (state?.podCode !== table || error?.code === 'ACCOUNT_RECOVERY_STALE' || (skinAuthority?.lease && !isPersonalLeaseCurrent(skinAuthority.lease))) return;
+    showError(error); render();
+  }
 });
 dom.deviceAppearanceChoice.addEventListener('change', () => { setDeviceAppearanceChoice(dom.deviceAppearanceChoice.value); activeGameSkinId = ''; void applySelectedAppearance(); });
 deckEditor.addEventListener('submit', event => { event.preventDefault(); void createDeck(); }); findDeckColorsButton.addEventListener('click', () => void confirmDeckCommanderColors());
@@ -3522,9 +3788,12 @@ deckEditor.addEventListener('submit', event => { event.preventDefault(); void cr
   input.addEventListener('change', () => { deckCommanderColors = []; void confirmDeckCommanderColors(); });
 });
 signOutButton.addEventListener('click', () => void signOut());
-myGamesContent.addEventListener('click', event => { const id = event.target.closest('[data-remove-game]')?.dataset.removeGame; if (id) void removeAccountItem('games', id); }); myDecksContent.addEventListener('click', event => { const editId = event.target.closest('[data-edit-deck]')?.dataset.editDeck; const removeId = event.target.closest('[data-remove-deck]')?.dataset.removeDeck; const favoriteId = event.target.closest('[data-toggle-favorite]')?.dataset.toggleFavorite; const archiveId = event.target.closest('[data-toggle-archive]')?.dataset.toggleArchive; const exportId = event.target.closest('[data-export-deck]')?.dataset.exportDeck; if (editId) beginDeckEdit(editId); else if (removeId) void removeAccountItem('decks', removeId); else if (favoriteId) { const label = event.target.textContent === 'Favorite'; void updateSavedDeck(favoriteId, { favorite: label }).catch(error => { myDecksStatus.textContent = error.message; }); } else if (archiveId) { const label = event.target.textContent === 'Archive'; void updateSavedDeck(archiveId, { archived: label }).catch(error => { myDecksStatus.textContent = error.message; }); } else if (exportId) void exportDeckSummary(exportId).catch(error => { myDecksStatus.textContent = error.message; }); });
-exportAccountButton.addEventListener('click', () => { void exportAccountData().catch(error => { myGamesStatus.textContent = error.message; }); });
-deleteAccountButton.addEventListener('click', () => { void deleteAccountData().catch(error => { myGamesStatus.textContent = error.message; }); });
+myGamesContent.addEventListener('click', event => { const id = event.target.closest('[data-remove-game]')?.dataset.removeGame; if (id) void removeAccountItem('games', id); }); myDecksContent.addEventListener('click', event => { const editId = event.target.closest('[data-edit-deck]')?.dataset.editDeck; const removeId = event.target.closest('[data-remove-deck]')?.dataset.removeDeck; const favoriteId = event.target.closest('[data-toggle-favorite]')?.dataset.toggleFavorite; const archiveId = event.target.closest('[data-toggle-archive]')?.dataset.toggleArchive; const exportId = event.target.closest('[data-export-deck]')?.dataset.exportDeck; if (editId) beginDeckEdit(editId); else if (removeId) void removeAccountItem('decks', removeId); else if (favoriteId) { const label = event.target.textContent === 'Favorite'; void updateSavedDeck(favoriteId, { favorite: label }).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); } else if (archiveId) { const label = event.target.textContent === 'Archive'; void updateSavedDeck(archiveId, { archived: label }).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); } else if (exportId) void exportDeckSummary(exportId).catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myDecksStatus.textContent = error.message; }); });
+exportAccountButton.addEventListener('click', () => { void exportAccountData().catch(error => { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; }); });
+deleteAccountButton.addEventListener('click', () => { void deleteAccountData().catch(showAccountRecoveryError); });
+$('#retryAccountAssociationButton').addEventListener('click', () => { const association = pendingSeatAssociation; void personalAccountLease().then(lease => { if (!association || association !== pendingSeatAssociation || !lease || !isPersonalLeaseCurrent(lease) || association.code !== transport.roomCode) return; competitionHub.authChanged(true); renderSeatAccountAssociation(); }).catch(error => { if (association === pendingSeatAssociation) renderSeatAccountAssociation(); }); });
+$('#retryAccountRecoveryButton').addEventListener('click', () => { void discoverPersonalAccount({ restore: true, fresh: true }).catch(() => {}); });
+$('#setupAccountButton').addEventListener('click', () => { const epoch = awardProfileEpoch; void personalAccountLease({ explicitSetup: true }).then(lease => { if (lease && isPersonalLeaseCurrent(lease)) return showMyGames(); }).catch(error => { if (epoch === awardProfileEpoch) if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; }); });
 dom.cardCameraButton.addEventListener('click', openCardCamera); dom.cardAdvisorForm.addEventListener('submit', event => { if (event.submitter?.value === 'close') return; event.preventDefault(); lookupCardTitles(); });
 dom.cardCameraDialog.addEventListener('close', () => { cardLookupGeneration++; });
 [dom.firstCardTitle, dom.secondCardTitle, dom.interactionSituation].forEach(input => input.addEventListener('input', () => {

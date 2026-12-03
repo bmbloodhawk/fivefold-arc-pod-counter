@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { runInNewContext } from 'node:vm';
+import { Script, runInNewContext } from 'node:vm';
 
 const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
 const page = await readFile(new URL('./index.html', import.meta.url), 'utf8');
+function sourceFunction(name) {
+  const match = new RegExp(`(?:async )?function ${name}\\(`).exec(app);
+  assert.ok(match, `actual function ${name}`);
+  for (let end = app.indexOf('}', match.index); end >= 0; end = app.indexOf('}', end + 1)) {
+    const value = app.slice(match.index, end + 1);
+    try { new Script(`(${value})`); return value; } catch { /* Complete function. */ }
+  }
+  assert.fail(`complete function ${name}`);
+}
 const start = app.indexOf('$$(' + "'input[name=\"gameFormat\"]'");
 const end = app.indexOf('\ndom.joinQrCameraInput.', start);
 assert.ok(start >= 0 && end > start, 'load the real format-selection listeners');
@@ -101,29 +110,34 @@ function createTableLife({ format = 'custom', preset = '30', override = '', badI
   }));
   const backButtons = steps.filter(step => step.content.includes('data-create-back')).map(() => ({ listeners: {}, addEventListener(type, listener) { this.listeners[type] = listener; } }));
   const commanderInputs = [{ value: 'Draft commander', dataset: { commanderColors: '["R"]' } }];
-  const created = [], demos = [], shown = [], errors = [];
+  const created = [], demos = [], shown = [], errors = [], groupIntent = Object.freeze({}); let authorityReads = 0;
   const setupStart = app.indexOf('let createStep = 1;');
   const setupEnd = app.indexOf("$('#joinStepTwoNext').addEventListener", setupStart);
   const submitStart = app.indexOf("$('#createForm').addEventListener('submit'");
   const submitEnd = app.indexOf("$('#joinForm').addEventListener", submitStart);
   assert.ok(setupStart >= 0 && setupEnd > setupStart && submitStart >= 0 && submitEnd > submitStart);
-  const flow = runInNewContext(app.slice(setupStart, setupEnd) + '\n' + app.slice(submitStart, submitEnd) + '\n({ showCreateStep })', {
+  const flow = runInNewContext(sourceFunction('accountTokenForSkin') + '\n' + sourceFunction('requirePersonalLease') + '\n'
+    + app.slice(setupStart, setupEnd) + '\n' + app.slice(submitStart, submitEnd) + '\n({ showCreateStep })', {
     $: element, $$: selector => selector === '[data-create-step]' ? steps : selector === '[data-create-back]' ? backButtons : [],
     FormData: class extends Map { constructor() { super(fields); } }, window: { scrollTo() {} },
     selectedGameFormat: () => fields.get('gameFormat'),
     dom: { createCommanderNames: { querySelectorAll: () => commanderInputs }, playerCountChoices: { querySelector: () => ({ focus() {} }) }, roundLimitMinutes: element('#roundLimitMinutes'), localSimulation: { checked: local } },
     commanderNamesFromForm: () => [''], commanderColorsFromFields: () => [[]],
     selectedCommanderCount: () => 1, confirmUnresolvedCommanderDetails: async () => ({ unresolved: [] }),
-    accountTokenForSkin: async () => null,
+    unlockedSkinChoices: () => [],
+    personalAccountLease() { authorityReads++; assert.fail('Built-in Table creation must not acquire personal authority.'); },
+    isPersonalLeaseCurrent() { assert.fail('Built-in Table creation has no personal lease to validate.'); },
     transport: { async createRoom(config) { created.push(config); return createRoom ? createRoom(config) : { snapshot: { code: 'LOCAL' } }; } },
     beginLocalGame(config) { demos.push(config); },
-    showSharedGame(snapshot) { shown.push(snapshot); }, competitionHub: { async tableCreated() {} }, showError(error) { errors.push(error); },
+    showSharedGame(snapshot) { shown.push(snapshot); }, competitionHub: { captureTableCreation: () => groupIntent,
+      async tableCreated(code, captured) { assert.equal(captured, groupIntent); } }, showError(error) { errors.push(error); },
   });
   return {
     created, demos, shown, errors, fields, element, steps, commanderInputs, showStep: flow.showCreateStep,
     get step() { return Number(steps.find(step => !step.hidden).dataset.createStep); },
     get progress() { return steps.find(step => !step.hidden).progress.textContent; },
     get focused() { return focused; },
+    get authorityReads() { return authorityReads; },
     click: id => element(id).listeners.click(),
     back: () => backButtons[0].listeners.click(),
     next: () => element('#createStepOneNext').listeners.click(),
@@ -140,6 +154,8 @@ test('Custom creates tables with the selected 20/30/40 when its optional overrid
       table.showStep(4);
       await table.submit();
       assert.equal(table.created[0]?.startingLife, Number(preset));
+      assert.equal(table.created[0]?.accountToken, null);
+      assert.equal(table.authorityReads, 0);
     }
   }
 });

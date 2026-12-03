@@ -3,8 +3,41 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js';
+import { createAccountDeletionRecovery } from './account-deletion-recovery.js';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
+
+// Use the mounted dispatch/response guards; credential discovery is controlled by
+// this fixture's existing delayed token and profile retirement boundaries.
+const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError('), app.indexOf('function retireAccountView('))
+  + app.slice(app.indexOf('async function personalFetch('), app.indexOf('function isAccountDeleteViewCurrent('));
+function installPersonalGate(context) {
+  const sessionKey = Object.freeze({}); let access = 'authorized';
+  Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
+    accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, accountSignInIntent: null, discoveredTarget: 'acct_fixture',
+    personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
+    isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
+    accountRecovery: { currentAccess: () => ({ status: access, uid: 'fixture', targetAccountId: 'acct_fixture' }),
+      retire() { access = 'blocked'; }, retireView() {} },
+    async personalAccountLease() {
+      const profileEpoch = context.awardProfileEpoch, hostEpoch = context.accountHostEpoch, viewGeneration = context.accountViewGeneration;
+      const token = await context.currentAccountToken();
+      if (!token) return null;
+      const session = Object.freeze({ uid: 'fixture', token, sessionKey });
+      if (profileEpoch === context.awardProfileEpoch && hostEpoch === context.accountHostEpoch) { context.personalSession = session; access = 'authorized'; }
+      return { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_fixture', sessionKey, session, profileEpoch, hostEpoch, viewGeneration };
+    },
+    renderAccountRecovery() {},
+  });
+  context.$ ||= selector => context[selector.slice(1)] ||= { hidden: false, value: '', checked: false };
+  context.personalAccountToken = async () => (await context.personalAccountLease())?.session.token || null;
+  context.registration ||= {};
+  context.registration.hasCapturedSession ||= () => false;
+  context.myGamesContent ||= { hidden: false };
+  context.exportAccountButton ||= { hidden: false }; context.deleteAccountButton ||= { hidden: false };
+  context.retireAccountView = () => { context.accountViewGeneration++; context.accountDeleteView = null; context.accountDeleteTask = null; };
+  runInContext(personalGuardSource + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
+}
 const extract = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
 const navigationStart = app.indexOf('let deckEditorOpen');
 const navigationSource = navigationStart < 0 ? '' : app.slice(navigationStart, app.indexOf('async function showMyDecks(', navigationStart));
@@ -36,6 +69,17 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
   colors.forEach(input => { input.checked = ['R', 'G'].includes(input.value); });
   const dialog = () => ({ open: false, close() { this.open = false; }, showModal() { this.open = true; } });
   let token = 'token_A';
+  const sessionKeys = new Map(), sessions = new Map(), serverOperations = new Map();
+  const accountTargets = new Map([['token_A', 'acct_token_A'], ['token_B', 'acct_token_B']]);
+  const recoveryStorage = new Map();
+  const storage = { get length() { return recoveryStorage.size; }, key(index) { return [...recoveryStorage.keys()][index] ?? null; },
+    getItem: key => recoveryStorage.get(key) ?? null, setItem: (key, value) => recoveryStorage.set(key, value), removeItem: key => recoveryStorage.delete(key) };
+  const sessionFor = value => {
+    if (!value) return null;
+    if (!sessionKeys.has(value)) sessionKeys.set(value, Object.freeze({}));
+    if (!sessions.has(value)) sessions.set(value, Object.freeze({ uid: 'fixture-' + value, token: value, sessionKey: sessionKeys.get(value) }));
+    return sessions.get(value);
+  };
   const context = createContext({
     awardProfileEpoch: 0, editingDeckId: 'deck_A', deckCommanderColors: [['R'], ['G']],
     deckCommanderName: element('Private Commander A'), deckCommanderNameTwo: element('Private Partner A'),
@@ -53,7 +97,7 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     accountSignedInStatus: element(), signInButton: element(), myGamesButton: element(), myDecksButton: element(),
     savedDecks: [copy(privateDeck)], setupDecks: [copy(privateDeck)], commanderDecks: [copy(privateDeck)], selectedDeckId: 'deck_A',
-    signOutInFlight: false, homeAccountSignedIn: true, pendingSignInReturn: null,
+    signOutInFlight: false, signOutAttempt: null, homeAccountSignedIn: true, pendingSignInReturn: null,
     state: { podCode: 'TABLE1', ownerPlayerId: 'P2', players: [{ id: 'P2', life: 37 }] },
     transport: { status: 'connected', roomCode: 'TABLE1', seatId: 1,
       clearSession() { assert.fail('Account privacy cleanup must not leave the shared Table.'); } },
@@ -63,8 +107,8 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
       saveGameDeck: { ...element(), innerHTML: '<option>Private A deck</option>' },
       commanderDeck: { ...element(), innerHTML: '<option>Private A deck</option>' },
       createDeckField: element(), joinDeckField: element(), commanderDeckField: element() },
-    currentAccountToken: async () => pendingToken ? tokenResponse.promise : token,
-    async googleAccountToken() { if (failPopup) throw new Error('Popup cancelled'); return token; },
+    currentAccountToken: async () => pendingToken && token === 'token_A' ? tokenResponse.promise : token,
+    async googleAccountSession() { if (failPopup) throw new Error('Popup cancelled'); return sessionFor(token); },
     async signOutAccount() {
       const retiringToken = token;
       if (pendingSignOut) await signOutResponse.promise;
@@ -86,12 +130,29 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
       return [];
     },
     lookupCommanderIdentity(name) { lookupEntered.resolve(); return pendingLookup ? lookup.promise : Promise.resolve({ name, colors: ['G'] }); },
-    requests: [], deletions: [],
+    requests: [], deletions: [], contextReads: 0,
     async fetch(url, options = {}) {
+      if (String(url).startsWith('/api/account/deletion-context')) {
+        const query = new URL(String(url), 'http://fixture.local').searchParams;
+        if (!query.size) context.contextReads++;
+        const owner = String(options.headers.authorization).slice(7);
+        const value = query.get('deletionId');
+        return { status: 200, ok: true, json: async () => value ? { deletion: serverOperations.get(value) || null }
+          : { context: { targetAccountId: accountTargets.get(owner) ?? null, available: Boolean(accountTargets.get(owner)),
+            pendingDeletions: [...serverOperations.values()].filter(row => row.status === 'pending' && row.targetAccountId === accountTargets.get(owner)) } } };
+      }
       if (options.method === 'DELETE') {
+        const intent = JSON.parse(options.body);
+        assert.deepEqual(Object.keys(intent).sort(), ['deletionId', 'targetAccountId']);
         context.deletions.push({ url, options });
-        deleteEntered.resolve();
-        return pendingDelete ? deleteResponse.promise : { ok: !failDelete };
+        serverOperations.set(intent.deletionId, { ...intent, step: 0, status: 'pending' }); deleteEntered.resolve();
+        const response = pendingDelete ? await deleteResponse.promise : { ok: !failDelete };
+        if (response.ok) {
+          serverOperations.set(intent.deletionId, { ...intent, step: 5, status: 'complete' });
+          const owner = String(options.headers.authorization).slice(7);
+          if (accountTargets.get(owner) === intent.targetAccountId) accountTargets.set(owner, null);
+        }
+        return { ...response, status: response.ok ? 204 : 503 };
       }
       if (url === '/api/account/preferences') {
         preferencesEntered.resolve();
@@ -111,7 +172,27 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     async loadSetupDecks() { context.setupDecks = token === 'token_A' ? [copy(privateDeck)] : []; },
     showView() {}, showJoinStep() {},
   });
-  runInContext(source, context);
+  installPersonalGate(context);
+  context.currentAccountSession = async () => sessionFor(await context.currentAccountToken());
+  context.isAccountSessionCurrent = session => Boolean(session && session === sessionFor(token));
+  context.personalSession = sessionFor(token); context.discoveredTarget = accountTargets.get(token);
+  context.accountRecovery = createAccountDeletionRecovery({ storage, fetchImpl: context.fetch,
+    getSession: context.currentAccountSession, getRestoredSession: context.currentAccountSession,
+    isSessionCurrent: context.isAccountSessionCurrent, createId: () => '11111111-1111-4111-8111-111111111111',
+    onState(event) { const view = context.accountDeleteView; if (event.type === 'intent' && view && event.state.uid === view.uid && event.intent.targetAccountId === view.targetAccountId) view.deletionId = event.intent.deletionId; },
+  });
+  context.personalAccountLease = async () => {
+    const profileEpoch = context.awardProfileEpoch, hostEpoch = context.accountHostEpoch, paired = await context.currentAccountSession();
+    if (profileEpoch !== context.awardProfileEpoch || hostEpoch !== context.accountHostEpoch || paired && !context.isAccountSessionCurrent(paired)) throw context.accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+    await context.accountRecovery.reconcile(); context.personalSession = paired;
+    const lease = context.currentPersonalAccess();
+    if (lease.status === 'guest') return null;
+    if (lease.status !== 'authorized') throw context.accountRecoveryError();
+    return lease;
+  };
+  runInContext(app.slice(app.indexOf('async function captureRegistrationSession('), app.indexOf('async function personalAccountLease('))
+    + app.slice(app.indexOf('function retireAccountView('), app.indexOf('function retirePrivateSettings('))
+    + app.slice(app.indexOf('function isAccountDeleteViewCurrent('), app.indexOf('function renderAccountRecovery(')) + source, context);
   const activateEditor = () => { if (navigationSource) runInContext('deckEditorOpen = true; deckEditor.hidden = false; deckLibraryView.hidden = true;', context); };
   activateEditor();
   context.deckEditor.reset = () => {
@@ -149,6 +230,7 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
   };
   return { context, radio, colors, draft, assertCleared, fillB, lookup, write, preferences,
     lookupEntered, writeEntered, preferencesEntered, signOutResponse, deleteResponse, deleteEntered, tokenResponse,
+    recoveryStorage, serverOperations,
     setToken(value) { token = value; },
     signInB() { token = 'token_B'; return context.finishAccountSignIn(token); } };
 }
@@ -225,14 +307,20 @@ test('reopening My decks in the same profile starts at its library and cancels t
   assert.equal(f.context.savedDecks[0].notes, privateDeck.notes); assert.equal(f.context.requests.length, 0);
 });
 
-test('failed sign-out preserves the authenticated account draft and enables retry', async () => {
+test('failed sign-out preserves the authenticated account draft and enables retry with fresh authority', async () => {
   const f = fixture({ failSignOut: true });
-  const before = f.draft();
+  const before = f.draft(), oldLease = await f.context.personalAccountLease(), priorDiscovery = f.context.contextReads;
   await f.context.signOut();
   assert.deepEqual(f.draft(), before);
   assert.equal(f.context.homeAccountSignedIn, true);
   assert.equal(f.context.homeSignOutButton.disabled, false);
   assert.match(f.context.homeAccountMessage.textContent, /Provider sign-out unavailable/);
+  assert.ok(f.context.contextReads > priorDiscovery, 'Same-owner retry feedback follows fresh strict discovery.');
+  assert.equal(f.context.isPersonalLeaseCurrent(oldLease), false, 'Failed sign-out cannot revive the retired lease.');
+  const freshLease = await f.context.personalAccountLease();
+  assert.equal(f.context.isPersonalLeaseCurrent(freshLease), true);
+  assert.equal(freshLease.targetAccountId, oldLease.targetAccountId);
+  assert.notEqual(freshLease.hostEpoch, oldLease.hostEpoch);
 });
 
 test('a sign-in without a returned account session does not erase the current draft', async () => {
@@ -293,17 +381,23 @@ test('cancelling account-data deletion preserves the current private draft and s
   assert.equal(f.context.deletions.length, 0);
 });
 
-test('a failed account-data deletion preserves the current private draft', async () => {
+test('unconfirmed account-data deletion preserves the draft and exact recovery reference', async () => {
   const f = fixture({ failDelete: true });
   const before = f.draft();
-  await assert.rejects(f.context.deleteAccountData(), /could not be deleted/);
+  await f.context.deleteAccountData();
   assert.deepEqual(f.draft(), before);
   assert.equal(f.context.deletions.length, 1);
+  const intent = JSON.parse(f.context.deletions[0].options.body);
+  assert.equal(f.recoveryStorage.size, 1);
+  assert.deepEqual(JSON.parse([...f.recoveryStorage.values()][0]), intent);
+  assert.match(f.context.myGamesStatus.textContent, /not been confirmed/);
 });
 
 test('a lookup begun while sign-out is pending cannot repopulate the editor after successful sign-out', async () => {
   const f = fixture({ pendingSignOut: true, pendingLookup: true });
+  const before = f.draft();
   const signingOut = f.context.signOut();
+  assert.deepEqual(f.draft(), before, 'Sign-out intent retires work without discarding the still-owned draft.');
   const lookingUp = f.context.confirmDeckCommanderColors();
   await f.lookupEntered.promise;
   f.signOutResponse.resolve();

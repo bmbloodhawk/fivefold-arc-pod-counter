@@ -167,3 +167,106 @@ test('a name-save error after Back directs the player to sign-in rather than a h
   assert.match(page.calls.backgroundErrors[0], /Sign in to continue/);
   assert.doesNotMatch(page.calls.backgroundErrors[0], /Choose Continue/);
 });
+
+const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+
+for (const withName of [false, true]) test(`registration waits for deliberate admission before ${withName ? 'name writes' : 'no-name completion'}`, async () => {
+  const admission = deferred(), entered = deferred(), session = {}, lease = {};
+  const order = [];
+  const page = fixture({ captureSession: async token => { assert.equal(token, 'local-token'); order.push('capture'); return session; },
+    isSessionCurrent: value => value === session,
+    ensureAccount: async (value, action) => { assert.equal(value, session); assert.equal(action.explicitSetup, true); order.push('admit'); entered.resolve(); await admission.promise; return lease; },
+    savePreferredName: async (token, name, value) => { assert.equal(value, lease); order.push('name'); },
+    complete: async (token, value) => { assert.equal(value, lease); order.push('complete'); },
+  });
+  if (!withName) page.nodes.registerDisplayName.value = '';
+  const submitting = page.submit(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(order, ['capture', 'admit'], 'No personal write or completion before admission settles.');
+  admission.resolve(); await submitting;
+  assert.deepEqual(order, withName ? ['capture', 'admit', 'name', 'complete'] : ['capture', 'admit', 'complete']);
+});
+
+test('Continue retains the original paired session and never adopts a replacement account', async () => {
+  const original = {}; let current = original, captures = 0, admissions = 0, completions = 0;
+  const page = fixture({ captureSession: async () => { captures++; return current; }, isSessionCurrent: value => value === current,
+    ensureAccount: async () => { admissions++; throw new Error('temporarily unavailable'); }, complete: async () => { completions++; },
+  });
+  await page.submit(); const status = page.nodes.registerStatus.textContent;
+  current = {}; await page.submit();
+  assert.equal(page.calls.registrations, 1); assert.equal(captures, 1); assert.equal(admissions, 1); assert.equal(completions, 0);
+  assert.equal(page.nodes.registerStatus.textContent, status, 'A stale Continue cannot overwrite replacement UI.');
+});
+
+test('a session replacement while admission waits stops optional name and completion', async () => {
+  const admitted = deferred(), original = {}; let current = original;
+  const page = fixture({ captureSession: async () => original, isSessionCurrent: value => value === current,
+    ensureAccount: async () => { await admitted.promise; return {}; },
+  });
+  const submitting = page.submit(); await new Promise(resolve => setImmediate(resolve));
+  page.nodes.registerStatus.textContent = 'Replacement account status'; current = {};
+  admitted.resolve(); await submitting;
+  assert.equal(page.calls.names.length, 0); assert.equal(page.calls.completions, 0);
+  assert.equal(page.nodes.registerStatus.textContent, 'Replacement account status');
+});
+
+test('retired registration does not publish late success, errors or finally into a new view', async () => {
+  const registration = deferred();
+  const page = fixture({ register: () => registration.promise });
+  const submitting = page.submit(); page.screen.retire?.();
+  page.nodes.registerStatus.textContent = 'New view'; page.nodes.registerSubmit.textContent = 'New action';
+  registration.resolve('old-token'); await submitting;
+  assert.equal(page.calls.names.length, 0); assert.equal(page.calls.completions, 0);
+  assert.equal(page.nodes.registerStatus.textContent, 'New view'); assert.equal(page.nodes.registerSubmit.textContent, 'New action');
+});
+
+test('pending provider creation has no captured session until its own returned token is paired', async () => {
+  const registration = deferred(), session = {};
+  const page = fixture({ register: () => registration.promise, captureSession: async () => session,
+    isSessionCurrent: value => value === session, ensureAccount: async () => ({}),
+  });
+  const submitting = page.submit();
+  assert.equal(page.screen.hasCapturedSession?.(), false, 'Expected provider creation may change the initial guest session.');
+  registration.resolve('local-token'); await submitting;
+  assert.equal(page.calls.completions, 1);
+});
+
+test('capture guard reentry cannot install credentials after the host retired registration', async () => {
+  const session = {}; let page;
+  page = fixture({ captureSession: async () => session, isSessionCurrent: () => { page.screen.retire(); return true; },
+    ensureAccount: async () => { assert.fail('Retired capture must not admit a profile.'); },
+  });
+  await page.submit();
+  assert.equal(page.calls.names.length, 0); assert.equal(page.calls.completions, 0);
+  assert.equal(page.screen.hasCapturedSession?.(), false);
+});
+
+test('a pending-state callback retirement prevents an old registration error repaint', async () => {
+  let page;
+  page = fixture({ register: async () => { throw { code: 'auth/invalid-email' }; },
+    onPendingChange: pending => { if (!pending) { page.screen.retire(); page.nodes.registerStatus.textContent = 'Replacement view'; } },
+  });
+  await page.submit();
+  assert.equal(page.nodes.registerStatus.textContent, 'Replacement view');
+  assert.equal(page.nodes.registerEmail.focused, undefined);
+});
+
+test('preferred-name body construction cannot retire authority and still dispatch PUT', async () => {
+  let current = true, requests = 0;
+  const preferences = { get defaultPlayerCount() { current = false; return 4; } };
+  await assert.rejects(saveRegistrationPreferredName('local-token', 'River', async () => {
+    requests++; return { ok: true, json: async () => ({ preferences }) };
+  }, () => current), { code: 'ACCOUNT_SESSION_CHANGED' });
+  assert.equal(requests, 1);
+});
+
+for (const boundary of ['before GET', 'after GET', 'after JSON', 'after PUT']) test(`preferred-name persistence checks captured authority ${boundary}`, async () => {
+  let current = boundary !== 'before GET', requests = 0;
+  const saving = saveRegistrationPreferredName('local-token', 'River', async (url, options = {}) => {
+    requests++;
+    if (!options.method && boundary === 'after GET') current = false;
+    if (options.method === 'PUT' && boundary === 'after PUT') current = false;
+    return { ok: true, json: async () => { if (boundary === 'after JSON') current = false; return { preferences: { preferredName: null } }; } };
+  }, () => current);
+  await assert.rejects(saving, { code: 'ACCOUNT_SESSION_CHANGED' });
+  assert.equal(requests, boundary === 'before GET' ? 0 : boundary === 'after PUT' ? 2 : 1);
+});

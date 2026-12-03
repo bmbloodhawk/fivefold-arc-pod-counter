@@ -5,6 +5,38 @@ import { createContext, runInContext } from 'node:vm';
 import { renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js';
 
 const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+
+// Use the mounted dispatch/response guards; credential discovery is controlled by
+// this fixture's existing delayed token and profile retirement boundaries.
+const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError('), app.indexOf('function retireAccountView('))
+  + app.slice(app.indexOf('async function personalFetch('), app.indexOf('function isAccountDeleteViewCurrent('));
+function installPersonalGate(context) {
+  const sessionKey = Object.freeze({}); let access = 'authorized';
+  Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
+    accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: 'acct_fixture',
+    personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
+    isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
+    accountRecovery: { currentAccess: () => ({ status: access, uid: 'fixture', targetAccountId: 'acct_fixture' }),
+      retire() { access = 'blocked'; }, retireView() {} },
+    async personalAccountLease() {
+      const profileEpoch = context.awardProfileEpoch, hostEpoch = context.accountHostEpoch, viewGeneration = context.accountViewGeneration;
+      const token = await context.currentAccountToken();
+      if (!token) return null;
+      const session = Object.freeze({ uid: 'fixture', token, sessionKey });
+      if (profileEpoch === context.awardProfileEpoch && hostEpoch === context.accountHostEpoch) { context.personalSession = session; access = 'authorized'; }
+      return { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_fixture', sessionKey, session, profileEpoch, hostEpoch, viewGeneration };
+    },
+    renderAccountRecovery() {},
+  });
+  context.$ ||= selector => context[selector.slice(1)] ||= { hidden: false, value: '', checked: false };
+  context.personalAccountToken = async () => (await context.personalAccountLease())?.session.token || null;
+  context.registration ||= {};
+  context.registration.hasCapturedSession ||= () => false;
+  context.myGamesContent ||= { hidden: false };
+  context.exportAccountButton ||= { hidden: false }; context.deleteAccountButton ||= { hidden: false };
+  context.retireAccountView = () => { context.accountViewGeneration++; context.accountDeleteView = null; context.accountDeleteTask = null; };
+  runInContext(personalGuardSource + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
+}
 const extract = (start, next) => app.slice(app.indexOf(start), app.indexOf(next, app.indexOf(start)));
 const navigationStart = app.indexOf('let deckEditorOpen');
 const navigationSource = navigationStart < 0 ? '' : app.slice(navigationStart, app.indexOf('async function showMyDecks(', navigationStart));
@@ -32,6 +64,7 @@ function fixture({ waitForToken = false } = {}) {
     renderHomeAccount(signedIn) { context.homeAccountSignedIn = signedIn; },
     escapeHtml: value => String(value), sortSetupDecks: decks => decks, updateFormatSetup() {},
   });
+  installPersonalGate(context);
   runInContext(navigationSource + extract('async function showMyDecks(', 'function setDeckColors(')
     + '\n' + extract('async function loadSetupDecks(', 'function renderVictory(')
     + '\n' + extract('async function loadSaveGameDecks(', 'async function loadCommanderDecks(')

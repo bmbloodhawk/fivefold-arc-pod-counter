@@ -119,6 +119,9 @@ test('activation pins the complete current local module graph and essential HTML
     assert.ok(shell.includes(url(match[1])), `missing initial HTML asset: ${match[1]}`);
     if (/\.m?js(?:\?|$)/.test(match[1]) && !match[1].startsWith('vendor/')) await imports(match[1]);
   }
+  const authFamily = [...seen].filter(path => new URL(path, origin).pathname.endsWith('/account-auth.js'));
+  assert.deepEqual(authFamily.map(path => url(path)), [url('account-auth.js?v=8')], 'one exact auth module URL owns the paired reader');
+  assert.ok([...seen].some(path => url(path) === url('account-deletion-recovery.js?v=1')));
   const w = worker();
   await w.seed('unrelated-data', { '/other': 'keep' });
   await w.seed('fivefold-arc-v100', { '/obsolete': 'old' });

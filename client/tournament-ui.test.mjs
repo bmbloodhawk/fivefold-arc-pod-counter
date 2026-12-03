@@ -3,7 +3,7 @@ import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { webcrypto } from 'node:crypto';
 import { createContext, runInContext } from 'node:vm';
-import { finishedTableTransition, finishingChoices, parseCompetitionFragment, tournamentAttendance } from './competition-model.mjs';
+import { finishedTableTransition, finishingChoices, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey } from './competition-model.mjs';
 import { createTournamentRefresh } from './tournament-refresh.mjs';
 import * as spectator from './tournament-spectator.mjs';
 
@@ -61,13 +61,14 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
-  let accountToken = () => assert.fail('Viewer must not get an account token');
+  let accountToken = tokenProvider || (() => assert.fail('Viewer must not get an account token'));
+  let access = accountAccess;
   class ViewerDate extends Date { static now() { return now; } }
   class Element {
-    constructor() { this.open = false; this.hidden = false; this.scrollTop = 0; this.textContent = ''; this.listeners = new Map(); this.nodes = new Map(); this.dataset = {}; this.isConnected = true; }
+    constructor() { this.open = false; this.hidden = false; this.scrollTop = 0; this.textContent = ''; this.listeners = new Map(); this.nodes = new Map(); this.names = new Map(); this.dataset = {}; this.isConnected = true; }
     set innerHTML(html) {
       this.html = html; this.nodes = new Map();
       for (const match of html.matchAll(/<(button|p|details|summary)\b([^>]*)>([\s\S]*?)<\/\1>/g)) {
@@ -76,9 +77,23 @@ function privateViewerHarness({ hash = '', configPending = null } = {}) {
         for (const data of match[2].matchAll(/data-([\w-]+)="([^"]*)"/g)) node.dataset[data[1].replace(/-([a-z])/g, (_, letter) => letter.toUpperCase())] = data[2];
         this.nodes.set(node.id || `node${this.nodes.size}`, node);
       }
+      for (const match of html.matchAll(/<form\b([^>]*)>([\s\S]*?)<\/form>/g)) {
+        const form = new Element(); form.innerHTML = match[2];
+        for (const field of match[2].matchAll(/<(?:input|select)\b([^>]*)>/g)) {
+          const name = /\bname="([^"]+)"/.exec(field[1])?.[1];
+          if (name) form.names.set(name, { value: /\bvalue="([^"]*)"/.exec(field[1])?.[1] || '' });
+        }
+        this.nodes.set(/\bid="([^"]+)"/.exec(match[1])?.[1], form);
+      }
     }
     get innerHTML() { return this.html || ''; }
-    querySelector(selector) { return selector.startsWith('#') ? this.nodes.get(selector.slice(1)) || null : null; }
+    querySelector(selector) {
+      const [first, ...rest] = selector.split(' ');
+      if (rest.length) return this.querySelector(first)?.querySelector(rest.join(' ')) || null;
+      if (selector.startsWith('#')) return this.nodes.get(selector.slice(1)) || null;
+      const name = /^\[name=([^\]]+)\]$/.exec(selector)?.[1];
+      return name ? this.names.get(name) || null : null;
+    }
     querySelectorAll(selector) {
       if (selector === '[data-watch-round]') return [...this.nodes.values()].filter(node => node.dataset.watchRound);
       return [];
@@ -98,16 +113,24 @@ function privateViewerHarness({ hash = '', configPending = null } = {}) {
   const table = { ...board, tableNumber: 2, hasLiveTotals: true, seats: [{ seatNumber: 1, alias: 'Private Alice', counters: { life: 37 }, commanders: [], commanderDamageReceived: [] }],
     turn: { trackingEnabled: true, activeSeatNumber: 1, turnNumber: 2, gameElapsedMs: 10000, turnElapsedMs: 1000 } };
   const timer = { setTimeout(fn, delay) { const id = ++nextTimer; timeouts.set(id, { fn, delay }); return id; }, clearTimeout: id => timeouts.delete(id) };
-  const storage = { getItem: () => null, setItem() { assert.fail('Viewer does not store capabilities'); }, removeItem() {} };
+  const stored = new Map();
+  if (pendingLink) stored.set('fivefold-arc:pending-competition', JSON.stringify(pendingLink));
+  if (Object.keys(guestAccess).length) stored.set('fivefold-arc:event-access', JSON.stringify(guestAccess));
+  const storage = { getItem: key => stored.get(key) ?? null,
+    setItem(key, value) { if (!accountAccess && !pendingLink && !Object.keys(guestAccess).length) assert.fail('Viewer does not store capabilities'); stored.set(key, value); },
+    removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: { addEventListener() {} }, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, AbortController, location,
+    ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder,
+    FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
     setInterval(fn) { const id = ++nextTimer; intervals.set(id, fn); return id; }, clearInterval: id => intervals.delete(id),
-    clearTimeout: timer.clearTimeout,
+    setTimeout: timer.setTimeout, clearTimeout: timer.clearTimeout,
     fetch: async (url, options) => {
       requests.push({ url, options });
+      const response = await responseFor?.(url, options);
+      if (response) return response;
       if (url === '/api/competitions/config') {
         if (configPending) await configPending;
         return { ok: true, json: async () => ({ enabled: true }) };
@@ -120,10 +143,14 @@ function privateViewerHarness({ hash = '', configPending = null } = {}) {
     },
   });
   const createHub = runInContext(source.replace(/^import .*;\n/gm, '').replace('export function createCompetitionHub', 'function createCompetitionHub') + '\ncreateCompetitionHub;', context);
-  const hub = createHub({ getAccountToken: () => accountToken(), getSession() { assert.fail('Viewer must not inspect a seat'); }, onClose() {} });
+  const hub = createHub({ getAccountToken: lease => accountToken(lease),
+    ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
+    getSession() { if (currentSession) return currentSession; assert.fail('Viewer must not inspect a seat'); }, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
-  return { hub, requests, timeouts, intervals, content, elements, settle, board, location,
+  return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored,
+    setAccess(value) { access = value; },
+    setTokenProvider(value) { accountToken = value; },
     advance(milliseconds) { now += milliseconds; for (const tick of intervals.values()) tick(); },
     failTable() { tableFailure = true; }, deferTable(promise) { tablePending = promise; },
     navigateToTournaments(tokenProvider) { accountToken = tokenProvider; elements.get('#tournamentsButton').click(); },
@@ -226,7 +253,8 @@ test('Tournament invite has an explicit guest choice, keeps Back in Tournaments,
     draw(title, nextHtml, previous) { html = nextHtml; back = previous; }, bind: (id, action) => bindings.set(id, action), submit() {},
     signInThen(next) { resume = next; }, inviteForm(kind) { backKind = kind; },
   });
-  const preview = runInContext(extract('  async function invitePreview(', '  async function scopeScreen(') + 'invitePreview;', context);
+  const preview = runInContext(extract('  const accountAccess = ', '  async function token(')
+    + extract('  async function invitePreview(', '  async function scopeScreen(') + 'invitePreview;', context);
   await preview('tournament.event_one.secret', '', 'tournament');
   assert.match(html, /Continue as guest/); assert.match(html, /Sign in and join with my account/);
   back(); assert.equal(backKind, 'tournament');
@@ -364,9 +392,156 @@ function setupContext({ released = false } = {}) {
     contextButton: element(), intermissionButton: element(), lobbyButton: element(), setupStatus: element(),
     document: { querySelector: () => parent },
   });
-  const sync = runInContext(extract('  async function syncSetup(', '  async function tableScreen(') + 'syncSetup;', context);
+  const sync = runInContext(extract('  const accountAccess = ', '  async function request(')
+    + extract('  async function syncSetup(', '  async function tableScreen(') + 'syncSetup;', context);
   return { requests, published, context, sync };
 }
+
+for (const completion of ['success', 'TABLE_ALREADY_LINKED']) test(`late setup ${completion} cannot retire a replacement pending group or overwrite its status`, async () => {
+  const f = setupContext(), held = deferredRecovery();
+  const original = { ...pendingCompetition, forRoomCode: 'OLD111' };
+  const replacement = { ...original, id: 'pod_replacement', name: 'Replacement group' };
+  f.context.pending = original;
+  f.context.setPending = value => { f.context.pending = value; };
+  f.context.request = async () => {
+    await held.promise;
+    if (completion !== 'success') throw Object.assign(new Error('An earlier link conflicts.'), { code: completion });
+    return { id: original.id, kind: 'pod', linked: true, canAccess: true, seatLinked: true };
+  };
+  const operation = f.sync(true);
+  f.context.pending = replacement; f.context.setupStatus.textContent = 'Replacement group recovery';
+  held.resolve(); await operation.catch(() => {});
+  assert.equal(f.context.pending, replacement);
+  assert.equal(f.context.setupStatus.textContent, 'Replacement group recovery');
+  assert.equal(f.published.length, 0);
+});
+
+const recoverySession = () => ({ code: 'PLAY11', seatId: 0, connectionId: 'seat_connection',
+  snapshot: { code: 'PLAY11', hostSeatId: 0, lifecycle: { status: 'lobby' }, turn: { gameStarted: false }, seats: [{ seatId: 0, claimed: true }] } });
+const pendingCompetition = { kind: 'pod', id: 'pod_original', name: 'Original group', forRoomCode: 'PLAY11' };
+const deferredRecovery = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+const recoveryResponse = data => ({ ok: true, json: async () => data });
+
+test('ordinary real hub Start never waits for unresolved personal recovery or background setup', async () => {
+  const held = deferredRecovery(); let tokenCalls = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'blocked' }, currentSession: recoverySession(),
+    tokenProvider() { tokenCalls++; return held.promise; },
+    responseFor: url => url.includes('/tables/context?') ? recoveryResponse({ linked: false, canAccess: false }) : null });
+  await f.hub.init(); f.hub.observeTable(recoverySession().snapshot);
+  let settled = false; void f.hub.beforeStart().then(() => { settled = true; }); await f.settle();
+  assert.equal(settled, true, 'Ordinary Start must settle while personal recovery stays unresolved.');
+  assert.equal(tokenCalls, 0);
+  assert.equal(f.requests.some(row => row.url.endsWith('/tables/claim') || row.url.endsWith('/tables/bind')), false);
+  const contextReads = f.requests.filter(row => row.url.includes('/tables/context?'));
+  assert.ok(contextReads.length > 0, 'Background context may still use connection authority.');
+  for (const row of contextReads) assert.equal(row.options.headers.authorization, undefined);
+});
+
+for (const status of ['blocked', 'authorized']) test(`explicit real hub Start cannot bypass a pending group while configuration and ${status} access are unresolved`, async () => {
+  const held = deferredRecovery();
+  const f = privateViewerHarness({ configPending: held.promise, accountAccess: { status, uid: 'A', sessionKey: {}, targetAccountId: 'acct_A', profileEpoch: 1 },
+    currentSession: recoverySession(), pendingLink: pendingCompetition,
+    tokenProvider() { assert.fail('Pending configuration must settle with a blocker before requesting a token.'); } });
+  const initialization = f.hub.init(); await f.settle();
+  try {
+    await assert.rejects(f.hub.beforeStart(), { code: status === 'blocked' ? 'ACCOUNT_RECOVERY_BLOCKED' : 'COMPETITION_SETUP_UNAVAILABLE' });
+    assert.deepEqual(JSON.parse(f.stored.get('fivefold-arc:pending-competition')), pendingCompetition);
+    assert.equal(f.requests.some(row => row.url.includes('/tables/')), false);
+    assert.equal(f.elements.get('#competitionSetupStatus').hidden, false);
+  } finally { held.resolve(); await initialization; }
+});
+
+for (const entry of ['beforeStart', 'tableCreated']) test(`explicit real hub ${entry} blocks visibly without downgrading or losing its pending group`, async () => {
+  let tokenCalls = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'blocked' }, currentSession: recoverySession(), pendingLink: pendingCompetition,
+    tokenProvider() { tokenCalls++; throw Object.assign(new Error('Recovery is blocked.'), { code: 'ACCOUNT_RECOVERY_BLOCKED' }); },
+    responseFor: url => url.includes('/tables/') ? recoveryResponse({ linked: true, canAccess: true, seatLinked: true, kind: 'pod', id: pendingCompetition.id }) : null });
+  await f.hub.init();
+  await assert.rejects(f.hub[entry]('PLAY11'), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+  assert.equal(tokenCalls, 0, 'A blocked snapshot must not launch a token request.');
+  assert.deepEqual(JSON.parse(f.stored.get('fivefold-arc:pending-competition')), pendingCompetition);
+  assert.equal(f.requests.some(row => row.url.includes('/tables/')), false);
+  assert.equal(f.elements.get('#competitionSetupStatus').hidden, false);
+  assert.match(f.elements.get('#competitionSetupStatus').textContent, /recovery|recover/i);
+  f.setAccess({ status: 'authorized', uid: 'B', sessionKey: {}, targetAccountId: 'acct_B', profileEpoch: 1 });
+  f.setTokenProvider(async () => 'paired_token');
+  await f.hub[entry]('PLAY11');
+  assert.equal(f.stored.has('fivefold-arc:pending-competition'), false);
+  const binds = f.requests.filter(row => row.url.endsWith('/tables/bind'));
+  assert.equal(binds.length, 1); assert.equal(JSON.parse(binds[0].options.body).id, pendingCompetition.id);
+});
+
+test('real hub private entry reports blocked recovery without requesting tokens or showing guest sign-in', async () => {
+  let tokenCalls = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'blocked' }, tokenProvider() { tokenCalls++; return null; } });
+  await f.hub.init(); f.navigateToTournaments(() => { tokenCalls++; return null; }); await f.settle();
+  assert.equal(tokenCalls, 0);
+  assert.match(f.elements.get('#competitionStatus').textContent, /recovery|recover/i);
+  assert.equal(f.requests.some(row => row.url.endsWith('/mine')), false);
+  assert.doesNotMatch(f.content.innerHTML, /Sign in to create or join/);
+});
+
+test('real hub entrant capability binds independently of blocked account recovery', async () => {
+  let tokenCalls = 0;
+  const link = { ...pendingCompetition, kind: 'tournament', id: 'event_guest' };
+  const f = privateViewerHarness({ accountAccess: { status: 'blocked' }, currentSession: recoverySession(), pendingLink: link,
+    guestAccess: { event_guest: { id: 'event_guest', guestToken: 'entrant_capability' } },
+    tokenProvider() { tokenCalls++; throw new Error('Guest entry must not ask for a personal token.'); },
+    responseFor: url => url.includes('/tables/') ? recoveryResponse({ linked: true, canAccess: true, seatLinked: true, kind: 'tournament', id: 'event_guest' }) : null });
+  await f.hub.init(); await f.hub.beforeStart();
+  assert.equal(tokenCalls, 0);
+  const bind = f.requests.find(row => row.url.endsWith('/tables/bind'));
+  assert.equal(bind.options.headers['x-event-token'], 'entrant_capability');
+  assert.equal(bind.options.headers.authorization, undefined);
+  assert.equal(f.stored.has('fivefold-arc:pending-competition'), false);
+});
+
+for (const phase of ['token', 'fetch', 'json']) test(`real hub private ${phase} completion cannot publish after its exact access lease changes`, async () => {
+  const held = deferredRecovery(), lease = { status: 'authorized', uid: 'A', sessionKey: {}, targetAccountId: 'acct_A', profileEpoch: 1 };
+  const privateMine = { pods: [], tournaments: [{ id: 'event_private', name: 'PRIVATE A NAME' }] };
+  const f = privateViewerHarness({ accountAccess: lease,
+    responseFor: async url => {
+      if (!url.endsWith('/mine')) return null;
+      if (phase === 'fetch') await held.promise;
+      return { ok: true, json: async () => { if (phase === 'json') await held.promise; return privateMine; } };
+    } });
+  await f.hub.init();
+  f.navigateToTournaments(async () => { if (phase === 'token') await held.promise; return 'token_A'; });
+  await f.settle();
+  f.setAccess({ status: 'authorized', uid: 'B', sessionKey: {}, targetAccountId: 'acct_B', profileEpoch: 2 });
+  held.resolve(); await f.settle();
+  assert.doesNotMatch(f.content.innerHTML, /PRIVATE A NAME/);
+  if (phase === 'token') assert.equal(f.requests.some(row => row.url.endsWith('/mine')), false);
+});
+
+test('real hub refuses an authorized lease whose token acquisition returns no token', async () => {
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', uid: 'A', sessionKey: {}, targetAccountId: 'acct_A', profileEpoch: 1 } });
+  await f.hub.init(); f.navigateToTournaments(async () => null); await f.settle();
+  assert.match(f.elements.get('#competitionStatus').textContent, /recovery|recover/i);
+  assert.equal(f.requests.some(row => row.url.endsWith('/mine')), false);
+});
+
+test('real hub tournament preview requires an explicit guest choice while account recovery is blocked', async () => {
+  let tokenCalls = 0;
+  const f = privateViewerHarness({ hash: '#invite=tournament.fixture.secret', accountAccess: { status: 'blocked' },
+    tokenProvider() { tokenCalls++; throw new Error('Guest choice must bypass personal recovery.'); },
+    responseFor: url => url.endsWith('/invite-preview') ? recoveryResponse({ kind: 'tournament', id: 'event_guest', name: 'Friday', inviter: 'Host' })
+      : url.endsWith('/join') ? recoveryResponse({ id: 'event_guest', name: 'Friday', guestToken: 'entrant_capability' })
+        : url.endsWith('/tournaments/event_guest') ? recoveryResponse({ id: 'event_guest', name: 'Friday', rounds: [], members: [{ id: 'guest_one', name: 'Guest', participating: true, status: 'active', kind: 'guest' }],
+          me: 'guest_one', settings: { rounds: 1, preferredSize: 4, priority: 'new_opponents' } }) : null });
+  await f.hub.init();
+  assert.match(f.content.innerHTML, /Account recovery needs attention/);
+  const form = f.content.querySelector('#hubJoinForm'); assert.ok(form);
+  form.fields = { displayName: 'Explicit guest', entry: '' };
+  form.listeners.get('submit')({ preventDefault() {}, currentTarget: form }); await f.settle();
+  assert.equal(f.requests.some(row => row.url.endsWith('/join')), false);
+  form.fields.entry = 'guest';
+  form.listeners.get('submit')({ preventDefault() {}, currentTarget: form }); await f.settle();
+  assert.equal(tokenCalls, 0);
+  const join = f.requests.find(row => row.url.endsWith('/join')); assert.ok(join);
+  assert.equal(join.options.headers.authorization, undefined);
+  assert.equal(JSON.parse(f.stored.get('fivefold-arc:event-access')).event_guest.guestToken, 'entrant_capability');
+});
 
 test('actual setup reload of a replaced Table skips seat claim and publishes its tournament route and warning', async () => {
   const f = setupContext({ released: true }); await f.sync(true);
