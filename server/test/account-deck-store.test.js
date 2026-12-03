@@ -1,0 +1,335 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountDeckStore, accountDeckPath, ACCOUNT_DECK_LIMITS } from '../src/account-deck-store.js';
+import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
+import { firebaseShape, startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
+
+const A = 'acct_owner', B = 'acct_other', X = 'deck_A', Y = 'deck_B';
+const code = expected => error => error.code === expected;
+const row = (id = X, extra = {}) => ({ deckId: id, commanderName: 'Éowyn', commanderNames: ['Éowyn'],
+  commanderColors: [[]], name: null, colors: [], notes: null, favorite: false, createdAt: 1, updatedAt: 2, ...extra });
+const envelope = (decks = {}, extra = {}) => ({ schemaVersion: 1, accountId: A, revision: 4, closed: false,
+  decks: Object.fromEntries(Object.entries(decks).map(([id, metadata]) => [id, JSON.stringify(metadata)])), closedDecks: {}, ...extra });
+function fixture(initial = envelope(), override = {}) {
+  let raw = initial, writes = 0, calls = 0;
+  const storage = { async read() { return raw; }, async update(_path, change) { calls++; const next = change(raw);
+    if (next !== raw) { writes++; raw = firebaseShape(next); } return next; }, ...override };
+  return { decks: new AccountDeckStore({ store: storage }), storage, raw: () => raw, writes: () => writes, calls: () => calls };
+}
+const create = (store, id, revision, metadata = row(id)) => store.create(A, id, { revision, metadata });
+const patch = (store, id, revision, changes) => store.patch(A, id, { revision, changes });
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+
+// Gate 1: stored DTO invariants and read-only legacy classification. No business normalization or conversion.
+test('canonical path and strict account/deck IDs', async () => {
+  assert.equal(accountDeckPath(A), 'account-history/decks/acct_owner.json');
+  for (const id of ['', '../x', 'acct_', 'acct_' + 'a'.repeat(101)]) assert.throws(() => accountDeckPath(id));
+  const f = fixture();
+  for (const id of ['deck_bad_id', 'deck_', '__proto__', 'deck_' + 'a'.repeat(81)]) await assert.rejects(create(f.decks, id, 4));
+  assert.equal(f.calls(), 0);
+});
+test('new JSON rows preserve nulls, empties, Unicode and full paired metadata through actual RTDB', async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const ledger = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' });
+  ledger.accessToken = async () => 'local-fixture-only'; await ledger.write(accountDeckPath(A), envelope());
+  const decks = new AccountDeckStore({ store: ledger });
+  const names = ['A'.repeat(120), '😀'.repeat(120)];
+  const metadata = row(X, { commanderNames: names, commanderName: names.join(' / '), commanderColors: [[], ['R']], notes: '<literal> & café', name: null });
+  await create(decks, X, 4, metadata);
+  assert.equal(typeof rest.read(accountDeckPath(A)).decks[X], 'string');
+  assert.deepEqual((await decks.read(A)).decks[X], metadata);
+});
+for (const shape of [[[], ['R']], [['R'], []], [[], []]]) test(`actual legacy paired RTDB shape ${JSON.stringify(shape)} stays observed and nonwritable`, async t => {
+  const rest = await startCompetitionRestFixture(); t.after(() => rest.close());
+  const ledger = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); ledger.accessToken = async () => 'local-fixture-only';
+  const metadata = row(X, { commanderName: 'A / B', commanderNames: ['A', 'B'], commanderColors: shape });
+  await ledger.write(accountDeckPath(A), { [X]: metadata });
+  const raw = rest.read(accountDeckPath(A)), decks = new AccountDeckStore({ store: ledger });
+  const read = await decks.read(A); assert.equal(read.format, 'legacy'); assert.equal(read.revision, null);
+  assert.deepEqual(read.decks[X], raw[X]);
+  const expected = shape[0].length ? [['R']] : shape[1].length ? [null, ['R']] : undefined;
+  assert.deepEqual(read.decks[X].commanderColors, expected);
+  await assert.rejects(create(decks, Y, 0), code('DECK_CONVERSION_REQUIRED'));
+  assert.deepEqual(rest.read(accountDeckPath(A)), raw);
+});
+test('legacy absent optional fields and single-commander fallback remain literal', async () => {
+  const legacy = firebaseShape({ [X]: row() }); delete legacy[X].commanderNames;
+  const f = fixture(legacy), read = await f.decks.read(A);
+  assert.equal(read.format, 'legacy'); assert.equal(read.decks[X].commanderName, 'Éowyn');
+  for (const field of ['commanderNames', 'commanderColors', 'name', 'notes', 'colors', 'archived']) assert.equal(Object.hasOwn(read.decks[X], field), false);
+  assert.deepEqual(read.decks, legacy); assert.equal(f.writes(), 0);
+});
+for (const empty of [null, {}]) test(`legacy ${JSON.stringify(empty)} is never automatically initialized`, async () => {
+  const f = fixture(empty); assert.equal((await f.decks.read(A)).revision, null);
+  await assert.rejects(create(f.decks, X, 0), code('DECK_CONVERSION_REQUIRED'));
+  await assert.rejects(patch(f.decks, X, 0, { notes: 'x' }), code('DECK_CONVERSION_REQUIRED'));
+  assert.deepEqual(f.raw(), empty); assert.equal(f.writes(), 0);
+});
+for (const omitted of [{}, { decks: null, closedDecks: null }]) test(`valid envelope header tolerates only defined empty-map omissions ${JSON.stringify(omitted)}`, async () => {
+  const f = fixture({ schemaVersion: 1, accountId: A, revision: 7, closed: false, ...omitted });
+  assert.deepEqual((await f.decks.read(A)).decks, {}); await create(f.decks, X, 7); assert.equal((await f.decks.read(A)).revision, 8);
+});
+for (const bad of [
+  { schemaVersion: 99 }, envelope({}, { accountId: B }), envelope({}, { revision: -1 }), envelope({}, { revision: 1.5 }),
+  envelope({}, { closed: null }), envelope({}, { extra: true }), envelope({}, { decks: [] }),
+  envelope({}, { closedDecks: { [X]: false } }), envelope({}, { decks: { [X]: '{}' } }),
+  { [X]: row(Y) }, { invalid: row() }, { schemaVersion: 1, [X]: row() },
+  envelope({ [X]: row(X, { commanderName: 'Wrong' }) }), envelope({ [X]: row(X, { colors: ['R', 'R'] }) }),
+  envelope({ [X]: row(X, { archived: null }) }), envelope({ [X]: row(X, { createdAt: '1' }) }),
+]) test(`corrupt/foreign state fails closed ${JSON.stringify(bad).slice(0, 110)}`, async () => {
+  const f = fixture(bad); await assert.rejects(f.decks.read(A), code('INVALID_DECK_STATE'));
+  await assert.rejects(create(f.decks, Y, 4)); await assert.rejects(f.decks.closeDeck(A, X, 4));
+  assert.equal(f.raw(), bad); assert.equal(f.writes(), 0);
+});
+test('descriptors at request, row, nested array, maps and toJSON are rejected before execution', async () => {
+  let executed = 0;
+  const getter = object => Object.defineProperty(object, 'name', { enumerable: true, get() { executed++; return 'oops'; } });
+  const array = ['R']; Object.defineProperty(array, '0', { enumerable: true, get() { executed++; return 'R'; } });
+  const extraArray = []; extraArray.toJSON = () => { executed++; return []; };
+  const evil = [getter(row()), row(X, { colors: array }), row(X, { commanderColors: [extraArray] }), row(X, { toJSON() { executed++; return {}; } })];
+  for (const metadata of evil) { const f = fixture(); await assert.rejects(create(f.decks, X, 4, metadata)); assert.equal(f.calls(), 0); }
+  const raw = envelope(); Object.defineProperty(raw.decks, X, { enumerable: true, get() { executed++; return '{}'; } });
+  await assert.rejects(fixture(raw).decks.read(A));
+  const request = { revision: 4 }; Object.defineProperty(request, 'metadata', { enumerable: true, get() { executed++; return row(); } });
+  await assert.rejects(fixture().decks.create(A, X, request)); assert.equal(executed, 0);
+});
+test('invalid normalized metadata is rejected without rewriting or guessing it', async () => {
+  for (const extra of [{ name: ' leading' }, { notes: 'a\nb' }, { commanderNames: ['a', 'b', 'c'] }, { commanderColors: [null] },
+    { colors: ['C'] }, { name: 'a'.repeat(121) }, { notes: 'a'.repeat(501) }, { favorite: 1 }]) {
+    const f = fixture(); await assert.rejects(create(f.decks, X, 4, row(X, extra))); assert.equal(f.calls(), 0);
+  }
+});
+test('metadata archive/unarchive preserves body and never consults paid/selection/setup hooks', async () => {
+  const f = fixture(envelope({ [X]: row() }));
+  const decks = new AccountDeckStore({ store: f.storage, eligibility() { assert.fail('paid'); }, coordinateSelection() { assert.fail('selection'); }, eraseSetup() { assert.fail('setup'); } });
+  await patch(decks, X, 4, { archived: true, updatedAt: 3 });
+  assert.deepEqual((await decks.read(A)).decks[X], row(X, { archived: true, updatedAt: 3 }));
+  await patch(decks, X, 5, { archived: false, updatedAt: 4 });
+  assert.equal((await decks.read(A)).decks[X].archived, false); assert.deepEqual((await decks.read(A)).closedDecks, {});
+});
+test('patch keeps identity/creation time and validates the complete merged commander tuple', async () => {
+  const f = fixture(envelope({ [X]: row() }));
+  for (const changes of [{ deckId: Y }, { createdAt: 99 }, { commanderNames: ['Other'] }, { nonsense: 1 }]) await assert.rejects(patch(f.decks, X, 4, changes));
+  assert.equal(f.writes(), 0);
+});
+
+// Gate 2: actual native REST/ETag races. A first live close uses the caller revision, purge merges latest.
+async function heldRace(t, slow, winner, initial = envelope({ [X]: row(), [Y]: row(Y) })) {
+  const entered = deferred(), release = deferred(); let hold = false;
+  const rest = await startCompetitionRestFixture({ beforeConditionalPut: async () => { if (hold) { hold = false; entered.resolve(); await release.promise; } } });
+  t.after(() => rest.close());
+  const ledger = new FirebasePlaytestLedger({ databaseUrl: rest.url, clientEmail: 'fixture', privateKey: 'fixture' }); ledger.accessToken = async () => 'local-fixture-only';
+  await ledger.write(accountDeckPath(A), initial); const decks = new AccountDeckStore({ store: ledger });
+  hold = true; const pending = slow(decks); const outcome = pending.then(value => ({ value }), error => ({ error }));
+  await entered.promise; await winner(decks); release.resolve(); const result = await outcome;
+  assert.equal(rest.conflicts, 1); return { decks, rest, result };
+}
+for (const operation of ['createB', 'editB', 'removeB', 'editA']) test(`held native412 ${operation} cannot restore closed A or refresh caller revision`, async t => {
+  const initial = envelope({ [X]: row(), ...(operation === 'createB' ? {} : { [Y]: row(Y) }) });
+  const slow = decks => operation === 'createB' ? create(decks, Y, 4)
+    : operation === 'editB' ? patch(decks, Y, 4, { notes: 'late' })
+      : operation === 'editA' ? patch(decks, X, 4, { notes: 'late' }) : decks.closeDeck(A, Y, 4);
+  const { decks, result } = await heldRace(t, slow, decks => decks.closeDeck(A, X, 4), initial);
+  assert.equal(result.error?.code, operation === 'editA' ? 'DECK_CLOSED' : 'DECK_REVISION_CONFLICT');
+  const read = await decks.read(A); assert.equal(read.closedDecks[X], true); assert.equal(read.decks[X], undefined);
+  assert.equal(read.closedDecks[Y], undefined); if (operation === 'editB') assert.equal(read.decks[Y].notes, null);
+});
+test('native412 two removals require explicit refreshed first-close revision then latest purges retain both fences', async t => {
+  const { decks, result } = await heldRace(t, d => d.closeDeck(A, X, 4), d => d.closeDeck(A, Y, 4));
+  assert.equal(result.error?.code, 'DECK_REVISION_CONFLICT');
+  await decks.closeDeck(A, X, 5); await decks.purgeClosedDeck(A, X); await decks.purgeClosedDeck(A, Y);
+  const read = await decks.read(A); assert.deepEqual(read.closedDecks, { [X]: true, [Y]: true }); assert.deepEqual(read.decks, {});
+});
+test('native412 purge merges a new unrelated acknowledged edit and preserves every marker', async t => {
+  const initial = envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } });
+  const { decks, result } = await heldRace(t, d => d.purgeClosedDeck(A, X), d => patch(d, Y, 4, { notes: 'acknowledged', updatedAt: 3 }), initial);
+  assert.equal(result.error, undefined); const read = await decks.read(A);
+  assert.equal(read.decks[Y].notes, 'acknowledged'); assert.equal(read.closedDecks[X], true); assert.equal(await decks.readClosingDeck(A, X), null);
+});
+test('native412 two terminal purges merge latest rather than lose a fence or restore a body', async t => {
+  const initial = envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true, [Y]: true } });
+  const { decks, result } = await heldRace(t, d => d.purgeClosedDeck(A, X), d => d.purgeClosedDeck(A, Y), initial);
+  assert.equal(result.error, undefined); const read = await decks.read(A);
+  assert.deepEqual(read.closedDecks, { [X]: true, [Y]: true }); assert.deepEqual(read.decks, {});
+  assert.equal(await decks.readClosingDeck(A, X), null); assert.equal(await decks.readClosingDeck(A, Y), null);
+});
+for (const slow of ['edit', 'close', 'purge']) test(`native412 account closure against ${slow} keeps account fence`, async t => {
+  const initial = envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: slow === 'purge' ? { [X]: true } : {} });
+  const { decks, result } = await heldRace(t, d => slow === 'edit' ? patch(d, Y, 4, { notes: 'late' }) : slow === 'close' ? d.closeDeck(A, X, 4) : d.purgeClosedDeck(A, X), d => d.closeAccount(A, 4), initial);
+  if (slow === 'edit') assert.equal(result.error?.code, 'DECK_ACCOUNT_CLOSED'); else assert.equal(result.error, undefined);
+  assert.equal((await decks.read(A)).closed, true); await decks.purgeClosedAccount(A);
+  assert.deepEqual((await decks.read(A)).decks, {}); await assert.rejects(create(decks, 'deck_fresh', 99), code('DECK_ACCOUNT_CLOSED'));
+});
+
+// Gate 3: trusted fixed-target terminal methods, exact acknowledgement and capacity/revision reserves.
+test('closure hides retained body, purge keeps permanent fence across fresh instances', async () => {
+  const f = fixture(envelope({ [X]: row(), [Y]: row(Y) }));
+  await f.decks.closeDeck(A, X, 4); assert.equal((await f.decks.read(A)).decks[X], undefined);
+  assert.deepEqual(await f.decks.readClosingDeck(A, X), row());
+  await f.decks.purgeClosedDeck(A, X); const fresh = new AccountDeckStore({ store: f.storage });
+  assert.equal(await fresh.readClosingDeck(A, X), null); assert.deepEqual((await fresh.read(A)).decks[Y], row(Y));
+  await assert.rejects(create(fresh, X, 6), code('DECK_CLOSED')); await fresh.closeDeck(A, X, 0);
+  assert.equal(await fresh.readClosingDeck(A, X), null); assert.equal((await fresh.read(A)).revision, 6);
+});
+test('purge requires closure and readClosingDeck never exposes a live body', async () => {
+  const f = fixture(envelope({ [X]: row() }));
+  await assert.rejects(f.decks.readClosingDeck(A, X), code('DECK_NOT_CLOSED'));
+  await assert.rejects(f.decks.purgeClosedDeck(A, X), code('DECK_NOT_CLOSED'));
+  await assert.rejects(f.decks.purgeClosedAccount(A), code('DECK_NOT_CLOSED')); assert.equal(f.writes(), 0);
+});
+for (const absent of [null, {}]) test(`admitted absent target ${JSON.stringify(absent)} gains minimal permanent fence`, async () => {
+  const f = fixture(absent); await f.decks.closeDeck(A, X); await f.decks.purgeClosedDeck(A, X);
+  const read = await f.decks.read(A); assert.equal(read.format, 'envelope'); assert.equal(read.closedDecks[X], true);
+  assert.deepEqual(read.decks, {}); await assert.rejects(create(f.decks, X, read.revision), code('DECK_CLOSED'));
+});
+test('nonempty legacy terminal cleanup requires coordinated conversion rather than overwriting rows', async () => {
+  const legacy = firebaseShape({ [X]: row() }), f = fixture(legacy);
+  await assert.rejects(f.decks.closeDeck(A, X, 0), code('DECK_CONVERSION_REQUIRED')); assert.equal(f.raw(), legacy);
+});
+test('account closure retains hidden bodies, purge retains existing markers and fences all fresh IDs', async () => {
+  const f = fixture(envelope({ [X]: row(), [Y]: row(Y) }, { closedDecks: { [X]: true } }));
+  await f.decks.closeAccount(A, 4); assert.deepEqual((await f.decks.read(A)).decks, {});
+  assert.deepEqual(await f.decks.readClosingDeck(A, Y), row(Y)); await f.decks.purgeClosedAccount(A);
+  const read = await f.decks.read(A); assert.equal(read.closed, true); assert.equal(read.closedDecks[X], true);
+  assert.equal(await f.decks.readClosingDeck(A, Y), null); await f.decks.closeAccount(A, 0);
+  await assert.rejects(create(f.decks, 'deck_new', read.revision), code('DECK_ACCOUNT_CLOSED'));
+});
+test('requests detach metadata and changes before awaiting storage', async () => {
+  const entered = deferred(), release = deferred(), f = fixture();
+  const update = f.storage.update; f.storage.update = async (...args) => { entered.resolve(); await release.promise; return update(...args); };
+  const metadata = row(); const pending = create(f.decks, X, 4, metadata); await entered.promise;
+  metadata.commanderNames[0] = 'Changed'; release.resolve(); await pending;
+  assert.equal((await f.decks.read(A)).decks[X].commanderNames[0], 'Éowyn');
+});
+for (const ack of ['falsy', 'stale', 'malformed', 'sameRevisionWrongBody', 'sameRevisionMissingMarker']) test(`terminal ${ack} ACK never proves completion and never auto-replays`, async () => {
+  const initial = envelope({ [X]: row() }); let calls = 0;
+  const f = fixture(initial, { async update(_path, change) { calls++; const next = change(initial);
+    if (ack === 'falsy') return null; if (ack === 'stale') return initial;
+    if (ack === 'malformed') return { schemaVersion: 99 };
+    const result = structuredClone(next);
+    if (ack === 'sameRevisionWrongBody') result.decks[X] = JSON.stringify(row(X, { notes: 'different' })); else result.closedDecks = {};
+    return result; } });
+  await assert.rejects(f.decks.closeDeck(A, X, 4), code('DECK_ACK_UNCONFIRMED')); assert.equal(calls, 1);
+});
+test('lost committed ACK throws once; explicit same-target retry attains state without restoration', async () => {
+  const f = fixture(envelope({ [X]: row() })); let lose = true; const update = f.storage.update;
+  f.storage.update = async (...args) => { const next = await update(...args); if (lose) { lose = false; throw new Error('lost ACK'); } return next; };
+  await assert.rejects(f.decks.closeDeck(A, X, 4), /lost ACK/); assert.equal(f.calls(), 1);
+  const fresh = new AccountDeckStore({ store: f.storage }); await fresh.closeDeck(A, X, 4); assert.equal(f.writes(), 1);
+  await fresh.purgeClosedDeck(A, X); await fresh.closeDeck(A, X, 4); assert.equal(await fresh.readClosingDeck(A, X), null);
+});
+test('normal create/edit ACK compares entire candidate semantically, not revision or map insertion order', async () => {
+  for (const wrong of [true, false]) {
+    const initial = envelope({ [Y]: row(Y) }); const f = fixture(initial, { async update(_p, change) { const next = change(initial);
+      if (wrong) next.decks[Y] = JSON.stringify(row(Y, { notes: 'wrong' }));
+      return { closedDecks: {}, decks: Object.fromEntries(Object.entries(next.decks).reverse()), closed: false, revision: 5, accountId: A, schemaVersion: 1 }; } });
+    if (wrong) await assert.rejects(create(f.decks, X, 4), code('DECK_ACK_UNCONFIRMED')); else await create(f.decks, X, 4);
+  }
+});
+test('reserved closure capacity counts live body+marker by union and never evicts', async () => {
+  const bodies = Object.fromEntries(Array.from({ length: ACCOUNT_DECK_LIMITS.ids }, (_, i) => ['deck_' + i, row('deck_' + i)]));
+  const f = fixture(envelope(bodies)); await f.decks.closeDeck(A, 'deck_0', 4); await f.decks.purgeClosedDeck(A, 'deck_0');
+  const before = f.raw(); await assert.rejects(create(f.decks, 'deck_over', 6), code('DECK_STORAGE_LIMIT'));
+  await assert.rejects(f.decks.closeDeck(A, 'deck_absent'), code('DECK_STORAGE_LIMIT'));
+  assert.equal(f.raw(), before); assert.equal((await f.decks.read(A)).closedDecks.deck_0, true);
+});
+test('revision exhaustion blocks ordinary edits but allows fixed-target closure/purge without wrap or restoration', async () => {
+  const f = fixture(envelope({ [X]: row() }, { revision: Number.MAX_SAFE_INTEGER }));
+  await assert.rejects(patch(f.decks, X, Number.MAX_SAFE_INTEGER, { notes: 'late' }), code('DECK_STORAGE_LIMIT'));
+  await assert.rejects(f.decks.closeDeck(A, X, Number.MAX_SAFE_INTEGER - 1), code('DECK_REVISION_CONFLICT'));
+  await f.decks.closeDeck(A, X, Number.MAX_SAFE_INTEGER); await f.decks.purgeClosedDeck(A, X);
+  await f.decks.closeDeck(A, X, 0); assert.equal((await f.decks.read(A)).revision, Number.MAX_SAFE_INTEGER);
+  assert.equal(await f.decks.readClosingDeck(A, X), null);
+});
+
+test('nested array accessors/symbols/sparse entries and root/legacy-map accessors never execute', async () => {
+  let executed = 0;
+  const nested = ['R']; Object.defineProperty(nested, '0', { enumerable: true, get() { executed++; return 'R'; } });
+  const symbols = []; symbols[Symbol('x')] = true;
+  const sparse = new Array(1);
+  const f = fixture();
+  for (const paired of [[nested], [symbols], [sparse]]) await assert.rejects(create(f.decks, X, 4, row(X, { commanderColors: paired })));
+  const header = envelope(); Object.defineProperty(header, 'revision', { enumerable: true, get() { executed++; return 4; } });
+  const legacy = {}; Object.defineProperty(legacy, X, { enumerable: true, get() { executed++; return row(); } });
+  for (const raw of [header, legacy]) await assert.rejects(fixture(raw).decks.read(A), code('INVALID_DECK_STATE'));
+  assert.equal(executed, 0); assert.equal(f.calls(), 0);
+});
+test('a valid terminal ACK can omit empty maps and reorder metadata object keys without changing meaning', async () => {
+  const initial = envelope({ [X]: row() });
+  const f = fixture(initial, { async update(_p, change) { const next = change(initial);
+    const body = JSON.parse(next.decks[X]); next.decks[X] = JSON.stringify(Object.fromEntries(Object.entries(body).reverse()));
+    return next; } });
+  await f.decks.closeDeck(A, X, 4);
+  const empty = fixture(envelope({}, { closed: true }), { async update(_p, change) { change(envelope({}, { closed: true }));
+    return { schemaVersion: 1, accountId: A, revision: 4, closed: true }; } });
+  await empty.decks.purgeClosedAccount(A);
+});
+for (const operation of ['patch', 'purgeDeck', 'closeAccount', 'purgeAccount']) {
+  for (const ack of ['lost', 'falsy', 'stale', 'wrongBody', 'wrongMarker']) test(`${operation} ${ack} acknowledgement remains unconfirmed, once only`, async () => {
+    const initial = envelope({ [X]: row(), [Y]: row(Y) }, { closed: operation === 'purgeAccount', closedDecks: operation === 'purgeDeck' ? { [X]: true } : {} });
+    let calls = 0;
+    const f = fixture(initial, { async update(_p, change) { calls++; const next = change(initial);
+      if (ack === 'lost') throw new Error('lost ACK'); if (ack === 'falsy') return false; if (ack === 'stale') return initial;
+      const wrong = structuredClone(next);
+      if (ack === 'wrongMarker') wrong.closedDecks.deck_foreign = true;
+      else wrong.decks[Y] = JSON.stringify(row(Y, { notes: 'wrong body' }));
+      return wrong; } });
+    const pending = operation === 'patch' ? patch(f.decks, X, 4, { notes: 'changed' })
+      : operation === 'purgeDeck' ? f.decks.purgeClosedDeck(A, X)
+        : operation === 'closeAccount' ? f.decks.closeAccount(A, 4) : f.decks.purgeClosedAccount(A);
+    await assert.rejects(pending, ack === 'lost' ? /lost ACK/ : code('DECK_ACK_UNCONFIRMED')); assert.equal(calls, 1);
+  });
+}
+test('admitted absent account gains a closed root that survives empty-map RTDB removal', async () => {
+  const f = fixture(null); await f.decks.closeAccount(A); const raw = f.raw();
+  assert.equal(raw.closed, true); assert.equal(Object.hasOwn(raw, 'decks'), false); assert.equal(Object.hasOwn(raw, 'closedDecks'), false);
+  await new AccountDeckStore({ store: f.storage }).purgeClosedAccount(A);
+  assert.equal((await f.decks.read(A)).closed, true);
+});
+test('normal create cannot use a stale caller revision, existing ID or a permanently closed account', async () => {
+  const f = fixture(envelope({ [X]: row() }));
+  await assert.rejects(create(f.decks, Y, 3), code('DECK_REVISION_CONFLICT'));
+  await assert.rejects(create(f.decks, X, 4), code('DECK_EXISTS'));
+  await f.decks.closeAccount(A, 4); await assert.rejects(patch(f.decks, X, 5, { notes: 'late' }), code('DECK_ACCOUNT_CLOSED'));
+});
+test('content guard rejects addition without eviction and leaves closure/purge capacity for admitted IDs', async () => {
+  const name = '😀'.repeat(120), bodies = {}; let size = 0, i = 0;
+  while (true) {
+    const next = row('deck_' + i, { commanderNames: [name, name], commanderName: name + ' / ' + name, commanderColors: [[], []], notes: '😀'.repeat(500) });
+    const candidate = { ...bodies, [next.deckId]: next };
+    if (Buffer.byteLength(JSON.stringify(Object.fromEntries(Object.entries(candidate).map(([key, body]) => [key, JSON.stringify(body)])))) > ACCOUNT_DECK_LIMITS.bytes) break;
+    bodies[next.deckId] = next; size++; i++;
+  }
+  const f = fixture(envelope(bodies)); const before = f.raw();
+  await assert.rejects(create(f.decks, 'deck_over', 4, row('deck_over', { commanderNames: [name, name], commanderName: name + ' / ' + name, commanderColors: [[], []], notes: '😀'.repeat(500) })), code('DECK_STORAGE_LIMIT'));
+  assert.equal(f.raw(), before); await f.decks.closeDeck(A, 'deck_0', 4); await f.decks.purgeClosedDeck(A, 'deck_0');
+  assert.equal(Object.keys((await f.decks.read(A)).decks).length, size - 1);
+});
+test('permanent marker capacity is checked on decode and corrupt roots are preserved', async () => {
+  const markers = Object.fromEntries(Array.from({ length: ACCOUNT_DECK_LIMITS.ids + 1 }, (_, i) => ['deck_' + i, true]));
+  const initial = envelope({}, { closedDecks: markers }), f = fixture(initial);
+  await assert.rejects(f.decks.purgeClosedAccount(A), code('INVALID_DECK_STATE')); assert.equal(f.raw(), initial);
+});
+test('first live account closure preserves exact expected revision, even at saturation', async () => {
+  const f = fixture(envelope({ [X]: row() }, { revision: Number.MAX_SAFE_INTEGER }));
+  await assert.rejects(f.decks.closeAccount(A, Number.MAX_SAFE_INTEGER - 1), code('DECK_REVISION_CONFLICT'));
+  await f.decks.closeAccount(A, Number.MAX_SAFE_INTEGER); await f.decks.purgeClosedAccount(A);
+  await f.decks.closeAccount(A, 0); const read = await f.decks.read(A); assert.equal(read.revision, Number.MAX_SAFE_INTEGER); assert.deepEqual(read.decks, {});
+});
+
+test('a numeric-looking array property beyond the array-index range cannot mask a sparse slot', async () => {
+  const colors = new Array(1); colors['4294967295'] = 'R';
+  const legacy = { [X]: row(X, { colors }) }, f = fixture(legacy);
+  await assert.rejects(f.decks.read(A), code('INVALID_DECK_STATE'));
+  assert.equal(f.raw(), legacy); assert.equal(f.writes(), 0);
+});
+
+
+test('byte guard measures actual JSON-string rows rather than smaller decoded metadata', async () => {
+  const bodies = Object.fromEntries(Array.from({ length: 800 }, (_, i) => ['deck_' + i, row('deck_' + i, { notes: '"'.repeat(500) })]));
+  const initial = envelope(bodies);
+  assert.ok(Buffer.byteLength(JSON.stringify(bodies)) < ACCOUNT_DECK_LIMITS.bytes);
+  assert.ok(Buffer.byteLength(JSON.stringify(initial.decks)) > ACCOUNT_DECK_LIMITS.bytes);
+  const f = fixture(initial); await assert.rejects(f.decks.read(A), code('INVALID_DECK_STATE'));
+  await assert.rejects(f.decks.closeDeck(A, 'deck_0', 4), code('INVALID_DECK_STATE')); assert.equal(f.raw(), initial);
+});
