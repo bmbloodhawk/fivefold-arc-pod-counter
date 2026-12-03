@@ -7,8 +7,13 @@ import { CompetitionTables } from './competition-tables.js';
 import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
+import { podGroupRoute } from './pod-group-http.js';
+import { PodGroupRegistry } from './pod-group-registry.js';
+import { PodGroupService } from './pod-group-service.js';
 import { accountDeckRoute } from './account-decks-http.js';
 import { AccountDeletion } from './account-deletion.js';
+import { createAccountDeletionWithCleanup } from './account-cleanup-participants.js';
+import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
 import { SKIN_ACHIEVEMENTS, SKIN_PREREQUISITES, isAchievementSkin, isInvitationSkin } from "./appearance-collection.js";
@@ -2169,6 +2174,25 @@ export class RoomService {
   }
 }
 
+function createPodConversationAdmission(now = Date.now) {
+  const bySubject = new Map();
+  let minute = -1, total = 0;
+  return ({ subject, operation }) => {
+    const current = Math.floor(now() / 60_000);
+    if (!Number.isSafeInteger(current) || current < 0) throw new Error('Admission clock unavailable.');
+    if (minute !== current) { minute = current; total = 0; bySubject.clear(); }
+    if (total >= 1200) return false;
+    const budget = bySubject.get(subject) ?? { read: 0, write: 0 };
+    const category = operation === 'open' || operation === 'history' ? 'read' : 'write';
+    const limit = category === 'read' ? 60 : 20;
+    if (budget[category] >= limit) return false;
+    budget[category]++;
+    total++;
+    bySubject.set(subject, budget);
+    return true;
+  };
+}
+
 export function createRealtimeServer(options = {}) {
   const appEnv = options.appEnv ?? process.env.APP_ENV ?? "production";
   const renderCommit = process.env.RENDER_GIT_COMMIT ?? "";
@@ -2179,9 +2203,20 @@ export function createRealtimeServer(options = {}) {
     environment: appEnv,
     now: options.now,
   });
-  const service = options.service ?? new RoomService({ ...options, tableDeviceActivity, completionEvidenceEnabled: Boolean(options.competitions || options.competitionStore), autoRecoverRooms: options.autoRecoverRooms ?? (appEnv === "staging" || durableRecoveryEnabled) });
-  const competitions = options.competitions ?? (options.competitionStore ? new Competitions({ store: options.competitionStore, now: options.now, podOwnershipEnabled: ["staging", "production"].includes(appEnv) }) : null);
-  const competitionEraser = options.competitionEraser ?? competitions;
+  const podPrivacyRequired = options.podContentPrivacy !== undefined;
+  const { registry, setups } = options.podContentPrivacy ?? {};
+  const validRegistry = registry instanceof PodGroupRegistry;
+  const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
+    && domain.podContentEraser === registry && !domain.identityStore && !domain.scopeStore;
+  const configuredCompetitions = options.competitions ?? (options.competitionStore ? new Competitions({
+    store: options.competitionStore, now: options.now, podOwnershipEnabled: ["staging", "production"].includes(appEnv),
+    podContentEraser: validRegistry ? registry : null,
+  }) : null);
+  // A domain that can repair a Pod without its eraser must not serve that Pod.
+  const competitions = !podPrivacyRequired || compatiblePodDeletion(configuredCompetitions) ? configuredCompetitions : null;
+  const configuredEraser = options.competitionEraser ?? competitions;
+  const competitionEraser = !podPrivacyRequired || compatiblePodDeletion(configuredEraser) ? configuredEraser : null;
+  const service = options.service ?? new RoomService({ ...options, tableDeviceActivity, completionEvidenceEnabled: Boolean(competitions), autoRecoverRooms: options.autoRecoverRooms ?? (appEnv === "staging" || durableRecoveryEnabled) });
   const tournaments = competitions ? new Tournaments({ domain: competitions }) : null;
   const competitionTables = competitions ? new CompetitionTables({ domain: competitions, service, ledger: service.ledger, tournaments }) : null;
   if (tournaments) tournaments.tables = competitionTables;
@@ -2239,6 +2274,10 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
+  const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && Boolean(competitionEraser && accountHistory && accountVerifier);
+  const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
+  const podConversation = conversationEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
+  const admitPodConversation = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2365,7 +2404,17 @@ export function createRealtimeServer(options = {}) {
         return json(res,response.status,response.data);
       }
       if (url.pathname.startsWith('/api/competitions/')) {
+        // A scoped event viewer keeps the same denial as the ordinary competition router.
+        if (req.headers['x-event-viewer-token'] === undefined) {
+          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled,
+            verifySubject: async request => (await accountIdentity(request)).providerSubject,
+            readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
+          if (conversation) return json(res, conversation.status, conversation.data, conversation.headers);
+        }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
+        if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
+          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled });
+        }
         return await roomJson(res, response.status, response.data);
       }
       if (req.method === "GET" && url.pathname === "/health") return json(res, 200, {
@@ -2477,7 +2526,9 @@ export function createRealtimeServer(options = {}) {
               intent = Object.fromEntries(pairs);
             } catch { throw invalid(); }
           }
-          accountDeletion ??= new AccountDeletion({ accountHistory, competitionEraser });
+          accountDeletion ??= podPrivacyReady
+            ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, now: options.now })
+            : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }
             : { context: await accountDeletion.context(subject) });

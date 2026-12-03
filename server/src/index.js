@@ -13,6 +13,8 @@ import { createLocalCommanderIdentityLookup, loadCardIdentityIndex } from "./car
 import { Competitions, competitionStoreForEnvironment } from './competitions.js';
 import { CompetitionRecovery } from './competition-recovery.js';
 import { liveStreamLimitsFromEnv } from './live-stream-limits.js';
+import { PodGroupRegistry } from './pod-group-registry.js';
+import { TrackerSetupStore } from './tracker-setup-store.js';
 
 const port = Number(process.env.PORT ?? 8787);
 const appEnv = process.env.APP_ENV ?? "production";
@@ -35,9 +37,21 @@ const accountHistory = accountVerifier && typeof ledger.accessToken === "functio
 const competitionWriter = accountHistory ? createPlaytestLedgerFromEnv() : null;
 const competitionPrivacyStore = competitionWriter ? competitionStoreForEnvironment(competitionWriter, appEnv) : null;
 const competitionStore = process.env.COMPETITIONS_ENABLED === 'true' ? competitionPrivacyStore : null;
+// Staging controls write exposure separately from retention duties. Keep privacy mode
+// on when hiding Conversation once this environment has accepted conversation data.
+const podConversationMode = process.env.POD_CONVERSATION_MODE;
+const podPrivacyRequired = appEnv === 'staging' && ['privacy', 'on'].includes(podConversationMode);
+const podRegistry = podPrivacyRequired && typeof competitionPrivacyStore?.page === 'function'
+  ? new PodGroupRegistry({ store: competitionPrivacyStore }) : null;
+const trackerSetups = podRegistry ? new TrackerSetupStore({
+  store: accountHistoryStoreForEnvironment(ledger, appEnv),
+  // This server only wires terminal tracker cleanup. Ordinary setup access is not mounted.
+  authorize: () => false,
+}) : null;
+const podContentPrivacy = podPrivacyRequired ? { registry: podRegistry, setups: trackerSetups } : undefined;
 // Existing shared identities must remain erasable after a feature rollback.
-// This domain has no setup hooks, routes or worker when the feature is disabled.
-const competitionEraser = competitionPrivacyStore ? new Competitions({ store: competitionPrivacyStore, podOwnershipEnabled: ["staging", "production"].includes(appEnv) }) : null;
+const competitionEraser = competitionPrivacyStore ? new Competitions({ store: competitionPrivacyStore,
+  podOwnershipEnabled: ["staging", "production"].includes(appEnv), podContentEraser: podRegistry }) : null;
 const appearanceSkins = await loadAppearanceSkins({
   path: resolve(staticDir, "appearance-collection.enc"),
   key: process.env.APPEARANCE_PACK_KEY || (appEnv === "staging" ? process.env.STAGING_APPEARANCE_PACK_KEY : ""),
@@ -64,6 +78,7 @@ const { server, service, competitions, competitionTables } = createRealtimeServe
   studioReleaseRegistry, studioRewardSkins: studioReleaseRegistry.rewardSkins, studioReservedSkins: studioReleaseRegistry.reservedSkins,
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
+  podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
 });
 const competitionRecovery = competitions ? new CompetitionRecovery({ domain: competitions, tables: competitionTables }) : null;
 const competitionTimer = competitionRecovery ? setInterval(() => { void competitionRecovery.tick(); }, 15_000) : null;
