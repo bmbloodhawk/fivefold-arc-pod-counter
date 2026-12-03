@@ -219,6 +219,37 @@ test('a replacement seen only by the final current-user getter permanently inval
   assert.equal(f.reader.isCurrent(session), false);
 });
 
+test('the final UID observation permanently invalidates an old session after a one-read replacement', async t => {
+  const account = user(), f = fixture(t, account), session = await f.reader.currentSession();
+  let reads = 0;
+  Object.defineProperty(account, 'uid', {
+    configurable: true, get() { return ++reads === 3 ? 'replacement' : 'owner'; },
+  });
+  assert.equal(f.reader.isCurrent(session), false);
+  assert.equal(f.reader.isCurrent(session), false, 'An observed UID replacement must never revive the old session.');
+  assert.notEqual((await f.reader.currentSession()).sessionKey, session.sessionKey);
+});
+
+for (const invalidation of ['disposal', 'sign-out and relogin', 'subscription error']) {
+  test(`the final UID getter cannot hide ${invalidation} from the synchronous guard`, async t => {
+    const account = user(), f = fixture(t, account), session = await f.reader.currentSession();
+    let reads = 0;
+    Object.defineProperty(account, 'uid', {
+      configurable: true,
+      get() {
+        if (++reads === 3) {
+          if (invalidation === 'disposal') f.reader.dispose();
+          else if (invalidation === 'subscription error') f.fail(new Error('observer failed'));
+          else { f.emit(null); f.emit(account); }
+        }
+        return 'owner';
+      },
+    });
+    assert.equal(f.reader.isCurrent(session), false);
+    assert.equal(f.reader.isCurrent(session), false);
+  });
+}
+
 test('disposal during loading cannot install a listener or revive a pending read', async () => {
   const loading = deferred(); let subscriptions = 0;
   const reader = accountAuth.createAccountSessionReader({ load: () => loading.promise });

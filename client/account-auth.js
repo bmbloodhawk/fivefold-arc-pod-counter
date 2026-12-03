@@ -95,6 +95,7 @@ export function createAccountSessionReader({ load }) {
       observedUser = user; observedUid = uid; generation++;
       sessionKey = Object.freeze({});
     }
+    return uid;
   }
   function snapshot(user) {
     observe(user);
@@ -107,7 +108,7 @@ export function createAccountSessionReader({ load }) {
       observe(first);
       const user = instance.currentUser;
       observe(user);
-      const uid = user?.uid;
+      const uid = observe(user);
       return !disposed && !failure && first === user
         && captured.user === user && captured.uid === uid
         && captured.generation === generation && captured.sessionKey === sessionKey;

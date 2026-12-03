@@ -101,6 +101,13 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
     }
     return result;
   }
+  function mergeLocalRecords(lease, operations) {
+    for (const [id, row] of localRecords(lease)) {
+      const known = operations.get(id);
+      if (known && !same(known.intent, row.intent)) throw error('ACCOUNT_RECOVERY_STORAGE');
+      if (!known) operations.set(id, row);
+    }
+  }
   function persist(lease, value, requiredView) {
     const name = storageKey(lease.session.uid, value), raw = JSON.stringify(value);
     const old = storageCall(lease, requiredView, () => storage.getItem(name));
@@ -160,13 +167,14 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
         }
         else if (result) operations.set(row.intent.deletionId, { intent: row.intent, status: 'pending', step: result.step });
       }
-      for (const [id, row] of localRecords(lease)) {
-        const known = operations.get(id);
-        if (known && !same(known.intent, row.intent)) throw error('ACCOUNT_RECOVERY_STORAGE');
-        if (!known) operations.set(id, row);
-      }
+      mergeLocalRecords(lease, operations);
       requireLive(lease); active.context = context; active.operations = operations; active.phase = context ? 'ready' : 'discovery-required';
-      notify('discovery', lease); return state();
+      // The ready notification is advisory until its synchronous callback and
+      // the resulting durable records have both been checked.
+      active.accessPending = true;
+      notify('discovery', lease);
+      mergeLocalRecords(lease, operations); requireLive(lease);
+      active.accessPending = false; return state();
     } catch {
       if (disposed || epoch !== attempt || (active?.lease && !live(active.lease))) return empty('stale');
       if (!disposed && epoch === attempt && active?.lease && live(active.lease)) active.phase = 'blocked';
@@ -176,25 +184,30 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
   function currentAccess() {
     const current = active;
     if (current?.phase === 'guest') return { status: 'guest' };
-    if (!current?.lease || !live(current.lease) || current !== active || current.phase !== 'ready' || !current.context?.available)
+    if (!current?.lease || current.accessPending || !live(current.lease) || current !== active || current.phase !== 'ready' || !current.context?.available)
       return { status: 'blocked' };
     const id = current.context.targetAccountId;
     if ([...current.operations.values()].some(row => row.intent.targetAccountId === id)) return { status: 'blocked' };
     return { status: 'authorized', uid: current.session.uid, targetAccountId: id };
   }
-  function captureView(value) {
-    if (!active?.lease) throw stale(); requireLive(active.lease);
+  function captureView(value, generation = viewNumber) {
+    if (!active?.lease || viewNumber !== generation) throw stale();
+    const lease = active.lease; requireLive(lease);
     if (value && !same(active.operations.get(value.deletionId)?.intent ?? {}, value)) throw input();
+    requireLive(lease);
+    if (viewNumber !== generation) throw stale();
     view = Object.freeze({ number: ++viewNumber, uid: active.session.uid,
       targetAccountId: value?.targetAccountId ?? active.context?.targetAccountId, deletionId: value?.deletionId ?? null });
     viewIntent = value?.deletionId ?? null;
     return view;
   }
   async function prepareDeletion() {
+    const generation = viewNumber;
     const attempt = epoch + 1, discovery = await reconcile();
-    if (epoch !== attempt || discovery.phase !== 'ready') throw stale();
+    if (epoch !== attempt || viewNumber !== generation || discovery.phase !== 'ready') throw stale();
     const access = currentAccess(); if (access.status !== 'authorized') throw error('ACCOUNT_RECOVERY_BLOCKED');
-    const lease = active.lease, requiredView = captureView(); requireLive(lease, requiredView);
+    if (epoch !== attempt || viewNumber !== generation) throw stale();
+    const lease = active.lease, requiredView = captureView(undefined, generation); requireLive(lease, requiredView);
     const handle = Object.freeze({ uid: access.uid, targetAccountId: access.targetAccountId });
     confirmations.set(handle, { lease, view: requiredView, intent: null, promise: null }); return handle;
   }
@@ -202,6 +215,7 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
   const relevant = (lease, requiredView, value) => live(lease, requiredView) && requiredView?.targetAccountId === value?.targetAccountId;
   function start(meta) {
     if (meta.promise) return meta.promise;
+    if (meta.terminal) return Promise.resolve(result('complete', meta.intent));
     if (meta.intent) {
       const other = inflight.get(operationKey(meta.lease.session.uid, meta.intent));
       if (other) return same(other.intent, meta.intent) ? other.promise : Promise.reject(input());
@@ -233,6 +247,7 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
         const completed = await read(lease, meta.intent, meta.view);
         if (completed?.status !== 'complete') return result('unknown', meta.intent, relevant(lease, meta.view, meta.intent));
         retireRecord(lease, meta.intent, meta.view);
+        meta.terminal = true;
         active.operations.delete(meta.intent.deletionId);
         if (active.context?.targetAccountId === meta.intent.targetAccountId) { active.context = null; active.phase = 'discovery-required'; }
         notify('complete', lease, meta.intent, meta.view);
@@ -266,8 +281,8 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
         return start({ lease: active.lease, view: captureView(), intent: value, promise: null });
       } catch (caught) { return Promise.reject(caught); }
     },
-    retireView() { view = null; viewIntent = null; },
-    retire() { epoch++; active = null; view = null; viewIntent = null; },
-    dispose() { disposed = true; epoch++; active = null; view = null; viewIntent = null; },
+    retireView() { viewNumber++; view = null; viewIntent = null; },
+    retire() { epoch++; viewNumber++; active = null; view = null; viewIntent = null; },
+    dispose() { disposed = true; epoch++; viewNumber++; active = null; view = null; viewIntent = null; },
   };
 }

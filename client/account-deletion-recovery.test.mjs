@@ -26,7 +26,7 @@ function fixture(options = {}) {
   let current = { uid: 'owner', token: 'PRIVATE_TOKEN', sessionKey: {} }, remote = context();
   const f = { storage, requests, events, receipts, restoredReads: 0, get current() { return current; },
     set current(value) { current = value; }, get remote() { return remote; }, set remote(value) { remote = value; },
-    onSession: () => {}, onEvent: () => {}, onFetch: null };
+    onSession: () => {}, onEvent: () => {}, onGuard: () => {}, onFetch: null };
   const fetchImpl = async (url, init = {}) => {
     requests.push({ url: String(url), ...init });
     if (f.onFetch) return f.onFetch(url, init);
@@ -41,7 +41,7 @@ function fixture(options = {}) {
   f.open = () => createAccountDeletionRecovery({ storage, fetchImpl,
     getSession: async () => { const value = current; f.onSession(); return value; },
     getRestoredSession: async () => { f.restoredReads++; return current; },
-    isSessionCurrent: value => current?.uid === value.uid && current.sessionKey === value.sessionKey,
+    isSessionCurrent: value => { const valid = current?.uid === value.uid && current.sessionKey === value.sessionKey; f.onGuard(); return valid; },
     createId: options.createId ?? randomUUID,
     onState: event => { events.push(event); f.onEvent(event); },
   });
@@ -235,6 +235,78 @@ test('a delayed preparation cannot silently confirm the newer UID or target', as
   await assert.rejects(preparing); assert.equal(deletes(f).length, 0);
 });
 
+for (const outcome of ['success', 'failure']) test(`retired pending preparation cannot mint a confirmation after GET ${outcome}`, async () => {
+  const f = fixture(), entered = deferred(), release = deferred();
+  f.onFetch = () => { entered.resolve(); return release.promise; };
+  const preparing = f.controller.prepareDeletion(); await entered.promise;
+  f.controller.retireView(); f.onFetch = null;
+  if (outcome === 'success') release.resolve(Response.json({ context: context(A) })); else release.reject(new Error('old GET failure'));
+  const settled = await preparing.then(value => ({ value }), error => ({ error }));
+  if (settled.value) await f.controller.confirmDeletion(settled.value);
+  assert.equal(Boolean(settled.error), true); assert.equal(deletes(f).length, 0); assert.equal(f.storage.values.size, 0);
+});
+
+test('synchronous ready callback view retirement invalidates preparation before its final capture', async () => {
+  const f = fixture();
+  f.onEvent = event => { if (event.type === 'discovery' && event.state.phase === 'ready') f.controller.retireView(); };
+  const settled = await f.controller.prepareDeletion().then(value => ({ value }), error => ({ error }));
+  if (settled.value) await f.controller.confirmDeletion(settled.value);
+  assert.equal(Boolean(settled.error), true); assert.equal(deletes(f).length, 0);
+});
+
+test('synchronous guard view retirement cannot be replaced by a new captured view', async () => {
+  const f = fixture(), handle = await f.controller.prepareDeletion(); let once = true;
+  f.onGuard = () => { if (once) { once = false; f.controller.retireView(); } };
+  assert.throws(() => f.controller.captureView());
+  assert.equal((await f.controller.confirmDeletion(handle)).status, 'stale'); assert.equal(deletes(f).length, 0);
+});
+
+for (const change of ['corrupt record', 'current B intent', 'unrelated A intent', 'callback throws', 'account retired']) test(`final discovery callback keeps authorization withheld: ${change}`, async () => {
+  const f = fixture(), a = pair(A), b = pair(B); f.remote = context(B); let during;
+  f.onEvent = event => {
+    if (event.type !== 'discovery' || event.state.phase !== 'ready') return;
+    during = f.controller.currentAccess();
+    if (change === 'corrupt record') f.storage.values.set(key('owner', a), '{}');
+    if (change === 'current B intent') f.storage.values.set(key('owner', b), JSON.stringify(b));
+    if (change === 'unrelated A intent') f.storage.values.set(key('owner', a), JSON.stringify(a));
+    if (change === 'account retired') f.controller.retire();
+    if (change === 'callback throws') throw new Error('PRIVATE_CALLBACK');
+  };
+  await f.controller.reconcile(); assert.equal(during.status, 'blocked');
+  assert.equal(f.controller.currentAccess().status, change === 'unrelated A intent' ? 'authorized' : 'blocked');
+  if (change === 'unrelated A intent') assert.equal(f.controller.currentAccess().targetAccountId, B);
+  assert.equal(deletes(f).length, 0);
+});
+
+test('terminal confirmation cannot recreate its retired key or dispatch a second DELETE', async () => {
+  const f = fixture(), handle = await f.controller.prepareDeletion();
+  assert.equal((await f.controller.confirmDeletion(handle)).status, 'complete');
+  const after = [...f.storage.values];
+  await f.controller.confirmDeletion(handle).catch(() => {});
+  assert.equal(deletes(f).length, 1); assert.deepEqual([...f.storage.values], after);
+});
+
+test('confirmation reentry during completion coalesces with the already running operation', async () => {
+  const f = fixture(), handle = await f.controller.prepareDeletion(); let nested;
+  f.onEvent = event => { if (event.type === 'complete') nested = f.controller.confirmDeletion(handle); };
+  const first = f.controller.confirmDeletion(handle);
+  assert.equal((await first).status, 'complete'); assert.equal(nested, first);
+  await nested; assert.equal(deletes(f).length, 1);
+});
+
+for (const unknown of ['network', '503', 'null inspect']) test(`nonterminal ${unknown} outcome permits explicit same-handle same-pair retry`, async () => {
+  const f = fixture(), handle = await f.controller.prepareDeletion();
+  f.onFetch = async (url, init) => {
+    if (unknown === 'network') throw new Error('lost response');
+    if (unknown === '503') return new Response(null, { status: 503 });
+    return init.method === 'DELETE' ? new Response(null, { status: 204 }) : Response.json({ deletion: null });
+  };
+  assert.equal((await f.controller.confirmDeletion(handle)).status, 'unknown');
+  const first = JSON.parse(deletes(f)[0].body); f.onFetch = null;
+  assert.equal((await f.controller.confirmDeletion(handle)).status, 'complete');
+  assert.deepEqual(deletes(f).map(row => JSON.parse(row.body)), [first, first]);
+});
+
 for (const corrupt of ['', '{}']) test(`storage mutation during GET cannot hide corruption ${JSON.stringify(corrupt)}`, async () => {
   const f = fixture(), intent = pair(A); f.storage.values.set(key('owner', intent), JSON.stringify(intent));
   f.onFetch = url => {
@@ -311,6 +383,23 @@ test('actual HTTP dispatch never occurs when durable intent readback is corrupt'
   const handle = await app.controller.prepareDeletion();
   f.storage.hook = type => { if (type === 'set') for (const name of f.storage.values.keys()) f.storage.values.set(name, '{}'); };
   assert.equal((await app.controller.confirmDeletion(handle)).status, 'unknown');
+  assert.equal(f.requests.filter(row => row.method === 'DELETE').length, 0);
+  assert.equal(await f.history.existingAccount('real-owner'), a);
+});
+
+test('actual HTTP retired preparation cannot delete its original account mapping', async t => {
+  const f = await actual(t), a = await f.history.ensureAccount('real-owner'), app = await f.open();
+  const entered = deferred(), release = deferred(); t.after(() => release.resolve()); let held = false;
+  app.server.prependListener('request', (req, res) => {
+    if (held || req.method !== 'GET' || req.url !== '/api/account/deletion-context') return;
+    held = true; const end = res.end.bind(res);
+    res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  const pending = app.controller.prepareDeletion(); await entered.promise;
+  app.controller.retireView(); release.resolve();
+  const settled = await pending.then(value => ({ value }), error => ({ error }));
+  if (settled.value) await app.controller.confirmDeletion(settled.value);
+  assert.equal(Boolean(settled.error), true);
   assert.equal(f.requests.filter(row => row.method === 'DELETE').length, 0);
   assert.equal(await f.history.existingAccount('real-owner'), a);
 });
