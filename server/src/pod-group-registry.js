@@ -77,10 +77,42 @@ function cursor(value, key) {
   return parsed;
 }
 
+// Public continuation exposes only the requester's own target and physical position.
+// It is editable position data, never identity or access authority.
+const ownedCursorFor = (owner, position) => 'oe1.' + Buffer.from(JSON.stringify({
+  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after,
+})).toString('base64url');
+function ownedOptions(owner, input) {
+  if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor'].includes(key))) throw invalid();
+  const { limit = 20, cursor: token = null } = input, key = author(owner);
+  options({ limit }, ['limit']);
+  if (token === null) return { limit, cursor: null };
+  if (typeof token !== 'string' || token.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
+  let position;
+  try { position = JSON.parse(Buffer.from(token.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
+  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after']) || position.version !== 1
+    || position.targetAccountId !== owner || ownedCursorFor(owner, position) !== token) throw invalid();
+  // Reuse the existing namespace/position validator inside the registry only.
+  const internal = cursorFor(key, position.bucket, position.after);
+  cursor(internal, key);
+  return { limit, cursor: internal };
+}
+function ownedEntry(value, entry) {
+  if (entry.ownerId !== value.ownerId || entry.kind !== value.kind
+    || typeof entry.id !== 'string' || !/^(?:message|plan)_[a-f0-9]{64}$/.test(entry.id)
+    || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || entry.createdAt > 8_640_000_000_000_000
+    || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < entry.createdAt || entry.updatedAt > 8_640_000_000_000_000
+    || !Number.isInteger(entry.revision) || entry.revision < 1 || entry.revision > 128) throw corrupt();
+  let content;
+  try { content = captureGroupStage(value, entry.content).content; } catch { throw corrupt(); }
+  return { id: entry.id, podId: value.podId, kind: value.kind, createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt, revision: entry.revision, content };
+}
 // Cleanup enrollment only. Callers still supply verified identity, current source
 // admission and permissions; neither registry membership nor a scope ID grants them.
 export class PodGroupRegistry {
   #point;
+  #ownedBatches = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
@@ -180,6 +212,59 @@ export class PodGroupRegistry {
     return result;
   }
 
+  async assertAuthorAvailable(owner) { await this.#available(author(owner)); }
+  async #withAuthor(owner, operation) {
+    const key = author(owner);
+    await this.#available(key);
+    let result, failure, failed = false;
+    try { result = await operation(); } catch (error) { failure = error; failed = true; }
+    await this.#available(key);
+    if (failed) throw failure;
+    return result;
+  }
+  async prepareOwnedExport(owner, input = {}) {
+    const captured = ownedOptions(owner, input);
+    return this.#withAuthor(owner, async () => {
+      const page = await this.listAuthor(owner, captured), candidates = [];
+      // Validate continuation before retaining any request-local payload batch.
+      cursor(page.nextCursor, author(owner));
+      for (const candidate of page.items) {
+        const value = scope(candidate);
+        if (value.ownerId !== owner) throw corrupt();
+        let entry;
+        try { entry = await this.readPublished(value); }
+        catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') continue; throw error; }
+        if (!entry) continue;
+        if (entry.ownerId !== owner) throw corrupt();
+        const saved = ownedEntry(value, entry);
+        candidates.push({ scope: value, entry: saved,
+          placement: { id: saved.id, key: `i_${String(saved.createdAt).padStart(16, '0')}_${saved.id}` } });
+      }
+      const handle = Object.freeze(Object.create(null));
+      this.#ownedBatches.set(handle, { owner, candidates, nextCursor: page.nextCursor });
+      return handle;
+    });
+  }
+  async finalizeOwnedExport(owner, handle) {
+    author(owner);
+    const batch = this.#ownedBatches.get(handle);
+    if (!batch || batch.owner !== owner) throw invalid();
+    // Consume before awaiting: failures and concurrent calls cannot replay a batch.
+    this.#ownedBatches.delete(handle);
+    return this.#withAuthor(owner, async () => {
+      const entries = [];
+      for (const candidate of batch.candidates) {
+        try {
+          await this.#assertBoth(candidate.scope);
+          if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) continue;
+          await this.#assertBoth(candidate.scope);
+          entries.push(candidate.entry);
+        } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      const position = cursor(batch.nextCursor, author(owner));
+      return { entries, nextCursor: position === null ? null : ownedCursorFor(owner, position) };
+    });
+  }
   async #close(key) {
     return this.#change(headPath(key), current => {
       const row = head(current);

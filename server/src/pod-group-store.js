@@ -226,6 +226,19 @@ export class PodGroupStore {
     try { await this.#stillOpen(scope, found.key); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
     return saved?.state === 'published' ? view(saved) : null;
   }
+  // Revalidate a previously observed published placement without fetching body data.
+  async isRetained(input, original) {
+    const scope = checkedScope(input);
+    if (!exact(original, ['id', 'key'])) throw invalid();
+    const { id, key } = original;
+    if (id !== idFor(scope) || parsedKey(key)?.id !== id) throw invalid();
+    const raw = await io(() => this.store.read(locatorPath(scope)));
+    if (raw === null) throw corrupt();
+    const found = placement(raw, id);
+    if (found.state === 'erased') return false;
+    if (found.key !== key) throw corrupt();
+    return true;
+  }
   async erase(input) {
     const scope = checkedScope(input), id = idFor(scope);
     // Close the locator before deleting body fields. The retained key is a

@@ -1,0 +1,65 @@
+import { ExistingAccountAuthority } from './existing-account-authority.js';
+
+const plain = value => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const sourceStatus = {
+  GROUP_EXPORT_INPUT: 400, GROUP_EXPORT_UNAVAILABLE: 503,
+  GROUP_REGISTRY_INPUT: 400, GROUP_REGISTRY_CLOSED: 409, GROUP_REGISTRY_STORAGE: 503,
+  GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_ERASED: 409, GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_STORAGE: 503,
+};
+const messages = {
+  400: 'Invalid owned group export request.', 404: 'Owned group content is unavailable.',
+  409: 'Owned group content is closed or unavailable.', 503: 'Owned group export is unavailable. Try again later.',
+};
+function safeSourceFailure(error) {
+  let code;
+  try { code = error?.code; } catch { /* Source error details are never response data. */ }
+  if (typeof code !== 'string' || !Object.hasOwn(sourceStatus, code)) code = 'GROUP_EXPORT_UNAVAILABLE';
+  return Object.assign(new Error(messages[sourceStatus[code]]), { status: sourceStatus[code], code });
+}
+function captureOptions(input) {
+  try {
+    if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor'].includes(key))) throw null;
+    const { limit = 20, cursor = null } = input;
+    if (!Number.isInteger(limit) || limit < 1 || limit > 20
+      || cursor !== null && (typeof cursor !== 'string' || cursor.length > 1024)) throw null;
+    return { limit, cursor };
+  } catch { throw safeSourceFailure({ code: 'GROUP_EXPORT_INPUT' }); }
+}
+const row = entry => ({ id: entry.id, podId: entry.podId, kind: entry.kind, createdAt: entry.createdAt,
+  updatedAt: entry.updatedAt, revision: entry.revision, content: structuredClone(entry.content) });
+
+// Unused published-only reader. A trusted caller verifies the provider subject
+// and supplies an already captured existing target on EVERY call, including page 1.
+export class PodGroupOwnedExportService {
+  #authority;
+  #registry;
+  constructor({ accountHistory, registry } = {}) {
+    this.#authority = new ExistingAccountAuthority({ accountHistory });
+    if (['prepareOwnedExport', 'finalizeOwnedExport', 'assertAuthorAvailable'].some(key => typeof registry?.[key] !== 'function')) {
+      throw new TypeError('Owned export requires registered content and final retention observations.');
+    }
+    this.#registry = registry;
+  }
+  async exportPage(verifiedSubject, frozenTarget, input = {}) {
+    const options = captureOptions(input);
+    let batch, failure, failed = false;
+    const completed = await this.#authority.run(verifiedSubject, frozenTarget, {}, async owner => {
+      // Catch ALL source outcomes here so only the canonical helper can supply
+      // an account error. Its final observations supersede source success/failure.
+      try { batch = await this.#registry.prepareOwnedExport(owner, options); }
+      catch (error) { failure = safeSourceFailure(error); failed = true; }
+    });
+    if (failed) {
+      try { await this.#registry.assertAuthorAvailable(completed.accountId); }
+      catch (error) { throw safeSourceFailure(error); }
+      throw failure;
+    }
+    try {
+      // Payload was read inside the account helper. Only metadata may be read now.
+      const page = await this.#registry.finalizeOwnedExport(completed.accountId, batch);
+      return { targetAccountId: completed.accountId,
+        data: { entries: page.entries.map(row), nextCursor: page.nextCursor } };
+    } catch (error) { throw safeSourceFailure(error); }
+  }
+}
