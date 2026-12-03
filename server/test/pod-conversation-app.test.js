@@ -97,6 +97,15 @@ test('Disabling Conversation leaves canonical account and Pod cleanup active', a
   const disabled = await f.open({ podConversationEnabled: false });
   assert.equal((await disabled(config, { token: null })).data.podConversationEnabled, false);
   assert.equal((await disabled(conversation(f.pod, 'open'), { method: 'POST', input: {} })).status, 404);
+  const wholeExport = await disabled('/api/account/export', { headers: { 'x-account-target': f.bob }, token: 'bob' });
+  assert.equal(wholeExport.status, 200);
+  assert.deepEqual(wholeExport.data.sections, { podContent: true });
+  assert.equal((await disabled('/api/account/export', { token: 'bob', headers: { 'x-account-target': f.alice } })).status, 409);
+  const sectionPath = '/api/account/export/pod-content';
+  const ownedPage = await disabled(sectionPath, { method: 'POST', token: 'bob', input: { targetAccountId: f.bob } });
+  assert.equal(ownedPage.status, 200);
+  assert.equal(ownedPage.cache, 'no-store');
+  assert.deepEqual(ownedPage.data.data.entries.map(row => row.content.text), ["bob's message"]);
   assert.equal((await disabled('/api/account', { method: 'DELETE', token: 'bob', input: {
     deletionId: randomUUID(), targetAccountId: f.bob,
   } })).status, 204);

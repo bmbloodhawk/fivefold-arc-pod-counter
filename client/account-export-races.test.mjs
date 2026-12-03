@@ -60,14 +60,14 @@ const kinds = [
   { name: 'account', stages: ['token', 'fetch', 'account-json'], status: 'myGamesStatus' },
 ];
 
-function fixture({ stage, noToken = false, httpFailure = false } = {}) {
+function fixture({ stage, noToken = false, httpFailure = false, podPages } = {}) {
   const gate = deferred(), entered = deferred();
   const requests = [], jsonCalls = [], blobs = [], downloads = [], revoked = [];
   let context, account = noToken ? null : 'A', retired = false;
   const pause = async name => { if (stage === name) { entered.resolve(); await gate.promise; } };
-  const element = () => ({ hidden: false, disabled: false, textContent: '', open: false });
+  const element = () => ({ hidden: false, disabled: false, textContent: '', open: false, close() { this.open = false; } });
   context = createContext({
-    awardProfileEpoch: 0, signOutInFlight: false, homeAccountSignedIn: !noToken,
+    awardProfileEpoch: 0, profileLoadAttempt: 0, signOutInFlight: false, homeAccountSignedIn: !noToken,
     signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     myGamesStatus: element(), myDecksStatus: element(), myGamesDialog: element(), myDecksDialog: element(),
     async currentAccountToken() { const owner = account; await pause('token'); return owner ? 'synthetic-token-' + owner : null; },
@@ -75,6 +75,11 @@ function fixture({ stage, noToken = false, httpFailure = false } = {}) {
     async signOutAccount() { account = null; }, clearPrivateDeckState() {}, clearAccountAppearance() {},
     renderHomeAccount(signedIn) { context.homeAccountSignedIn = signedIn; }, competitionHub: { authChanged() {} },
     async fetch(path, options) {
+      if (path === '/api/account/export/pod-content' && podPages) {
+        const receipt = podPages.shift();
+        requests.push({ path, authorization: options.headers.authorization, body: JSON.parse(options.body), afterRetirement: retired });
+        return { ok: true, async json() { await pause('pod-content-json'); return structuredClone(receipt); } };
+      }
       const stageByPath = { '/api/account/decks?archived=all': 'deck-json', '/api/account/history': 'history-json', '/api/account/export': 'account-json' };
       assert.ok(Object.hasOwn(stageByPath, path), 'Network access stays in the synthetic fixture.');
       requests.push({ path, authorization: options.headers.authorization, afterRetirement: retired });
@@ -82,7 +87,7 @@ function fixture({ stage, noToken = false, httpFailure = false } = {}) {
       return { ok: !httpFailure, async json() {
         jsonCalls.push({ path, afterRetirement: retired });
         await pause(stageByPath[path]);
-        return structuredClone(path === '/api/account/export' ? { export: accountExport }
+        return structuredClone(path === '/api/account/export' ? { export: accountExport, ...(podPages ? { sections: { podContent: true } } : {}) }
           : path === '/api/account/history' ? { history: { games } } : { decks: [deck] });
       } };
     },
@@ -96,6 +101,7 @@ function fixture({ stage, noToken = false, httpFailure = false } = {}) {
       return { href: '', download: '', click() { downloads.push({ href: this.href, filename: this.download }); } };
     } },
   });
+  context.myGamesDialog.open = true;
   installPersonalGate(context);
   runInContext(source, context);
   const start = kind => kind === 'deck' ? context.exportDeckSummary('deck-A') : context.exportAccountData();
@@ -112,6 +118,53 @@ function fixture({ stage, noToken = false, httpFailure = false } = {}) {
   };
   return { context, gate, entered, requests, jsonCalls, blobs, downloads, revoked, start, retire };
 }
+
+test('Account export offers bounded Pod content downloads for the exact same target', async () => {
+  const f = fixture({ podPages: [
+    { targetAccountId: 'acct_fixture', data: { entries: [{ id: 'first' }], nextCursor: 'page-two' } },
+    { targetAccountId: 'acct_fixture', data: { entries: [{ id: 'second' }], nextCursor: null } },
+  ] });
+  await f.start('account');
+  const button = f.context.$('#exportPodContentButton');
+  assert.equal(button.hidden, false);
+  await button.onclick();
+  assert.equal(button.textContent, 'Export next Pod content page');
+  await button.onclick();
+  assert.equal(button.hidden, true);
+  assert.deepEqual(f.requests.slice(1).map(request => request.body), [
+    { targetAccountId: 'acct_fixture', cursor: null }, { targetAccountId: 'acct_fixture', cursor: 'page-two' },
+  ]);
+  assert.deepEqual(f.downloads.map(download => download.filename), [
+    'fivefold-arc-my-data.json', 'fivefold-arc-pod-content-1.json', 'fivefold-arc-pod-content-2.json',
+  ]);
+  assert.deepEqual(JSON.parse(await f.blobs[2].blob.text()), { entries: [{ id: 'second' }], hasMore: false });
+});
+
+test('A held Pod export page cannot download or write status after the profile changes', async () => {
+  const f = fixture({ stage: 'pod-content-json', podPages: [
+    { targetAccountId: 'acct_fixture', data: { entries: [{ id: 'private' }], nextCursor: null } },
+  ] });
+  await f.start('account');
+  const pending = f.context.$('#exportPodContentButton').onclick();
+  await f.entered.promise;
+  f.context.profileLoadAttempt++;
+  f.context.myGamesStatus.textContent = 'Next profile';
+  f.gate.resolve();
+  await pending;
+  assert.equal(f.downloads.length, 1);
+  assert.equal(f.context.myGamesStatus.textContent, 'Next profile');
+});
+
+test('Closing Profile before its close event prevents a held account download', async () => {
+  const f = fixture({ stage: 'account-json' });
+  const pending = f.start('account');
+  await f.entered.promise;
+  f.context.myGamesDialog.open = false;
+  // The native close event runs later. The account and view counters have not changed yet.
+  f.gate.resolve();
+  await pending;
+  assert.deepEqual(f.downloads, []);
+});
 
 for (const kind of kinds) {
   test(`current ${kind.name} export downloads the correct JSON and filename and revokes its object URL`, async () => {

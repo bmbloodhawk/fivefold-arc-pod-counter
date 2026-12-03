@@ -8,11 +8,14 @@ import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
 import { podGroupRoute } from './pod-group-http.js';
+import { podGroupExportRoute } from './pod-group-export-http.js';
+import { PodGroupOwnedExportService } from './pod-group-owned-export-service.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { PodGroupService } from './pod-group-service.js';
 import { accountDeckRoute } from './account-decks-http.js';
 import { AccountDeletion } from './account-deletion.js';
 import { createAccountDeletionWithCleanup } from './account-cleanup-participants.js';
+import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2275,6 +2278,8 @@ export function createRealtimeServer(options = {}) {
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && Boolean(competitionEraser && accountHistory && accountVerifier);
+  const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
+  const personalExportAuthority = podContentExport ? new ExistingAccountAuthority({ accountHistory }) : null;
   const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
   const podConversation = conversationEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
@@ -2364,7 +2369,7 @@ export function createRealtimeServer(options = {}) {
     const cors = {
       "access-control-allow-origin": allowedOrigin,
       "access-control-allow-methods": "GET,POST,PATCH,DELETE,OPTIONS",
-      "access-control-allow-headers": "content-type,x-connection-id,x-feedback-portal-key,authorization,x-event-token,x-event-viewer-token",
+      "access-control-allow-headers": "content-type,x-connection-id,x-feedback-portal-key,authorization,x-event-token,x-event-viewer-token,x-account-target",
     };
     // Keep the event build embeddable only by itself and avoid browser defaults
     // that can expose structured API responses in an unexpected context. CSP is
@@ -2473,7 +2478,24 @@ export function createRealtimeServer(options = {}) {
         }
         return json(res, 200, { preferences: await accountHistory.savePreferences(accountId, input) });
       }
-      if (req.method === "GET" && url.pathname === "/api/account/export") { const accountId = await account(req); return json(res, 200, { export: await accountHistory.export(accountId) }); }
+      if (url.pathname === '/api/account/export/pod-content') {
+        const page = await podGroupExportRoute({ req, url, service: podContentExport,
+          verifySubject: async request => (await accountIdentity(request)).providerSubject,
+          readBody: limit => readJson(req, limit) });
+        return json(res, page.status, page.data, page.headers);
+      }
+      if (req.method === 'GET' && url.pathname === '/api/account/export') {
+        if (personalExportAuthority) {
+          const { providerSubject } = await accountIdentity(req);
+          const { data } = await personalExportAuthority.run(providerSubject, req.headers['x-account-target'], {}, async id => {
+            try { return await accountHistory.export(id); }
+            catch { throw Object.assign(new Error('Your data export is unavailable.'), { status: 503, code: 'ACCOUNT_EXPORT_UNAVAILABLE' }); }
+          });
+          return json(res, 200, { export: data, sections: { podContent: true } });
+        }
+        const accountId = await account(req);
+        return json(res, 200, { export: await accountHistory.export(accountId) });
+      }
       if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
         || (req.method === 'DELETE' && url.pathname === '/api/account')) {
         let subject;

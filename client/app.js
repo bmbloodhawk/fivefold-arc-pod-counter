@@ -316,7 +316,11 @@ function isPersonalLeaseCurrent(lease) {
 function requirePersonalLease(lease) { if (!isPersonalLeaseCurrent(lease)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
 function retireAccountView(view = accountDeleteView, { keepProfile = false } = {}) {
   if (view && accountDeleteView !== view) return;
-  if (!keepProfile) accountViewGeneration++;
+  if (!keepProfile) {
+    accountViewGeneration++;
+    const podExport = $('#exportPodContentButton');
+    if (podExport) { podExport.hidden = true; podExport.disabled = false; podExport.onclick = null; }
+  }
   accountDeleteView = null; accountDeleteTask = null; accountRecovery.retireView();
 }
 function retirePrivateSettings() {
@@ -1555,22 +1559,72 @@ async function exportDeckSummary(deckId) {
   }
 }
 async function exportAccountData() {
-  const profileEpoch = awardProfileEpoch;
-  const currentExport = () => profileEpoch === awardProfileEpoch;
+  const profileEpoch = awardProfileEpoch, opening = profileLoadAttempt;
+  const currentExport = () => myGamesDialog.open && profileEpoch === awardProfileEpoch && opening === profileLoadAttempt;
   try {
     const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentExport() || !token) return;
-    const response = await personalFetch(accountLease, '/api/account/export', { headers: { authorization: `Bearer ${token}` } });
+    const response = await personalFetch(accountLease, '/api/account/export', { headers: {
+      authorization: `Bearer ${token}`, 'x-account-target': accountLease.targetAccountId,
+    } });
     if (!currentExport()) return;
     if (!response.ok) throw new Error('Your data export is not available yet.');
     const data = await response.json();
-    if (!currentExport()) return;
-    const url = URL.createObjectURL(new Blob([JSON.stringify(data.export, null, 2)], { type: 'application/json' }));
-    const link = document.createElement('a'); link.href = url; link.download = 'fivefold-arc-my-data.json'; link.click(); URL.revokeObjectURL(url);
+    if (!currentExport() || !isPersonalLeaseCurrent(accountLease)) return;
+    downloadAccountJson(data.export, 'fivefold-arc-my-data.json');
+    if (data.sections?.podContent === true && currentExport() && isPersonalLeaseCurrent(accountLease)) {
+      offerPodContentExport(accountLease, opening);
+    }
   } catch (error) {
     if (!currentExport()) return;
     throw error;
   }
+}
+
+function downloadAccountJson(data, filename) {
+  const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' }));
+  try {
+    const link = document.createElement('a'); link.href = url; link.download = filename; link.click();
+  } finally { URL.revokeObjectURL(url); }
+}
+
+function offerPodContentExport(lease, opening) {
+  const button = $('#exportPodContentButton');
+  let cursor = null, page = 1;
+  const current = () => button.onclick === downloadPage && myGamesDialog.open && opening === profileLoadAttempt
+    && isPersonalLeaseCurrent(lease);
+  async function downloadPage() {
+    if (button.disabled || !current()) return;
+    button.disabled = true;
+    try {
+      const token = await personalAccountToken(lease);
+      if (!current() || !token) return;
+      const response = await personalFetch(lease, '/api/account/export/pod-content', { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ targetAccountId: lease.targetAccountId, cursor }),
+      });
+      if (!current()) return;
+      if (!response.ok) throw new Error();
+      const receipt = await response.json();
+      if (!current()) return;
+      const { entries, nextCursor } = receipt?.data ?? {};
+      if (receipt?.targetAccountId !== lease.targetAccountId || !Array.isArray(entries) || entries.length > 20
+        || nextCursor !== null && (typeof nextCursor !== 'string' || !nextCursor || nextCursor === cursor)) throw new Error();
+      downloadAccountJson({ entries, hasMore: nextCursor !== null }, `fivefold-arc-pod-content-${page}.json`);
+      if (!current()) return;
+      cursor = nextCursor; page++;
+      if (cursor !== null) {
+        button.textContent = 'Export next Pod content page';
+      } else {
+        button.hidden = true; button.onclick = null;
+      }
+      myGamesStatus.textContent = cursor === null ? 'Final Pod content download requested.' : 'Download requested. More Pod content is available.';
+    } catch {
+      if (current()) myGamesStatus.textContent = 'Could not export this Pod content page. Try again.';
+    } finally { if (current()) button.disabled = false; }
+  }
+  button.textContent = 'Export Pod content'; button.disabled = false; button.hidden = false; button.onclick = downloadPage;
+  myGamesStatus.textContent = 'Data download requested. Export your Pod content separately below.';
 }
 
 async function deleteAccountData() {
