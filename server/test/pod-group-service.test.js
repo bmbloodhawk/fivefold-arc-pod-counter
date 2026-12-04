@@ -1815,3 +1815,90 @@ for (const loss of ['membership', 'account']) {
     gate.resolve(); await rejected;
   });
 }
+
+// Each fixture below starts with one registered contribution and two literal refs.
+function messageEnrollmentPaths(f, id) {
+  const paths = [...f.store.values.keys()].filter(path => path.startsWith('pod-group-registry-v1/'));
+  const authorBucket = paths.find(path => path.includes('/author_') && path.includes('/buckets/'));
+  const podBucket = paths.find(path => path.startsWith('pod-group-registry-v1/' + f.pod.id + '/buckets/'));
+  assert.ok(authorBucket && podBucket);
+  const authorHead = authorBucket.split('/buckets/')[0] + '/head.json';
+  return { authorHead, authorBucket, podBucket, locator: removalPaths(f, id).locator };
+}
+
+test('history enrollment reads the original author tuple once and still checks the Pod tuple at every boundary', async () => {
+  const f = await fixture(), row = (await f.create('alice')).data.entry, paths = messageEnrollmentPaths(f, row.id);
+  const original = f.store.read.bind(f.store), reads = [];
+  f.store.read = path => { reads.push(path); return original(path); };
+  const result = (await f.history('bob')).data;
+  assert.deepEqual(result.entries.map(entry => entry.id), [row.id]);
+  assert.equal(reads.filter(path => path === paths.authorBucket).length, 1);
+  assert.equal(reads.filter(path => path === paths.authorHead).length, 6);
+  assert.equal(reads.filter(path => path === paths.podBucket).length, 5);
+  assert.equal(reads.filter(path => path === paths.locator).length, 3);
+});
+
+for (const side of ['authorBucket', 'podBucket']) {
+  test('history enrollment rejects a malformed initial literal reference in ' + side, async () => {
+    const f = await fixture(), row = (await f.create('alice')).data.entry;
+    const bucket = f.store.values.get(messageEnrollmentPaths(f, row.id)[side]);
+    const ref = Object.keys(bucket.refs)[0]; bucket.refs[ref].ownerId = f.accounts.carol;
+    await assert.rejects(f.history('bob'), error => error.code === 'GROUP_REGISTRY_STORAGE' && error.status === 503);
+  });
+}
+
+for (const action of ['author drain', 'Pod close']) {
+  test('history enrollment observes ' + action + ' after the final author head captured active', { timeout: 5000 }, async t => {
+    const f = await fixture(), row = (await f.create('alice')).data.entry, paths = messageEnrollmentPaths(f, row.id);
+    let locators = 0;
+    const held = holdOnce(f.store, 'read', path => {
+      if (path === paths.locator) locators++;
+      return locators === 3 && path === paths.authorHead;
+    }, true);
+    t.after(() => { held.release(); held.restore(); });
+    const pending = f.history('bob');
+    const deniedPage = action === 'Pod close' ? assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' }) : null;
+    await held.entered;
+    if (action === 'author drain') {
+      assert.equal((await f.registry.eraseAuthor(f.accounts.alice)).erased, true);
+      const bucket = f.store.values.get(paths.podBucket);
+      assert.equal(bucket.state, 'active'); assert.equal(Object.values(bucket.refs)[0].state, 'erased');
+    } else await f.registry.closePod(f.pod.id);
+    held.release();
+    if (deniedPage) await deniedPage;
+    else assert.deepEqual((await pending).data.entries, []);
+  });
+}
+
+test('history enrollment keeps individual point removal effective when both raw tuples remain active', { timeout: 5000 }, async t => {
+  const f = await fixture(), row = (await f.create('alice')).data.entry, paths = messageEnrollmentPaths(f, row.id);
+  let locators = 0;
+  const held = holdOnce(f.store, 'read', path => path === paths.locator && ++locators === 3);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.history('bob'); await held.entered;
+  await f.service.remove('alice', f.accounts.alice, removalArgs(f, row.id));
+  for (const path of [paths.authorBucket, paths.podBucket]) {
+    const bucket = f.store.values.get(path); assert.equal(bucket.state, 'active');
+    assert.equal(Object.values(bucket.refs)[0].ownerId, f.accounts.alice);
+  }
+  held.release(); assert.deepEqual((await pending).data.entries, []);
+});
+
+for (const outcome of ['closed author', 'closed Pod', 'former requester']) {
+  test('history enrollment preserves ' + outcome + ' precedence after a falsy admission read', async () => {
+    const f = await fixture(), row = (await f.create('alice')).data.entry, paths = messageEnrollmentPaths(f, row.id);
+    const read = f.store.read.bind(f.store); let locators = 0;
+    f.store.read = async path => {
+      if (path === paths.locator && ++locators === 2) {
+        if (outcome === 'closed author') await f.registry.closeAuthor(f.accounts.alice);
+        else await f.registry.closePod(f.pod.id);
+        if (outcome === 'former requester') await f.leave('bob');
+        throw false;
+      }
+      return read(path);
+    };
+    if (outcome === 'closed author') assert.deepEqual((await f.history('bob')).data.entries, []);
+    else await assert.rejects(f.history('bob'), outcome === 'closed Pod' ? { code: 'GROUP_REGISTRY_CLOSED' } : denied);
+    assert.equal(locators, 2);
+  });
+}

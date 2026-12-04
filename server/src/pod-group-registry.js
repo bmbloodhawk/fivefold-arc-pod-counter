@@ -205,7 +205,11 @@ export class PodGroupRegistry {
   async #bucket(key, id) { return bucket(await io(() => this.store.read(bucketPath(key, id))), key, id); }
   async #available(key) { const value = await this.#head(key); if (value && value.state !== 'active') throw closed(); }
   async #assertOne(key, value) {
-    const id = refKey(value), part = bucketKey(id), before = await this.#head(key);
+    const id = refKey(value);
+    await this.#assertReference(key, id, bucketKey(id));
+  }
+  async #assertReference(key, id, part) {
+    const before = await this.#head(key);
     if (!before || before.state !== 'active' || !before.buckets[part]) throw closed();
     const row = await this.#bucket(key, part);
     if (!row || row.state !== 'active' || !row.refs[id] || row.refs[id].state === 'erased') throw closed();
@@ -533,12 +537,31 @@ export class PodGroupRegistry {
     const handle = Object.freeze(Object.create(null));
     const saved = candidates.map(candidate => {
       if (candidate.removed === true) return { id: candidate.id, kind: 'post', removed: true };
-      const value = scope(candidate.scope), entry = ownedEntry(value, candidate.entry);
-      return { scope: value, entry: { ...entry, ownerId: value.ownerId },
-        placement: purpose === 'history' ? candidate.placement : { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
+      const value = purpose === 'history' ? candidate.enrollment.scope : scope(candidate.scope);
+      const entry = ownedEntry(value, candidate.entry), row = { scope: value, entry: { ...entry, ownerId: value.ownerId } };
+      if (purpose === 'history') return { ...row, placement: candidate.enrollment.placement, enrollment: candidate.enrollment };
+      return { ...row, placement: { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
     });
     this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor, ...context });
     return handle;
+  }
+  async #admitHistoryRow({ scope, placement, entry }) {
+    const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
+    await this.#assertReference(authorKey, id, part);
+    await this.#assertReference(scope.podId, id, part);
+    const enrollment = Object.freeze({ scope, placement, authorKey, id, part });
+    let retained;
+    try { retained = await this.#point.isMemberHistoryRetained(scope, placement); }
+    finally { await this.#confirmHistoryEnrollment(enrollment); }
+    if (typeof retained !== 'boolean') throw corrupt();
+    return retained ? { entry, enrollment } : null;
+  }
+  async #confirmHistoryEnrollment({ scope, authorKey, id, part }) {
+    // Once enrolled, an author's tuple can retire only through author or Pod
+    // cleanup. A completed author drain leaves its marker in the Pod bucket.
+    const head = await this.#head(authorKey);
+    if (!head || head.state !== 'active' || !head.buckets[part]) throw closed();
+    await this.#assertReference(scope.podId, id, part);
   }
   async prepareMemberHistory(requester, id, input = {}) {
     if (!ownerId(requester)) throw invalid();
@@ -551,15 +574,13 @@ export class PodGroupRegistry {
       nextCursor = page.nextCursor;
       for (const candidate of page.candidates) {
         try {
-          const observed = await this.#withBoth(candidate.scope,
-            () => this.#point.isMemberHistoryRetained(candidate.scope, candidate.placement));
-          if (typeof observed !== 'boolean') throw corrupt();
-          if (observed) retained.push(candidate);
+          const admitted = await this.#admitHistoryRow(candidate);
+          if (admitted) retained.push(admitted);
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
       // An earlier author can close while a sibling's point observation waits.
       for (const candidate of retained) {
-        try { await this.#assertBoth(candidate.scope); ready.push(candidate); }
+        try { await this.#confirmHistoryEnrollment(candidate.enrollment); ready.push(candidate); }
         catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
     } finally {
@@ -652,14 +673,17 @@ export class PodGroupRegistry {
           if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope)).removed) {
             entries.push({ id: candidate.entry.id, kind: 'post', removed: true }); continue;
           }
-          await this.#assertBoth(candidate.scope);
+          const confirmEnrollment = purpose === 'history'
+            ? () => this.#confirmHistoryEnrollment(candidate.enrollment)
+            : () => this.#assertBoth(candidate.scope);
+          await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
             if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope)).removed) {
               entries.push({ id: candidate.entry.id, kind: 'post', removed: true });
             }
             continue;
           }
-          await this.#assertBoth(candidate.scope);
+          await confirmEnrollment();
           entries.push(labels === undefined ? candidate.entry
             : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
         } catch (error) {
