@@ -13,9 +13,10 @@ import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
 import { createCompetitionHub } from './competition-ui.js?v=16';
-import { createPodGroupRequest, createPodFeedRequest } from './pod-group-request.mjs?v=4';
-import { mountPodGroupView } from './pod-group-view.mjs?v=5';
-import { mountPodFeedView } from './pod-feed-view.mjs?v=2';
+import { createPodGroupRequest, createPodFeedRequest } from './pod-group-request.mjs?v=5';
+import { mountPodGroupView } from './pod-group-view.mjs?v=6';
+import { mountPodFeedView } from './pod-feed-view.mjs?v=3';
+import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=1';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -90,10 +91,10 @@ const competitionHub = createCompetitionHub({
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPodConversation: ({ root, podId, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
-    root, handle: podConversationRequests.open(podId), onBack, onUnavailable, isForeground, showBack, challengeContext,
+    root, handle: podConversationRequests.open(podId, { latest: true, limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext,
   }),
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
-    root, handle: podFeedRequests.open(podId, { limit: 5 }), onUnavailable, isForeground,
+    root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),

@@ -1,3 +1,5 @@
+import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=1';
+
 const mounted = new WeakMap();
 const places = { 'public-venue': 'Public venue', 'private-area': 'General area', remote: 'Remote service' };
 function formatter(zone) {
@@ -59,10 +61,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   onAuthChange, isForeground = () => true, challengeContext } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
-  let entries = [], recent = [], trail = [null], nextCursor = null, unsubscribe, observer, subscription;
-  let streamGeneration = 0, streamDisabled = false, noticeVersion = 0;
+  let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
+  let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
   let invitation = null;
-  const incoming = new Map(), removedIds = new Set();
+  const incoming = new Map(), removedIds = new Set(), articles = new Map();
   function node(tag, value, className) {
     const el = doc.createElement(tag);
     if (value !== undefined) el.textContent = value;
@@ -77,11 +79,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const section = node('section', undefined, 'pod-group-view');
   const status = node('p'); status.setAttribute('role', 'status');
   const streamNotice = node('p');
+  const historyStatus = node('p'); historyStatus.setAttribute('role', 'status');
   const delivery = node('p', '', 'pod-group-text'); delivery.hidden = true;
   const list = node('div', undefined, 'pod-group-history');
   list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'Conversation history');
   const pagination = node('div', undefined, 'pod-group-pagination');
   const editor = node('div', undefined, 'pod-group-editor');
+  const historyEnd = node('p', 'You reached the beginning of this conversation.'); historyEnd.tabIndex = -1;
   const forms = new Set(), rowControls = [];
   let owner;
   function release(callback) {
@@ -89,12 +93,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function close() {
     if (closed) return;
-    closed = true; stopStream(); incoming.clear(); removedIds.clear();
+    closed = true; uiEpoch++; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear();
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
     for (const form of forms) for (const el of Object.values(form.inputs)) el.value = '';
-    forms.clear(); entries = []; recent = []; trail = []; edit = action = uncertain = null; rowControls.length = 0;
+    forms.clear(); entries = []; recent = []; trail = []; physicalPages = []; edit = action = uncertain = null; rowControls.length = 0;
     invitation?.panel.replaceChildren(); invitation = null;
     delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
@@ -124,13 +128,21 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (previous) release(() => previous.close());
   }
   function missed() { noticeVersion++; streamNotice.textContent = 'Live updates may be missing. Choose Refresh to check this page.'; }
-  function mergeEntry(saved, includeNew = trail.length === 1) {
+  function mergeEntry(saved, includeNew = true) {
     if (removedIds.has(saved.id)) return;
     const current = entries.find(row => row.id === saved.id) ?? recent.find(row => row.id === saved.id);
     if (current && current.revision > saved.revision) return;
     if (entries.some(row => row.id === saved.id)) entries = entries.map(row => row.id === saved.id ? saved : row);
     else if (recent.some(row => row.id === saved.id)) recent = recent.map(row => row.id === saved.id ? saved : row);
-    else if (includeNew) { if (recent.length === 20) missed(); recent = [saved, ...recent].slice(0, 20); }
+    else if (includeNew) {
+      if (recent.length === 20) {
+        const discard = recent.findLastIndex(row => !protectedRow(row.id));
+        missed();
+        if (discard < 0) return;
+        recent.splice(discard, 1);
+      }
+      recent = [saved, ...recent];
+    }
     else missed();
   }
   function flushIncoming() {
@@ -145,8 +157,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const lease = handle.subscribe({}, {
         onEntry(row) {
           if (!current() || removedIds.has(row.id)) return;
-          if (reading) {
-            incoming.set(row.id, row);
+          if (physicalRead || reading) {
+            const buffered = incoming.get(row.id);
+            if (!buffered || buffered.revision < row.revision) incoming.set(row.id, row);
             if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed(); }
           } else { mergeEntry(row); drawRows(); controls(); }
         },
@@ -166,9 +179,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
   }
   function visibility() { live(); }
-  const refresh = button('Refresh', () => load(trail));
-  const older = button('Older', () => { if (nextCursor) load([...trail, nextCursor]); });
-  const newer = button('Newer', () => { if (trail.length > 1) load(trail.slice(0, -1)); });
+  const refresh = button('Refresh', () => load('latest'));
+  const older = button('Load older', () => { if (nextCursor) load('older'); });
+  const continuation = button('Continue to older messages', () => { if (nextCursor && physicalPages.length >= HISTORY_WINDOW_PAGES) load('continue'); });
+  const newer = button('Newer messages', () => { if (trail.length > 1) load('newer'); });
   const retry = button('Retry same request', () => { if (uncertain) run(uncertain, true); });
   function disable(el, value) {
     // Native disable blurs a focused button. Its handler also checks the busy
@@ -183,7 +197,17 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       for (const el of invitation.panel.querySelectorAll('button,select')) disable(el, busy || Boolean(uncertain) && el !== invitation.retry);
       invitation.retry.hidden = !uncertain || uncertain.invitation !== invitation;
     }
-    disable(refresh, busy); disable(older, busy || !nextCursor); disable(newer, busy || trail.length === 1);
+    const focused = doc.activeElement, historyBusy = busy || Boolean(physicalRead);
+    disable(refresh, historyBusy); disable(older, historyBusy || Boolean(uncertain) || !nextCursor);
+    disable(continuation, historyBusy || Boolean(uncertain) || !nextCursor); disable(newer, historyBusy || Boolean(uncertain) || trail.length === 1);
+    const rollingPaused = physicalPages.length >= HISTORY_WINDOW_PAGES && !canTrimNewerPage();
+    older.hidden = !nextCursor;
+    continuation.hidden = !nextCursor || !rollingPaused;
+    if (rollingPaused && nextCursor && !physicalRead && !historyStatus.textContent) historyStatus.textContent = rollingPause;
+    newer.hidden = trail.length === 1; historyEnd.hidden = !ready || nextCursor !== null;
+    if (focused === older && older.hidden) (continuation.hidden ? historyEnd : continuation).focus({ preventScroll: true });
+    else if (focused === continuation && continuation.hidden) (older.hidden ? historyEnd : older).focus({ preventScroll: true });
+    else if (focused === newer && newer.hidden) refresh.focus({ preventScroll: true });
     retry.hidden = !uncertain || Boolean(uncertain.invitation); disable(retry, busy);
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
     for (const form of forms) disable(form.submit, busy || Boolean(uncertain));
@@ -260,7 +284,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (!ready || reading || action || uncertain) return;
     let body;
     try { body = submittedContent(model); }
-    catch (error) { if (live()) status.textContent = error.message; return; }
+    catch (error) { if (live()) { uiEpoch++; status.textContent = error.message; } return; }
     const row = model.row, captured = signature(model), version = model.version;
     const submittedDate = model.inputs.date?.value, submittedTime = model.inputs.time?.value;
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
@@ -374,19 +398,29 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
 
   function drawRows() {
     if (!live()) return;
-    const scroll = list.scrollTop, hostScroll = root.scrollTop, focused = doc.activeElement;
-    const draft = [...forms].some(model => model.form.contains(focused)) ? focused : null;
+    const scroll = list.scrollTop, scrollRoot = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
+    const viewport = scrollRoot.getBoundingClientRect?.();
+    const intersectsHost = el => {
+      const rect = el?.getBoundingClientRect?.();
+      return rect && viewport && rect.bottom > viewport.top && rect.top < viewport.bottom;
+    };
+    const visible = [...list.children].find(el => el.dataset.entryId && intersectsHost(el));
+    const anchorId = visible?.dataset.entryId, anchorTop = visible?.getBoundingClientRect?.().top;
+    const draft = intersectsHost(focused) && [...forms].some(model => model.form.contains(focused)) ? focused : null;
     const draftTop = draft?.getBoundingClientRect?.().top;
+    const controlTop = intersectsHost(focused) && (focused === older || focused === continuation || invitation?.panel.contains(focused)) ? focused.getBoundingClientRect?.().top : undefined;
     const restore = rowControls.includes(focused) ? { id: focused.dataset.entryId, action: focused.textContent } : null;
     rowControls.length = 0;
-    const rows = recent.length ? [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt
-      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0)) : entries;
+    const rows = [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt
+      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
     if (invitation && !rows.some(row => row.id === invitation.row.id && row.revision === invitation.row.revision && row.content.status === 'scheduled')) {
       if (uncertain?.invitation === invitation || action?.invitation === invitation) { unavailable(); return; }
       invitation.panel.remove(); invitation = null;
     }
     const panelArticle = invitation?.panel.closest('article');
     const nodes = rows.map(row => {
+      const cached = articles.get(row.id);
+      if (cached?.row === row) { rowControls.push(...cached.controls); return cached.item; }
       const item = node('article'); item.dataset.entryId = row.id;
       item.append(node('strong', row.author.label));
       if (row.kind === 'message') item.append(node('p', row.content.text, 'pod-group-text'));
@@ -418,42 +452,113 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         // Keep the open picker and its focused control connected during a live update.
         for (const child of [...panelArticle.children]) if (child !== invitation.panel) child.remove();
         for (const child of [...item.children]) panelArticle.insertBefore(child, invitation.panel);
-        return panelArticle;
+        articles.set(row.id, { row, item: panelArticle, controls: [...actions.children] }); return panelArticle;
       }
-      return item;
+      articles.set(row.id, { row, item, controls: [...actions.children] }); return item;
     });
-    if (panelArticle && nodes.includes(panelArticle)) {
-      for (const old of [...list.children]) if (old !== panelArticle) old.remove();
-      const index = nodes.indexOf(panelArticle);
-      for (const item of nodes.slice(0, index)) list.insertBefore(item, panelArticle);
-      list.append(...nodes.slice(index + 1));
-    } else list.replaceChildren(...(nodes.length ? nodes : [node('p', 'No posts on this page.')]));
+    if (!nodes.length) nodes.push(node('p', 'No messages in this window.'));
+    for (const old of [...list.children]) if (!nodes.includes(old)) old.remove();
+    for (let index = 0; index < nodes.length; index++) if (list.children[index] !== nodes[index]) list.insertBefore(nodes[index], list.children[index] ?? null);
+    const shown = new Set(rows.map(row => row.id)); for (const id of articles.keys()) if (!shown.has(id)) articles.delete(id);
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
     if (live()) {
-      list.scrollTop = scroll; root.scrollTop = hostScroll;
+      list.scrollTop = scroll;
+      // Native anchoring may already have compensated. Correct only the
+      // remaining visible-anchor delta against the current host position.
       if (draftTop !== undefined && doc.activeElement === draft) {
-        root.scrollTop += draft.getBoundingClientRect().top - draftTop;
+        scrollRoot.scrollTop += draft.getBoundingClientRect().top - draftTop;
+      } else if (controlTop !== undefined && doc.activeElement === focused && focused.isConnected) {
+        scrollRoot.scrollTop += focused.getBoundingClientRect().top - controlTop;
+      } else if (anchorId && anchorTop !== undefined) {
+        const anchor = articles.get(anchorId)?.item; if (anchor?.isConnected) scrollRoot.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
       }
     }
   }
   function readError() { if (live()) status.textContent = 'Could not load this page. Choose Refresh to try again.'; }
-  async function load(position) {
-    if (!live() || reading || action) return;
-    reading = true; const observedNotice = noticeVersion; controls();
+  function mergePage(values) {
+    const merged = new Map(entries.map(row => [row.id, row]));
+    for (const row of [...values, ...recent]) {
+      if (removedIds.has(row.id)) continue;
+      const current = merged.get(row.id); if (!current || current.revision < row.revision) merged.set(row.id, row);
+    }
+    const received = new Set(values.map(row => row.id));
+    recent = recent.filter(row => !received.has(row.id));
+    // Receipt/live overlays remain separately bounded and never alter the cursor.
+    for (const row of recent) if (!entries.some(value => value.id === row.id) && !received.has(row.id)) merged.delete(row.id);
+    entries = [...merged.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  }
+  const rollingPause = 'Older loading paused to preserve visible or protected messages. Scroll farther, finish the edit or close the invitation, or use Continue to older messages.';
+  function protectedRow(id) {
+    return edit?.row.id === id || invitation?.row.id === id || articles.get(id)?.item.contains(doc.activeElement);
+  }
+  function canTrimNewerPage(additional = []) {
+    if (physicalPages.length < HISTORY_WINDOW_PAGES) return true;
+    if (action || uncertain) return false;
+    const keep = new Set([...physicalPages.slice(1).flatMap(page => page.ids), ...additional, ...recent.map(row => row.id)]);
+    const current = new Set(entries.map(row => row.id));
+    const outgoing = physicalPages[0].ids.filter(id => current.has(id) && !keep.has(id));
+    const scroller = root.closest?.('.competition-content') ?? root, viewport = scroller.getBoundingClientRect?.();
+    if (!viewport || !Number.isFinite(viewport.top)) return false;
+    return outgoing.every(id => {
+      if (protectedRow(id)) return false;
+      const item = articles.get(id)?.item, rect = item?.getBoundingClientRect?.();
+      return item?.isConnected && rect && Number.isFinite(rect.bottom) && rect.bottom <= viewport.top;
+    });
+  }
+  async function load(mode) {
+    if (!live() || physicalRead || reading || action || mode !== 'latest' && uncertain) return;
+    if ((mode === 'continue' || mode === 'newer') && (edit || invitation)) {
+      status.textContent = 'Finish or discard your edit and close the invitation before changing history windows.'; return;
+    }
+    const position = mode === 'latest' ? [null] : mode === 'newer' ? trail.slice(0, -1) : mode === 'continue' ? [...trail, nextCursor].slice(-20) : trail;
+    const cursor = mode === 'older' ? nextCursor : position.at(-1);
+    if (mode !== 'latest' && cursor === undefined || mode === 'older' && !nextCursor) return;
+    if (mode === 'older' && !canTrimNewerPage()) { historyStatus.textContent = rollingPause; controls(); return; }
+    const token = { epoch: uiEpoch, mode }; physicalRead = token; reading = mode !== 'older';
+    const observedNotice = noticeVersion; controls();
+    if (mode === 'older') historyStatus.textContent = 'Loading older messages…';
+    else status.textContent = 'Loading messages…';
     try {
-      const result = await handle.history({ limit: 20, direction: 'desc', cursor: position.at(-1) });
-      if (!live()) return;
-      trail = [...position]; entries = result.data.entries; nextCursor = result.data.nextCursor; recent = [];
-      if (observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
-      delivery.hidden = true; delivery.textContent = '';
-      drawRows();
-      if (!uncertain && live()) status.textContent = '';
-    } catch { readError(); }
-    finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
+      const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor });
+      if (!live() || token.epoch !== uiEpoch) return;
+      const ids = [...new Set(result.data.entries.map(row => row.id))];
+      if (mode === 'older') {
+        if (!canTrimNewerPage(ids)) { historyStatus.textContent = rollingPause; return; }
+        const rolling = physicalPages.length >= HISTORY_WINDOW_PAGES;
+        const keptPages = rolling ? physicalPages.slice(1) : physicalPages;
+        physicalPages = [...keptPages, { cursor, ids }];
+        mergePage(result.data.entries);
+        if (rolling) {
+          const retained = new Set(physicalPages.flatMap(page => page.ids));
+          entries = entries.filter(row => retained.has(row.id));
+          trail = [...trail, physicalPages[0].cursor].slice(-20);
+        }
+      } else {
+        trail = position; entries = result.data.entries.filter(row => !removedIds.has(row.id)); recent = [];
+        physicalPages = [{ cursor, ids }];
+      }
+      nextCursor = result.data.nextCursor; historyStatus.textContent = '';
+      if (mode === 'latest' && observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
+      delivery.hidden = true; delivery.textContent = ''; drawRows();
+      if (mode !== 'older' && !uncertain && live()) status.textContent = '';
+    } catch {
+      if (live() && token.epoch === uiEpoch) {
+        if (mode === 'older' || mode === 'continue') historyStatus.textContent = mode === 'older'
+          ? 'Could not load older messages. Choose Load older to retry.' : 'Could not change windows. Choose Continue to older messages to retry.';
+        else readError();
+      }
+    }
+    finally {
+      if (live() && physicalRead === token) {
+        physicalRead = null; reading = false;
+        if (token.epoch !== uiEpoch || historyStatus.textContent === 'Loading older messages…') historyStatus.textContent = '';
+        if (incoming.size) { flushIncoming(); drawRows(); } controls();
+      }
+    }
   }
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || (uncertain && (!again || job !== uncertain))) return;
-    action = job; controls();
+    uiEpoch++; action = job; controls();
     if (job.invitation) job.invitation.notice.textContent = again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
     let revealId;
     if (job.operation === 'create') {
@@ -512,8 +617,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const page = await handle.opened;
       if (!live()) return;
-      if (page.data.nextCursor === null) { entries = [...page.data.entries].reverse(); drawRows(); }
-      else { reading = false; await load([null]); }
+      entries = page.data.entries; nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
       if (!live()) return;
       ready = true;
       startStream();
@@ -527,11 +631,18 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   // The request handle already started its open. Observe its settlement even
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
-  pagination.append(newer, refresh, older);
+  pagination.append(newer, refresh);
+  const messageComposer = makeForm('message'), meetupComposer = makeForm('meetup');
+  const composeShortcuts = node('div', undefined, 'pod-group-actions');
+  composeShortcuts.append(button('Write message', () => { messageComposer.inputs.text.focus(); messageComposer.form.scrollIntoView({ block: 'nearest' }); }),
+    button('Announce meetup', () => { meetupComposer.inputs.title.focus(); meetupComposer.form.scrollIntoView({ block: 'nearest' }); }));
   if (showBack) section.append(button('Back', () => { close(); onBack?.(); }));
   const heading = showBack ? node('h2', 'Conversation') : node('h3', 'Messages');
-  section.append(heading, status, streamNotice, delivery, retry, pagination, list, editor,
-    makeForm('message').form, makeForm('meetup').form);
+  section.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
+    messageComposer.form, meetupComposer.form);
+  stopOlder = watchOlderBoundary({ root, boundary: older,
+    canLoad: () => live() && ready && !physicalRead && !reading && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
+    load: () => { void load('older'); } });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);
   if (win?.MutationObserver) {

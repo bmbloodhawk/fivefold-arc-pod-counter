@@ -39,20 +39,29 @@ function content(kind, value) {
     place: { kind: value.place.kind, label: value.place.label }, status: value.status };
 }
 
-function validCursor(value, podId, direction) {
+function decodeCursor(value) {
+  return JSON.parse(atob(value.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
+}
+function advances(key, previous, direction) {
+  if (previous == null) return true;
+  const from = decodeCursor(previous).key;
+  return direction === 'desc' ? key < from : key > from;
+}
+function validCursor(value, podId, direction, previous) {
   if (value === null) return true;
   if (typeof value !== 'string' || value.length > 512 || !/^pg1\.[A-Za-z0-9_-]+$/.test(value)) return false;
   try {
-    const decoded = JSON.parse(atob(value.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
+    const decoded = decodeCursor(value);
     if (!fields(decoded, ['podId', 'direction', 'key']) || decoded.podId !== podId || decoded.direction !== direction
       || typeof decoded.key !== 'string' || !/^i_\d{16}_(message|plan)_[a-f0-9]{64}$/.test(decoded.key)
-      || !time(Number(decoded.key.slice(2, 18)))) return false;
+      || !time(Number(decoded.key.slice(2, 18))) || !advances(decoded.key, previous, direction)) return false;
     const canonical = btoa(JSON.stringify({ podId, direction, key: decoded.key })).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
     return value === 'pg1.' + canonical;
   } catch { return false; }
 }
 function pageInput(podId, value, open) {
-  if (!fields(value, [], open ? ['limit'] : ['limit', 'cursor', 'direction'])) throw invalid();
+  if (!fields(value, [], open ? ['limit', 'latest'] : ['limit', 'cursor', 'direction'])
+    || Object.hasOwn(value, 'latest') && value.latest !== true) throw invalid();
   const { limit = 20, cursor = null, direction = 'asc' } = value;
   if (!Number.isInteger(limit) || limit < 1 || limit > 20 || !['asc', 'desc'].includes(direction)
     || !validCursor(cursor, podId, direction) || Object.values(value).includes(undefined)) throw invalid();
@@ -126,7 +135,7 @@ function receipt(state, call, status, value) {
       && (data.version !== payload.expectedVersion + 1 || data.state !== privateStates[payload.operation])) throw invalid();
   } else if (operation === 'open' || operation === 'history') {
     if (!fields(data, ['podId', 'entries', 'nextCursor']) || !Array.isArray(data.entries)
-      || data.entries.length > (payload.limit ?? 20) || !validCursor(data.nextCursor, state.podId, payload.direction ?? 'asc')) throw invalid();
+      || data.entries.length > (payload.limit ?? 20) || !validCursor(data.nextCursor, state.podId, payload.latest ? 'desc' : payload.direction ?? 'asc', payload.cursor)) throw invalid();
     for (const row of data.entries) memberRow(row);
   } else if (operation === 'remove') {
     if (!fields(data, ['podId', 'id', 'removed']) || data.id !== id || data.removed !== true) throw invalid();
@@ -142,16 +151,16 @@ function receipt(state, call, status, value) {
 }
 
 const feedKey = (value, kind) => typeof value === 'string' && new RegExp('^' + kind + '_[a-f0-9]{64}$').test(value);
-function feedCursor(value, podId, parentId) {
+function feedCursor(value, podId, parentId, previous) {
   if (value === null) return true;
   const prefix = parentId ? 'pc1.' : 'pf1.', direction = parentId ? 'asc' : 'desc', kind = parentId ? 'comment' : 'post';
   if (typeof value !== 'string' || value.length > 512 || !value.startsWith(prefix) || !/^[A-Za-z0-9_-]+$/.test(value.slice(4))) return false;
   try {
-    const row = JSON.parse(atob(value.slice(4).replace(/-/g, '+').replace(/_/g, '/')));
+    const row = decodeCursor(value);
     if (!fields(row, parentId ? ['podId', 'parentId', 'direction', 'key'] : ['podId', 'direction', 'key'])
       || row.podId !== podId || row.direction !== direction || parentId && row.parentId !== parentId
       || typeof row.key !== 'string' || !new RegExp('^i_\\d{16}_' + kind + '_[a-f0-9]{64}$').test(row.key)
-      || !time(Number(row.key.slice(2, 18)))) return false;
+      || !time(Number(row.key.slice(2, 18))) || !advances(row.key, previous, direction)) return false;
     const canonical = { podId, ...(parentId ? { parentId } : {}), direction, key: row.key };
     return value === prefix + btoa(JSON.stringify(canonical)).replace(/=+$/, '').replace(/\+/g, '-').replace(/\//g, '_');
   } catch { return false; }
@@ -203,7 +212,7 @@ function feedReceipt(state, call, status, value) {
   if (['open', 'history', 'comments'].includes(operation)) {
     if (!fields(data, ['podId', ...extra, ...(parentId ? ['parentRemoved'] : []), 'entries', 'nextCursor'])
       || parentId && typeof data.parentRemoved !== 'boolean' || !Array.isArray(data.entries)
-      || data.entries.length > (payload.limit ?? 20) || !feedCursor(data.nextCursor, state.podId, parentId)) throw invalid();
+      || data.entries.length > (payload.limit ?? 20) || !feedCursor(data.nextCursor, state.podId, parentId, payload.cursor)) throw invalid();
     data.entries = data.entries.map(row => feedRow(row, parentId, !parentId));
   } else if (operation === 'remove' || operation === 'removeComment') {
     if (!fields(data, ['podId', ...extra, 'id', 'removed']) || data.id !== id || data.removed !== true) throw invalid();

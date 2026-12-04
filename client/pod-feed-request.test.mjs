@@ -71,3 +71,13 @@ test('fresh reply cutoff is a tagged source outcome rather than authority over o
   const f=fixture(),h=f.factory.open('pod_feed');await h.opened;f.setFetch(async()=>new Response(JSON.stringify({error:{code:'GROUP_CONTENT_ERASED',message:'Unavailable.'}}),{status:409}));
   await assert.rejects(h.createComment(postId,{createRequestId:'comment_cutoff_01',content:{text:'A comment'}}),safeCode('GROUP_CONTENT_ERASED'));assert.equal(h.isCurrent(),true);f.setFetch(f.realFetch);await h.history();
 });
+test('Feed refuses a repeated or backward physical continuation and permits retry from the same boundary', async () => {
+  const f = fixture(), h = f.factory.open('pod_feed'); await h.opened;
+  const key = time => cursor('pf1.', { podId: 'pod_feed', direction: 'desc', key: 'i_' + String(time).padStart(16, '0') + '_' + postId });
+  for (const nextCursor of [key(500), key(501)]) {
+    f.setFetch(async () => Response.json(envelope({ entries: [], nextCursor })));
+    await assert.rejects(h.history({ cursor: key(500) }), safeCode('POD_GROUP_UNAVAILABLE'));
+  }
+  f.setFetch(async () => Response.json(envelope({ entries: [], nextCursor: key(499) })));
+  assert.equal((await h.history({ cursor: key(500) })).data.nextCursor, key(499)); h.close();
+});

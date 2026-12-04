@@ -487,3 +487,27 @@ test('Private invitation ambiguity retries the frozen plan, player and version; 
   client.host.rotate({ uid: 'bob', targetAccountId: f.accounts.bob });
   wait.resolve(); await assert.rejects(reading, codeIs('POD_GROUP_STALE')); assert.equal(handle.isCurrent(), false);
 });
+
+test('Conversation client opens directly on a bounded recent page and continues with its frozen target', async t => {
+  const f = await requestFixture(t), sender = f.makeClient('alice').controller.open(f.pod.id);
+  await sender.opened;
+  for (const id of ['first', 'second']) await sender.create({ ...requestMessage(), createRequestId: 'history_open_' + id });
+  const client = f.makeClient('bob'), receiver = client.controller.open(f.pod.id, { limit: 1, latest: true });
+  const first = await receiver.opened;
+  assert.equal(client.network.length, 1);
+  assert.deepEqual(JSON.parse(client.network[0].body), { limit: 1, latest: true });
+  const next = await receiver.history({ direction: 'desc', limit: 1, cursor: first.data.nextCursor });
+  assert.equal(next.targetAccountId, f.accounts.bob);
+  assert.notEqual(first.data.entries[0].id, next.data.entries[0].id);
+  receiver.close(); sender.close();
+});
+
+test('Messages refuses a repeated physical continuation and permits retry from the same boundary', async t => {
+  const f = await requestFixture(t), client = f.makeClient('bob'), h = client.controller.open(f.pod.id); await h.opened;
+  const cursor = 'pg1.' + Buffer.from(JSON.stringify({ podId: f.pod.id, direction: 'desc',
+    key: 'i_0000000000000500_message_' + 'd'.repeat(64) })).toString('base64url');
+  client.setFetch(async () => Response.json({ targetAccountId: f.accounts.bob, data: { podId: f.pod.id, entries: [], nextCursor: cursor } }));
+  await assert.rejects(h.history({ direction: 'desc', cursor }), codeIs('POD_GROUP_UNAVAILABLE'));
+  client.setFetch(async () => Response.json({ targetAccountId: f.accounts.bob, data: { podId: f.pod.id, entries: [], nextCursor: null } }));
+  assert.equal((await h.history({ direction: 'desc', cursor })).data.nextCursor, null); h.close();
+});

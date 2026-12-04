@@ -514,3 +514,19 @@ test('mutation receipt accepts equal meetup fields in a different order and an e
   assert.equal(repeat.data.data.entry.revision, 3);
   assert.deepEqual(repeat.data.data.entry.content, { ...meeting('Updated title'), status: 'cancelled' });
 });
+
+test('Conversation open can capture the newest physical page directly and keeps older clients ascending', async t => {
+  const f = await httpFixture(t);
+  for (const word of ['one', 'two', 'three']) await f.create('bob', 'descending_open_' + word, word);
+  const recent = await f.open('alice', { latest: true, limit: 1 });
+  assert.equal(recent.status, 200); noStore(recent);
+  const latestHistory = await f.history('alice', { direction: 'desc', limit: 1 });
+  assert.deepEqual(recent.data, latestHistory.data);
+  const cursor = recent.data.data.nextCursor; assert.ok(cursor);
+  const next = await f.history('alice', { direction: 'desc', limit: 1, cursor });
+  assert.equal(next.status, 200); assert.notEqual(next.data.data.entries[0].id, recent.data.data.entries[0].id);
+  assert.deepEqual((await f.open('alice', { limit: 1 })).data, (await f.history('alice', { limit: 1, direction: 'asc' })).data);
+  for (const input of [{ latest: false }, { latest: 'true' }, { latest: true, cursor }, { latest: true, targetAccountId: f.accounts.alice }]) {
+    assert.equal((await f.open('alice', input)).status, 400);
+  }
+});

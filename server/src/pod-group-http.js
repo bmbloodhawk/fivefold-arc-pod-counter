@@ -43,7 +43,7 @@ function serviceFailure(cause, mutation) {
     ? ' The change may have applied. Check the same account and entry before retrying the original request.' : ''));
 }
 
-const open = { operation: 'open', method: 'POST', serviceMethod: 'open', required: [], optional: ['limit'] };
+const open = { operation: 'open', method: 'POST', serviceMethod: 'open', required: [], optional: ['limit', 'latest'] };
 const history = { operation: 'history', method: 'POST', serviceMethod: 'history',
   required: ['targetAccountId'], optional: ['limit', 'cursor', 'direction'] };
 const create = { operation: 'create', method: 'POST', serviceMethod: 'create', required: ['targetAccountId', 'kind', 'createRequestId', 'content'] };
@@ -75,7 +75,7 @@ function match(parts, method) {
   return null;
 }
 
-const feedOpen = { ...open, serviceMethod: 'openFeed' };
+const feedOpen = { ...open, serviceMethod: 'openFeed', optional: ['limit'] };
 const feedPage = { ...history, serviceMethod: 'feed', optional: ['limit', 'cursor'] };
 const commentPage = { ...feedPage, serviceMethod: 'comments' };
 const feedCreate = { ...create, serviceMethod: 'createFeed', required: ['targetAccountId', 'createRequestId', 'content'] };
@@ -118,8 +118,13 @@ function capture(route, { podId, id, parentId, feed }, body) {
     return { target, input: { podId, planId: id, ...input }, challenge: { ...input } };
   }
   if (route.operation === 'open' || route.operation === 'history') {
-    capturePage(feed, podId, parentId, input);
-    return { target, input: { ...context, ...input } };
+    const { latest, ...page } = input;
+    if (Object.hasOwn(input, 'latest')) {
+      if (latest !== true) throw new TypeError();
+      page.direction = 'desc';
+    }
+    capturePage(feed, podId, parentId, page);
+    return { target, input: { ...context, ...page } };
   }
   if (route.operation === 'create') {
     const kind = feed ? (parentId ? 'comment' : 'post') : input.kind;

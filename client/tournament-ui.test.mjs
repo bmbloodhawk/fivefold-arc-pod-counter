@@ -772,6 +772,13 @@ function conversationDOM(root, document) {
     set textContent(value) { this._text = String(value); this.replaceChildren(); }
     get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
     append(...children) { for (const child of children) { child.remove(); child.parentNode = this; this.children.push(child); } }
+    insertBefore(child, reference) {
+      if (child === reference) return child;
+      if (reference === null) { this.append(child); return child; }
+      if (reference.parentNode !== this) throw new Error('Reference must be a child of this node.');
+      child.remove(); this.children.splice(this.children.indexOf(reference), 0, child); child.parentNode = this;
+      return child;
+    }
     replaceChildren(...children) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...children); }
     remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; }
     contains(child) { return child === this || this.children.some(node => node.contains(child)); }
@@ -806,7 +813,7 @@ test('actual Pod hub callback mounts the real message view with the captured cli
           content: { text: 'Actual mounted conversation' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false } }] } }) };
     } });
   f = await conversationHub({ flag: true, mount: args => {
-    tree = conversationDOM(args.root, f.document); handle = client.open(args.podId);
+    tree = conversationDOM(args.root, f.document); handle = client.open(args.podId, { latest: true, limit: 1 });
     rendered = mountPodGroupView({ ...args, handle });
     return rendered;
   } });
@@ -815,6 +822,7 @@ test('actual Pod hub callback mounts the real message view with the captured cli
   assert.deepEqual(requests.map(call => call.url), ['/api/competitions/pods/pod_conversation/conversation/open',
     '/api/competitions/pods/pod_conversation/conversation/events']);
   assert.equal(requests[1].options.signal.aborted, false);
+  assert.deepEqual(JSON.parse(requests[0].options.body), { latest: true, limit: 1 });
   assert.equal(requests[0].options.headers.authorization, 'Bearer captured-token');
   const nodes = tree.descendants(); assert.ok(nodes.some(node => node.tagName === 'P' && node.textContent === 'Actual mounted conversation'));
   assert.equal(nodes.filter(node => node.tagName === 'H3' && node.textContent === 'Messages').length, 1);
@@ -926,8 +934,13 @@ for(const departure of ['close','cancel','hidden','pagehide','account','Pod swit
   if(departure==='Pod switch'){assert.equal(mounts[1].podId,'pod_other');assert.equal(mounts[1].closed,0);}f.elements.get('#competitionClose').click();
 });
 
-test('actual app opens Feed with five rows and preserves the separate Conversation mount',async()=>{
-  const app=await readFile(new URL('./app.js',import.meta.url),'utf8');assert.match(app,/handle:\s*podFeedRequests\.open\(podId,\s*\{\s*limit:\s*5\s*\}\)/);assert.match(app,/mountPodConversation:/);assert.match(app,/mountPodFeed:/);
+test('actual app opens Feed and Messages on their bounded recent pages with separate mounts', async () => {
+  const { HISTORY_OPEN_SIZE } = await import('./pod-history-loading.mjs');
+  assert.equal(HISTORY_OPEN_SIZE, 1);
+  const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  assert.match(app, /handle:\s*podFeedRequests\.open\(podId,\s*\{\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
+  assert.match(app, /handle:\s*podConversationRequests\.open\(podId,\s*\{\s*latest:\s*true,\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
+  assert.match(app, /mountPodConversation:/); assert.match(app, /mountPodFeed:/);
 });
 
 test('Pod discussion navigation defers Feed until Conversation and switches a single owner with scoped focus', async () => {
