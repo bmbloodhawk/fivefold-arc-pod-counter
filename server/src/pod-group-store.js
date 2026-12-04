@@ -334,42 +334,53 @@ export class PodGroupStore {
     }
     throw conflict();
   }
-  async observePost(podId, id) {
+  async observePost(podId, id, expectedKey) {
+    return this.#observePost(podId, id, expectedKey);
+  }
+  async #observePost(podId, id, expectedKey) {
     const captured = captureGroupId({ podId, id });
     if (captured.kind !== 'post') throw invalid();
     const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
     if (raw === null) return null;
     const row = placement(raw, id);
+    if (expectedKey !== undefined && row.key && row.key !== expectedKey) throw corrupt();
     return row.published ? { removed: row.state === 'erased' } : null;
   }
-  async #feedCandidates(podId, parentId, input) {
+  static readMemberFeedPage(point, podId, input) {
+    return point.#feedCandidates(podId, null, input, true);
+  }
+  async #feedCandidates(podId, parentId, input, memberFeed = false) {
     const options = feedPage(podId, parentId, input);
     if (parentId && !await this.observePost(podId, parentId)) throw unavailable();
     const page = await io(() => this.store.page(`${indexRoot(podId, parentId)}.json`, options));
     if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
       || page.nextCursor !== null && (!parsedKey(page.nextCursor) || !parsedKey(page.nextCursor).id.startsWith(parentId ? 'comment_' : 'post_')
         || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+    const nextCursor = page.nextCursor === null ? null : feedCursor(podId, parentId, page.nextCursor);
+    const rows = memberFeed ? structuredClone(page.items) : page.items;
+    const observe = (id, key) => memberFeed ? this.#observePost(podId, id, key) : this.observePost(podId, id);
     let previous = options.cursor;
     const candidates = [];
-    for (const item of page.items) {
+    for (const item of rows) {
       const ordered = parsedKey(item?.key);
       if (!exact(item, ['key', 'value']) || !ordered || !ordered.id.startsWith(parentId ? 'comment_' : 'post_')
         || !exact(item.value, ['schemaVersion', 'id']) || item.value.schemaVersion !== 1 || item.value.id !== ordered.id
         || previous !== null && (options.direction === 'asc' ? item.key <= previous : item.key >= previous)) throw corrupt();
       previous = item.key;
-      const status = parentId ? null : await this.observePost(podId, ordered.id);
+      const status = parentId ? null : await observe(ordered.id, item.key);
       if (!parentId && !status) continue;
       if (status?.removed) { candidates.push({ id: ordered.id, kind: 'post', removed: true }); continue; }
-      const found = await this.resolvePublished(podId, ordered.id, parentId ?? undefined);
+      const found = memberFeed ? await this.#resolvePublished(podId, ordered.id)
+        : await this.resolvePublished(podId, ordered.id, parentId ?? undefined);
       if (found && found.placement.key !== item.key) throw corrupt();
-      const after = parentId ? null : await this.observePost(podId, ordered.id);
+      const after = parentId ? null : await observe(ordered.id, item.key);
       if (after?.removed) candidates.push({ id: ordered.id, kind: 'post', removed: true });
+      else if (found && memberFeed) candidates.push({ scope: Object.freeze(found.scope), entry: found.entry, placement: Object.freeze(found.placement) });
       else if (found) candidates.push({ scope: found.scope, entry: found.entry });
     }
     const parent = parentId ? await this.observePost(podId, parentId) : null;
     if (parentId && !parent) throw corrupt();
-    return { ...(parentId ? { parentRemoved: parent.removed } : {}), candidates,
-      nextCursor: page.nextCursor === null ? null : feedCursor(podId, parentId, page.nextCursor) };
+    return { ...(parentId ? { parentRemoved: parent.removed } : {}), candidates, nextCursor };
   }
   async feedCandidates(podId, input = {}) { return this.#feedCandidates(podId, null, input); }
   async commentCandidates(podId, parentId, input = {}) { return this.#feedCandidates(podId, parentId, input); }
@@ -600,6 +611,9 @@ export class PodGroupStore {
   }
   // Known-ID resolution is trusted internal composition, not a user DTO.
   async resolvePublished(podId, id, parentId) {
+    return this.#resolvePublished(podId, id, parentId);
+  }
+  async #resolvePublished(podId, id, parentId) {
     const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
@@ -625,8 +639,8 @@ export class PodGroupStore {
   async isRetained(input, original) {
     return this.#retainedPlacement(input, original, false);
   }
-  // During member page admission a missing leading locator omits this row.
-  // Final delivery of an admitted row keeps the strict missing-locator failure.
+  // Admission can omit a missing locator. The post publication bit is part of
+  // its original admission. Final delivery uses the strict retention check.
   async isMemberHistoryRetained(input, original) {
     return this.#retainedPlacement(input, original, true);
   }
@@ -641,6 +655,10 @@ export class PodGroupStore {
       throw corrupt();
     }
     const found = placement(raw, id);
+    if (missingIsAbsent && scope.kind === 'post') {
+      if (found.key && found.key !== key) throw corrupt();
+      return found.state === 'open' && found.published;
+    }
     if (found.state === 'erased') return false;
     if (found.key !== key) throw corrupt();
     return true;
@@ -790,3 +808,6 @@ async function readHistoryPage(store, podId, input, includePlacement) {
 export function readMemberHistoryPage(store, podId, input) {
   return readHistoryPage(store, podId, input, true);
 }
+
+// Keep the member reader bound to the private resolver on the registry's point.
+export const readMemberFeedPage = PodGroupStore.readMemberFeedPage;

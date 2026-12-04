@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText, competitionId } from './competition-values.js';
-import { PodGroupStore, readMemberHistoryPage, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
+import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -429,14 +429,14 @@ export class PodGroupRegistry {
     if (found.kind !== 'post' || found.podId !== id || groupIdForScope(found) !== recordId) throw corrupt();
     return found;
   }
-  async #postState(id, recordId, originalScope) {
-    const observed = await this.#point.observePost(id, recordId);
+  async #postState(id, recordId, originalScope, originalPlacement) {
+    const observed = await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (observed === null) throw unavailableContent();
     if (!exact(observed, ['removed']) || typeof observed.removed !== 'boolean') throw corrupt();
     if (observed.removed) return { removed: true };
     const value = originalScope ?? await this.#knownPost(id, recordId);
     if (!value) {
-      const after = await this.#point.observePost(id, recordId);
+      const after = await this.#point.observePost(id, recordId, originalPlacement?.key);
       if (exact(after, ['removed']) && after.removed === true) return { removed: true };
       throw corrupt();
     }
@@ -444,20 +444,28 @@ export class PodGroupRegistry {
     if (await closedAuthor()) return { removed: true };
     try { await this.#assertBoth(value); }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED' && await closedAuthor()) return { removed: true }; throw error; }
-    const after = await this.#point.observePost(id, recordId);
+    const after = await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (!exact(after, ['removed']) || typeof after.removed !== 'boolean') throw corrupt();
     return after;
   }
   async #feedCandidate(candidate, parentId) {
+    if (parentId === undefined) {
+      const { scope, placement } = candidate.enrollment ?? candidate, { entry } = candidate;
+      const marker = { id: entry.id, kind: 'post', removed: true };
+      if ((await this.#postState(scope.podId, entry.id, scope, placement)).removed) return marker;
+      try {
+        const admitted = await this.#admitMemberRow({ scope, placement, entry });
+        if (admitted) return admitted;
+      } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      return (await this.#postState(scope.podId, entry.id, scope, placement)).removed ? marker : null;
+    }
     if (!exact(candidate, ['scope', 'entry'])) throw corrupt();
     let value;
     try { value = scope(candidate.scope); } catch { throw corrupt(); }
-    if (value.kind !== (parentId === undefined ? 'post' : 'comment') || value.parentId !== parentId
+    if (value.kind !== 'comment' || value.parentId !== parentId
       || candidate.entry?.id !== groupIdForScope(value) || candidate.entry.kind !== value.kind || candidate.entry.parentId !== parentId) throw corrupt();
     ownedEntry(value, candidate.entry);
-    if (value.kind === 'post' && (await this.#postState(value.podId, candidate.entry.id, value)).removed) return { id: candidate.entry.id, kind: 'post', removed: true };
     const entry = await this.#historyEntry(value);
-    if (!entry && value.kind === 'post' && (await this.#postState(value.podId, candidate.entry.id, value)).removed) return { id: candidate.entry.id, kind: 'post', removed: true };
     return entry ? { scope: value, entry } : null;
   }
   async #feedResponse(id, input, parentId) {
@@ -465,7 +473,7 @@ export class PodGroupRegistry {
     await this.#available(key);
     let result, failure, failed = false;
     try {
-      const page = parentId === undefined ? await this.#point.feedCandidates(key, options) : await this.#point.commentCandidates(key, parentId, options);
+      const page = parentId === undefined ? await readMemberFeedPage(this.#point, key, options) : await this.#point.commentCandidates(key, parentId, options);
       if (!exact(page, parentId === undefined ? ['candidates', 'nextCursor'] : ['candidates', 'nextCursor', 'parentRemoved'])
         || !Array.isArray(page.candidates) || page.candidates.length > options.limit
         || page.nextCursor !== null && typeof page.nextCursor !== 'string'
@@ -537,26 +545,27 @@ export class PodGroupRegistry {
     const handle = Object.freeze(Object.create(null));
     const saved = candidates.map(candidate => {
       if (candidate.removed === true) return { id: candidate.id, kind: 'post', removed: true };
-      const value = purpose === 'history' ? candidate.enrollment.scope : scope(candidate.scope);
+      const enrolled = purpose === 'history' || purpose === 'feed';
+      const value = enrolled ? candidate.enrollment.scope : scope(candidate.scope);
       const entry = ownedEntry(value, candidate.entry), row = { scope: value, entry: { ...entry, ownerId: value.ownerId } };
-      if (purpose === 'history') return { ...row, placement: candidate.enrollment.placement, enrollment: candidate.enrollment };
+      if (enrolled) return { ...row, placement: candidate.enrollment.placement, enrollment: candidate.enrollment };
       return { ...row, placement: { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
     });
     this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor, ...context });
     return handle;
   }
-  async #admitHistoryRow({ scope, placement, entry }) {
+  async #admitMemberRow({ scope, placement, entry }) {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
     await this.#assertReference(authorKey, id, part);
     await this.#assertReference(scope.podId, id, part);
     const enrollment = Object.freeze({ scope, placement, authorKey, id, part });
     let retained;
     try { retained = await this.#point.isMemberHistoryRetained(scope, placement); }
-    finally { await this.#confirmHistoryEnrollment(enrollment); }
+    finally { await this.#confirmMemberEnrollment(enrollment); }
     if (typeof retained !== 'boolean') throw corrupt();
     return retained ? { entry, enrollment } : null;
   }
-  async #confirmHistoryEnrollment({ scope, authorKey, id, part }) {
+  async #confirmMemberEnrollment({ scope, authorKey, id, part }) {
     // Once enrolled, an author's tuple can retire only through author or Pod
     // cleanup. A completed author drain leaves its marker in the Pod bucket.
     const head = await this.#head(authorKey);
@@ -574,13 +583,13 @@ export class PodGroupRegistry {
       nextCursor = page.nextCursor;
       for (const candidate of page.candidates) {
         try {
-          const admitted = await this.#admitHistoryRow(candidate);
+          const admitted = await this.#admitMemberRow(candidate);
           if (admitted) retained.push(admitted);
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
       // An earlier author can close while a sibling's point observation waits.
       for (const candidate of retained) {
-        try { await this.#confirmHistoryEnrollment(candidate.enrollment); ready.push(candidate); }
+        try { await this.#confirmMemberEnrollment(candidate.enrollment); ready.push(candidate); }
         catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
     } finally {
@@ -670,15 +679,15 @@ export class PodGroupRegistry {
           entries.push({ id: candidate.id, kind: 'post', removed: true }); continue;
         }
         try {
-          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope)).removed) {
+          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
             entries.push({ id: candidate.entry.id, kind: 'post', removed: true }); continue;
           }
-          const confirmEnrollment = purpose === 'history'
-            ? () => this.#confirmHistoryEnrollment(candidate.enrollment)
+          const confirmEnrollment = purpose === 'history' || purpose === 'feed'
+            ? () => this.#confirmMemberEnrollment(candidate.enrollment)
             : () => this.#assertBoth(candidate.scope);
           await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
-            if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope)).removed) {
+            if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
               entries.push({ id: candidate.entry.id, kind: 'post', removed: true });
             }
             continue;
@@ -688,7 +697,7 @@ export class PodGroupRegistry {
             : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
         } catch (error) {
           if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
-          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope)).removed) {
+          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
             entries.push({ id: candidate.entry.id, kind: 'post', removed: true });
           }
         }

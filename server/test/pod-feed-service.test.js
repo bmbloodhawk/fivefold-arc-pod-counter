@@ -226,22 +226,171 @@ test('feed service actual canonical Pod deletion includes post and comment bodie
   assert.equal(remaining.data.entries[0].id, survivor.data.entry.id);
 });
 
-test('feed service rejects malformed and cross-scope point page evidence rather than inventing an anonymous parent', async t => {
-  const original = PodGroupStore.prototype.feedCandidates; t.after(() => { PodGroupStore.prototype.feedCandidates = original; });
+test('feed service rejects malformed and cross-scope point page evidence rather than inventing an anonymous parent', async () => {
   for (const damage of ['undefined', 'wrong-Pod', 'wrong-kind', 'bad-cursor', 'private-stub']) {
-    const f = await fixture(); await f.post('alice', 'feed_bad_page');
-    PodGroupStore.prototype.feedCandidates = async function(...args) {
-      const page = await original.apply(this, args);
+    const f = await fixture(), row = (await f.post('alice', 'feed_bad_page')).data.entry;
+    if (damage === 'wrong-Pod') {
+      const foreign = await f.competitions.createPod(f.accounts.alice, { name: 'Other Pod', displayName: 'Alice' });
+      const other = await f.service.createFeed('alice', f.accounts.alice, { podId: foreign.id, kind: 'post',
+        createRequestId: 'feed_bad_page', content: { text: 'PRIVATE_FOREIGN_BODY' } });
+      const foreignBody = feedBodyPath(f, other.data.entry.id);
+      f.store.values.set(feedBodyPath(f, row.id), structuredClone(f.store.values.get(foreignBody)));
+    }
+    const original = f.store.page.bind(f.store);
+    f.store.page = async (...args) => {
+      const page = await original(...args);
       if (damage === 'undefined') return undefined;
-      if (damage === 'wrong-Pod') page.candidates[0].scope.podId = 'pod_substituted';
-      if (damage === 'wrong-kind') page.candidates[0].entry.kind = 'message';
+      if (damage === 'wrong-kind') page.items[0].value.id = row.id.replace('post_', 'message_');
       if (damage === 'bad-cursor') page.nextCursor = 'PRIVATE_CURSOR';
-      if (damage === 'private-stub') page.candidates[0] = { id: page.candidates[0].entry.id, kind: 'post', removed: true, author: { label: 'PRIVATE_AUTHOR' } };
+      if (damage === 'private-stub') page.items[0].value = { id: row.id, kind: 'post', removed: true, author: { label: 'PRIVATE_AUTHOR' } };
       return page;
     };
     await assert.rejects(f.feed('bob'), safeStatus(503));
-    PodGroupStore.prototype.feedCandidates = original;
   }
+});
+
+function feedBodyPath(f, id) {
+  const path = [...f.store.values.keys()].find(key => key.includes('/bodies/') && key.endsWith('_' + id + '.json'));
+  assert.ok(path); return path;
+}
+
+test('member Feed reads one canonical body per visible post and a subsequent page sees a concurrent edit', { timeout: 5000 }, async t => {
+  const f = await fixture(), saved = (await f.post('alice', 'feed_snap_edit', 'First revision')).data.entry;
+  const body = feedBodyPath(f, saved.id), held = holdOnce(f.store, 'read', path => path === body, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.feed('bob'); await held.entered;
+  await f.registry.revise(f.scope('alice', 'feed_snap_edit'), { requestId: 'feed_snap_edit_2', expectedRevision: 1, content: { text: 'Second revision' } });
+  held.release();
+  const [first] = (await pending).data.entries;
+  assert.equal(first.revision, 1); assert.equal(first.content.text, 'First revision');
+  const read = f.store.read.bind(f.store), paths = [];
+  f.store.read = path => { paths.push(path); return read(path); };
+  const [fresh] = (await f.feed('bob')).data.entries;
+  assert.equal(fresh.id, saved.id); assert.equal(fresh.revision, 2); assert.equal(fresh.content.text, 'Second revision');
+  assert.equal(paths.filter(path => path === body).length, 1);
+});
+
+test('member Feed pins the physical index key and cursor before any post lookup waits', { timeout: 5000 }, async t => {
+  const f = await fixture(), older = (await f.post('alice', 'feed_index_old')).data.entry;
+  f.tick(); const first = (await f.post('bob', 'feed_index_new')).data.entry;
+  const page = f.store.page.bind(f.store); let source;
+  f.store.page = async (...args) => (source = await page(...args));
+  const held = holdOnce(f.store, 'read', path => path.endsWith('/locators/' + first.id + '.json'));
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.feed('carol', { limit: 1 }); await held.entered;
+  source.items[0].key = 'i_0000000000000001_' + first.id; source.nextCursor = source.items[0].key;
+  held.release(); const result = (await pending).data;
+  assert.deepEqual(result.entries.map(entry => entry.id), [first.id]); assert.ok(result.nextCursor);
+  assert.deepEqual((await f.feed('carol', { limit: 1, cursor: result.nextCursor })).data.entries.map(row => row.id), [older.id]);
+});
+
+test('member Feed rejects a substituted index key for a physically removed published post', async () => {
+  const f = await fixture(), saved = (await f.post()).data.entry;
+  await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: saved.id });
+  const page = f.store.page.bind(f.store);
+  f.store.page = async (...args) => {
+    const result = await page(...args); result.items[0].key = 'i_0000000000009000_' + saved.id; return result;
+  };
+  await assert.rejects(f.feed('bob'), safeStatus(503));
+});
+
+for (const lost of ['missing', 'unpublished', 'erased']) {
+  test('member Feed omits a captured row after ' + lost + ' admission even if its next observation is open', async () => {
+    const f = await fixture(), saved = (await f.post()).data.entry;
+    const read = f.store.read.bind(f.store); let locators = 0, bodies = 0;
+    f.store.read = async path => {
+      const value = await read(path);
+      if (path.includes('/bodies/')) bodies++;
+      if (path.endsWith('/locators/' + saved.id + '.json') && ++locators === 7) {
+        if (lost === 'missing') return null;
+        return lost === 'unpublished' ? { ...value, published: false } : { ...value, state: 'erased' };
+      }
+      return value;
+    };
+    assert.deepEqual((await f.feed('bob')).data.entries, []);
+    assert.equal(bodies, 1); assert.ok(locators > 7);
+  });
+}
+
+test('member Feed takes its canonical snapshot from the original point store independent of public point projections', async t => {
+  const f = await fixture(), saved = (await f.post('alice', 'feed_canonical_source', 'Original post')).data.entry;
+  const other = new FeedMemoryStore(), registry = new PodGroupRegistry({ store: other, now: () => saved.createdAt });
+  const scope = f.scope('alice', 'feed_canonical_source'); await registry.stage(scope, { text: 'PRIVATE_OTHER_PAYLOAD' }); await registry.publish(scope, 1);
+  f.registry.store = other;
+  const methods = ['feedCandidates', 'resolvePublished'];
+  for (const method of methods) {
+    const original = PodGroupStore.prototype[method]; t.after(() => { PodGroupStore.prototype[method] = original; });
+    PodGroupStore.prototype[method] = () => { throw new Error('PRIVATE_PUBLIC_OVERRIDE'); };
+  }
+  const result = await f.feed('bob');
+  assert.equal(result.data.entries[0].id, saved.id); assert.equal(result.data.entries[0].content.text, 'Original post');
+  assert.equal(JSON.stringify(result).includes('PRIVATE'), false);
+});
+
+for (const action of ['drain author', 'remove post', 'replace key', 'replace erased key']) {
+  test('member Feed preserves the original placement while a sibling body waits: ' + action, { timeout: 5000 }, async t => {
+    const f = await fixture(), older = (await f.post('carol', 'feed_wait_old')).data.entry;
+    f.tick(); const sibling = (await f.post('bob', 'feed_wait_sibling')).data.entry;
+    f.tick(); const parent = (await f.post('alice', 'feed_wait_parent', 'PRIVATE_PARENT')).data.entry;
+    const reply = (await f.comment('bob', parent.id, 'feed_wait_reply')).data.entry;
+    const siblingBody = feedBodyPath(f, sibling.id), held = holdOnce(f.store, 'read', path => path === siblingBody, true);
+    t.after(() => { held.release(); held.restore(); });
+    const pending = f.feed('carol', { limit: 2 });
+    const replace = action.startsWith('replace'), rejected = replace ? assert.rejects(pending, safeStatus(503)) : null;
+    await held.entered;
+    if (action === 'drain author') assert.equal((await f.registry.eraseAuthor(f.accounts.alice)).erased, true);
+    if (action === 'remove post') await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: parent.id });
+    if (replace) {
+      const other = new FeedMemoryStore(), registry = new PodGroupRegistry({ store: other, now: () => 9000 });
+      const scope = f.scope('alice', 'feed_wait_parent'); await registry.stage(scope, { text: 'PRIVATE_REPLACEMENT' }); await registry.publish(scope, 1);
+      if (action === 'replace erased key') await new PodGroupStore({ store: other }).erase(scope);
+      const locator = 'pod-group-v1/' + f.pod.id + '/locators/' + parent.id + '.json', placement = other.values.get(locator);
+      assert.notEqual(placement.key, f.store.values.get(locator).key);
+      const body = 'pod-feed-v1/' + f.pod.id + '/bodies/' + placement.key + '.json';
+      f.store.values.set(locator, structuredClone(placement)); f.store.values.set(body, structuredClone(other.values.get(body)));
+    }
+    held.release(); if (rejected) { await rejected; return; }
+    const page = (await pending).data;
+    assert.deepEqual(page.entries[0], { id: parent.id, kind: 'post', removed: true });
+    assert.equal(page.entries[1].id, sibling.id); assert.ok(page.nextCursor);
+    assert.deepEqual((await f.feed('carol', { cursor: page.nextCursor })).data.entries.map(row => row.id), [older.id]);
+    const thread = (await f.comments('carol', parent.id)).data;
+    assert.equal(thread.parentRemoved, true); assert.deepEqual(thread.entries.map(row => row.id), [reply.id]);
+  });
+}
+
+for (const outcome of ['outage', 'closed author', 'closed Pod', 'former requester']) {
+  test('member Feed preserves ' + outcome + ' on a falsy admission failure', async () => {
+    const f = await fixture(), row = (await f.post('alice')).data.entry, original = f.store.read.bind(f.store);
+    let locators = 0;
+    f.store.read = async path => {
+      if (path.endsWith('/locators/' + row.id + '.json') && ++locators === 7) {
+        if (outcome === 'closed author') await f.registry.closeAuthor(f.accounts.alice);
+        if (outcome === 'closed Pod' || outcome === 'former requester') await f.registry.closePod(f.pod.id);
+        if (outcome === 'former requester') await f.leave('bob');
+        throw false;
+      }
+      return original(path);
+    };
+    const pending = f.feed('bob');
+    if (outcome === 'closed author') assert.deepEqual((await pending).data.entries, [{ id: row.id, kind: 'post', removed: true }]);
+    else await assert.rejects(pending, outcome === 'former requester' ? denied : outcome === 'closed Pod' ? { code: 'GROUP_REGISTRY_CLOSED' } : safeStatus(503));
+    assert.ok(locators >= 7);
+  });
+}
+
+test('member Feed preserves the physical cursor past a staged indexed post without reading or filling its body', { timeout: 5000 }, async t => {
+  const f = await fixture(), older = (await f.post('bob', 'feed_sparse_old')).data.entry;
+  f.tick(); const scope = f.scope('alice', 'feed_sparse_stage'), staged = await f.registry.stage(scope, { text: 'PRIVATE_STAGED' });
+  const body = feedBodyPath(f, staged.id), held = holdOnce(f.store, 'update', path => path === body);
+  t.after(() => { held.release(); held.restore(); });
+  const publishing = f.registry.publish(scope, 1); await held.entered;
+  try {
+    const read = f.store.read.bind(f.store); let bodyReads = 0;
+    f.store.read = path => { if (path === body) bodyReads++; return read(path); };
+    const empty = (await f.feed('carol', { limit: 1 })).data; assert.deepEqual(empty.entries, []); assert.ok(empty.nextCursor); assert.equal(bodyReads, 0);
+    assert.deepEqual((await f.feed('carol', { limit: 1, cursor: empty.nextCursor })).data.entries.map(row => row.id), [older.id]);
+  } finally { held.release(); await publishing; }
 });
 
 test('feed service consumes projected thread response before binding failures and cannot replay another parent context', async () => {
