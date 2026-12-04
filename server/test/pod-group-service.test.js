@@ -394,10 +394,15 @@ test('an empty filtered page retains the physical cursor and rejects wrong Pod o
   await assert.rejects(f.service.history('carol', f.accounts.carol, { podId: other.id, cursor: first.data.nextCursor }), { code: 'GROUP_CONTENT_INPUT' });
 });
 
-test('final candidate revalidation drops A when B payload waits across A closure and preserves C', { timeout: 5000 }, async () => {
+test('final candidate revalidation drops A when B placement waits across A closure and preserves C', { timeout: 5000 }, async () => {
   const f = await fixture();
-  for (const [subject, text] of [['alice', 'A'], ['bob', 'B'], ['carol', 'C']]) { f.tick(); await f.create(subject, `race_${subject}_0001`, text); }
-  const held = holdOnce(f.registry, 'readPublished', scope => scope.ownerId === f.accounts.bob, true);
+  let bobId;
+  for (const [subject, text] of [['alice', 'A'], ['bob', 'B'], ['carol', 'C']]) {
+    f.tick(); const saved = await f.create(subject, `race_${subject}_0001`, text);
+    if (subject === 'bob') bobId = saved.data.entry.id;
+  }
+  let observations = 0;
+  const held = holdOnce(f.store, 'read', path => path.endsWith('/locators/' + bobId + '.json') && ++observations === 2, true);
   const running = f.history('carol'); await held.entered;
   try { await f.registry.closeAuthor(f.accounts.alice); } finally { held.release(); }
   const page = await running; held.restore();
@@ -1685,3 +1690,128 @@ test('author labels P2 corrected requester denial outranks a foreign identity re
   await entered.promise; try { await f.competitions.eraseAccount(f.accounts.alice); } finally { gate.resolve(); }
   await rejected;
 });
+test('member history returns the validated physical revision across an ordinary edit and a fresh read picks up that edit', { timeout: 5000 }, async t => {
+  const f = await fixture(), saved = await f.create('alice', 'captured_revision_01', 'First revision');
+  const held = holdOnce(f.store, 'page', path => path.endsWith('/entries.json'), true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.history('bob'); await held.entered;
+  await f.registry.revise(f.scope('alice', 'captured_revision_01'), {
+    requestId: 'captured_revision_02', expectedRevision: 1, content: { text: 'Second revision' } });
+  held.release();
+  const [first] = (await pending).data.entries;
+  assert.equal(first.id, saved.data.entry.id); assert.equal(first.revision, 1); assert.equal(first.content.text, 'First revision');
+  const [next] = (await f.history('bob')).data.entries;
+  assert.equal(next.id, first.id); assert.equal(next.revision, 2); assert.equal(next.content.text, 'Second revision');
+});
+
+test('member history reads bodies only in the bounded physical page while direct registry history keeps its publication reads', async () => {
+  const f = await fixture(); await f.create('alice', 'single_page_row1'); f.tick(); await f.create('bob', 'single_page_row2');
+  const read = f.store.read.bind(f.store), directBodyReads = [];
+  f.store.read = async path => { if (path.includes('/entries/')) directBodyReads.push(path); return read(path); };
+  f.store.pages = [];
+  assert.equal((await f.history('bob')).data.entries.length, 2);
+  assert.equal(f.store.pages.length, 1); assert.deepEqual(directBodyReads, []);
+  assert.equal((await f.registry.history(f.pod.id)).entries.length, 2); assert.equal(directBodyReads.length, 4);
+});
+
+for (const change of ['missing locator', 'erased point', 'changed key']) {
+  test('member history preserves the original physical placement when a sibling waits: ' + change, { timeout: 5000 }, async t => {
+    const f = await fixture(), scope = f.scope('alice', 'pinned_history_A');
+    const first = (await f.create('alice', 'pinned_history_A', 'Original A')).data.entry;
+    f.tick(); const second = (await f.create('bob', 'pinned_history_B', 'Sibling B')).data.entry;
+    f.tick(); const third = (await f.create('carol', 'pinned_history_C', 'Continuation C')).data.entry;
+    const path = 'pod-group-v1/' + f.pod.id + '/locators/' + first.id + '.json';
+    const held = holdOnce(f.store, 'read', key => key.endsWith('/locators/' + second.id + '.json'), true);
+    t.after(() => { held.release(); held.restore(); });
+    const pending = f.history('bob', { limit: 2 }); await held.entered;
+    if (change === 'missing locator') f.store.values.delete(path);
+    if (change === 'erased point') await f.point.erase(scope);
+    if (change === 'changed key') {
+      const otherStore = new MemoryStore(), independent = new PodGroupRegistry({ store: otherStore, now: () => 9000 });
+      await independent.stage(scope, { text: 'PRIVATE_REPLACEMENT' }); await independent.publish(scope, 1);
+      const replacement = otherStore.values.get(path), body = 'pod-group-v1/' + f.pod.id + '/entries/' + replacement.key + '.json';
+      assert.notEqual(replacement.key, f.store.values.get(path).key);
+      f.store.values.set(path, structuredClone(replacement)); f.store.values.set(body, structuredClone(otherStore.values.get(body)));
+      const original = f.store.read.bind(f.store);
+      const bodyReads = [];
+      f.store.read = async key => { if (key === body) bodyReads.push(key); return original(key); };
+      held.release();
+      await assert.rejects(pending, error => error.status === 503 && !error.message.includes('PRIVATE')); assert.deepEqual(bodyReads, []);
+    } else {
+      held.release();
+      const page = (await pending).data; assert.deepEqual(page.entries.map(row => row.id), [second.id]); assert.ok(page.nextCursor);
+      assert.deepEqual((await f.history('bob', { limit: 2, cursor: page.nextCursor })).data.entries.map(row => row.id), [third.id]);
+    }
+  });
+}
+
+test('member history treats a private or falsy storage failure after capture as a failure', async () => {
+  for (const failure of [undefined, false, new Error('PRIVATE_READ_FAILURE')]) {
+    const f = await fixture(), first = (await f.create('alice')).data.entry, read = f.store.read.bind(f.store);
+    let observations = 0;
+    f.store.read = async path => {
+      if (path.endsWith('/locators/' + first.id + '.json') && ++observations === 2) throw failure;
+      return read(path);
+    };
+    await assert.rejects(f.history('bob'), error => error.status === 503 && !error.message.includes('PRIVATE')); assert.equal(observations, 2);
+  }
+});
+
+test('member history cannot substitute an untrusted high-level candidate page for its physical source', async t => {
+  const f = await fixture(), first = (await f.create('alice', 'untrusted_page_1', 'Canonical text')).data.entry;
+  const original = PodGroupStore.prototype.historyCandidates;
+  t.after(() => { PodGroupStore.prototype.historyCandidates = original; });
+  PodGroupStore.prototype.historyCandidates = async function(...args) {
+    const result = await original.apply(this, args); result.candidates[0].entry.content.text = 'PRIVATE_SUBSTITUTED_TEXT';
+    return result;
+  };
+  const answer = (await f.history('bob')).data; assert.equal(answer.entries[0].id, first.id);
+  assert.equal(answer.entries[0].content.text, 'Canonical text'); privateFree(answer);
+});
+
+test('member history pins the source page key and cursor before a locator waits', { timeout: 5000 }, async t => {
+  const f = await fixture(), first = (await f.create('alice', 'mutable_history_row')).data.entry;
+  f.tick(); const second = (await f.create('bob', 'mutable_history_sibling')).data.entry;
+  const page = f.store.page.bind(f.store);
+  let returned;
+  f.store.page = async (...args) => (returned = await page(...args));
+  const locatorPath = 'pod-group-v1/' + f.pod.id + '/locators/' + first.id + '.json';
+  const held = holdOnce(f.store, 'read', path => path === locatorPath);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.history('bob', { limit: 1 }); await held.entered;
+  const replacement = 'i_0000000000009000_' + first.id;
+  returned.items[0].key = replacement; returned.nextCursor = replacement;
+  held.release();
+  const result = (await pending).data;
+  assert.deepEqual(result.entries.map(row => row.id), [first.id]); assert.ok(result.nextCursor);
+  assert.deepEqual((await f.history('bob', { limit: 1, cursor: result.nextCursor })).data.entries.map(row => row.id), [second.id]);
+});
+
+test('member history captures rows from the original point store when registry metadata has a separate reader', async () => {
+  const f = await fixture(), saved = (await f.create('alice', 'same_point_history', 'Original point')).data.entry;
+  const other = new MemoryStore(), replacement = new PodGroupRegistry({ store: other, now: () => saved.createdAt });
+  const scope = f.scope('alice', 'same_point_history');
+  await replacement.stage(scope, { text: 'Different source' }); await replacement.publish(scope, 1);
+  f.registry.store = other;
+  const result = (await f.history('bob')).data;
+  assert.equal(result.entries[0].id, saved.id); assert.equal(result.entries[0].content.text, 'Original point');
+});
+
+for (const loss of ['membership', 'account']) {
+  test('member history requester ' + loss + ' loss outranks a falsy point failure after capture', { timeout: 5000 }, async t => {
+    const f = await fixture(), first = (await f.create('alice')).data.entry;
+    const read = f.store.read.bind(f.store), entered = deferred(), gate = deferred();
+    let reads = 0; t.after(() => gate.resolve());
+    f.store.read = async path => {
+      if (path.endsWith('/locators/' + first.id + '.json') && ++reads === 2) {
+        entered.resolve(); await gate.promise; throw undefined;
+      }
+      return read(path);
+    };
+    const rejected = assert.rejects(f.history('bob'), loss === 'membership' ? denied : changed);
+    await entered.promise;
+    if (loss === 'membership') await f.leave('bob');
+    else { await f.accountHistory.deleteAccount('bob'); await f.accountHistory.ensureAccount('bob'); }
+    gate.resolve(); await rejected;
+  });
+}

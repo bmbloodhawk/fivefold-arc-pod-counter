@@ -623,12 +623,23 @@ export class PodGroupStore {
   }
   // Revalidate a previously observed published placement without fetching body data.
   async isRetained(input, original) {
+    return this.#retainedPlacement(input, original, false);
+  }
+  // During member page admission a missing leading locator omits this row.
+  // Final delivery of an admitted row keeps the strict missing-locator failure.
+  async isMemberHistoryRetained(input, original) {
+    return this.#retainedPlacement(input, original, true);
+  }
+  async #retainedPlacement(input, original, missingIsAbsent) {
     const scope = checkedScope(input);
     if (!exact(original, ['id', 'key'])) throw invalid();
     const { id, key } = original;
     if (id !== idFor(scope) || parsedKey(key)?.id !== id) throw invalid();
     const raw = await io(() => this.store.read(locatorPath(scope)));
-    if (raw === null) throw corrupt();
+    if (raw === null) {
+      if (missingIsAbsent) return false;
+      throw corrupt();
+    }
     const found = placement(raw, id);
     if (found.state === 'erased') return false;
     if (found.key !== key) throw corrupt();
@@ -732,30 +743,50 @@ export class PodGroupStore {
   }
   // Exact scopes stay inside trusted composition; member DTOs use history().
   async historyCandidates(podId, input = {}) {
-    const options = pageOptions(podId, input);
-    const page = await io(() => this.store.page(`${root(podId)}/entries.json`, options));
-    if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
-      || page.nextCursor !== null && (!parsedKey(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
-    const candidates = []; let previous = options.cursor;
-    for (const row of page.items) {
-      if (!exact(row, ['key', 'value']) || !parsedKey(row.key) || previous !== null
-        && (options.direction === 'asc' ? row.key <= previous : row.key >= previous)) throw corrupt();
-      previous = row.key;
-      const saved = record(row.value, podId, row.key);
-      if (saved.state !== 'published') continue;
-      if (!['message', 'meetup'].includes(saved.kind)) throw corrupt();
-      const scope = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind, ...(saved.kind === 'comment' ? { parentId: saved.parentId } : {}) });
-      const raw = await io(() => this.store.read(locatorPath(scope)));
-      if (raw === null) throw corrupt();
-      const found = placement(raw, saved.id);
-      if (found.state === 'erased') continue;
-      if (found.key !== row.key) throw corrupt();
-      candidates.push({ scope, entry: view(saved) });
-    }
-    return { candidates, nextCursor: page.nextCursor === null ? null : encodeCursor(podId, options.direction, page.nextCursor) };
+    return readHistoryPage(this.store, podId, input, false);
   }
   async history(podId, input = {}) {
     const { candidates, nextCursor } = await this.historyCandidates(podId, input);
     return { entries: candidates.map(candidate => candidate.entry), nextCursor };
   }
+}
+
+async function readHistoryPage(store, podId, input, includePlacement) {
+  const options = pageOptions(podId, input);
+  const page = await io(() => store.page(`${root(podId)}/entries.json`, options));
+  if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > options.limit
+    || page.nextCursor !== null && (!parsedKey(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+  const nextCursor = page.nextCursor === null ? null : encodeCursor(podId, options.direction, page.nextCursor);
+  // Detach this bounded member page before reading any row's locator. A source
+  // retaining its response cannot change a waiting sibling's body or placement.
+  const rows = includePlacement ? structuredClone(page.items) : page.items;
+  const candidates = []; let previous = options.cursor;
+  for (const row of rows) {
+    if (!exact(row, ['key', 'value'])) throw corrupt();
+    const key = row.key;
+    if (!parsedKey(key) || previous !== null && (options.direction === 'asc' ? key <= previous : key >= previous)) throw corrupt();
+    previous = key;
+    const saved = record(row.value, podId, key);
+    if (saved.state !== 'published') continue;
+    if (!['message', 'meetup'].includes(saved.kind)) throw corrupt();
+    const scope = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind: saved.kind });
+    const raw = await io(() => store.read(locatorPath(scope)));
+    if (raw === null) throw corrupt();
+    const found = placement(raw, saved.id);
+    if (found.state === 'erased') continue;
+    if (found.key !== key) throw corrupt();
+    const candidate = { scope, entry: view(saved) };
+    if (includePlacement) {
+      Object.freeze(scope);
+      candidate.placement = Object.freeze({ id: saved.id, key });
+    }
+    candidates.push(candidate);
+  }
+  return { candidates, nextCursor };
+}
+
+// Member preparation obtains its own validated physical capture through this
+// module binding. It never accepts a caller's projected candidate as evidence.
+export function readMemberHistoryPage(store, podId, input) {
+  return readHistoryPage(store, podId, input, true);
 }

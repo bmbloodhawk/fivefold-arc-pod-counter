@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText, competitionId } from './competition-values.js';
-import { PodGroupStore, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
+import { PodGroupStore, readMemberHistoryPage, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -535,7 +535,7 @@ export class PodGroupRegistry {
       if (candidate.removed === true) return { id: candidate.id, kind: 'post', removed: true };
       const value = scope(candidate.scope), entry = ownedEntry(value, candidate.entry);
       return { scope: value, entry: { ...entry, ownerId: value.ownerId },
-        placement: { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
+        placement: purpose === 'history' ? candidate.placement : { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
     });
     this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor, ...context });
     return handle;
@@ -543,8 +543,29 @@ export class PodGroupRegistry {
   async prepareMemberHistory(requester, id, input = {}) {
     if (!ownerId(requester)) throw invalid();
     const key = pod(id), options = captureGroupHistory(key, input);
-    const page = await this.#historyResponse(key, options);
-    return this.#prepareMember(requester, key, 'history', page.candidates, page.nextCursor);
+    await this.#available(key);
+    let nextCursor;
+    const retained = [], ready = [];
+    try {
+      const page = await readMemberHistoryPage(this.#point.store, key, options);
+      nextCursor = page.nextCursor;
+      for (const candidate of page.candidates) {
+        try {
+          const observed = await this.#withBoth(candidate.scope,
+            () => this.#point.isMemberHistoryRetained(candidate.scope, candidate.placement));
+          if (typeof observed !== 'boolean') throw corrupt();
+          if (observed) retained.push(candidate);
+        } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      // An earlier author can close while a sibling's point observation waits.
+      for (const candidate of retained) {
+        try { await this.#assertBoth(candidate.scope); ready.push(candidate); }
+        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+    } finally {
+      await this.#available(key);
+    }
+    return this.#prepareMember(requester, key, 'history', ready, nextCursor);
   }
   async prepareMemberFeed(requester, id, input = {}) {
     if (!ownerId(requester)) throw invalid();
