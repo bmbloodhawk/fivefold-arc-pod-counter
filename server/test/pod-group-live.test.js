@@ -42,6 +42,16 @@ test('live subscription strictly captures an existing target and emits a payload
   assert.deepEqual(f.calls.authorize[0], { subject: 'alice', target: 'acct_alice', input: { podId: 'pod_live', surface: 'conversation' } }); res.end();
 });
 
+test('Discussions live delivers all root kinds and only replies for the explicit original parent', async () => {
+  const f = fixture(), parentId = 'plan_' + 'a'.repeat(64), root = await f.open('discussions'), thread = await f.open('discussions', { targetAccountId: 'acct_bob', parentId });
+  assert.equal(root.res.statusCode, 200); assert.equal(thread.res.statusCode, 200);
+  for (const kind of ['message', 'meetup', 'post']) { const row = entry(kind); f.live.publish({ podId: 'pod_live', kind, id: row.id }); }
+  const child = entry('comment', 'b'); f.live.publish({ podId: 'pod_live', kind: 'comment', id: child.id, parentId });
+  await settle(); assert.deepEqual(frames(root.res).filter(frame => frame.type === 'entry').map(frame => frame.entry.kind), ['message', 'meetup', 'post']);
+  assert.equal(frames(thread.res).at(-1).entry.parentId, parentId);
+  root.res.end(); thread.res.end();
+});
+
 test('live route claims only exact enabled POST paths with bearer JSON and rejects extras before source work', async () => {
   const f = fixture();
   for (const body of [null, [], {}, { targetAccountId: 'acct_alice', ownerId: 'acct_bob' }, { targetAccountId: 'acct_alice', parentId: 'post_' + 'a'.repeat(64) }]) {

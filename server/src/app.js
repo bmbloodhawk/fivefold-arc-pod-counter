@@ -2294,7 +2294,8 @@ export function createRealtimeServer(options = {}) {
   };
   const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
-    readJson, admit: admitPodConversation, enabled: surface => surface === 'feed' ? feedEnabled : conversationEnabled });
+    readJson, admit: admitPodConversation, enabled: surface => surface === 'discussions' ? feedEnabled && conversationEnabled
+      : surface === 'feed' ? feedEnabled : conversationEnabled });
   const account = async (req) => {
     const identity = await accountIdentity(req);
     return accountHistory.ensureAccount(identity.providerSubject);

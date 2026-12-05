@@ -59,6 +59,60 @@ test('published comment-shaped body without a durable parent admission is a safe
 const locator = value => `pod-group-v1/${value.podId}/locators/${groupIdForScope(value)}.json`;
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
 
+for (const kind of ['message', 'meetup']) test(`legacy ${kind} replies retain locator bytes and survive removed parent anonymously`, async () => {
+  const f = await fixture(), parentScope = scope(kind, `legacy_${kind}_0001`);
+  const body = kind === 'message' ? { text: 'PRIVATE_LEGACY_ROOT' } : { title: 'PRIVATE_LEGACY_ROOT', startsAt: 100000,
+    timeZone: 'UTC', place: { kind: 'remote', label: 'PRIVATE_PLACE' }, status: 'scheduled' };
+  const staged = await f.point.stage(parentScope, body), parent = await f.point.publish(parentScope, staged.revision);
+  const originalLocator = structuredClone(f.store.values.get(locator(parentScope)));
+  const childScope = scope('comment', `legacy_${kind}_reply01`, { parentId: parent.id, ownerId: 'acct_bob' });
+  const child = await f.publish(childScope, 'Independent legacy reply');
+  assert.equal(child.parentId, parent.id);
+  assert.deepEqual(f.store.values.get(locator(parentScope)), originalLocator);
+  await f.point.erase(parentScope);
+  assert.deepEqual(await f.point.observePost(parentScope.podId, parent.id), { removed: true });
+  const thread = await f.point.commentCandidates(parentScope.podId, parent.id);
+  assert.equal(thread.parentRemoved, true); assert.equal(thread.candidates[0].entry.content.text, 'Independent legacy reply');
+  await f.point.erase(childScope);
+  assert.deepEqual(await f.point.observePost(parentScope.podId, parent.id), { removed: true });
+  const pending = scope('comment', `legacy_${kind}_fresh01`, { parentId: parent.id });
+  await f.point.stage(pending, { text: 'Never admitted' });
+  await assert.rejects(f.point.publish(pending, 1), error => [404, 409].includes(error.status));
+  assert.equal(await f.point.readPublished(pending), null);
+});
+
+test('unified physical pages preserve mixed source ordering, ties and anonymous legacy roots', async () => {
+  const f = await fixture(), roots = [];
+  for (const [kind, request] of [['message', 'mix_message_0001'], ['post', 'mix_post_0001'], ['message', 'mix_message_0002'], ['post', 'mix_post_0002']]) {
+    const value = scope(kind, request); roots.push({ value, entry: await f.publish(value, request) });
+  }
+  const parent = roots[0]; await f.publish(scope('comment', 'mix_reply_0001', { parentId: parent.entry.id }), 'Retained reply');
+  await f.point.erase(parent.value);
+  let cursor = null; const ids = [];
+  do {
+    const page = await f.point.discussionCandidates('pod_feed', { limit: 1, cursor });
+    assert.ok(page.candidates.length <= 1); ids.push(...page.candidates.map(row => row.entry?.id ?? row.id)); cursor = page.nextCursor;
+  } while (cursor);
+  assert.deepEqual(ids, roots.map(row => row.entry.id).reverse());
+  assert.equal(new Set(ids).size, roots.length);
+});
+
+test('unified raw key merge consumes sparse ties without refill or skipping the other source', async () => {
+  const f = await fixture(), point = new PodGroupStore({ store: f.store, now: () => 5000 }), values = [];
+  for (const [kind, request] of [['post', 'tied_post_0001'], ['message', 'tied_message_0001'], ['post', 'tied_post_0002'], ['message', 'tied_message_0002']]) {
+    const value = scope(kind, request), staged = await point.stage(value, { text: request }); await point.publish(value, staged.revision); values.push({ value, entry: staged });
+  }
+  const staged = scope('message', 'tied_unpublished_0001'); await point.stage(staged, { text: 'Unpublished' });
+  const erased = values.find(row => row.value.kind === 'message'); await point.erase(erased.value);
+  const expected = values.filter(row => row !== erased).map(row => row.entry.id).sort().reverse();
+  let cursor = null, pages = 0; const actual = []; f.store.pages = [];
+  do { const page = await point.discussionCandidates('pod_feed', { limit: 1, cursor });
+    actual.push(...page.candidates.map(row => row.entry?.id ?? row.id)); cursor = page.nextCursor; pages++;
+  } while (cursor);
+  assert.deepEqual(actual, expected); assert.equal(pages, 5); assert.equal(f.store.pages.length, pages * 2);
+  assert.ok(f.store.pages.every(page => page.limit === 1 && page.direction === 'desc'));
+});
+
 test('separate feed and thread pages retain anonymous published-parent stubs and independent reply edits', async () => {
   const f = await fixture(), parentScope = scope(), parent = await f.publish(parentScope, 'PRIVATE_PARENT_TEXT');
   const childScope = scope('comment', 'retained_child_0001', { parentId: parent.id, ownerId: 'acct_bob' }); const child = await f.publish(childScope, 'Independent reply');
@@ -133,6 +187,50 @@ async function native(t, options) {
   const leftStore = adapter(), rightStore = adapter(); return { database, leftStore, rightStore,
     left: new PodGroupStore({ store: leftStore, now: () => 1000 }), right: new PodGroupStore({ store: rightStore, now: () => 2000 }) };
 }
+
+for (const phase of ['locator', 'receipt', 'certificate', 'index', 'body']) test(`native legacy reply recovers only after durable admission across lost ${phase} ACK`, { timeout: 15000 }, async t => {
+  const f = await native(t), parentScope = scope('message', `native_legacy_${phase}`);
+  await f.left.stage(parentScope, { text: 'PRIVATE_PARENT' }); const parent = await f.left.publish(parentScope, 1);
+  const before = structuredClone(f.database.read(locator(parentScope)));
+  const child = scope('comment', `native_child_${phase}`, { parentId: parent.id, ownerId: 'acct_bob' });
+  await f.left.stage(child, { text: 'Retained native reply' });
+  const update = f.leftStore.update.bind(f.leftStore); let lost = false;
+  f.leftStore.update = async (path, change) => {
+    const value = await update(path, change);
+    const matches = phase === 'locator' ? path === locator(parentScope)
+      : phase === 'receipt' ? path.includes('/admissions/') && value.state === 'admitted'
+        : phase === 'certificate' ? path.endsWith('/parent.json')
+          : phase === 'index' ? path.includes('/comments/') : path.includes('/bodies/') && value.state === 'published';
+    if (!lost && matches) { lost = true; throw new Error('Lost actual fixture ACK'); }
+    return value;
+  };
+  await assert.rejects(f.left.publish(child, 1), { code: 'GROUP_CONTENT_STORAGE' }); assert.equal(lost, true);
+  assert.deepEqual(f.database.read(locator(parentScope)), before);
+  assert.ok(f.database.calls.some(call => call.method === 'PUT' && call.path === '/' + locator(parentScope)));
+  await f.right.erase(parentScope);
+  if (phase === 'locator') {
+    await assert.rejects(f.right.publish(child, 1), error => [404, 409].includes(error.status));
+    assert.equal(await f.right.readPublished(child), null); assert.equal(await f.right.observePost('pod_feed', parent.id), null);
+  } else {
+    const result = await f.right.publish(child, 1); assert.equal(result.id, groupIdForScope(child));
+    assert.deepEqual(await f.right.observePost('pod_feed', parent.id), { removed: true });
+    assert.equal((await f.right.commentCandidates('pod_feed', parent.id)).candidates[0].entry.content.text, 'Retained native reply');
+  }
+});
+
+test('native legacy erasure beats held same-byte admission CAS and stages no public reply', { timeout: 15000 }, async t => {
+  let armed = false, held = false; const entered = deferred(), release = deferred(); t.after(() => release.resolve());
+  const parentScope = scope('message', 'native_legacy_race');
+  const f = await native(t, { beforeConditionalPut: async ({ path }) => {
+    if (armed && !held && path.endsWith('/' + groupIdForScope(parentScope) + '.json')) { held = true; entered.resolve(); await release.promise; }
+  } });
+  await f.left.stage(parentScope, { text: 'Parent' }); const parent = await f.left.publish(parentScope, 1);
+  const child = scope('comment', 'native_legacy_race_child', { parentId: parent.id }); await f.left.stage(child, { text: 'Not published' });
+  armed = true; const running = f.left.publish(child, 1), denied = assert.rejects(running, { code: 'GROUP_CONTENT_ERASED' });
+  await entered.promise; try { await f.right.erase(parentScope); } finally { release.resolve(); }
+  await denied; assert.ok(f.database.conflicts > 0); assert.equal(await f.right.readPublished(child), null);
+  assert.equal(await f.right.observePost('pod_feed', parent.id), null);
+});
 
 test('native parent erasure beats a held admission PUT with actual REST412 and no fresh reply publication', { timeout: 15000 }, async t => {
   let armed = false, held = false; const entered = deferred(), release = deferred(); t.after(() => release.resolve()); const parentScope = scope();

@@ -9,7 +9,10 @@ import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-servic
 
 class FeedMemoryStore extends MemoryAccountHistoryStore {
   pages = [];
-  async read(path) { return structuredClone(await super.read(path)); }
+  async read(path) {
+    if (path.endsWith('/state.json') && !this.values.has(path)) return structuredClone(this.values.get(path.slice(0, -11) + '.json')?.state ?? null);
+    return structuredClone(await super.read(path));
+  }
   async write(path, value) { return super.write(path, structuredClone(value)); }
   async update(path, change) {
     const current = structuredClone(this.values.get(path) ?? null);
@@ -65,6 +68,62 @@ async function fixture() {
     comments: (subject, parentId, options = {}) => service.comments(subject, accounts[subject], { podId: pod.id, parentId, ...options }),
     leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
 }
+
+test('Discussions combines literal root IDs and author-owned replies to legacy roots', async () => {
+  const f = await fixture();
+  const old = await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message', createRequestId: 'discussion_old_0001', content: { text: 'PRIVATE_OLD_MESSAGE' } });
+  f.tick(); const post = await f.post('bob', 'discussion_post_0001');
+  const child = await f.comment('carol', old.data.entry.id, 'discussion_reply_0001');
+  const opened = await f.service.openDiscussions('bob', { podId: f.pod.id, limit: 1 });
+  assert.deepEqual(opened.data.entries.map(row => row.id), [post.data.entry.id]); assert.match(opened.data.nextCursor, /^pd1\./);
+  const older = await f.service.discussions('bob', f.accounts.bob, { podId: f.pod.id, cursor: opened.data.nextCursor, limit: 1 });
+  assert.deepEqual(older.data.entries.map(row => row.id), [old.data.entry.id]); assert.equal(older.data.nextCursor, null);
+  await f.service.remove('alice', f.accounts.alice, { podId: f.pod.id, id: old.data.entry.id });
+  const page = await f.service.openDiscussions('bob', { podId: f.pod.id });
+  assert.deepEqual(page.data.entries.at(-1), { id: old.data.entry.id, kind: 'message', removed: true });
+  assert.equal(JSON.stringify(page).includes('PRIVATE_OLD_MESSAGE'), false);
+  const replies = await f.comments('bob', old.data.entry.id); assert.equal(replies.data.parentRemoved, true);
+  assert.equal(replies.data.entries[0].id, child.data.entry.id); assert.deepEqual(replies.data.entries[0].author, { label: 'Carol' });
+});
+
+test('legacy publication witness survives its first reply author erasure and exports only the remaining author', async () => {
+  const f = await fixture(), parent = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message',
+    createRequestId: 'legacy_witness_parent', content: { text: 'PRIVATE_PARENT_PAYLOAD' } })).data.entry;
+  await f.comment('bob', parent.id, 'legacy_first_witness', 'PRIVATE_FIRST_REPLY');
+  const retained = (await f.comment('carol', parent.id, 'legacy_second_reply', 'Independent retained reply')).data.entry;
+  assert.equal((await f.registry.eraseAuthor(f.accounts.bob, { limit: 20 })).erased, true);
+  assert.equal((await f.registry.eraseAuthor(f.accounts.alice, { limit: 20 })).erased, true);
+  const page = await f.service.openDiscussions('carol', { podId: f.pod.id });
+  assert.deepEqual(page.data.entries, [{ id: parent.id, kind: 'message', removed: true }]);
+  const replies = await f.comments('carol', parent.id); assert.deepEqual(replies.data.entries.map(row => row.id), [retained.id]);
+  const exported = await f.owned.exportPage('carol', f.accounts.carol, { limit: 20 });
+  assert.ok(exported.data.entries.some(row => row.id === retained.id && row.parentId === parent.id));
+  assert.equal(JSON.stringify(exported).includes('PRIVATE_'), false);
+  let erased = false;
+  for (let step = 0; step < 64 && !erased; step++) erased = (await f.registry.erasePod(f.pod.id, { limit: 20 })).erased;
+  assert.equal(erased, true);
+  await assert.rejects(f.comments('carol', parent.id), safeStatus(409));
+});
+
+for (const loss of ['parent', 'member', 'account', 'pod']) test(`Discussions final gates preserve ${loss} loss without fresh payload or name reads`, { timeout: 5000 }, async t => {
+  const f = await fixture(), parent = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message',
+    createRequestId: 'legacy_final_parent', content: { text: 'PRIVATE_FINAL_PARENT' } })).data.entry;
+  await f.comment('bob', parent.id, 'legacy_final_reply');
+  const held = holdOnce(f.history, 'isAccountAvailable', (() => { let reads = 0; return () => ++reads === 2; })(), true);
+  t.after(() => { held.release(); held.restore(); });
+  const running = f.service.openDiscussions('carol', { podId: f.pod.id });
+  const rejected = loss === 'member' ? assert.rejects(running, denied) : loss === 'account' || loss === 'pod' ? assert.rejects(running, safeStatus(409)) : null;
+  await held.entered;
+  if (loss === 'parent') await f.point.erase(f.scope('alice', 'legacy_final_parent', 'message'));
+  if (loss === 'member') await f.leave('carol');
+  if (loss === 'account') { await f.history.deleteAccount('carol'); await f.history.ensureAccount('carol'); }
+  if (loss === 'pod') await f.registry.erasePod(f.pod.id, { limit: 20 });
+  const read = f.store.read.bind(f.store);
+  f.store.read = async path => { assert.ok(!/\/(?:entries|bodies)\/i_[^/]+\.json$/.test(path), 'Final gate fetched body payload'); return read(path); };
+  f.competitions.name = () => assert.fail('Final gate fetched a name'); f.competitions.participantDirectory = () => assert.fail('Final gate fetched aliases');
+  held.release();
+  if (rejected) await rejected; else assert.deepEqual((await running).data.entries, [{ id: parent.id, kind: 'message', removed: true }]);
+});
 
 test('feed service current members share separate canonical posts and parent-bound comments with private author DTOs', async () => {
   const f = await fixture(), opened = await f.service.openFeed('bob', { podId: f.pod.id });

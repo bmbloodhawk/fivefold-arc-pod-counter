@@ -1,6 +1,6 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { captureMemberLive } from './pod-group-registry.js';
-import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments } from './pod-group-store.js';
+import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -349,6 +349,15 @@ export class PodGroupService {
   async openFeed(subject, input) { return this.#feed(subject, undefined, input, true); }
   async feed(subject, target, input) { return this.#feed(subject, target, input, false); }
   async comments(subject, target, input) { return this.#feed(subject, target, input, false, true); }
+  async #discussions(subject, target, input, capture) {
+    fields(input, ['podId'], capture ? ['limit'] : ['limit', 'cursor']);
+    const { podId, ...page } = input, options = captureGroupDiscussions(podId, page);
+    return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options),
+      (saved, accountId, admin) => ({ podId, entries: saved.entries.map(entry => entry.removed === true
+        ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: saved.nextCursor }));
+  }
+  async openDiscussions(subject, input) { return this.#discussions(subject, undefined, input, true); }
+  async discussions(subject, target, input) { return this.#discussions(subject, target, input, false); }
 
   async #create(subject, target, input, feed) {
     fields(input, ['podId', 'kind', 'createRequestId', 'content'], feed ? ['parentId'] : []);

@@ -21,6 +21,19 @@ test('conversation HTTP leaves unrelated paths unclaimed without dependency work
     enabled: false, verifySubject: noCall, readBody: noCall, admit: noCall, service: null }), null);
 });
 
+test('Discussions route requires both capabilities and alone accepts mixed root pages', async () => {
+  const podId = 'pod_test', id = 'message_' + 'a'.repeat(64);
+  const entry = { id, kind: 'message', isMine: false, createdAt: 1000, updatedAt: 1000, revision: 1,
+    content: { text: 'Historical message' }, author: { label: 'Alice' }, actions: { edit: false, cancel: false, remove: false } };
+  const req = { method: 'POST', url: '/api/competitions/pods/pod_test/discussions/open', headers: { 'content-type': 'application/json' } };
+  const options = { req, url: new URL('http://fixture' + req.url), enabled: true, feedEnabled: true,
+    verifySubject: async () => 'alice', readBody: async () => ({ limit: 1 }), admit: async () => true,
+    service: { openDiscussions: async () => ({ targetAccountId: 'acct_alice', data: { podId, entries: [entry], nextCursor: null } }) } };
+  const opened = await podGroupRoute(options); assert.equal(opened.status, 200); assert.deepEqual(opened.data.data.entries, [entry]);
+  assert.equal((await podGroupRoute({ ...options, enabled: false })).status, 404);
+  assert.equal((await podGroupRoute({ ...options, feedEnabled: false })).status, 404);
+});
+
 test('conversation HTTP disabled requests return no-store unavailable before auth body rate or service work', async () => {
   for (const enabled of [false, undefined, null, 'true', 1]) {
     const result = await podGroupRoute({ req: { method: 'POST', headers: { 'content-type': 'application/json' } },

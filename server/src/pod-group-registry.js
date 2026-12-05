@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { cleanText, competitionId } from './competition-values.js';
-import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
+import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -32,17 +32,18 @@ function scope(input) {
   try { return input?.kind === 'plan-participation' ? participation.owned(input) : captureGroupScope(input); } catch { throw invalid(); }
 }
 export function captureMemberLive(input, entry = false) {
-  if (typeof entry !== 'boolean' || !plain(input) || !['conversation', 'feed'].includes(input.surface)
+  if (typeof entry !== 'boolean' || !plain(input) || !['conversation', 'feed', 'discussions'].includes(input.surface)
     || !exact(input, ['podId', 'surface', ...(entry ? ['kind', 'id'] : []), ...(Object.hasOwn(input, 'parentId') ? ['parentId'] : [])])) throw invalid();
   pod(input.podId);
   const hasParent = Object.hasOwn(input, 'parentId');
   if (hasParent) {
-    if (input.surface !== 'feed' || typeof input.parentId !== 'string') throw invalid();
+    if (!['feed', 'discussions'].includes(input.surface) || typeof input.parentId !== 'string') throw invalid();
     captureGroupComments(input.podId, input.parentId, { limit: 1 });
   }
   if (entry) {
     const value = captureGroupId({ podId: input.podId, id: input.id, ...(hasParent ? { parentId: input.parentId } : {}) });
-    if (value.kind !== input.kind || !(input.surface === 'feed' ? ['post', 'comment'] : ['message', 'meetup']).includes(value.kind)) throw invalid();
+    if (value.kind !== input.kind || !(input.surface === 'discussions' ? ['post', 'message', 'meetup', 'comment']
+      : input.surface === 'feed' ? ['post', 'comment'] : ['message', 'meetup']).includes(value.kind)) throw invalid();
   }
   return { podId: input.podId, surface: input.surface, ...(entry ? { kind: input.kind, id: input.id } : {}), ...(hasParent ? { parentId: input.parentId } : {}) };
 }
@@ -420,13 +421,13 @@ export class PodGroupRegistry {
   }
   async #knownPost(id, recordId) {
     const value = captureGroupId({ podId: id, id: recordId });
-    if (value.kind !== 'post') throw invalid();
-    const ref = `ref_${recordId.slice(5)}`, part = bucketKey(ref), before = await this.#head(id);
+    if (!['post', 'message', 'meetup'].includes(value.kind)) throw invalid();
+    const ref = `ref_${recordId.slice(recordId.indexOf('_') + 1)}`, part = bucketKey(ref), before = await this.#head(id);
     if (!before || before.state !== 'active' || !before.buckets[part]) return null;
     const slot = await this.#bucket(id, part), raw = slot?.refs?.[ref];
     if (!raw || raw.state === 'erased') return null;
     const found = scope(raw);
-    if (found.kind !== 'post' || found.podId !== id || groupIdForScope(found) !== recordId) throw corrupt();
+    if (found.kind !== value.kind || found.podId !== id || groupIdForScope(found) !== recordId) throw corrupt();
     return found;
   }
   async #postState(id, recordId, originalScope, originalPlacement) {
@@ -544,8 +545,8 @@ export class PodGroupRegistry {
     if (!ownerId(requester)) throw invalid();
     const handle = Object.freeze(Object.create(null));
     const saved = candidates.map(candidate => {
-      if (candidate.removed === true) return { id: candidate.id, kind: 'post', removed: true };
-      const enrolled = purpose === 'history' || purpose === 'feed';
+      if (candidate.removed === true) return { id: candidate.id, kind: candidate.kind, removed: true };
+      const enrolled = ['history', 'feed', 'discussions'].includes(purpose);
       const value = enrolled ? candidate.enrollment.scope : scope(candidate.scope);
       const entry = ownedEntry(value, candidate.entry), row = { scope: value, entry: { ...entry, ownerId: value.ownerId } };
       if (enrolled) return { ...row, placement: candidate.enrollment.placement, enrollment: candidate.enrollment };
@@ -601,6 +602,36 @@ export class PodGroupRegistry {
     if (!ownerId(requester)) throw invalid();
     const key = pod(id), options = captureGroupFeed(key, input), page = await this.#feedResponse(key, options);
     return this.#prepareMember(requester, key, 'feed', page.candidates, page.nextCursor, { collection: 'feed' });
+  }
+  async #discussionState(id, recordId, originalScope, originalPlacement) {
+    try { return await this.#postState(id, recordId, originalScope, originalPlacement); }
+    catch (error) { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') return null; throw error; }
+  }
+  async prepareMemberDiscussions(requester, id, input = {}) {
+    if (!ownerId(requester)) throw invalid();
+    const key = pod(id), options = captureGroupDiscussions(key, input); await this.#available(key);
+    let ready = [], nextCursor;
+    try {
+      const page = await readMemberDiscussionPage(this.#point, key, options); nextCursor = page.nextCursor;
+      captureGroupDiscussions(key, { ...options, cursor: nextCursor });
+      for (const candidate of page.candidates) {
+        const recordId = candidate.entry?.id ?? candidate.id;
+        const state = await this.#discussionState(key, recordId, candidate.scope, candidate.placement);
+        if (!state) continue;
+        if (state.removed) { ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true }); continue; }
+        if (candidate.removed) throw corrupt();
+        try { const admitted = await this.#admitMemberRow(candidate); if (admitted) ready.push(admitted); }
+        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      const confirmed = [];
+      for (const candidate of ready) {
+        if (candidate.removed) { confirmed.push(candidate); continue; }
+        try { await this.#confirmMemberEnrollment(candidate.enrollment); confirmed.push(candidate); }
+        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      }
+      ready = confirmed;
+    } finally { await this.#available(key); }
+    return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions' });
   }
   async prepareMemberComments(requester, id, parentId, input = {}) {
     if (!ownerId(requester)) throw invalid();
@@ -673,22 +704,27 @@ export class PodGroupRegistry {
         labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses));
       }
       const entries = [];
+      const rootCollection = batch.collection === 'feed' || batch.collection === 'discussions';
+      const stateOf = (recordId, candidate) => batch.collection === 'discussions'
+        ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement)
+        : this.#postState(key, recordId, candidate?.scope, candidate?.placement);
       for (const candidate of batch.candidates) {
         if (candidate.removed === true) {
-          if (batch.collection !== 'feed' || !(await this.#postState(key, candidate.id)).removed) throw corrupt();
-          entries.push({ id: candidate.id, kind: 'post', removed: true }); continue;
+          if (!rootCollection || !(await stateOf(candidate.id))?.removed) throw corrupt();
+          entries.push({ id: candidate.id, kind: candidate.kind, removed: true }); continue;
         }
         try {
-          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
-            entries.push({ id: candidate.entry.id, kind: 'post', removed: true }); continue;
+          if (rootCollection) {
+            const state = await stateOf(candidate.entry.id, candidate); if (!state) continue;
+            if (state.removed) { entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true }); continue; }
           }
-          const confirmEnrollment = purpose === 'history' || purpose === 'feed'
+          const confirmEnrollment = ['history', 'feed', 'discussions'].includes(purpose)
             ? () => this.#confirmMemberEnrollment(candidate.enrollment)
             : () => this.#assertBoth(candidate.scope);
           await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
-            if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
-              entries.push({ id: candidate.entry.id, kind: 'post', removed: true });
+            if (rootCollection && (await stateOf(candidate.entry.id, candidate))?.removed) {
+              entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
             }
             continue;
           }
@@ -697,8 +733,8 @@ export class PodGroupRegistry {
             : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
         } catch (error) {
           if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
-          if (batch.collection === 'feed' && (await this.#postState(key, candidate.entry.id, candidate.scope, candidate.placement)).removed) {
-            entries.push({ id: candidate.entry.id, kind: 'post', removed: true });
+          if (rootCollection && (await stateOf(candidate.entry.id, candidate))?.removed) {
+            entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
           }
         }
       }
@@ -706,7 +742,7 @@ export class PodGroupRegistry {
         if (batch.candidates.length !== 0) throw corrupt();
         if (batch.parentId !== undefined) await this.#postState(key, batch.parentId);
         result = { podId: key };
-      } else if (['history', 'feed', 'comments'].includes(purpose)) {
+      } else if (['history', 'feed', 'discussions', 'comments'].includes(purpose)) {
         result = { entries, nextCursor: batch.nextCursor };
         if (purpose === 'comments') result.parentRemoved = (await this.#postState(key, batch.parentId)).removed;
       }

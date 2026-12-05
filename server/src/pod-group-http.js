@@ -1,8 +1,9 @@
-import { captureGroupComments, captureGroupFeed, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, groupIdForScope } from './pod-group-store.js';
+import { captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, groupIdForScope } from './pod-group-store.js';
 import { cleanText } from './competition-values.js';
 
-const prefix = /^\/api\/competitions\/pods\/([^/]*)\/(conversation|feed)(?:\/|$)/;
+const prefix = /^\/api\/competitions\/pods\/([^/]*)\/(conversation|feed|discussions)(?:\/|$)/;
 const postKey = /^post_[a-f0-9]{64}$/;
+const parentKey = /^(?:post|message|plan)_[a-f0-9]{64}$/;
 const commentKey = /^comment_[a-f0-9]{64}$/;
 const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const bodyLimit = 32 * 1024;
@@ -81,6 +82,8 @@ const commentPage = { ...feedPage, serviceMethod: 'comments' };
 const feedCreate = { ...create, serviceMethod: 'createFeed', required: ['targetAccountId', 'createRequestId', 'content'] };
 const feedEdit = { ...edit, serviceMethod: 'editFeed' };
 const feedRemove = { ...remove, serviceMethod: 'removeFeed' };
+const discussionOpen = { ...feedOpen, serviceMethod: 'openDiscussions' };
+const discussionHistory = { ...feedPage, serviceMethod: 'discussions' };
 
 function matchFeed(parts, method) {
   const [collection, parent, comments, child] = parts;
@@ -89,8 +92,8 @@ function matchFeed(parts, method) {
     if (collection === 'history') return feedPage;
     if (collection === 'posts') return feedCreate;
   }
-  if (collection !== 'posts' || !postKey.test(parent)) return null;
-  if (parts.length === 2) return method === 'DELETE' ? feedRemove : feedEdit;
+  if (collection !== 'posts' || !parentKey.test(parent)) return null;
+  if (parts.length === 2) return postKey.test(parent) ? method === 'DELETE' ? feedRemove : feedEdit : null;
   if (comments !== 'comments') return null;
   if (parts.length === 3) return feedCreate;
   if (parts.length !== 4) return null;
@@ -99,12 +102,13 @@ function matchFeed(parts, method) {
   return null;
 }
 
-function capturePage(feed, podId, parentId, input) {
+function capturePage(feed, podId, parentId, input, discussions = false) {
+  if (discussions) return captureGroupDiscussions(podId, input);
   if (!feed) return captureGroupHistory(podId, input);
   return parentId ? captureGroupComments(podId, parentId, input) : captureGroupFeed(podId, input);
 }
 
-function capture(route, { podId, id, parentId, feed }, body) {
+function capture(route, { podId, id, parentId, feed, discussions }, body) {
   if (!fields(body, route.required, route.optional)) throw new TypeError();
   const { targetAccountId: target, ...input } = body;
   const context = parentId ? { podId, parentId } : { podId };
@@ -123,7 +127,7 @@ function capture(route, { podId, id, parentId, feed }, body) {
       if (latest !== true) throw new TypeError();
       page.direction = 'desc';
     }
-    capturePage(feed, podId, parentId, page);
+    capturePage(feed, podId, parentId, page, discussions);
     return { target, input: { ...context, ...page } };
   }
   if (route.operation === 'create') {
@@ -177,14 +181,19 @@ function matchesContent(entry, expected) {
     && body.place.kind === expected.place.kind && body.place.label === expected.place.label && body.status === expected.status;
 }
 
-function validPageRow(entry, { podId, feed, parentId }) {
+function validPageRow(entry, { podId, feed, parentId, discussions }) {
+  if (discussions) {
+    if (entry?.removed === true) return fields(entry, ['id', 'kind', 'removed']) && parentKey.test(entry.id)
+      && captureGroupId({ podId, id: entry.id }).kind === entry.kind;
+    return memberRow(podId, entry, entry?.kind === 'post');
+  }
   if (feed && !parentId && entry?.removed === true) {
     return fields(entry, ['id', 'kind', 'removed']) && entry.kind === 'post' && typeof entry.id === 'string' && postKey.test(entry.id);
   }
   return memberRow(podId, entry, feed, parentId);
 }
 
-function publicResult(route, { target, podId, id, expectedEntry, challenge, limit, direction, feed, parentId }, value) {
+function publicResult(route, { target, podId, id, expectedEntry, challenge, limit, direction, feed, parentId, discussions }, value) {
   // Detach the JSON result before inspecting it. A later change to a source
   // object cannot add fields between validation and HTTP serialization.
   const result = structuredClone(value);
@@ -206,9 +215,9 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, limi
     if (!fields(data, [...identity, 'entries', 'nextCursor', ...(parentId ? ['parentRemoved'] : [])]) || !Array.isArray(data.entries)
       || parentId && typeof data.parentRemoved !== 'boolean'
       || data.entries.length > (limit ?? 20) || (data.nextCursor !== null && typeof data.nextCursor !== 'string')
-      || !Array.from(data.entries).every(entry => validPageRow(entry, { podId, feed, parentId }))
+      || !Array.from(data.entries).every(entry => validPageRow(entry, { podId, feed, parentId, discussions }))
       || new Set(data.entries.map(entry => entry.id)).size !== data.entries.length) throw new TypeError();
-    capturePage(feed, podId, parentId, feed ? { cursor: data.nextCursor } : { cursor: data.nextCursor, direction });
+    capturePage(feed, podId, parentId, feed || discussions ? { cursor: data.nextCursor } : { cursor: data.nextCursor, direction }, discussions);
   } else if (route.operation === 'remove') {
     if (!fields(data, [...identity, 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
   } else {
@@ -226,11 +235,13 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   const path = prefix.exec(url.pathname);
   if (!path && !prefix.test(req.url ?? '')) return null;
   const feed = path?.[2] === 'feed';
-  if ((feed ? feedEnabled : enabled) !== true) return missing();
+  const discussions = path?.[2] === 'discussions';
+  if ((feed ? feedEnabled : enabled) !== true || discussions && feedEnabled !== true) return missing();
   if (!path || (req.url !== undefined && req.url !== url.pathname) || url.search || url.pathname.includes('%')) return invalid();
   const podId = path[1], parts = url.pathname.slice(path[0].length).split('/');
   if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
-  const route = (feed ? matchFeed : match)(parts, req.method);
+  const route = discussions ? parts.length === 1 ? parts[0] === 'open' ? discussionOpen : parts[0] === 'history' ? discussionHistory : null : null
+    : (feed ? matchFeed : match)(parts, req.method);
   if (!route || (route === participation || route === changeParticipation) && challengeEnabled !== true) return missing();
   if (route.method !== req.method) return error(405, 'GROUP_HTTP_METHOD', 'Unsupported conversation method.');
   if (typeof verifySubject !== 'function' || typeof readBody !== 'function' || typeof admit !== 'function'
@@ -262,7 +273,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   if (req.readableDidRead === false || req.headers['content-length'] === '0') return invalid();
   let captured;
   const parentId = feed && parts[2] === 'comments' ? parts[1] : undefined;
-  const point = { feed, podId, parentId, id: parentId ? parts[3] : parts[1] };
+  const point = { feed, discussions, podId, parentId, id: parentId ? parts[3] : parts[1] };
   try { captured = capture(route, point, body); }
   catch { return invalid(); }
   // Receipt expectations are private to the router across service I/O.

@@ -1,13 +1,13 @@
 import { memberRow } from './pod-group-http.js';
 
 const MAX_CONNECTIONS = 64, MAX_WORK = 64, MAX_QUEUE = 20;
-const routePath = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})\/(conversation|feed)\/events$/;
-const claimedPath = /^\/api\/competitions\/pods\/[^/]+\/(conversation|feed)\/events(?:\/|$)/;
+const routePath = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})\/(conversation|feed|discussions)\/events$/;
+const claimedPath = /^\/api\/competitions\/pods\/[^/]+\/(conversation|feed|discussions)\/events(?:\/|$)/;
 const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const plain = value => value !== null && typeof value === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
-const post = value => typeof value === 'string' && /^post_[a-f0-9]{64}$/.test(value);
+const post = value => typeof value === 'string' && /^(?:post|message|plan)_[a-f0-9]{64}$/.test(value);
 const statusByCode = { ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
   COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
   GROUP_SERVICE_INPUT: 400, GROUP_SERVICE_UNAVAILABLE: 503, GROUP_CONTENT_INPUT: 400, GROUP_CONTENT_UNAVAILABLE: 404,
@@ -34,7 +34,8 @@ function eventValue(value) {
   return { podId: value.podId, kind: value.kind, id: value.id, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}) };
 }
 const matches = (subscriber, event) => subscriber.podId === event.podId && (subscriber.surface === 'conversation'
-  ? ['message', 'meetup'].includes(event.kind) : event.kind === 'post' || event.kind === 'comment' && subscriber.parentId === event.parentId);
+  ? ['message', 'meetup'].includes(event.kind) : (subscriber.surface === 'discussions' ? event.kind !== 'comment' : event.kind === 'post')
+    || event.kind === 'comment' && subscriber.parentId === event.parentId);
 function authorized(value, subscriber) {
   return exact(value, ['targetAccountId', 'data']) && value.targetAccountId === subscriber.target
     && exact(value.data, ['podId']) && value.data.podId === subscriber.podId;
@@ -44,7 +45,7 @@ function recipientEntry(value, subscriber, event) {
   if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== subscriber.target
     || !exact(result.data, ['podId', 'entry', ...(parentId ? ['parentId'] : [])]) || result.data.podId !== subscriber.podId
     || result.data.parentId !== parentId || result.data.entry?.id !== event.id || result.data.entry.kind !== event.kind
-    || !memberRow(subscriber.podId, result.data.entry, subscriber.surface === 'feed', parentId)) throw new TypeError('Invalid live receipt.');
+    || !memberRow(subscriber.podId, result.data.entry, ['post', 'comment'].includes(event.kind), parentId)) throw new TypeError('Invalid live receipt.');
   return result.data.entry;
 }
 
@@ -141,7 +142,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       catch (error) { const status = statusOf(error); return json(res, status === 413 ? 413 : status === 400 ? 400 : 503,
         status === 413 ? 'GROUP_HTTP_BODY_TOO_LARGE' : status === 400 ? 'GROUP_HTTP_INPUT' : 'GROUP_HTTP_UNAVAILABLE'); }
       if (subscriber.closed) return true;
-      if (!exact(body, ['targetAccountId', ...(surface === 'feed' && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
+      if (!exact(body, ['targetAccountId', ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
         || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
       subscriber.context = { podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) };
@@ -160,7 +161,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     const event = eventValue(value);
     if (!event) return false;
     for (const subscriber of pending) if (!subscriber.closed && subscriber.podId === event.podId
-      && (subscriber.surface === 'feed' ? ['post', 'comment'].includes(event.kind) : ['message', 'meetup'].includes(event.kind))) subscriber.gap = true;
+      && (subscriber.surface === 'discussions' || (subscriber.surface === 'feed' ? ['post', 'comment'].includes(event.kind) : ['message', 'meetup'].includes(event.kind)))) subscriber.gap = true;
     for (const subscriber of subscribers) {
       if (!matches(subscriber, event)) continue;
       if (!subscriber.queue.some(queued => queued.id === event.id)) {
