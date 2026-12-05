@@ -1,6 +1,6 @@
 # Spec delta: one Discussions area
 
-Status: accepted by coordinator for local implementation. User explicitly chose replies on every item. No deployment.
+Status: implemented and independently reviewed locally; synthetic mounted validation complete. User explicitly chose replies on every item. No deployment.
 
 ## Objective and confirmed scope
 
@@ -39,9 +39,13 @@ One Discussions entry and timeline, with Post and Announce meetup actions. Each 
 - [x] Contract/persistence: focused failing tests; all-parent capture/admission/certificate/retention; mixed physical read projection. Verify the owning store/native suites.
 - [x] Authority/transport: one-use Discussions registry/service/HTTP/live integration; export/erasure and strict DTO regressions. Verify affected service/HTTP/live/privacy suites.
 - [x] Client composition: mixed request adapter and one mounted Discussions surface with reused meetup/reply behavior and protected bounded history. Verify affected request/view/host/SW suites.
-- [ ] Mounted evidence, independent preservation/phone/code review, cache pins, clean local checkpoint and concise handoff.
+- [x] Mounted evidence, independent preservation/phone/code review, cache pins, clean local checkpoint and concise handoff.
 
 Commands: `node --test server/test/pod-feed-store.test.js server/test/pod-group-store-native.test.js`; targeted owning suites as each slice changes; `node --test client/pod-group-request.test.mjs client/pod-feed-request.test.mjs client/pod-group-view.test.mjs client/pod-feed-view.test.mjs client/pod-history-loading.test.mjs`; `git diff --check`; syntax checks for changed JS/MJS. Use existing isolated Chromium/loopback fixture scripts; add no dependencies.
+
+Completed runtime candidate: `6c8dbd0b666d7ace222bbe4a4e1128580c12e966`; final packaging changes this document only. Independent backend and client reviews approved their exact source. The latest 221 affected client checks passed; earlier owning coverage included 278 backend checks and 11 actual app/loopback REST tests. Mounted QA preserved the 75-record old-schema baseline before intentional synthetic mutations, exercised replies on every original kind, retained the existing private invited/version2 state separately, and passed removal, held-read, protected history/IME/rolling and Back/account-retirement cases. Initial 320/390/430 layout receipts are explicitly reused from the preceding candidate; correction and interaction evidence is fresh at the completed runtime ref.
+
+One native 390px disposable loopback REST/ETag sample measured the first painted-row opportunity at 1.013s and the seven-row useful buffer at 5.686s, with 420 page GETs plus 22 separate stream GETs, zero writes and an unchanged stored-state hash. This substantial background-buffer cost is not a matched performance regression result or physical-phone/provider timing claim. Thirteen runtime files and six loaded scripts were reconciled; all owned QA processes/listeners were closed. Physical phones, real provider sign-in, installed-PWA activation and hosted behavior remain unverified. Detailed receipts and the completed handoff remain in ignored `.local` artifacts.
 
 ## Boundaries and compatibility
 
