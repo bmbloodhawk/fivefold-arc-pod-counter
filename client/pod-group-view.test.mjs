@@ -181,6 +181,53 @@ test('Discussions latest history settlement keeps a reply draft that became prot
   held.resolve(viewDTO([viewEntry('d', 'Other root')])); await settleView();
   assert.equal(viewField(f.root, 'Reply'), input); assert.equal(input.value, 'Protected draft'); assert.ok(f.root.textContent.includes('Close replies')); mounted.close();
 });
+
+for (const sequence of ['body-marker', 'marker-body', 'body-marker-body']) test(`Discussions held history keeps removal terminal across ${sequence}`, async () => {
+  const parent = viewEntry('a', 'PRIVATE_ORIGINAL_ROOT'), f = viewFixture([parent]), held = deferredView(); let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  f.behavior.history = () => held.promise; viewButton(f.root, 'Refresh').click();
+  const stale = { ...parent, revision: 2, content: { text: 'PRIVATE_QUEUED_ROOT' } }, marker = { id: parent.id, kind: parent.kind, removed: true };
+  for (const kind of sequence.split('-')) hooks.onEntry(kind === 'marker' ? marker : stale);
+  held.resolve(viewDTO([parent])); await settleView();
+  assert.equal(f.root.textContent.includes('PRIVATE_'), false); assert.ok(f.root.textContent.includes('Post removed'));
+  f.behavior.history = async () => viewDTO([stale]); viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.equal(f.root.textContent.includes('PRIVATE_'), false); mounted.close();
+});
+
+for (const delivery of ['live', 'older-page', 'latest-page', 'parentRemoved']) test(`Discussions ${delivery} marker clears only the removed root editor and preserves reply/global drafts`, async () => {
+  const parent = viewEntry('a', 'PRIVATE_ROOT_EDITOR'), f = viewFixture([parent], { nextCursor: 'older_1' }); let hooks, parentRemoved = false;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved, entries: [], nextCursor: null } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Edit').click(); const rootEditor = f.root.querySelector('.pod-group-editor').querySelector('textarea'); assert.equal(rootEditor.value, 'PRIVATE_ROOT_EDITOR');
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const panel = f.root.querySelector('.pod-replies'), reply = viewField(f.root, 'Reply'); reply.value = 'Independent reply draft'; reply.dispatchEvent({ type: 'input' }); reply.focus(); reply.setSelectionRange(6, 6);
+  const global = f.root.querySelectorAll('form').find(form => form.getAttribute('aria-label') === 'Share a post').querySelector('textarea'); global.value = 'Unrelated global draft';
+  const marker = { id: parent.id, kind: parent.kind, removed: true };
+  if (delivery === 'live') hooks.onEntry(marker);
+  else if (delivery === 'parentRemoved') { parentRemoved = true; viewButton(f.root, 'Refresh replies').click(); }
+  else { f.behavior.history = async () => viewDTO([marker]); viewButton(f.root, delivery === 'older-page' ? 'Load older' : 'Refresh').click(); }
+  await settleView();
+  assert.equal(rootEditor.value, ''); assert.equal(rootEditor.isConnected, false); assert.equal(f.root.querySelector('.pod-group-editor').children.length, 0);
+  assert.equal(f.root.textContent.includes('PRIVATE_ROOT_EDITOR'), false); assert.equal(f.root.querySelector('.pod-replies'), panel);
+  assert.equal(reply.value, 'Independent reply draft'); assert.equal(f.document.activeElement, reply); assert.equal(reply.selectionStart, 6);
+  assert.equal(reply.readOnly, true); assert.equal(reply.disabled, false); assert.equal(global.value, 'Unrelated global draft');
+  f.behavior.history = async () => viewDTO([parent]); viewButton(f.root, 'Refresh').click(); await settleView(); assert.equal(f.root.textContent.includes('PRIVATE_ROOT_EDITOR'), false);
+  mounted.close();
+});
+
+test('Discussions removing another root preserves the unrelated root edit fields', async () => {
+  const removed = viewEntry('a', 'Removed root'), edited = viewEntry('b', 'Unrelated root edit'), f = viewFixture([removed, edited]); let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  const other = f.root.querySelectorAll('article').find(article => article.dataset.entryId === edited.id);
+  viewButton(other, 'Edit').click(); const input = f.root.querySelector('.pod-group-editor').querySelector('textarea');
+  input.value = 'Keep this unrelated draft'; input.focus(); input.setSelectionRange(5, 5);
+  hooks.onEntry({ id: removed.id, kind: removed.kind, removed: true }); await settleView();
+  assert.equal(input.isConnected, true); assert.equal(input.value, 'Keep this unrelated draft'); assert.equal(f.document.activeElement, input); assert.equal(input.selectionStart, 5);
+  mounted.close();
+});
 test('meetup time resolves US repeated time only with an explicit earlier or later choice', () => {
   assert.throws(() => resolveMeetupTime('2026-11-01', '01:30', 'America/Los_Angeles'));
   assert.equal(resolveMeetupTime('2026-11-01', '01:30', 'America/Los_Angeles', 'earlier'), Date.UTC(2026, 10, 1, 8, 30));

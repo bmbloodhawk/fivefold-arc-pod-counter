@@ -134,9 +134,27 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (previous) release(() => previous.close());
   }
   function missed() { noticeVersion++; streamNotice.textContent = 'Live updates may be missing. Choose Refresh to check this page.'; }
+  function retainedRoot(row) {
+    if (!discussions) return row;
+    const current = entries.find(value => value.id === row.id) ?? recent.find(value => value.id === row.id);
+    if (row.removed || current?.removed) rememberRemoved(row.id);
+    return removedIds.has(row.id) ? { id: row.id, kind: row.kind, removed: true } : row;
+  }
+  function retainedPage(values) {
+    const rows = values.map(retainedRoot);
+    if (discussions) {
+      let changed = false;
+      for (const row of rows) if (row.removed && (entries.some(value => value.id === row.id) || recent.some(value => value.id === row.id))) {
+        mergeEntry(row); changed = true;
+      }
+      if (changed) drawRows();
+    }
+    return rows;
+  }
   function mergeEntry(saved, includeNew = true) {
     if (discussions && saved.kind === 'comment') { replies.get(saved.parentId)?.receive(saved); return; }
-    if (removedIds.has(saved.id)) return;
+    if (!discussions && removedIds.has(saved.id)) return;
+    saved = retainedRoot(saved);
     const current = entries.find(row => row.id === saved.id) ?? recent.find(row => row.id === saved.id);
     if (discussions && saved.removed && !current) { missed(); return; }
     if (current?.removed && !saved.removed || !saved.removed && current?.revision > saved.revision) return;
@@ -169,7 +187,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
           if (row.kind === 'comment' && (!discussions || selectedReplies !== selected || selected?.parentId !== row.parentId)) return;
           if (physicalRead || reading) {
             const buffered = incoming.get(row.id);
-            if (!buffered || buffered.revision < row.revision) incoming.set(row.id, row);
+            if (!buffered?.removed && (row.removed || !buffered || row.revision >= buffered.revision)) incoming.set(row.id, row);
             if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed(); }
           } else { mergeEntry(row); drawRows(); controls(); }
         },
@@ -440,6 +458,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function drawRows({ clearHistoryStatus = false } = {}) {
     if (!live()) return;
+    if (discussions && edit && [...entries, ...recent].some(row => row.id === edit.row.id && row.removed)) endEdit();
     const scroll = list.scrollTop, scrollRoot = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
     const viewport = scrollRoot.getBoundingClientRect?.();
     const intersectsHost = el => {
@@ -541,9 +560,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function readError() { if (live()) status.textContent = 'Could not load this page. Choose Refresh to try again.'; }
   function mergePage(values) {
     const merged = new Map(entries.map(row => [row.id, row]));
-    for (const row of [...values, ...recent]) {
-      if (removedIds.has(row.id)) continue;
-      const current = merged.get(row.id); if (!current || current.revision < row.revision) merged.set(row.id, row);
+    for (const row of [...values, ...recent].map(retainedRoot)) {
+      if (!discussions && removedIds.has(row.id)) continue;
+      const current = merged.get(row.id);
+      if (!current || (discussions ? !current.removed && (row.removed || current.revision < row.revision) : current.revision < row.revision)) merged.set(row.id, row);
     }
     const received = new Set(values.map(row => row.id));
     recent = recent.filter(row => !received.has(row.id));
@@ -585,23 +605,24 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor });
       if (!live() || token.epoch !== uiEpoch) return false;
+      const values = retainedPage(result.data.entries);
       if (mode !== 'older' && [...replies].some(([id, thread]) => thread.protected && !result.data.entries.some(row => row.id === id))) {
         status.textContent = 'Close replies and finish or clear reply drafts before changing this history window.'; return false;
       }
-      const ids = [...new Set(result.data.entries.map(row => row.id))];
+      const ids = [...new Set(values.map(row => row.id))];
       if (mode === 'older') {
         if (!canTrimNewerPage(ids)) { historyStatus.textContent = rollingPause; return false; }
         const rolling = physicalPages.length >= HISTORY_WINDOW_PAGES;
         const keptPages = rolling ? physicalPages.slice(1) : physicalPages;
         physicalPages = [...keptPages, { cursor, ids }];
-        mergePage(result.data.entries);
+        mergePage(values);
         if (rolling) {
           const retained = new Set(physicalPages.flatMap(page => page.ids));
           entries = entries.filter(row => retained.has(row.id));
           trail = [...trail, physicalPages[0].cursor].slice(-20);
         }
       } else {
-        trail = position; entries = result.data.entries.filter(row => !removedIds.has(row.id)); recent = [];
+        trail = position; entries = discussions ? values : values.filter(row => !removedIds.has(row.id)); recent = [];
         physicalPages = [{ cursor, ids }];
       }
       nextCursor = result.data.nextCursor;
@@ -693,7 +714,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const page = await handle.opened;
       if (!live()) return;
-      entries = page.data.entries; nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
+      entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
       if (!live()) return;
       ready = true;
       startStream();

@@ -25,7 +25,12 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     const busy = blocked || reading;
     for (const el of [toggle, refresh, ...rowButtons]) disabled(el, busy);
     disabled(newer, busy || trail.length === 1); disabled(older, busy || !nextCursor); newer.hidden = trail.length === 1; older.hidden = !nextCursor;
-    for (const model of forms) { disabled(model.submit, busy || !model.row && parent.removed); model.input.disabled = !model.row && parent.removed === true; }
+    for (const model of forms) {
+      const removedParent = !model.row && parent.removed === true;
+      disabled(model.submit, busy || removedParent);
+      model.input.readOnly = removedParent;
+      model.input.disabled = removedParent && doc.activeElement !== model.input;
+    }
   }
   function clearEdit() { if (edit) { edit.input.value = ''; forms.delete(edit); } edit = null; editor.replaceChildren(); }
   function form(saved) {
@@ -128,7 +133,7 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
   }
   function update(value) {
     parent = value;
-    if (parent.removed) { composer.input.value = ''; notice.textContent = 'This item was removed. Existing replies remain available.'; }
+    if (parent.removed) notice.textContent = 'This item was removed. Existing replies remain available.';
     controls();
   }
   function close() {
