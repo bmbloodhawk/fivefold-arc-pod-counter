@@ -64,6 +64,13 @@ function admission(value, parentId, parentKey, id, key) {
     || value.id !== id || value.key !== key || parsedKey(parentKey)?.id !== parentId || parsedKey(key)?.id !== id) throw corrupt();
   return { schemaVersion: 1, state: value.state, parentId, parentKey, id, key };
 }
+function parentCertificate(raw, parentId, expectedKey) {
+  const removal = raw?.published === true;
+  if (!exact(raw, ['schemaVersion', 'id', 'key', removal ? 'published' : 'admittedChildId']) || raw.schemaVersion !== 1 || raw.id !== parentId
+    || parsedKey(raw.key)?.id !== parentId || expectedKey !== undefined && raw.key !== expectedKey
+    || !removal && !/^comment_[a-f0-9]{64}$/.test(raw.admittedChildId)) throw corrupt();
+  return { ...raw };
+}
 function content(kind, input) {
   if (['message', 'post', 'comment'].includes(kind)) {
     if (!exact(input, ['text'])) throw invalid();
@@ -357,9 +364,8 @@ export class PodGroupStore {
   async #legacyCertificate(podId, parentId, expectedKey) {
     const raw = await io(() => this.store.read(certificatePath(podId, parentId)));
     if (raw === null) return null;
-    if (!exact(raw, ['schemaVersion', 'id', 'key', 'admittedChildId']) || raw.schemaVersion !== 1 || raw.id !== parentId
-      || parsedKey(raw.key)?.id !== parentId || expectedKey !== undefined && raw.key !== expectedKey
-      || !/^comment_[a-f0-9]{64}$/.test(raw.admittedChildId)) throw corrupt();
+    parentCertificate(raw, parentId, expectedKey);
+    if (raw.published === true) return raw;
     const proof = await io(() => this.store.read(intentPath(podId, raw.admittedChildId)));
     if (admission(proof, parentId, raw.key, raw.admittedChildId, proof?.key).state !== 'admitted') throw corrupt();
     return raw;
@@ -368,11 +374,7 @@ export class PodGroupStore {
     const id = idFor(scope);
     await this.#change(certificatePath(scope.podId, scope.parentId), current => current ?? {
       schemaVersion: 1, id: scope.parentId, key: receipt.parentKey, admittedChildId: id,
-    }, raw => {
-      if (!exact(raw, ['schemaVersion', 'id', 'key', 'admittedChildId']) || raw.schemaVersion !== 1 || raw.id !== scope.parentId
-        || raw.key !== receipt.parentKey || !/^comment_[a-f0-9]{64}$/.test(raw.admittedChildId)) throw corrupt();
-      return { ...raw };
-    });
+    }, raw => parentCertificate(raw, scope.parentId, receipt.parentKey));
     await this.#legacyCertificate(scope.podId, scope.parentId, receipt.parentKey);
   }
   async #assertLegacyCommentStage(scope, authorizeParent) {
@@ -435,6 +437,7 @@ export class PodGroupStore {
     if (expectedKey !== undefined && row.key && row.key !== expectedKey) throw corrupt();
     if (captured.kind !== 'post') {
       const certificate = await this.#legacyCertificate(podId, id, row.key || expectedKey);
+      if (certificate && (!row.key || row.key !== certificate.key)) throw corrupt();
       if (row.state === 'erased') return certificate ? { removed: true } : null;
       const state = await io(() => this.store.read(bodyPath(podId, row.key).slice(0, -5) + '/state.json'));
       if (!['published', 'staged', 'erased'].includes(state) && state !== null) throw corrupt();
@@ -816,7 +819,7 @@ export class PodGroupStore {
   // needs current published evidence; a closed point supplies only an exact
   // retained-key drain route, never a claim of prior publication.
   async resolveRemoval(input, id) { return this.#resolveRemoval(input, id); }
-  async #resolveRemoval(input, id, expectedKey) {
+  async #resolveRemoval(input, id, expectedKey, publicationEvidence = false) {
     const scope = checkedScope(input), requested = captureGroupId({ podId: scope.podId, id, ...(scope.kind === 'comment' ? { parentId: scope.parentId } : {}) });
     if (requested.id !== idFor(scope) || requested.kind !== scope.kind) throw invalid();
     const raw = await io(() => this.store.read(locatorPath(scope)));
@@ -825,7 +828,7 @@ export class PodGroupStore {
     // A required original placement cannot follow a later locator to any
     // replacement body, even when that new key is otherwise well shaped.
     if (expectedKey !== undefined && found.key !== expectedKey) throw corrupt();
-    if (found.state === 'erased') return found.key ? { id: requested.id, key: found.key } : null;
+    if (found.state === 'erased') return found.key ? { id: requested.id, key: found.key, ...(publicationEvidence ? { wasPublished: false } : {}) } : null;
     if (scope.kind === 'post' && !found.published) return null;
     const body = await io(() => this.store.read(bodyPath(scope.podId, found.key)));
     const saved = body === null ? null : record(body, scope.podId, found.key);
@@ -837,14 +840,23 @@ export class PodGroupStore {
     const after = placement(afterRaw, requested.id);
     if (after.key !== found.key) throw corrupt();
     if (scope.kind === 'comment') await this.#assertCommentAdmission(scope, found.key);
-    return { id: requested.id, key: found.key };
+    return { id: requested.id, key: found.key, ...(publicationEvidence ? { wasPublished: true } : {}) };
   }
   async removePublished(input, original) {
     const { scope, placement: retained } = captureGroupRemoval(input, original);
     // Re-admit immediately before dispatch, still pinned to the supplied key.
-    const admitted = await this.#resolveRemoval(scope, retained.id, retained.key);
+    const admitted = await this.#resolveRemoval(scope, retained.id, retained.key, true);
     if (!admitted) throw unavailable();
     if (admitted.key !== retained.key) throw corrupt();
+    if (['message', 'meetup'].includes(scope.kind) && admitted.wasPublished) {
+      // This invocation observed the literal published body. Persist that
+      // payload-free fact before closure/drain so interrupted exact removal
+      // can recover it; an erased locator alone never mints publication proof.
+      await this.#change(certificatePath(scope.podId, retained.id), current => current ?? {
+        schemaVersion: 1, id: retained.id, key: retained.key, published: true,
+      }, raw => parentCertificate(raw, retained.id, retained.key));
+      await this.#legacyCertificate(scope.podId, retained.id, retained.key);
+    }
     const closed = await this.#change(locatorPath(scope), current => {
       if (current === null) throw corrupt();
       const found = placement(current, retained.id);

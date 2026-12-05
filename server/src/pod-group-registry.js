@@ -647,6 +647,11 @@ export class PodGroupRegistry {
   }
   async prepareMemberLiveEntry(requester, input) {
     const value = captureMemberLive(input, true);
+    const rootDiscussion = value.surface === 'discussions' && value.kind !== 'comment';
+    if (rootDiscussion && (await this.#discussionState(value.podId, value.id))?.removed) {
+      return this.#prepareMember(requester, value.podId, 'live-entry', [{ id: value.id, kind: value.kind, removed: true }], null,
+        { collection: 'discussions', liveBinding: JSON.stringify(value) });
+    }
     let found;
     try { found = await this.resolvePublished(value.podId, value.id, value.parentId); }
     catch (error) {
@@ -660,7 +665,7 @@ export class PodGroupRegistry {
     if (literal.podId !== value.podId || literal.kind !== value.kind || literal.parentId !== value.parentId
       || found.entry?.id !== value.id || found.entry.kind !== value.kind || found.entry.parentId !== value.parentId) throw corrupt();
     return this.#prepareMember(requester, value.podId, 'live-entry', [{ scope: literal, entry: found.entry }], null,
-      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+      { parentId: value.parentId, ...(rootDiscussion ? { collection: 'discussions' } : {}), liveBinding: JSON.stringify(value) });
   }
   prepareMemberMutation(requester, purpose, input, entry) {
     if (!['create', 'revise'].includes(purpose) || !ownerId(requester)) throw invalid();

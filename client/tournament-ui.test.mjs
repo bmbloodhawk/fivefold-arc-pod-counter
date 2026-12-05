@@ -63,7 +63,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -164,7 +164,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease),
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -687,9 +687,9 @@ test('actual replaced Table screen keeps tournament navigation and hides guest s
 
 const conversationPod = (id = 'pod_conversation') => ({ id, name: 'Friday Pod', kind: 'pod', me: 'member_alice', role: 'member', pendingGames: 0,
   members: [{ id: 'member_alice', name: 'Alice', status: 'active', provisional: true, ratedGames: 0, gamesPlayed: 0, wins: 0, rating: 1000 }] });
-async function conversationHub({ flag, mount, responseFor, seat = { code: null }, feedFlag, feedMount } = {}) {
+async function conversationHub({ flag, mount, responseFor, seat = { code: null }, feedFlag, feedMount, discussionsMount } = {}) {
   const pods = [conversationPod(), conversationPod('pod_other')], lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
-  const f = privateViewerHarness({ accountAccess: lease, tokenProvider: async () => 'account-token', currentSession: seat, mountPodConversation: mount, mountPodFeed: feedMount,
+  const f = privateViewerHarness({ accountAccess: lease, tokenProvider: async () => 'account-token', currentSession: seat, mountPodConversation: mount, mountPodFeed: feedMount, mountPodDiscussions: discussionsMount,
     responseFor: async (url, options) => {
       const result = await responseFor?.(url, options); if (result) return result;
       if (url === '/api/competitions/config') return recoveryResponse({ enabled: true, ...(flag === undefined ? {} : { podConversationEnabled: flag }), ...(feedFlag === undefined ? {} : { podFeedEnabled: feedFlag }) });
@@ -941,6 +941,16 @@ test('actual app opens Feed and Messages on their bounded recent pages with sepa
   assert.match(app, /handle:\s*podFeedRequests\.open\(podId,\s*\{\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
   assert.match(app, /handle:\s*podConversationRequests\.open\(podId,\s*\{\s*latest:\s*true,\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
   assert.match(app, /mountPodConversation:/); assert.match(app, /mountPodFeed:/);
+});
+
+test('both enabled Community sources open one Discussions owner without a Feed Messages choice', async () => {
+  let mounted, closed = 0;
+  const f = await conversationHub({ flag: true, feedFlag: true, mount: () => assert.fail('Legacy Messages mounted'), feedMount: () => assert.fail('Legacy Feed mounted'),
+    discussionsMount: value => { mounted = value; return { close() { closed++; } }; } });
+  const trigger = f.content.querySelector('#podConversation'); assert.equal(trigger.textContent, 'Discussions'); trigger.click(); await f.settle();
+  assert.equal(mounted.podId, 'pod_conversation'); assert.equal(mounted.showBack, false);
+  assert.equal(f.content.querySelector('#podConversationFeed'), null); assert.equal(f.content.querySelector('#podConversationMessages'), null);
+  f.hub.retirePodFeed(); assert.equal(closed, 1); assert.equal(mounted.isForeground(), false);
 });
 
 test('Pod discussion navigation defers Feed until Conversation and switches a single owner with scoped focus', async () => {

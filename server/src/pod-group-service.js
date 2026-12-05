@@ -330,7 +330,8 @@ export class PodGroupService {
     const value = captureMemberLive(input, true);
     return this.#run(subject, target, value.podId, false, 'live-entry',
       accountId => this.registry.prepareMemberLiveEntry(accountId, value),
-      (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: row(saved, accountId, admin) }),
+      (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
+        ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) }),
       { parentId: value.parentId, liveBinding: JSON.stringify(value) });
   }
 

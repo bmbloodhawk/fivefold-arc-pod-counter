@@ -34,6 +34,15 @@ test('Discussions route requires both capabilities and alone accepts mixed root 
   assert.equal((await podGroupRoute({ ...options, feedEnabled: false })).status, 404);
 });
 
+test('Feed legacy parent reply routes also require the Conversation capability before service work', async () => {
+  for (const prefix of ['message', 'plan']) {
+    const path = '/api/competitions/pods/pod_test/feed/posts/' + prefix + '_' + 'a'.repeat(64) + '/comments/history';
+    const result = await podGroupRoute({ req: { method: 'POST', url: path, headers: { 'content-type': 'application/json' } }, url: new URL('http://fixture' + path),
+      enabled: false, feedEnabled: true, verifySubject: noCall, readBody: noCall, admit: noCall, service: { comments: noCall } });
+    assert.equal(result.status, 404);
+  }
+});
+
 test('conversation HTTP disabled requests return no-store unavailable before auth body rate or service work', async () => {
   for (const enabled of [false, undefined, null, 'true', 1]) {
     const result = await podGroupRoute({ req: { method: 'POST', headers: { 'content-type': 'application/json' } },

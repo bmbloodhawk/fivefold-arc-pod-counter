@@ -110,6 +110,77 @@ function viewFixture(entries = [], { nextCursor = null, root: suppliedRoot, open
   const mount = options => mountPodGroupView({ root, handle, timer, createId: () => `view_request_${++ids}`, onBack: () => { backs++; }, ...options });
   return { document, root, handle, calls, behavior, timer, mount, setCurrent: value => { current = value; }, get backs() { return backs; } };
 }
+
+test('Discussions keeps anonymous markers in original physical order between mixed roots', async () => {
+  const first = viewEntry('a', 'Newest', { createdAt: 3000 }), last = { ...viewEntry('c', 'Old post', { createdAt: 1000 }), kind: 'post', id: 'post_' + 'c'.repeat(64) };
+  const marker = { id: 'plan_' + 'b'.repeat(64), kind: 'meetup', removed: true }, f = viewFixture([first, marker, last]);
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  assert.deepEqual(f.root.querySelector('.pod-group-history').children.map(el => el.dataset.entryId), [first.id, marker.id, last.id]);
+  assert.ok(viewButton(f.root, 'Replies')); assert.ok(f.root.textContent.includes('Discussions')); mounted.close();
+});
+
+test('Discussions refresh preserves a legacy reply composer node, draft, focus and caret', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]);
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); assert.ok(input); input.value = 'Unsent independent reply'; input.focus(); input.setSelectionRange(7, 7);
+  input.dispatchEvent({ type: 'input' });
+  f.behavior.history = async () => viewDTO([{ ...parent, revision: 2, content: { text: 'Changed root' } }]);
+  viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.equal(viewField(f.root, 'Reply'), input); assert.equal(input.value, 'Unsent independent reply'); assert.equal(f.document.activeElement, input);
+  assert.equal(input.selectionStart, 7); mounted.close(); assert.equal(input.value, '');
+});
+
+test('Discussions live root removal redacts the root while retaining the independent reply panel', async () => {
+  const parent = viewEntry('a', 'PRIVATE_REMOVED_ROOT'), f = viewFixture([parent]); let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false,
+    entries: [{ ...viewEntry('b', 'Independent public reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId }], nextCursor: null } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click(); await settleView();
+  const panel = f.root.querySelector('.pod-replies'); assert.ok(panel);
+  hooks.onEntry({ id: parent.id, kind: 'message', removed: true }); await settleView();
+  assert.equal(f.root.querySelector('.pod-replies'), panel); assert.equal(panel.hidden, false);
+  assert.equal(f.root.textContent.includes('PRIVATE_REMOVED_ROOT'), false); assert.ok(f.root.textContent.includes('Independent public reply'));
+  assert.equal(viewField(f.root, 'Reply').disabled, true); mounted.close();
+});
+
+test('Discussions local root removal keeps the public reply thread and reply mutations use the shared owner', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), child = { ...viewEntry('b', 'Independent reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId: parent.id };
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [child], nextCursor: null } });
+  const created = [];
+  f.handle.createComment = async (parentId, input) => { created.push({ parentId, input }); return { ...viewDTO([]), data: { podId: 'pod_view', parentId,
+    entry: { ...child, id: 'comment_' + 'c'.repeat(64), content: input.content } } }; };
+  f.handle.removeComment = async (parentId, id) => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, id, removed: true } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'New reply'; input.dispatchEvent({ type: 'input' }); input.form.requestSubmit(); await settleView();
+  assert.equal(created[0].parentId, parent.id); assert.equal(input.value, ''); assert.ok(f.root.textContent.includes('New reply'));
+  viewButton(f.root, 'Remove reply').click(); await settleView(); assert.equal(f.root.textContent.includes('Independent reply'), false);
+  const panel = f.root.querySelector('.pod-replies'); viewButton(f.root, 'Remove').click(); await settleView();
+  assert.equal(f.root.querySelector('.pod-replies'), panel); assert.equal(panel.hidden, false); assert.ok(f.root.textContent.includes('New reply')); mounted.close();
+});
+
+test('Discussions selected-parent live reply survives an older held reply-page response and keeps focused controls connected', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView(); let hooks;
+  f.handle.comments = () => held.promise; f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click();
+  const child = { ...viewEntry('b', 'Live reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId: parent.id };
+  hooks.onEntry(child); held.resolve({ ...viewDTO([]), data: { podId: 'pod_view', parentId: parent.id, parentRemoved: false, entries: [], nextCursor: null } }); await settleView();
+  assert.ok(f.root.textContent.includes('Live reply'));
+  const edit = viewButton(f.root, 'Edit reply'); edit.focus();
+  hooks.onEntry({ ...child, id: 'comment_' + 'c'.repeat(64), content: { text: 'Another live reply' } }); await settleView();
+  assert.equal(f.document.activeElement, edit); assert.equal(edit.isConnected, true); mounted.close();
+});
+
+test('Discussions latest history settlement keeps a reply draft that became protected while the read waited', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView();
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Protected draft'; input.dispatchEvent({ type: 'input' });
+  f.behavior.history = () => held.promise; viewButton(f.root, 'Refresh').click();
+  held.resolve(viewDTO([viewEntry('d', 'Other root')])); await settleView();
+  assert.equal(viewField(f.root, 'Reply'), input); assert.equal(input.value, 'Protected draft'); assert.ok(f.root.textContent.includes('Close replies')); mounted.close();
+});
 test('meetup time resolves US repeated time only with an explicit earlier or later choice', () => {
   assert.throws(() => resolveMeetupTime('2026-11-01', '01:30', 'America/Los_Angeles'));
   assert.equal(resolveMeetupTime('2026-11-01', '01:30', 'America/Los_Angeles', 'earlier'), Date.UTC(2026, 10, 1, 8, 30));

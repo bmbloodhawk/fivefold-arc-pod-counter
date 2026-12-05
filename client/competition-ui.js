@@ -340,7 +340,7 @@ export function createCompetitionHub(adapter) {
     const pod = await request(route('pod', id));
     if (navigation !== navigationEpoch) return;
     const ranked = pod.members.filter(row => row.status === 'active');
-    draw(pod.name, `<div class="competition-actions pod-overview-actions">${button('podPlay', 'Play', true)}${(podConversationEnabled && typeof adapter.mountPodConversation === 'function') || (podFeedEnabled && typeof adapter.mountPodFeed === 'function') ? button('podConversation', 'Conversation') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
+    draw(pod.name, `<div class="competition-actions pod-overview-actions">${button('podPlay', 'Play', true)}${(podConversationEnabled && typeof adapter.mountPodConversation === 'function') || (podFeedEnabled && typeof adapter.mountPodFeed === 'function') ? button('podConversation', 'Discussions') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
       <div class="competition-actions pod-overview-secondary">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
       ${ranked.length === 1 ? '<p class="competition-help">Invite your group, then create a Table or join your host’s Table by code. Guests can also play.</p>' : ''}
       <ol class="competition-ranks">${ranked.map((row, i) => `<li><span class="competition-rank">${i + 1}</span><span><strong>${escape(row.name)}${row.id === pod.me ? ' · You' : ''}</strong><small>${row.provisional ? `Provisional · ${row.ratedGames}/10 rated games` : `${row.gamesPlayed} games · ${row.wins} wins`}</small></span><b>${Math.round(row.rating)}</b></li>`).join('')}</ol>
@@ -354,8 +354,9 @@ export function createCompetitionHub(adapter) {
   function conversationScreen(pod, selection) {
     const feedAvailable = podFeedEnabled && typeof adapter.mountPodFeed === 'function';
     const messagesAvailable = podConversationEnabled && typeof adapter.mountPodConversation === 'function';
+    const discussionsAvailable = feedAvailable && messagesAvailable && typeof adapter.mountPodDiscussions === 'function';
     if (!feedAvailable && !messagesAvailable) return;
-    const selected = selection === 'messages' && messagesAvailable ? 'messages' : feedAvailable ? 'feed' : 'messages';
+    const selected = discussionsAvailable ? 'discussions' : selection === 'messages' && messagesAvailable ? 'messages' : feedAvailable ? 'feed' : 'messages';
     const returnToPod = async () => {
       const navigation = navigationEpoch;
       await podScreen(pod.id);
@@ -363,7 +364,7 @@ export function createCompetitionHub(adapter) {
     };
     const choice = (id, label, value) => `<button type="button" id="${id}" class="secondary-action pod-discussion-choice" aria-pressed="${selected === value}">${label}</button>`;
     draw(pod.name, `<section class="pod-discussion">
-      ${feedAvailable && messagesAvailable ? `<div class="pod-discussion-switch" role="group" aria-label="Conversation views">${choice('podConversationFeed', 'Feed', 'feed')}${choice('podConversationMessages', 'Messages', 'messages')}</div>` : ''}
+      ${!discussionsAvailable && feedAvailable && messagesAvailable ? `<div class="pod-discussion-switch" role="group" aria-label="Conversation views">${choice('podConversationFeed', 'Feed', 'feed')}${choice('podConversationMessages', 'Messages', 'messages')}</div>` : ''}
       <div id="podConversationSurface" class="pod-discussion-surface" data-surface="${selected}"></div></section>`, returnToPod);
     const root = content.querySelector('#podConversationSurface');
     const navigation = navigationEpoch, stamp = viewStamp;
@@ -399,11 +400,11 @@ export function createCompetitionHub(adapter) {
     }
     try {
       const options = { root, podId: pod.id, showBack: false, isForeground: current, onBack, onUnavailable };
-      if (selected === 'messages' && podChallengesEnabled) {
+      if (selected !== 'feed' && podChallengesEnabled) {
         options.challengeContext = { viewerMemberId: pod.me,
           members: pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name })) };
       }
-      mounted = selected === 'feed' ? adapter.mountPodFeed(options) : adapter.mountPodConversation(options);
+      mounted = selected === 'discussions' ? adapter.mountPodDiscussions(options) : selected === 'feed' ? adapter.mountPodFeed(options) : adapter.mountPodConversation(options);
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch {
       if (conversation === owner) conversation = null;
@@ -412,6 +413,7 @@ export function createCompetitionHub(adapter) {
       throw new Error('Conversation could not open. Use Back and try again.');
     }
     if (!current()) dispose();
+    else if (discussionsAvailable) { root.tabIndex = -1; root.focus({ preventScroll: true }); }
     else if (feedAvailable && messagesAvailable) content.querySelector(selected === 'feed' ? '#podConversationFeed' : '#podConversationMessages')?.focus();
   }
   async function activityScreen(pod) {
@@ -1119,8 +1121,8 @@ export function createCompetitionHub(adapter) {
   });
   return {
     init, isOpen: () => dialog.open, openSpectator,
-    retirePodConversation: () => { if (conversation?.surface === 'messages') retireConversation(); },
-    retirePodFeed: () => { if (conversation?.surface === 'feed') retireConversation(); },
+    retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
+    retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     async returnToTournament() { if (context?.linked && context.canAccess && context.kind === 'tournament') await run(() => eventScreen(context.id)); },
     async openTournamentClock() { if (context?.linked && context.canAccess && context.kind === 'tournament' && context.assignmentId) await run(() => clockScreen(context.id, context.assignmentId)); },
     observeTable(snapshot) {

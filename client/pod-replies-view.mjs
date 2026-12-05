@@ -1,0 +1,143 @@
+let nextId = 0;
+
+// A retained card controller; the enclosing Discussions view owns the lease,
+// mutation/retry, live subscription, scroll window and all teardown.
+export function createPodReplies({ row, handle, node, button, live, canRead, canMutate, run, createId, changed, select } = {}) {
+  let closed = false, expanded = false, reading = false, selected = false, missed = false, generation = 0, parent = row, entries = [], trail = [null], nextCursor = null, edit = null;
+  const doc = node('div').ownerDocument, forms = new Set(), rowButtons = new Set(), cards = new Map(), incoming = new Map();
+  const panel = node('section', undefined, 'pod-replies'), notice = node('p'), list = node('ol', undefined, 'pod-feed-list'), editor = node('div');
+  panel.id = 'pod-replies-' + ++nextId; panel.hidden = true; panel.setAttribute('aria-label', 'Replies'); notice.setAttribute('role', 'status');
+  const here = () => !closed && live();
+  function control(label, action) { const el = button(label, () => { if (here() && !el.disabled && el.getAttribute('aria-disabled') !== 'true') action(); }); return el; }
+  const toggle = control('Replies', () => {
+    if (reading || !canRead()) return;
+    expanded = !expanded; panel.hidden = !expanded; toggle.setAttribute('aria-expanded', String(expanded));
+    select(expanded ? owner : null); changed(); if (expanded) void load(trail);
+  });
+  toggle.setAttribute('aria-controls', panel.id); toggle.setAttribute('aria-expanded', 'false');
+  const older = control('Older replies', () => { if (nextCursor) void load([...trail, nextCursor].slice(-20)); });
+  const newer = control('Newer replies', () => { if (trail.length > 1) void load(trail.slice(0, -1)); });
+  const refresh = control('Refresh replies', () => { void load(trail); });
+  const nav = node('div', undefined, 'pod-feed-actions'); nav.append(newer, refresh, older);
+  function disabled(el, value) { el.disabled = value && doc.activeElement !== el; if (value) el.setAttribute('aria-disabled', 'true'); else el.removeAttribute('aria-disabled'); }
+  function controls(blocked = false) {
+    if (closed) return;
+    const busy = blocked || reading;
+    for (const el of [toggle, refresh, ...rowButtons]) disabled(el, busy);
+    disabled(newer, busy || trail.length === 1); disabled(older, busy || !nextCursor); newer.hidden = trail.length === 1; older.hidden = !nextCursor;
+    for (const model of forms) { disabled(model.submit, busy || !model.row && parent.removed); model.input.disabled = !model.row && parent.removed === true; }
+  }
+  function clearEdit() { if (edit) { edit.input.value = ''; forms.delete(edit); } edit = null; editor.replaceChildren(); }
+  function form(saved) {
+    const el = node('form', undefined, 'pod-feed-form'), label = node('label', saved ? 'Edit reply' : 'Reply'), input = node('textarea');
+    input.id = 'pod-reply-text-' + ++nextId; input.name = 'text'; input.rows = 2; input.required = true; input.maxLength = 8192; input.value = saved?.content.text ?? '';
+    label.htmlFor = input.id; label.setAttribute('for', input.id);
+    const submit = node('button', saved ? 'Save reply' : 'Post reply', 'primary-action'); submit.type = 'submit';
+    el.setAttribute('aria-label', saved ? 'Edit reply' : 'Write a reply'); el.append(label, input, submit);
+    const model = { form: el, input, submit, row: saved, version: 0, composing: false }; forms.add(model);
+    input.addEventListener('input', () => { model.version++; input.removeAttribute('aria-invalid'); });
+    el.addEventListener('compositionstart', () => { model.version++; model.composing = true; });
+    el.addEventListener('compositionend', () => { model.version++; model.composing = false; });
+    el.addEventListener('submit', event => {
+      event.preventDefault(); if (!here() || reading || !canMutate() || model.composing || !model.row && parent.removed) return;
+      const text = input.value; if (!text.trim()) { input.setAttribute('aria-invalid', 'true'); input.focus(); return; }
+      const version = model.version, content = { text }, requestId = createId();
+      run({ operation: 'reply', reply: owner, send: () => model.row
+        ? handle.editComment(parent.id, model.row.id, { requestId, expectedRevision: model.row.revision, content })
+        : handle.createComment(parent.id, { createRequestId: requestId, content }), received: data => {
+        receive(data.entry);
+        if (!forms.has(model)) return;
+        if (version !== model.version || model.composing || input.value !== text) { if (model.row) model.row = data.entry; return; }
+        if (model.row) clearEdit(); else input.value = '';
+      } });
+    });
+    if (saved) el.append(control('Discard reply edit', () => { if (canMutate()) clearEdit(); }));
+    return model;
+  }
+  const composer = form();
+  function draw() {
+    const scroller = panel.closest?.('.competition-content'), active = doc.activeElement, viewport = scroller?.getBoundingClientRect();
+    const anchor = viewport && [...list.children].find(item => item.getBoundingClientRect().bottom > viewport.top);
+    const anchorTop = anchor?.getBoundingClientRect().top, activeAction = list.contains(active) ? active.getAttribute('aria-label') : null;
+    const activeId = activeAction ? active.closest('article')?.dataset.replyId : null;
+    rowButtons.clear();
+    const nodes = entries.map(saved => {
+      const cached = cards.get(saved.id);
+      if (cached?.row === saved) { for (const el of cached.buttons) rowButtons.add(el); return cached.item; }
+      const item = node('li'), article = node('article', undefined, 'pod-feed-comment'); article.dataset.replyId = saved.id;
+      const meta = node('div', undefined, 'pod-feed-meta'), stamp = node('time', new Date(saved.createdAt).toLocaleString(undefined,
+        { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })); stamp.dateTime = new Date(saved.createdAt).toISOString();
+      meta.append(node('strong', saved.author.label), stamp); article.append(meta, node('p', saved.content.text, 'pod-feed-text'));
+      const actions = node('div', undefined, 'pod-feed-actions');
+      if (saved.isMine && saved.actions.edit) {
+        const editButton = control('Edit reply', () => { if (!canMutate()) return; clearEdit(); edit = form(saved); editor.append(edit.form); edit.input.focus(); controls(); });
+        editButton.setAttribute('aria-label', 'Edit reply by ' + saved.author.label); actions.append(editButton); rowButtons.add(editButton);
+      }
+      if (saved.actions.remove) {
+        const remove = control('Remove reply', () => { if (!canMutate()) return;
+          run({ operation: 'reply', reply: owner, send: () => handle.removeComment(parent.id, saved.id), received: () => {
+            entries = entries.filter(value => value.id !== saved.id); if (edit?.row.id === saved.id) clearEdit(); draw();
+          } });
+        });
+        remove.setAttribute('aria-label', 'Remove reply by ' + saved.author.label); actions.append(remove); rowButtons.add(remove);
+      }
+      article.append(actions); item.append(article); cards.set(saved.id, { row: saved, item, buttons: [...actions.children] }); return item;
+    });
+    if (!nodes.length) nodes.push(node('li', 'No replies on this page.'));
+    for (const item of [...list.children]) if (!nodes.includes(item)) item.remove();
+    const focused = nodes.find(item => item.contains(doc.activeElement));
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const item = nodes[index], next = nodes[index + 1] ?? null;
+      if (item !== focused && (item.parentNode !== list || list.children[[...list.children].indexOf(item) + 1] !== next)) {
+        if (item.parentNode === list && typeof list.moveBefore === 'function') list.moveBefore(item, next); else list.insertBefore(item, next);
+      }
+    }
+    for (const id of cards.keys()) if (!entries.some(saved => saved.id === id)) cards.delete(id);
+    if (activeAction && !active.isConnected) cards.get(activeId)?.buttons.find(el => el.getAttribute('aria-label') === activeAction)?.focus({ preventScroll: true });
+    if (scroller && anchor?.isConnected && anchorTop !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    controls();
+  }
+  function receive(saved) {
+    if (!here() || saved.parentId !== parent.id || saved.kind !== 'comment') return;
+    if (reading) {
+      const current = incoming.get(saved.id); if (!current || current.revision < saved.revision) incoming.set(saved.id, saved);
+      if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed = true; notice.textContent = 'More replies may be available. Refresh replies to check.'; }
+      return;
+    }
+    const current = entries.find(value => value.id === saved.id); if (current?.revision > saved.revision) return;
+    if (current) entries = entries.map(value => value.id === saved.id ? saved : value);
+    else if (trail.length === 1 && entries.length < 20) entries = [...entries, saved];
+    else { missed = true; notice.textContent = 'More replies may be available. Refresh replies to check.'; return; }
+    draw();
+  }
+  async function load(position) {
+    if (!here() || reading || !canRead()) return;
+    const token = ++generation; reading = true; missed = false; changed(); controls(); notice.textContent = 'Loading replies…';
+    try {
+      const result = await handle.comments(parent.id, { limit: 5, cursor: position.at(-1) });
+      if (!here() || token !== generation) return;
+      entries = result.data.entries; trail = position; nextCursor = result.data.nextCursor;
+      if (result.data.parentRemoved) { update({ id: parent.id, kind: parent.kind, removed: true }); changed({ parentRemoved: parent.id }); }
+      draw(); notice.textContent = result.data.parentRemoved ? 'This item was removed. Existing replies remain available.'
+        : missed ? 'More replies may be available. Refresh replies to check.' : selected ? '' : 'Live replies follow the last opened thread. Refresh replies to check this thread.';
+    } catch { if (here() && token === generation) notice.textContent = 'Could not load replies. Choose Refresh replies to try again.'; }
+    finally { if (here() && token === generation) {
+      reading = false; const queued = [...incoming.values()]; incoming.clear(); for (const saved of queued) receive(saved);
+      controls(); changed();
+    } }
+  }
+  function update(value) {
+    parent = value;
+    if (parent.removed) { composer.input.value = ''; notice.textContent = 'This item was removed. Existing replies remain available.'; }
+    controls();
+  }
+  function close() {
+    if (closed) return; closed = true; generation++; entries = [];
+    for (const model of forms) model.input.value = ''; forms.clear(); rowButtons.clear(); cards.clear(); incoming.clear(); panel.replaceChildren(); panel.remove();
+  }
+  panel.append(nav, notice, list, editor, composer.form);
+  const owner = { panel, toggle, close, controls, receive, update, get parentId() { return parent.id; }, get reading() { return reading; },
+    get expanded() { return expanded; }, get protected() { return expanded || [...forms].some(model => model.input.value || model.composing || model.form.contains(doc.activeElement)); },
+    selected(value) { selected = value; if (expanded && !value) notice.textContent = 'Live replies follow the last opened thread. Refresh replies to check this thread.'; } };
+  return owner;
+}

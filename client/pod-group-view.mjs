@@ -1,4 +1,5 @@
 import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
+import { createPodReplies } from './pod-replies-view.mjs?v=1';
 
 const mounted = new WeakMap();
 const places = { 'public-venue': 'Public venue', 'private-area': 'General area', remote: 'Remote service' };
@@ -58,12 +59,16 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, discussions = false } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
+  const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
   let invitation = null;
+  let selectedReplies = null;
+  const replies = new Map(), order = new Map();
+  const repliesReading = () => [...replies.values()].some(value => value.reading);
   const incoming = new Map(), removedIds = new Set(), articles = new Map();
   function node(tag, value, className) {
     const el = doc.createElement(tag);
@@ -82,10 +87,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const historyStatus = node('p'); historyStatus.setAttribute('role', 'status');
   const delivery = node('p', '', 'pod-group-text'); delivery.hidden = true;
   const list = node('div', undefined, 'pod-group-history');
-  list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', 'Conversation history');
+  list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', discussions ? 'Discussions history' : 'Conversation history');
   const pagination = node('div', undefined, 'pod-group-pagination');
   const editor = node('div', undefined, 'pod-group-editor');
-  const historyEnd = node('p', 'You reached the beginning of this conversation.'); historyEnd.tabIndex = -1;
+  const historyEnd = node('p', discussions ? 'You reached the beginning of these discussions.' : 'You reached the beginning of this conversation.'); historyEnd.tabIndex = -1;
   const forms = new Set(), rowControls = [];
   let owner;
   function release(callback) {
@@ -94,6 +99,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function close() {
     if (closed) return;
     closed = true; uiEpoch++; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear();
+    for (const thread of replies.values()) thread.close(); replies.clear(); order.clear(); selectedReplies = null;
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
@@ -129,9 +135,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function missed() { noticeVersion++; streamNotice.textContent = 'Live updates may be missing. Choose Refresh to check this page.'; }
   function mergeEntry(saved, includeNew = true) {
+    if (discussions && saved.kind === 'comment') { replies.get(saved.parentId)?.receive(saved); return; }
     if (removedIds.has(saved.id)) return;
     const current = entries.find(row => row.id === saved.id) ?? recent.find(row => row.id === saved.id);
-    if (current && current.revision > saved.revision) return;
+    if (discussions && saved.removed && !current) { missed(); return; }
+    if (current?.removed && !saved.removed || !saved.removed && current?.revision > saved.revision) return;
     if (entries.some(row => row.id === saved.id)) entries = entries.map(row => row.id === saved.id ? saved : row);
     else if (recent.some(row => row.id === saved.id)) recent = recent.map(row => row.id === saved.id ? saved : row);
     else if (includeNew) {
@@ -154,9 +162,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     stopStream(); const generation = streamGeneration;
     const current = () => live() && generation === streamGeneration;
     try {
-      const lease = handle.subscribe({}, {
+      const selected = selectedReplies;
+      const lease = handle.subscribe(selected ? { parentId: selected.parentId } : {}, {
         onEntry(row) {
           if (!current() || removedIds.has(row.id)) return;
+          if (row.kind === 'comment' && (!discussions || selectedReplies !== selected || selected?.parentId !== row.parentId)) return;
           if (physicalRead || reading) {
             const buffered = incoming.get(row.id);
             if (!buffered || buffered.revision < row.revision) incoming.set(row.id, row);
@@ -181,8 +191,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function visibility() { live(); }
   const refresh = button('Refresh', () => load('latest'));
   const older = button('Load older', () => { if (nextCursor) load('older'); });
-  const continuation = button('Continue to older messages', () => { if (nextCursor && physicalPages.length >= HISTORY_WINDOW_PAGES) load('continue'); });
-  const newer = button('Newer messages', () => { if (trail.length > 1) load('newer'); });
+  const continuation = button('Continue to older ' + historyLabel, () => { if (nextCursor && physicalPages.length >= HISTORY_WINDOW_PAGES) load('continue'); });
+  const newer = button('Newer ' + historyLabel, () => { if (trail.length > 1) load('newer'); });
   const retry = button('Retry same request', () => { if (uncertain) run(uncertain, true); });
   function disable(el, value) {
     // Native disable blurs a focused button. Its handler also checks the busy
@@ -192,7 +202,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function controls() {
     if (!live()) return;
-    const busy = !ready || reading || Boolean(action);
+    const busy = !ready || reading || repliesReading() || Boolean(action);
     if (invitation) {
       for (const el of invitation.panel.querySelectorAll('button,select')) disable(el, busy || Boolean(uncertain) && el !== invitation.retry);
       invitation.retry.hidden = !uncertain || uncertain.invitation !== invitation;
@@ -211,6 +221,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     retry.hidden = !uncertain || Boolean(uncertain.invitation); disable(retry, busy);
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
     for (const form of forms) disable(form.submit, busy || Boolean(uncertain));
+    for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain) || Boolean(physicalRead));
     stopOlder?.check?.();
   }
   function field(label, el, form, name) {
@@ -230,14 +241,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     edit = null; editor.replaceChildren();
   }
   function makeForm(kind, row) {
-    const form = node('form', undefined, kind === 'message' ? 'pod-group-composer' : 'pod-group-meetup');
-    const title = row ? (kind === 'message' ? 'Edit message' : 'Edit meetup') : (kind === 'message' ? 'Post a message' : 'Announce a meetup');
+    const textKind = kind === 'message' || kind === 'post';
+    const form = node('form', undefined, textKind ? 'pod-group-composer' : 'pod-group-meetup');
+    const title = row ? (textKind ? discussions ? 'Edit post' : 'Edit message' : 'Edit meetup') : (textKind ? discussions ? 'Share a post' : 'Post a message' : 'Announce a meetup');
     form.setAttribute('aria-label', title); form.append(node('h3', title));
     const inputs = {};
     const add = (label, name, input) => { inputs[name] = field(label, input, form, name); return input; };
     const input = (label, name, type) => { const el = node('input'); el.type = type; el.required = true; return add(label, name, el); };
-    if (kind === 'message') {
-      const el = add('Message', 'text', node('textarea')); el.required = true; el.maxLength = 8192; el.value = row?.content.text ?? '';
+    if (textKind) {
+      const el = add(discussions ? 'Post' : 'Message', 'text', node('textarea')); el.required = true; el.maxLength = 8192; el.value = row?.content.text ?? '';
     } else {
       input('Meetup title', 'title', 'text').maxLength = 160;
       input('Date', 'date', 'date'); input('Time', 'time', 'time').step = '0.001';
@@ -255,7 +267,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         inputs.placeKind.value = body.place.kind; inputs.placeLabel.value = body.place.label;
       }
     }
-    const submit = node('button', row ? 'Save changes' : kind === 'message' ? 'Post message' : 'Post meetup');
+    const submit = node('button', row ? 'Save changes' : textKind ? discussions ? 'Post' : 'Post message' : 'Post meetup');
     submit.type = 'submit'; form.append(submit);
     const model = { form, submit, inputs, kind, row, composing: false, version: 0,
       originalDate: inputs.date?.value, originalTime: inputs.time?.value };
@@ -272,7 +284,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function submittedContent(model) {
     const { inputs, row } = model;
-    if (model.kind === 'message') return { text: inputs.text.value };
+    if (model.kind === 'message' || model.kind === 'post') return { text: inputs.text.value };
     const timeZone = inputs.timeZone.value.trim();
     const unchanged = row && row.content.timeZone === timeZone && model.originalDate === inputs.date.value
       && model.originalTime === inputs.time.value && !inputs.fold.value;
@@ -282,7 +294,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   const signature = model => JSON.stringify(Object.values(model.inputs).map(el => el.value));
   function submitForm(model) {
-    if (!ready || reading || action || uncertain) return;
+    if (!ready || reading || repliesReading() || action || uncertain) return;
     let body;
     try { body = submittedContent(model); }
     catch (error) { if (live()) { uiEpoch++; status.textContent = error.message; } return; }
@@ -302,7 +314,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         return;
       }
       if (row) endEdit();
-      else if (model.kind === 'message') model.inputs.text.value = '';
+      else if (model.kind === 'message' || model.kind === 'post') model.inputs.text.value = '';
       else {
         for (const name of ['title', 'date', 'time', 'fold', 'placeLabel']) model.inputs[name].value = '';
       }
@@ -397,6 +409,35 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     else { panel.tabIndex = -1; panel.focus(); void check(); }
   }
 
+  function visibleRows() {
+    if (!discussions) return [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    for (const row of [...entries, ...recent]) if (!row.removed) order.set(row.id, row.createdAt);
+    const compare = (left, right) => (order.get(right.id) ?? 0) - (order.get(left.id) ?? 0) || (left.id < right.id ? 1 : left.id > right.id ? -1 : 0);
+    const ids = new Set(entries.map(row => row.id)), incoming = recent.filter(row => !ids.has(row.id)).sort(compare), result = [];
+    for (const row of entries) {
+      if (order.has(row.id)) while (incoming.length && compare(incoming[0], row) <= 0) result.push(incoming.shift());
+      result.push(row);
+    }
+    return [...result, ...incoming];
+  }
+  function replyController(row) {
+    let thread = replies.get(row.id);
+    if (!thread) {
+      thread = createPodReplies({ row, handle, node, button, live, createId, run,
+        canRead: () => live() && ready && !physicalRead && !reading && !action && !uncertain && !repliesReading(),
+        canMutate: () => live() && ready && !reading && !action && !uncertain && !repliesReading(),
+        changed: detail => {
+          if (detail?.parentRemoved) { mergeEntry({ id: row.id, kind: row.kind, removed: true }); drawRows(); }
+          controls();
+        }, select: value => {
+          if (value) selectedReplies = value; else if (selectedReplies === thread) selectedReplies = null;
+          for (const current of replies.values()) current.selected(current === selectedReplies);
+          startStream();
+        } });
+      replies.set(row.id, thread);
+    }
+    thread.update(row); return thread;
+  }
   function drawRows({ clearHistoryStatus = false } = {}) {
     if (!live()) return;
     const scroll = list.scrollTop, scrollRoot = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
@@ -407,15 +448,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     };
     const visible = [...list.children].find(el => el.dataset.entryId && intersectsHost(el));
     const anchorId = visible?.dataset.entryId, anchorTop = visible?.getBoundingClientRect?.().top;
-    const draft = intersectsHost(focused) && [...forms].some(model => model.form.contains(focused)) ? focused : null;
+    const draft = intersectsHost(focused) && ([...forms].some(model => model.form.contains(focused))
+      || discussions && [...replies.values()].some(thread => thread.panel.contains(focused))) ? focused : null;
     const draftTop = draft?.getBoundingClientRect?.().top;
     const controlTop = intersectsHost(focused) && (focused === older || focused === continuation || invitation?.panel.contains(focused)) ? focused.getBoundingClientRect?.().top : undefined;
     const restore = rowControls.includes(focused) ? { id: focused.dataset.entryId, action: focused.textContent } : null;
     // Keep anchor priority from before a loading notice changes the layout.
     if (clearHistoryStatus) historyStatus.textContent = '';
     rowControls.length = 0;
-    const rows = [...recent, ...entries].sort((a, b) => b.createdAt - a.createdAt
-      || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    const rows = visibleRows();
     if (invitation && !rows.some(row => row.id === invitation.row.id && row.revision === invitation.row.revision && row.content.status === 'scheduled')) {
       if (uncertain?.invitation === invitation || action?.invitation === invitation) { unavailable(); return; }
       invitation.panel.remove(); invitation = null;
@@ -425,9 +466,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const cached = articles.get(row.id);
       if (cached?.row === row) { rowControls.push(...cached.controls); return cached.item; }
       const item = node('article'); item.dataset.entryId = row.id;
-      item.append(node('strong', row.author.label));
-      if (row.kind === 'message') item.append(node('p', row.content.text, 'pod-group-text'));
-      else {
+      item.append(node('strong', row.removed ? 'Post removed' : row.author.label));
+      if (!row.removed && discussions) { const stamp = node('time', new Date(row.createdAt).toLocaleString(undefined,
+        { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })); stamp.dateTime = new Date(row.createdAt).toISOString(); item.append(stamp); }
+      if (!row.removed && ['message', 'post'].includes(row.kind)) item.append(node('p', row.content.text, 'pod-group-text'));
+      else if (!row.removed) {
         const body = row.content, wall = wallFields(formatter(body.timeZone), body.startsAt);
         const offset = new Intl.DateTimeFormat('en', { timeZone: body.timeZone, timeZoneName: 'shortOffset' })
           .formatToParts(body.startsAt).find(part => part.type === 'timeZoneName').value;
@@ -439,18 +482,29 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const actions = node('div', undefined, 'pod-group-actions');
       function addAction(label, operation) {
         const el = button(label, () => {
-          if (!reading && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation(el);
+          if (!reading && !repliesReading() && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation(el);
         });
         el.dataset.entryId = row.id; actions.append(el); rowControls.push(el);
       }
-      if (challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
+      if (!row.removed && challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
         addAction(row.isMine ? 'Invite a player' : 'Private invitation', trigger => openInvitation(row, trigger));
       }
-      if (row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
+      if (!row.removed && row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
       if (row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && row.actions.cancel) addAction('Cancel meetup', () => run({ operation: 'cancel',
         send: () => handle.cancel(row.id, { requestId: createId(), expectedRevision: row.revision }) }));
-      if (row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
+      if (!row.removed && row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
       item.append(actions);
+      if (discussions) {
+        const thread = replyController(row); actions.append(thread.toggle);
+        if (cached?.item.parentNode === list) {
+          const protectedNodes = new Set([thread.panel, invitation?.row.id === row.id ? invitation.panel : null]);
+          for (const child of [...cached.item.children]) if (!protectedNodes.has(child)) child.remove();
+          const before = [...cached.item.children].find(child => protectedNodes.has(child)) ?? null;
+          for (const child of [...item.children]) cached.item.insertBefore(child, before);
+          articles.set(row.id, { row, item: cached.item, controls: [...actions.children] }); return cached.item;
+        }
+        item.append(thread.panel);
+      }
       if (invitation?.row.id === row.id && panelArticle?.parentNode === list) {
         // Keep the open picker and its focused control connected during a live update.
         for (const child of [...panelArticle.children]) if (child !== invitation.panel) child.remove();
@@ -459,10 +513,17 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       articles.set(row.id, { row, item, controls: [...actions.children] }); return item;
     });
-    if (!nodes.length) nodes.push(node('p', 'No messages in this window.'));
+    if (!nodes.length) nodes.push(node('p', 'No ' + historyLabel + ' in this window.'));
     for (const old of [...list.children]) if (!nodes.includes(old)) old.remove();
-    for (let index = 0; index < nodes.length; index++) if (list.children[index] !== nodes[index]) list.insertBefore(nodes[index], list.children[index] ?? null);
-    const shown = new Set(rows.map(row => row.id)); for (const id of articles.keys()) if (!shown.has(id)) articles.delete(id);
+    const focusedNode = nodes.find(el => el.contains(doc.activeElement));
+    for (let index = nodes.length - 1; index >= 0; index--) {
+      const item = nodes[index], next = nodes[index + 1] ?? null;
+      if (item !== focusedNode && (item.parentNode !== list || list.children[[...list.children].indexOf(item) + 1] !== next)) {
+        if (item.parentNode === list && typeof list.moveBefore === 'function') list.moveBefore(item, next); else list.insertBefore(item, next);
+      }
+    }
+    const shown = new Set(rows.map(row => row.id));
+    for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
     if (live()) {
       list.scrollTop = scroll;
@@ -488,11 +549,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     recent = recent.filter(row => !received.has(row.id));
     // Receipt/live overlays remain separately bounded and never alter the cursor.
     for (const row of recent) if (!entries.some(value => value.id === row.id) && !received.has(row.id)) merged.delete(row.id);
-    entries = [...merged.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+    entries = discussions ? [...merged.values()] : [...merged.values()].sort((a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
   }
   const rollingPause = 'Older loading paused to preserve visible or protected messages. Scroll farther, finish the edit or close the invitation, or use Continue to older messages.';
   function protectedRow(id) {
-    return edit?.row.id === id || invitation?.row.id === id || articles.get(id)?.item.contains(doc.activeElement);
+    return edit?.row.id === id || invitation?.row.id === id || replies.get(id)?.protected || articles.get(id)?.item.contains(doc.activeElement);
   }
   function canTrimNewerPage(additional = []) {
     if (physicalPages.length < HISTORY_WINDOW_PAGES) return true;
@@ -509,8 +570,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     });
   }
   async function load(mode) {
-    if (!live() || physicalRead || reading || action || mode !== 'latest' && uncertain) return false;
-    if ((mode === 'continue' || mode === 'newer') && (edit || invitation)) {
+    if (!live() || physicalRead || reading || repliesReading() || action || mode !== 'latest' && uncertain) return false;
+    if ((mode === 'continue' || mode === 'newer') && (edit || invitation || [...replies.values()].some(thread => thread.protected))) {
       status.textContent = 'Finish or discard your edit and close the invitation before changing history windows.'; return false;
     }
     const position = mode === 'latest' ? [null] : mode === 'newer' ? trail.slice(0, -1) : mode === 'continue' ? [...trail, nextCursor].slice(-20) : trail;
@@ -524,6 +585,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor });
       if (!live() || token.epoch !== uiEpoch) return false;
+      if (mode !== 'older' && [...replies].some(([id, thread]) => thread.protected && !result.data.entries.some(row => row.id === id))) {
+        status.textContent = 'Close replies and finish or clear reply drafts before changing this history window.'; return false;
+      }
       const ids = [...new Set(result.data.entries.map(row => row.id))];
       if (mode === 'older') {
         if (!canTrimNewerPage(ids)) { historyStatus.textContent = rollingPause; return false; }
@@ -563,7 +627,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
   }
   async function run(job, again = false) {
-    if (!live() || !ready || action || reading || (uncertain && (!again || job !== uncertain))) return;
+    if (!live() || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
     uiEpoch++; action = job; controls();
     if (job.invitation) job.invitation.notice.textContent = again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
     let revealId;
@@ -576,15 +640,21 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const result = await (again ? handle.retry() : job.send());
       if (!live() || action !== job) return;
       uncertain = null;
+      if (job.reply) { job.received(result.data); if (live()) status.textContent = 'Reply saved.'; return; }
       if (job.operation === 'changeChallenge') {
         if (job.invitation === invitation) job.received(result.data);
         if (live() && invitation === job.invitation) job.invitation.notice.textContent = 'Private invitation updated.';
         return;
       }
       if (job.operation === 'remove') {
-        rememberRemoved(result.data.id);
-        entries = entries.filter(row => row.id !== result.data.id);
-        recent = recent.filter(row => row.id !== result.data.id);
+        if (discussions) {
+          const previous = entries.find(row => row.id === result.data.id) ?? recent.find(row => row.id === result.data.id);
+          if (previous) mergeEntry({ id: previous.id, kind: previous.kind, removed: true });
+        } else {
+          rememberRemoved(result.data.id);
+          entries = entries.filter(row => row.id !== result.data.id);
+          recent = recent.filter(row => row.id !== result.data.id);
+        }
         if (edit?.row.id === result.data.id) endEdit();
       } else {
         const saved = result.data.entry;
@@ -638,16 +708,16 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
   pagination.append(newer, refresh);
-  const messageComposer = makeForm('message'), meetupComposer = makeForm('meetup');
+  const messageComposer = makeForm(discussions ? 'post' : 'message'), meetupComposer = makeForm('meetup');
   const composeShortcuts = node('div', undefined, 'pod-group-actions');
-  composeShortcuts.append(button('Write message', () => { messageComposer.inputs.text.focus(); messageComposer.form.scrollIntoView({ block: 'nearest' }); }),
+  composeShortcuts.append(button(discussions ? 'Write post' : 'Write message', () => { messageComposer.inputs.text.focus(); messageComposer.form.scrollIntoView({ block: 'nearest' }); }),
     button('Announce meetup', () => { meetupComposer.inputs.title.focus(); meetupComposer.form.scrollIntoView({ block: 'nearest' }); }));
   if (showBack) section.append(button('Back', () => { close(); onBack?.(); }));
-  const heading = showBack ? node('h2', 'Conversation') : node('h3', 'Messages');
+  const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
   section.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     messageComposer.form, meetupComposer.form);
   stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
-    canLoad: () => live() && ready && !physicalRead && !reading && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
+    canLoad: () => live() && ready && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older') });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);

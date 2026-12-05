@@ -42,10 +42,11 @@ function authorized(value, subscriber) {
 }
 function recipientEntry(value, subscriber, event) {
   const result = structuredClone(value), parentId = event.kind === 'comment' ? event.parentId : undefined;
+  const marker = subscriber.surface === 'discussions' && !parentId && exact(result.data?.entry, ['id', 'kind', 'removed']) && result.data.entry.removed === true;
   if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== subscriber.target
     || !exact(result.data, ['podId', 'entry', ...(parentId ? ['parentId'] : [])]) || result.data.podId !== subscriber.podId
     || result.data.parentId !== parentId || result.data.entry?.id !== event.id || result.data.entry.kind !== event.kind
-    || !memberRow(subscriber.podId, result.data.entry, ['post', 'comment'].includes(event.kind), parentId)) throw new TypeError('Invalid live receipt.');
+    || !marker && !memberRow(subscriber.podId, result.data.entry, ['post', 'comment'].includes(event.kind), parentId)) throw new TypeError('Invalid live receipt.');
   return result.data.entry;
 }
 
@@ -144,6 +145,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       if (subscriber.closed) return true;
       if (!exact(body, ['targetAccountId', ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
         || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
+      if (surface === 'feed' && body.parentId && !body.parentId.startsWith('post_') && enabled('conversation') !== true) return json(res, 404, 'GROUP_ROUTE_UNAVAILABLE');
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
       subscriber.context = { podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) };
       let result;

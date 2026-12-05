@@ -242,6 +242,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
   const route = discussions ? parts.length === 1 ? parts[0] === 'open' ? discussionOpen : parts[0] === 'history' ? discussionHistory : null : null
     : (feed ? matchFeed : match)(parts, req.method);
+  if (feed && parts[2] === 'comments' && !postKey.test(parts[1]) && enabled !== true) return missing();
   if (!route || (route === participation || route === changeParticipation) && challengeEnabled !== true) return missing();
   if (route.method !== req.method) return error(405, 'GROUP_HTTP_METHOD', 'Unsupported conversation method.');
   if (typeof verifySubject !== 'function' || typeof readBody !== 'function' || typeof admit !== 'function'

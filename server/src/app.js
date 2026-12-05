@@ -2424,9 +2424,12 @@ export function createRealtimeServer(options = {}) {
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
           if (conversation) {
             json(res, conversation.status, conversation.data, conversation.headers);
-            if (conversation.status === 201) {
+            if ([200, 201].includes(conversation.status) && conversation.data.data.entry) {
               const { podId, entry } = conversation.data.data;
               podLive.publish({ podId, kind: entry.kind, id: entry.id, ...(entry.parentId ? { parentId: entry.parentId } : {}) });
+            } else if (conversation.status === 200 && req.method === 'DELETE' && conversation.data.data.removed === true) {
+              const { podId, id, parentId } = conversation.data.data, prefix = id.slice(0, id.indexOf('_'));
+              podLive.publish({ podId, id, kind: prefix === 'plan' ? 'meetup' : prefix, ...(parentId ? { parentId } : {}) });
             }
             return;
           }

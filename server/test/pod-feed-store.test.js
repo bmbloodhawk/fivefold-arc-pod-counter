@@ -113,6 +113,13 @@ test('unified raw key merge consumes sparse ties without refill or skipping the 
   assert.ok(f.store.pages.every(page => page.limit === 1 && page.direction === 'desc'));
 });
 
+test('certified legacy publication rejects a lost empty canonical placement instead of borrowing its certificate key', async () => {
+  const f = await fixture(), parentScope = scope('message', 'cert_empty_parent'), parent = await f.publish(parentScope);
+  await f.publish(scope('comment', 'cert_empty_child', { parentId: parent.id }), 'Independent reply'); await f.point.erase(parentScope);
+  f.store.values.set(locator(parentScope), { schemaVersion: 1, state: 'erased', key: '' });
+  await assert.rejects(f.point.discussionCandidates('pod_feed'), { code: 'GROUP_CONTENT_STORAGE' });
+});
+
 test('separate feed and thread pages retain anonymous published-parent stubs and independent reply edits', async () => {
   const f = await fixture(), parentScope = scope(), parent = await f.publish(parentScope, 'PRIVATE_PARENT_TEXT');
   const childScope = scope('comment', 'retained_child_0001', { parentId: parent.id, ownerId: 'acct_bob' }); const child = await f.publish(childScope, 'Independent reply');
@@ -230,6 +237,22 @@ test('native legacy erasure beats held same-byte admission CAS and stages no pub
   await entered.promise; try { await f.right.erase(parentScope); } finally { release.resolve(); }
   await denied; assert.ok(f.database.conflicts > 0); assert.equal(await f.right.readPublished(child), null);
   assert.equal(await f.right.observePost('pod_feed', parent.id), null);
+});
+
+test('native explicit legacy removal certifies a published empty thread and recovers lost certificate ACK without certifying staged cleanup', { timeout: 15000 }, async t => {
+  const f = await native(t), parentScope = scope('message', 'native_empty_remove');
+  await f.left.stage(parentScope, { text: 'PRIVATE_EMPTY_ROOT' }); const parent = await f.left.publish(parentScope, 1);
+  const original = await f.left.resolveRemoval(parentScope, parent.id), update = f.leftStore.update.bind(f.leftStore); let lost = false;
+  f.leftStore.update = async (path, change) => { const result = await update(path, change);
+    if (!lost && path.endsWith('/parent.json')) { lost = true; throw new Error('Lost certificate ACK'); } return result; };
+  await assert.rejects(f.left.removePublished(parentScope, original), { code: 'GROUP_CONTENT_STORAGE' }); assert.equal(lost, true);
+  const receipt = await f.right.removePublished(parentScope, original); await f.right.finalizeRemoval(parentScope, original, receipt);
+  assert.deepEqual(await f.right.observePost('pod_feed', parent.id), { removed: true });
+  const retry = await f.right.removePublished(parentScope, original); await f.right.finalizeRemoval(parentScope, original, retry);
+  const stagedScope = scope('message', 'native_staged_remove'), staged = await f.right.stage(stagedScope, { text: 'Never published' });
+  await f.right.erase(stagedScope); const drain = await f.right.resolveRemoval(stagedScope, staged.id);
+  await f.right.removePublished(stagedScope, drain);
+  assert.equal(await f.right.observePost('pod_feed', staged.id), null);
 });
 
 test('native parent erasure beats a held admission PUT with actual REST412 and no fresh reply publication', { timeout: 15000 }, async t => {

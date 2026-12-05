@@ -81,6 +81,31 @@ test('App mounts the actual conversation only with working privacy and checks th
   assert.equal((await request(conversation(f.pod, 'history'), { method: 'POST', token: 'bob', input: { targetAccountId: f.alice } })).status, 409);
 });
 
+test('actual app mutations publish freshly authorized Discussions edits and anonymous removed roots', { timeout: 20000 }, async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const created = await request(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, 'PRIVATE_ROOT_BEFORE_EDIT') });
+  const root = created.data.data.entry, parentPath = `/api/competitions/pods/${f.pod}/feed/posts/${root.id}/comments`;
+  assert.equal((await request(parentPath, { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId: randomUUID(), content: { text: 'Independent reply' } } })).status, 201);
+  const controller = new AbortController(); t.after(() => controller.abort());
+  const stream = await fetch(request.origin + `/api/competitions/pods/${f.pod}/discussions/events`, { method: 'POST', signal: controller.signal,
+    headers: { authorization: 'Bearer bob', 'content-type': 'application/json' }, body: JSON.stringify({ targetAccountId: f.bob, parentId: root.id }) });
+  assert.equal(stream.status, 200); const reader = stream.body.getReader(), decoder = new TextDecoder(); let buffer = '';
+  async function nextEntry() {
+    const timeout = setTimeout(() => controller.abort(), 3000);
+    try { for (;;) {
+      let cut; while ((cut = buffer.indexOf('\n\n')) !== -1) { const frame = JSON.parse(buffer.slice(0, cut).replace(/^data: /, '')); buffer = buffer.slice(cut + 2); if (frame.type === 'entry') return frame.entry; }
+      const value = await reader.read(); if (value.done) throw new Error('Live stream ended before mutation delivery'); buffer += decoder.decode(value.value, { stream: true });
+    } } finally { clearTimeout(timeout); }
+  }
+  const editedFrame = nextEntry();
+  const edited = await request(conversation(f.pod, 'entries/' + root.id), { method: 'PATCH', input: { targetAccountId: f.alice, requestId: randomUUID(), expectedRevision: 1, content: { text: 'Edited root' } } });
+  assert.equal(edited.status, 200); assert.equal((await editedFrame).content.text, 'Edited root');
+  const removedFrame = nextEntry();
+  assert.equal((await request(conversation(f.pod, 'entries/' + root.id), { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+  assert.deepEqual(await removedFrame, { id: root.id, kind: 'message', removed: true });
+  controller.abort(); await reader.cancel().catch(() => {}); reader.releaseLock();
+});
+
 test('An incompatible injected Pod domain cannot advertise or expose Conversation', async t => {
   const f = await fixture(t);
   const request = await f.open({ competitions: new Competitions({ store: f.competitionStore }) });

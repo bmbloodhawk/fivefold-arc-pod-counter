@@ -52,6 +52,14 @@ test('Discussions live delivers all root kinds and only replies for the explicit
   root.res.end(); thread.res.end();
 });
 
+test('Feed legacy thread live requires both source capabilities while ordinary post thread remains Feed only', async () => {
+  const f = fixture({ enabled: surface => surface === 'feed' });
+  for (const parentId of ['message_' + 'a'.repeat(64), 'plan_' + 'b'.repeat(64)]) {
+    const { res } = await f.open('feed', { targetAccountId: 'acct_alice', parentId }); assert.equal(res.statusCode, 404);
+  }
+  const ordinary = await f.open('feed', { targetAccountId: 'acct_alice', parentId: 'post_' + 'a'.repeat(64) }); assert.equal(ordinary.res.statusCode, 200); ordinary.res.end();
+});
+
 test('live route claims only exact enabled POST paths with bearer JSON and rejects extras before source work', async () => {
   const f = fixture();
   for (const body of [null, [], {}, { targetAccountId: 'acct_alice', ownerId: 'acct_bob' }, { targetAccountId: 'acct_alice', parentId: 'post_' + 'a'.repeat(64) }]) {
