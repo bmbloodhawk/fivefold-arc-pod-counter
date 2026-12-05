@@ -2,38 +2,48 @@ export const HISTORY_OPEN_SIZE = 1;
 export const HISTORY_BATCH_SIZE = 3;
 export const HISTORY_WINDOW_PAGES = 5;
 
-// Load on deliberate movement toward the boundary. Layout, focus and a short
-// page can all put the button on screen without the user asking for more.
-export function watchOlderBoundary({ root, boundary, canLoad, load }) {
+// Feed loads on deliberate movement. Messages can opt into a bounded buffer:
+// paint first, then fill the viewport plus one viewport of reading ahead.
+export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = false }) {
   const scroller = root.closest?.('.competition-content');
   const win = root.ownerDocument?.defaultView;
   if (!scroller || !win?.requestAnimationFrame) return () => {};
 
   let disposed = false, frame, spent = true, lastWheel = -Infinity, validUntil = -Infinity, touch;
+  let budget = HISTORY_WINDOW_PAGES - 1, pending = false, previousScroll = scroller.scrollTop;
   const listeners = [];
   const listen = (type, handler, target = scroller) => {
     target.addEventListener(type, handler, { passive: true });
     listeners.push([target, type, handler]);
   };
   function disarm() {
-    spent = true; touch = null; validUntil = -Infinity;
+    spent = true; touch = null; validUntil = -Infinity; previousScroll = scroller.scrollTop;
   }
   function nearBoundary() {
     const edge = boundary.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
-    return edge.bottom >= viewport.top && edge.top <= viewport.bottom + 96;
+    const ahead = buffer ? Math.max(96, viewport.bottom - viewport.top) : 96;
+    return edge.bottom >= viewport.top && edge.top <= viewport.bottom + ahead;
   }
-  function consider() {
-    if (disposed || spent || frame !== undefined || boundary.hidden || !boundary.isConnected) return;
+  function consider(automatic = false) {
+    if (disposed || pending || (automatic ? !buffer || budget <= 0 : spent)
+      || frame !== undefined || boundary.hidden || !boundary.isConnected) return;
     // A large wheel step can carry an already visible button above the viewport in one frame.
     const startedNear = nearBoundary();
-    frame = win.requestAnimationFrame(() => {
+    const attempt = () => {
       frame = undefined;
-      if (disposed || spent || boundary.hidden || !boundary.isConnected) return;
+      if (disposed || pending || (automatic ? budget <= 0 : spent) || boundary.hidden || !boundary.isConnected) return;
       if (!canLoad()) { disarm(); return; }
       if (!startedNear && !nearBoundary()) return;
       spent = true;
-      load();
-    });
+      if (!buffer) { load(); return; }
+      budget = Math.max(0, budget - 1); pending = true;
+      Promise.resolve().then(load).then(ok => { if (ok !== true) budget = 0; }, () => { budget = 0; }).finally(() => {
+        pending = false; disarm(); consider(true);
+      });
+    };
+    // An RAF callback precedes paint; the second frame gives the first row an
+    // actual paint opportunity before starting any automatic API work.
+    frame = win.requestAnimationFrame(automatic ? () => { frame = win.requestAnimationFrame(attempt); } : attempt);
   }
   function usableTarget(target) {
     return (target === scroller || root.contains(target))
@@ -71,10 +81,20 @@ export function watchOlderBoundary({ root, boundary, canLoad, load }) {
     spent = false; validUntil = event.timeStamp + 450;
     consider();
   });
-  listen('scroll', event => { if (event.timeStamp <= validUntil) consider(); });
-  return () => {
+  listen('scroll', event => {
+    const top = scroller.scrollTop;
+    if (buffer && !pending && event.timeStamp <= validUntil && top > previousScroll) budget = HISTORY_WINDOW_PAGES - 1;
+    previousScroll = top;
+    if (event.timeStamp <= validUntil) { consider(); if (buffer) consider(true); }
+  });
+  const stop = () => {
     disposed = true;
     if (frame !== undefined) win.cancelAnimationFrame?.(frame);
     for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
   };
+  if (buffer) {
+    stop.check = () => { previousScroll = scroller.scrollTop; consider(true); };
+    stop.pauseBuffer = () => { budget = 0; };
+  }
+  return stop;
 }

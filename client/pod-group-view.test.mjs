@@ -544,6 +544,96 @@ test('A private ambiguous reply offers the same attempt in its own panel and cle
   mounted.close();
 });
 
+function bufferedMessagesFixture(entries, { rowHeight = 180, ...options } = {}) {
+  const f = viewFixture(entries, options), frames = new Map(); let sequence = 0;
+  f.root.className = 'competition-content'; f.root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });
+  f.document.defaultView.requestAnimationFrame = callback => { frames.set(++sequence, callback); return sequence; };
+  f.document.defaultView.cancelAnimationFrame = id => frames.delete(id);
+  const create = f.document.createElement.bind(f.document); f.document.createElement = tag => {
+    const el = create(tag), original = el.getBoundingClientRect.bind(el);
+    el.getBoundingClientRect = () => {
+      const rows = f.root.querySelectorAll('article');
+      if (tag === 'article') { const top = 100 + rows.indexOf(el) * rowHeight - f.root.scrollTop; return { top, bottom: top + rowHeight }; }
+      if (el.textContent === 'Load older') { const top = 100 + rows.length * rowHeight - f.root.scrollTop; return { top, bottom: top + 44 }; }
+      return original();
+    };
+    return el;
+  };
+  const paint = async () => { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); await settleView(); };
+  const fill = async () => { for (let i = 0; i < 16; i++) await paint(); };
+  return { ...f, paint, fill, frames };
+}
+
+test('Messages shows both of two messages automatically after first-row paint and preserves draft focus', async () => {
+  const first = viewEntry('a', 'Newest', { createdAt: 2000 }), second = viewEntry('b', 'Second', { createdAt: 1000 });
+  const f = bufferedMessagesFixture([first], { nextCursor: 'second' }), gate = deferredView(); f.behavior.history = () => gate.promise;
+  const mounted = f.mount(); await mounted.ready;
+  assert.equal(f.root.querySelectorAll('article').length, 1); assert.equal(f.calls.history.length, 0);
+  const draft = viewField(f.root, 'Message'); draft.value = 'Unsent 日本'; draft.focus(); draft.setSelectionRange(2, 5);
+  await f.paint(); assert.equal(f.calls.history.length, 0); await f.paint(); assert.equal(f.calls.history.length, 1);
+  viewButton(f.root, 'Load older').click(); await f.paint(); assert.equal(f.calls.history.length, 1);
+  gate.resolve(viewDTO([second])); await f.fill();
+  assert.deepEqual(f.root.querySelectorAll('article').map(el => el.dataset.entryId), [first.id, second.id]);
+  assert.equal(viewButton(f.root, 'Load older').hidden, true); assert.equal(f.calls.history.length, 1);
+  assert.equal(f.document.activeElement, draft); assert.equal(draft.value, 'Unsent 日本'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 5]); mounted.close();
+});
+
+test('Messages automatic buffer adapts to long rows and caps short or empty pages at four reads', async t => {
+  for (const [name, rowHeight, empty, expected] of [['long', 700, false, 1], ['short', 40, false, 4], ['empty', 40, true, 4]]) await t.test(name, async () => {
+    const f = bufferedMessagesFixture([viewEntry('a', 'Newest', { createdAt: 20000 })], { nextCursor: 'page-1', rowHeight });
+    f.behavior.history = async () => viewDTO(empty ? [] : Array.from({ length: 3 }, (_, i) => viewEntry(String.fromCharCode(98 + f.calls.history.length * 3 + i), 'Older', { createdAt: 19000 - f.calls.history.length * 100 - i })), 'page-' + (f.calls.history.length + 1));
+    const mounted = f.mount(); await mounted.ready; await f.fill(); assert.equal(f.calls.history.length, expected);
+    assert.equal(f.root.querySelectorAll('article').length, empty ? 1 : 1 + expected * 3); await f.fill(); assert.equal(f.calls.history.length, expected); mounted.close();
+  });
+});
+
+test('Messages automatic failure waits for manual retry and keeps the exact cursor', async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'failed-cursor' });
+  f.behavior.history = async () => { throw new Error('Controlled failure'); };
+  const mounted = f.mount(); await mounted.ready; await f.fill(); assert.equal(f.calls.history.length, 1);
+  assert.ok(f.root.textContent.includes('Could not load older')); await f.fill(); assert.equal(f.calls.history.length, 1);
+  f.behavior.history = async options => { assert.equal(options.cursor, 'failed-cursor'); return viewDTO([viewEntry('b', 'Manual retry')]); };
+  viewButton(f.root, 'Load older').click(); await settleView(); await f.fill(); assert.equal(f.calls.history.length, 2); assert.ok(f.root.textContent.includes('Manual retry')); mounted.close();
+});
+
+test('Messages stale automatic read cannot restart a chain after a newer send changes the epoch', async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'old-cursor' }), gate = deferredView(); f.behavior.history = () => gate.promise;
+  const mounted = f.mount(); await mounted.ready; await f.paint(); await f.paint(); assert.equal(f.calls.history.length, 1);
+  const draft = viewField(f.root, 'Message'); draft.value = 'New send'; draft.form.requestSubmit(); await settleView();
+  gate.resolve(viewDTO([viewEntry('b', 'Stale older')], 'next-cursor')); await f.fill();
+  assert.equal(f.calls.history.length, 1); assert.equal(f.root.textContent.includes('Stale older'), false); assert.ok(f.root.textContent.includes('New send')); mounted.close();
+});
+
+test('Messages captures anchor priority before a loading notice moves a focused draft', async t => {
+  for (const visible of [false, true]) await t.test('draft initially visible=' + visible, async () => {
+  const first = viewEntry('a', 'Reading newest', { createdAt: 3000 }), peer = viewEntry('b', 'Live peer', { createdAt: 4000 }), older = viewEntry('c', 'Older', { createdAt: 2000 });
+  const f = bufferedMessagesFixture([first], { nextCursor: 'older' }), gate = deferredView(); let stream;
+  f.handle.subscribe = (_scope, callbacks) => { stream = callbacks; return { close() {} }; }; f.behavior.history = () => gate.promise;
+  const mounted = f.mount(); await mounted.ready; await f.paint(); await f.paint(); assert.equal(f.calls.history.length, 1);
+  const status = f.root.querySelectorAll('[role="status"]')[1], draft = viewField(f.root, 'Message'), list = f.root.querySelector('.pod-group-history');
+  draft.getBoundingClientRect = () => { const top = (visible ? 300 : 400) + list.children.length * 180 + (status.textContent ? 48 : 0) - f.root.scrollTop; return { top, bottom: top + 80 }; };
+  draft.value = 'Retained near-edge draft'; draft.focus(); draft.setSelectionRange(9, 9);
+  const reader = list.children[0], before = reader.getBoundingClientRect().top, draftBefore = draft.getBoundingClientRect().top; assert.equal(draftBefore, visible ? 528 : 628);
+  stream.onEntry(peer); gate.resolve(viewDTO([older])); await f.fill();
+  if (visible) assert.equal(draft.getBoundingClientRect().top, draftBefore);
+  else { assert.equal(reader.getBoundingClientRect().top, before); assert.equal(f.root.scrollTop, 180); }
+  assert.equal(f.document.activeElement, draft); assert.equal(draft.value, 'Retained near-edge draft'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [9, 9]); mounted.close();
+  });
+});
+
+test('Messages held automatic reads cannot repaint or continue after account, navigation or visibility retirement', async t => {
+  for (const kind of ['account', 'navigation', 'hidden', 'background']) await t.test(kind, async () => {
+    const f = bufferedMessagesFixture([viewEntry('a', 'Private newest')], { nextCursor: 'old-cursor' }), gate = deferredView(); f.behavior.history = () => gate.promise;
+    let foreground = true; const mounted = f.mount({ isForeground: () => foreground }); await mounted.ready; await f.paint(); await f.paint(); assert.equal(f.calls.history.length, 1);
+    if (kind === 'account') f.setCurrent(false);
+    if (kind === 'navigation') mounted.close();
+    if (kind === 'hidden') { f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' }); }
+    if (kind === 'background') foreground = false;
+    gate.resolve(viewDTO([viewEntry('b', 'Private late')], 'next-cursor')); await f.fill();
+    assert.equal(f.calls.history.length, 1); assert.equal(f.root.textContent, ''); assert.equal(f.frames.size, 0); assert.equal(f.calls.close, 1);
+  });
+});
+
 test('Messages renders an already descending latest open immediately without a second physical read', { timeout: 5000 }, async () => {
   const newest = viewEntry('a', 'Latest first', { createdAt: 3000 }), older = viewEntry('b', 'Latest second', { createdAt: 2000 });
   const f = viewFixture([newest, older], { nextCursor: 'physical-open' }); f.behavior.history = () => assert.fail('Opening fetched history again.');
@@ -714,12 +804,13 @@ function rollingMessagesFixture({ meetup = false } = {}) {
   const page = number => viewEntry('b', 'Physical page ' + number, { createdAt: 10000 - number * 100 });
   f.behavior.history = async () => { const value = page(f.calls.history.length); value.id = 'message_' + f.calls.history.length.toString(16).padStart(64, '0'); return viewDTO([value], 'physical-' + (f.calls.history.length + 1)); };
   const gesture = async stamp => { f.root.dispatchEvent({ type: 'wheel', deltaY: 40, deltaX: 0, timeStamp: stamp }); const callbacks = [...frames.values()]; frames.clear(); for (const callback of callbacks) callback(); await settleView(); };
-  return { ...f, initial, gesture, stream: () => stream };
+  const fill = async () => { for (let i = 0; i < 12; i++) { const callbacks = [...frames.values()]; frames.clear(); callbacks.forEach(callback => callback()); await settleView(); } assert.equal(f.calls.history.length, 4); };
+  return { ...f, initial, gesture, fill, stream: () => stream };
 }
 
 test('Messages a fifth fresh older gesture rolls one safely offscreen physical page with stable overlap', { timeout: 5000 }, async () => {
   const f = rollingMessagesFixture(), mounted = f.mount(); await mounted.ready;
-  for (let index = 0; index < 4; index++) await f.gesture(1000 + index * 500);
+  await f.fill();
   const list = f.root.querySelector('.pod-group-history'); f.root.scrollTop = 400; const reader = list.children[4], before = reader.getBoundingClientRect().top, gate = deferredView();
   f.behavior.history = () => gate.promise; await f.gesture(4000); assert.equal(f.calls.history.length, 5); assert.equal(list.children.length, 5); assert.ok(f.root.textContent.includes('Newest physical page'));
   gate.resolve(viewDTO([viewEntry('c', 'Next rolling page', { createdAt: 9000 })], 'physical-6')); await settleView();
@@ -731,7 +822,7 @@ test('Messages a fifth fresh older gesture rolls one safely offscreen physical p
 
 test('Messages rolling trim pauses for a protected newest-page edit until a new deliberate gesture', async () => {
   const f = rollingMessagesFixture(), mounted = f.mount(); await mounted.ready;
-  for (let index = 0; index < 4; index++) await f.gesture(1000 + index * 500);
+  await f.fill();
   viewButton(f.root, 'Edit').click(); const editor = viewButton(f.root, 'Save changes').form; viewField(editor, 'Message').value = 'Protected draft'; f.root.scrollTop = 400;
   await f.gesture(4000); assert.equal(f.calls.history.length, 4); assert.equal(viewButton(f.root, 'Load older').hidden, false); assert.ok(f.root.textContent.includes('paused')); assert.equal(viewButton(f.root, 'Save changes').form, editor);
   viewButton(f.root, 'Discard edit').click(); await settleView(); assert.equal(f.calls.history.length, 4); await f.gesture(5000); assert.equal(f.calls.history.length, 5); mounted.close();
@@ -739,7 +830,7 @@ test('Messages rolling trim pauses for a protected newest-page edit until a new 
 
 test('Messages a held rolling read rechecks visibility and keeps its original cursor when eviction becomes unsafe', async () => {
   const f = rollingMessagesFixture(), mounted = f.mount(); await mounted.ready;
-  for (let index = 0; index < 4; index++) await f.gesture(1000 + index * 500);
+  await f.fill();
   f.root.scrollTop = 400; const gate = deferredView(); f.behavior.history = () => gate.promise; await f.gesture(4000); assert.equal(f.calls.history.length, 5);
   f.root.scrollTop = 0; gate.resolve(viewDTO([viewEntry('c', 'Deferred rolling page')], 'physical-6')); await settleView();
   assert.ok(f.root.textContent.includes('Newest physical page')); assert.equal(f.root.textContent.includes('Deferred rolling page'), false); assert.ok(f.root.textContent.includes('paused'));
@@ -748,7 +839,7 @@ test('Messages a held rolling read rechecks visibility and keeps its original cu
 
 test('Messages rolling cannot evict an offscreen focused retained row control', async () => {
   const f = rollingMessagesFixture(), mounted = f.mount(); await mounted.ready;
-  for (let index = 0; index < 4; index++) await f.gesture(1000 + index * 500);
+  await f.fill();
   const focused = viewButton(f.root, 'Edit'); focused.focus(); f.root.scrollTop = 400; await f.gesture(4000);
   assert.equal(f.calls.history.length, 4); assert.equal(f.document.activeElement, focused); assert.equal(focused.isConnected, true); assert.ok(f.root.textContent.includes('paused'));
   const composer = viewField(f.root, 'Message'); composer.value = 'Preserved global draft'; composer.focus(); composer.setSelectionRange(9, 9); await f.gesture(5000);
@@ -758,7 +849,7 @@ test('Messages rolling cannot evict an offscreen focused retained row control', 
 test('Messages rolling rechecks a private invitation opened while the safe older read is held', async () => {
   const f = rollingMessagesFixture({ meetup: true }), mounted = f.mount({ challengeContext: { viewerMemberId: 'member_a', members: [{ id: 'member_b', name: 'Bob' }] } }); await mounted.ready;
   f.handle.challengeState = async (_id, input) => ({ data: { memberId: input.memberId, state: 'available', version: 1 } });
-  for (let index = 0; index < 4; index++) await f.gesture(1000 + index * 500);
+  await f.fill();
   f.root.scrollTop = 400; const gate = deferredView(); f.behavior.history = () => gate.promise; await f.gesture(4000); assert.equal(f.calls.history.length, 5);
   viewButton(f.root, 'Invite a player').click(); const picker = f.root.querySelector('select[name="challengeMember"]'); picker.value = 'member_b'; picker.focus();
   gate.resolve(viewDTO([viewEntry('e', 'Unsafe invitation eviction')], 'physical-6')); await settleView();
