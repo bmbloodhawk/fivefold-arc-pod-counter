@@ -111,6 +111,106 @@ function viewFixture(entries = [], { nextCursor = null, root: suppliedRoot, open
   return { document, root, handle, calls, behavior, timer, mount, setCurrent: value => { current = value; }, get backs() { return backs; } };
 }
 
+test('Discussions composers start hidden and their named buttons reveal only the matching form', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true });
+  const post = f.root.querySelector('.pod-group-composer'), meetup = f.root.querySelector('.pod-group-meetup');
+  const share = viewButton(f.root, 'Share a post'), announce = viewButton(f.root, 'Announce a meetup');
+  assert.ok(share); assert.ok(announce); assert.equal(post.hidden, true); assert.equal(meetup.hidden, true);
+  await mounted.ready;
+  for (const [trigger, form] of [[share, post], [announce, meetup]]) {
+    assert.equal(trigger.type, 'button'); assert.equal(trigger.getAttribute('aria-expanded'), 'false');
+    assert.equal(f.document.getElementById(trigger.getAttribute('aria-controls')), form);
+  }
+  assert.notEqual(post.id, meetup.id);
+  share.click(); assert.equal(post.hidden, false); assert.equal(meetup.hidden, true);
+  assert.equal(share.getAttribute('aria-expanded'), 'true'); assert.equal(f.document.activeElement, viewField(post, 'Post'));
+  share.click(); announce.click(); assert.equal(post.hidden, true); assert.equal(meetup.hidden, false);
+  assert.equal(announce.getAttribute('aria-expanded'), 'true'); assert.equal(f.document.activeElement, viewField(meetup, 'Meetup title'));
+  assert.equal(f.calls.create.length, 0); assert.equal(f.calls.history.length, 0); mounted.close();
+});
+
+test('Discussions toggling and switching composers retains the same nodes and independent unsent drafts', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
+  const share = viewButton(f.root, 'Share a post'), announce = viewButton(f.root, 'Announce a meetup');
+  share.click(); const post = viewField(f.root, 'Post'); post.value = 'Unsent post'; post.setSelectionRange(2, 6);
+  share.click(); assert.equal(post.form.hidden, true); assert.equal(f.document.activeElement, share);
+  announce.click(); const title = viewField(f.root, 'Meetup title'); title.value = 'Unsent meetup';
+  const fields = title.form.querySelectorAll('input,select'); const values = fields.map((field, index) => field.value = 'draft_' + index);
+  announce.click(); assert.equal(title.form.hidden, true); assert.equal(f.document.activeElement, announce);
+  share.click(); assert.equal(viewField(f.root, 'Post'), post); assert.equal(post.value, 'Unsent post');
+  assert.deepEqual([post.selectionStart, post.selectionEnd], [2, 6]);
+  announce.click(); assert.equal(viewField(f.root, 'Meetup title'), title); assert.deepEqual(fields.map(field => field.value), values);
+  assert.equal(post.form.hidden, false); assert.equal(title.form.hidden, false); mounted.close();
+});
+
+for (const gesture of ['Refresh', 'Load older']) test(`Discussions live updates and held ${gesture} settle rows while retaining disclosure and focused draft`, async () => {
+  const f = viewFixture([viewEntry('a', 'Root')], { nextCursor: 'older_1' }), held = deferredView(); let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  const share = viewButton(f.root, 'Share a post'), announce = viewButton(f.root, 'Announce a meetup');
+  share.click(); const post = viewField(f.root, 'Post'); post.value = 'Keep writing'; post.setSelectionRange(3, 3);
+  hooks.onEntry(viewEntry('b', 'Live root')); assert.equal(f.document.activeElement, post);
+  f.behavior.history = () => held.promise; viewButton(f.root, gesture).click();
+  announce.click(); announce.click(); held.resolve(viewDTO([viewEntry('c', 'Refreshed root')])); await settleView();
+  assert.equal(f.root.querySelector('.pod-group-history').textContent.includes('Refreshed root'), true);
+  assert.equal(f.root.textContent.includes('Loading messages'), false); assert.equal(f.root.textContent.includes('Loading older messages'), false);
+  assert.equal(viewField(f.root, 'Post'), post); assert.equal(post.value, 'Keep writing'); assert.equal(post.form.hidden, false);
+  assert.equal(viewField(f.root, 'Meetup title').form.hidden, true); assert.equal(share.getAttribute('aria-expanded'), 'true');
+  assert.equal(announce.getAttribute('aria-expanded'), 'false'); assert.equal(f.document.activeElement, announce);
+  share.click(); hooks.onEntry(viewEntry('d', 'Next live root')); assert.equal(post.form.hidden, true);
+  assert.equal(f.document.activeElement, share); mounted.close();
+});
+
+test('Discussions collapsed pending post preserves a newer draft and existing edit behavior', async () => {
+  const parent = viewEntry('a', 'Original root'), f = viewFixture([parent]), held = deferredView();
+  f.behavior.create = () => held.promise; const mounted = f.mount({ discussions: true }); await mounted.ready;
+  const share = viewButton(f.root, 'Share a post'); share.click(); const post = viewField(f.root, 'Post');
+  post.value = 'Submitted post'; post.form.requestSubmit(); share.click();
+  post.value = 'Newer unsent post'; post.dispatchEvent({ type: 'input' });
+  held.resolve({ ...viewDTO(), data: { podId: 'pod_view', entry: { ...viewEntry('c', 'Submitted post'), kind: 'post' } } }); await settleView();
+  assert.equal(post.form.hidden, true); assert.equal(post.value, 'Newer unsent post'); assert.equal(f.calls.create.length, 1);
+  share.click(); assert.equal(post.value, 'Newer unsent post');
+  viewButton(f.root.querySelector('article'), 'Edit').click(); const editor = f.root.querySelector('.pod-group-editor').querySelector('form');
+  assert.equal(editor.hidden, false); const text = viewField(editor, 'Post'); text.value = 'Edited root'; editor.requestSubmit(); await settleView();
+  assert.equal(f.calls.edit.length, 1); assert.equal(f.root.querySelector('.pod-group-editor').children.length, 0);
+  assert.equal(post.form.hidden, false); assert.equal(post.value, 'Newer unsent post'); mounted.close();
+});
+
+test('Discussions post error and successful retry keep the composer open and clear only the sent draft', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const post = viewField(f.root, 'Post'); post.value = 'Send this post';
+  f.behavior.create = async () => { throw Object.assign(new Error(), { code: 'POD_GROUP_INPUT' }); };
+  post.form.requestSubmit(); await settleView(); assert.equal(post.form.hidden, false); assert.equal(post.value, 'Send this post');
+  assert.ok(f.root.textContent.includes('Check the fields'));
+  delete f.behavior.create; post.form.requestSubmit(); await settleView();
+  assert.equal(post.form.hidden, false); assert.equal(post.value, ''); assert.equal(f.calls.create[1][0].kind, 'post'); mounted.close();
+});
+
+test('Discussions meetup validation and successful send retain disclosure and existing field reset behavior', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Announce a meetup').click(); const title = viewField(f.root, 'Meetup title'), form = title.form;
+  title.value = 'Friday Commander'; viewField(form, 'Time zone').value = 'UTC';
+  form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 0); assert.equal(form.hidden, false); assert.equal(title.value, 'Friday Commander');
+  viewField(form, 'Date').value = '2026-12-11'; viewField(form, 'Time').value = '19:00'; viewField(form, 'Place').value = 'Local game shop';
+  form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 1); assert.equal(f.calls.create[0][0].kind, 'meetup');
+  assert.equal(form.hidden, false); assert.equal(title.value, ''); assert.equal(viewField(form, 'Date').value, '');
+  assert.equal(viewField(form, 'Time zone').value, 'UTC'); mounted.close();
+});
+
+test('Discussions account retirement wipes collapsed drafts and a replacement mount starts closed with unique controls', async () => {
+  const f = viewFixture(); let authChange;
+  const mounted = f.mount({ discussions: true, onAuthChange: callback => { authChange = callback; } }); await mounted.ready;
+  const share = viewButton(f.root, 'Share a post'), announce = viewButton(f.root, 'Announce a meetup');
+  share.click(); const post = viewField(f.root, 'Post'); post.value = 'PRIVATE_POST_DRAFT'; share.click();
+  announce.click(); const title = viewField(f.root, 'Meetup title'); title.value = 'PRIVATE_MEETUP_DRAFT'; announce.click();
+  const oldId = post.form.id; f.setCurrent(false); authChange(); await settleView();
+  assert.equal(post.value, ''); assert.equal(title.value, ''); assert.equal(post.isConnected, false); assert.equal(f.root.children.length, 0);
+  share.click(); announce.click(); assert.equal(post.form.hidden, true); assert.equal(title.form.hidden, true); assert.equal(f.calls.create.length, 0);
+  const replacement = viewFixture([], { root: f.root }), next = replacement.mount({ discussions: true }); await next.ready;
+  const nextPost = viewField(f.root, 'Post'); assert.equal(nextPost.form.hidden, true); assert.notEqual(nextPost.form.id, oldId);
+  assert.equal(viewField(f.root, 'Meetup title').form.hidden, true); next.close(); mounted.close();
+});
+
 test('Discussions keeps anonymous markers in original physical order between mixed roots', async () => {
   const first = viewEntry('a', 'Newest', { createdAt: 3000 }), last = { ...viewEntry('c', 'Old post', { createdAt: 1000 }), kind: 'post', id: 'post_' + 'c'.repeat(64) };
   const marker = { id: 'plan_' + 'b'.repeat(64), kind: 'meetup', removed: true }, f = viewFixture([first, marker, last]);

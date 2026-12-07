@@ -2,6 +2,7 @@ import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './
 import { createPodReplies } from './pod-replies-view.mjs?v=1';
 
 const mounted = new WeakMap();
+let composerSequence = 0;
 const places = { 'public-venue': 'Public venue', 'private-area': 'General area', remote: 'Remote service' };
 function formatter(zone) {
   if (typeof zone !== 'string' || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(zone)) {
@@ -731,8 +732,24 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   pagination.append(newer, refresh);
   const messageComposer = makeForm(discussions ? 'post' : 'message'), meetupComposer = makeForm('meetup');
   const composeShortcuts = node('div', undefined, 'pod-group-actions');
-  composeShortcuts.append(button(discussions ? 'Write post' : 'Write message', () => { messageComposer.inputs.text.focus(); messageComposer.form.scrollIntoView({ block: 'nearest' }); }),
-    button('Announce meetup', () => { meetupComposer.inputs.title.focus(); meetupComposer.form.scrollIntoView({ block: 'nearest' }); }));
+  function composerShortcut(model, label) {
+    const trigger = button(label, () => {
+      if (discussions) {
+        const expanded = model.form.hidden;
+        if (!expanded) trigger.focus();
+        model.form.hidden = !expanded; trigger.setAttribute('aria-expanded', String(expanded));
+        if (!expanded) return;
+      }
+      (model.inputs.text ?? model.inputs.title).focus(); model.form.scrollIntoView({ block: 'nearest' });
+    });
+    if (discussions) {
+      model.form.id = 'pod-group-composer-' + ++composerSequence; model.form.hidden = true;
+      trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', model.form.id);
+    }
+    return trigger;
+  }
+  composeShortcuts.append(composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message'),
+    composerShortcut(meetupComposer, discussions ? 'Announce a meetup' : 'Announce meetup'));
   if (showBack) section.append(button('Back', () => { close(); onBack?.(); }));
   const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
   section.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
