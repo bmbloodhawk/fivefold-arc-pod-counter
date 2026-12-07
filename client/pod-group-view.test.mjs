@@ -822,6 +822,60 @@ test('Messages stale automatic read cannot restart a chain after a newer send ch
   assert.equal(f.calls.history.length, 1); assert.equal(f.root.textContent.includes('Stale older'), false); assert.ok(f.root.textContent.includes('New send')); mounted.close();
 });
 
+for (const discussions of [false, true]) test(`History notices keep a focused draft fixed through two automatic reads (Discussions ${discussions})`, async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'older-1', rowHeight: 40 });
+  const gates = [deferredView(), deferredView()]; f.behavior.history = () => gates[f.calls.history.length - 1].promise;
+  const mounted = f.mount({ discussions }); await mounted.ready;
+  if (discussions) viewButton(f.root, 'Share a post').click();
+  const draft = viewField(f.root, discussions ? 'Post' : 'Message'), notice = f.root.querySelector('.pod-group-view').children.filter(el => el.getAttribute('role') === 'status')[1];
+  draft.getBoundingClientRect = () => { const top = 300 + f.root.querySelectorAll('article').length * 40 + (notice.textContent ? 48 : 0) - f.root.scrollTop; return { top, bottom: top + 80 }; };
+  draft.value = 'Unsent 日本 draft'; draft.focus(); draft.setSelectionRange(2, 5); draft.dispatchEvent({ type: 'compositionstart', bubbles: true });
+  const before = draft.getBoundingClientRect().top;
+  await f.paint(); await f.paint(); assert.equal(f.calls.history.length, 1);
+  assert.equal(notice.textContent, 'Loading older messages…'); assert.equal(draft.getBoundingClientRect().top, before);
+  gates[0].resolve(viewDTO([viewEntry('b', 'Older one', { createdAt: 900 })], 'older-2'));
+  for (let count = 0; count < 5 && f.calls.history.length < 2; count++) await f.paint();
+  assert.equal(f.calls.history.length, 2); assert.equal(draft.getBoundingClientRect().top, before);
+  assert.equal(f.calls.history[1][0].cursor, 'older-2'); assert.equal(notice.textContent, 'Loading older messages…');
+  gates[1].resolve(viewDTO([viewEntry('c', 'Older two', { createdAt: 800 })])); await f.fill();
+  assert.equal(notice.textContent, ''); assert.equal(draft.getBoundingClientRect().top, before);
+  assert.equal(viewField(f.root, discussions ? 'Post' : 'Message'), draft); assert.equal(f.document.activeElement, draft);
+  assert.equal(draft.value, 'Unsent 日本 draft'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 5]);
+  assert.equal(f.calls.history.length, 2); draft.dispatchEvent({ type: 'compositionend', bubbles: true }); mounted.close();
+});
+
+for (const discussions of [false, true]) test(`History notices keep a focused draft fixed through failure and retry (Discussions ${discussions})`, async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'retry-cursor', rowHeight: 40 });
+  const failed = deferredView(), retried = deferredView(); f.behavior.history = () => failed.promise;
+  const mounted = f.mount({ discussions }); await mounted.ready;
+  if (discussions) viewButton(f.root, 'Share a post').click();
+  const draft = viewField(f.root, discussions ? 'Post' : 'Message'), notice = f.root.querySelector('.pod-group-view').children.filter(el => el.getAttribute('role') === 'status')[1];
+  draft.getBoundingClientRect = () => { const top = 300 + f.root.querySelectorAll('article').length * 40
+    + (notice.textContent.startsWith('Could not') ? 96 : notice.textContent ? 48 : 0) - f.root.scrollTop; return { top, bottom: top + 80 }; };
+  draft.value = 'Keep error draft'; draft.focus(); draft.setSelectionRange(4, 7); const before = draft.getBoundingClientRect().top;
+  await f.paint(); await f.paint(); assert.equal(draft.getBoundingClientRect().top, before);
+  failed.reject(new Error('Controlled failure')); await f.fill();
+  assert.match(notice.textContent, /Could not load older/); assert.equal(draft.getBoundingClientRect().top, before); assert.equal(f.calls.history.length, 1);
+  f.behavior.history = options => { assert.equal(options.cursor, 'retry-cursor'); return retried.promise; };
+  viewButton(f.root, 'Load older').click(); assert.equal(draft.getBoundingClientRect().top, before);
+  retried.resolve(viewDTO([viewEntry('b', 'Recovered older')])); await f.fill();
+  assert.equal(notice.textContent, ''); assert.equal(draft.getBoundingClientRect().top, before); assert.equal(f.calls.history.length, 2);
+  assert.equal(f.document.activeElement, draft); assert.equal(draft.value, 'Keep error draft'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [4, 7]); mounted.close();
+});
+
+for (const offscreenDraft of [false, true]) test(`History notices retain the reader anchor when no visible draft takes priority (offscreen focus ${offscreenDraft})`, async () => {
+  const first = viewEntry('a', 'Reader row', { createdAt: 1000 }), f = bufferedMessagesFixture([first], { nextCursor: 'older', rowHeight: 40 });
+  const held = deferredView(); let stream; f.behavior.history = () => held.promise;
+  f.handle.subscribe = (_scope, hooks) => { stream = hooks; return { close() {} }; };
+  const mounted = f.mount(); await mounted.ready;
+  if (offscreenDraft) { const draft = viewField(f.root, 'Message'); draft.focus(); draft.getBoundingClientRect = () => ({ top: 800, bottom: 880 }); }
+  const reader = f.root.querySelector('article'), before = reader.getBoundingClientRect().top;
+  await f.paint(); await f.paint(); assert.equal(reader.getBoundingClientRect().top, before);
+  stream.onEntry(viewEntry('b', 'Newer live row', { createdAt: 2000 }));
+  held.resolve(viewDTO([viewEntry('c', 'Older row', { createdAt: 900 })])); await f.fill();
+  assert.equal(reader.getBoundingClientRect().top, before); assert.equal(f.root.scrollTop, 40); mounted.close();
+});
+
 test('Messages captures anchor priority before a loading notice moves a focused draft', async t => {
   for (const visible of [false, true]) await t.test('draft initially visible=' + visible, async () => {
   const first = viewEntry('a', 'Reading newest', { createdAt: 3000 }), peer = viewEntry('b', 'Live peer', { createdAt: 4000 }), older = viewEntry('c', 'Older', { createdAt: 2000 });

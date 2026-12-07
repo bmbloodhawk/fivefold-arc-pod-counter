@@ -232,7 +232,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const rollingPaused = physicalPages.length >= HISTORY_WINDOW_PAGES && !canTrimNewerPage();
     older.hidden = !nextCursor;
     continuation.hidden = !nextCursor || !rollingPaused;
-    if (rollingPaused && nextCursor && !physicalRead && !historyStatus.textContent) historyStatus.textContent = rollingPause;
+    if (rollingPaused && nextCursor && !physicalRead && !historyStatus.textContent) drawRows({ historyNotice: rollingPause });
     newer.hidden = trail.length === 1; historyEnd.hidden = !ready || nextCursor !== null;
     if (focused === older && older.hidden) (continuation.hidden ? historyEnd : continuation).focus({ preventScroll: true });
     else if (focused === continuation && continuation.hidden) (older.hidden ? historyEnd : older).focus({ preventScroll: true });
@@ -457,7 +457,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     thread.update(row); return thread;
   }
-  function drawRows({ clearHistoryStatus = false } = {}) {
+  function drawRows({ historyNotice } = {}) {
     if (!live()) return;
     if (discussions && edit && [...entries, ...recent].some(row => row.id === edit.row.id && row.removed)) endEdit();
     const scroll = list.scrollTop, scrollRoot = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
@@ -473,8 +473,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const draftTop = draft?.getBoundingClientRect?.().top;
     const controlTop = intersectsHost(focused) && (focused === older || focused === continuation || invitation?.panel.contains(focused)) ? focused.getBoundingClientRect?.().top : undefined;
     const restore = rowControls.includes(focused) ? { id: focused.dataset.entryId, action: focused.textContent } : null;
-    // Keep anchor priority from before a loading notice changes the layout.
-    if (clearHistoryStatus) historyStatus.textContent = '';
+    // Keep anchor priority from before status insertion, replacement or removal.
+    if (historyNotice !== undefined) historyStatus.textContent = historyNotice;
     rowControls.length = 0;
     const rows = visibleRows();
     if (invitation && !rows.some(row => row.id === invitation.row.id && row.revision === invitation.row.revision && row.content.status === 'scheduled')) {
@@ -598,10 +598,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const position = mode === 'latest' ? [null] : mode === 'newer' ? trail.slice(0, -1) : mode === 'continue' ? [...trail, nextCursor].slice(-20) : trail;
     const cursor = mode === 'older' ? nextCursor : position.at(-1);
     if (mode !== 'latest' && cursor === undefined || mode === 'older' && !nextCursor) return false;
-    if (mode === 'older' && !canTrimNewerPage()) { historyStatus.textContent = rollingPause; controls(); return false; }
+    if (mode === 'older' && !canTrimNewerPage()) { drawRows({ historyNotice: rollingPause }); controls(); return false; }
     const token = { epoch: uiEpoch, mode }; physicalRead = token; reading = mode !== 'older';
     const observedNotice = noticeVersion; controls();
-    if (mode === 'older') historyStatus.textContent = 'Loading older messages…';
+    if (mode === 'older') drawRows({ historyNotice: 'Loading older messages…' });
     else status.textContent = 'Loading messages…';
     try {
       const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor });
@@ -612,7 +612,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       const ids = [...new Set(values.map(row => row.id))];
       if (mode === 'older') {
-        if (!canTrimNewerPage(ids)) { historyStatus.textContent = rollingPause; return false; }
+        if (!canTrimNewerPage(ids)) { drawRows({ historyNotice: rollingPause }); return false; }
         const rolling = physicalPages.length >= HISTORY_WINDOW_PAGES;
         const keptPages = rolling ? physicalPages.slice(1) : physicalPages;
         physicalPages = [...keptPages, { cursor, ids }];
@@ -628,14 +628,14 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       nextCursor = result.data.nextCursor;
       if (mode === 'latest' && observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
-      delivery.hidden = true; delivery.textContent = ''; drawRows({ clearHistoryStatus: true });
+      delivery.hidden = true; delivery.textContent = ''; drawRows({ historyNotice: '' });
       if (mode !== 'older' && !uncertain && live()) status.textContent = '';
       return true;
     } catch {
       stopOlder?.pauseBuffer?.();
       if (live() && token.epoch === uiEpoch) {
-        if (mode === 'older' || mode === 'continue') historyStatus.textContent = mode === 'older'
-          ? 'Could not load older messages. Choose Load older to retry.' : 'Could not change windows. Choose Continue to older messages to retry.';
+        if (mode === 'older' || mode === 'continue') drawRows({ historyNotice: mode === 'older'
+          ? 'Could not load older messages. Choose Load older to retry.' : 'Could not change windows. Choose Continue to older messages to retry.' });
         else readError();
       }
       return false;
@@ -643,7 +643,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     finally {
       if (live() && physicalRead === token) {
         physicalRead = null; reading = false;
-        if (token.epoch !== uiEpoch || historyStatus.textContent === 'Loading older messages…') historyStatus.textContent = '';
+        if (token.epoch !== uiEpoch || historyStatus.textContent === 'Loading older messages…') drawRows({ historyNotice: '' });
         if (incoming.size) { flushIncoming(); drawRows(); } controls();
       }
     }
