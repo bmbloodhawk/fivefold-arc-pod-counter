@@ -86,6 +86,103 @@ test('Discussions combines literal root IDs and author-owned replies to legacy r
   assert.equal(replies.data.entries[0].id, child.data.entry.id); assert.deepEqual(replies.data.entries[0].author, { label: 'Carol' });
 });
 
+for (const kind of ['message', 'meetup']) test(`Discussions admits a captured ${kind} within its metadata read budget and checks current state at delivery`, async () => {
+  const f = await fixture(), content = kind === 'message' ? { text: 'Captured message' } : { title: 'Captured meetup', startsAt: 100000,
+    timeZone: 'UTC', place: { kind: 'remote', label: 'Saved place' }, status: 'scheduled' };
+  const saved = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind,
+    createRequestId: 'discussions_budget_' + kind, content })).data.entry;
+  const prepare = f.registry.prepareMemberDiscussions.bind(f.registry), read = f.store.read.bind(f.store);
+  let preparing = false, admissionReads = 0, admissionStateReads = 0, deliveryStateReads = 0;
+  f.registry.prepareMemberDiscussions = async (...args) => {
+    preparing = true; try { return await prepare(...args); } finally { preparing = false; }
+  };
+  f.store.read = path => {
+    if (preparing) { admissionReads++; if (path.endsWith('/state.json')) admissionStateReads++; }
+    else if (path.endsWith('/state.json')) deliveryStateReads++;
+    return read(path);
+  };
+  const result = await f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });
+  assert.deepEqual(result.data.entries.map(row => row.id), [saved.id]); assert.deepEqual(result.data.entries[0].content, content);
+  assert.ok(admissionReads <= 20, `Captured ${kind} admission used ${admissionReads} metadata reads`);
+  assert.equal(admissionStateReads, 0); assert.ok(deliveryStateReads >= 2); assert.equal(result.data.nextCursor, null);
+});
+
+for (const certified of [false, true]) test(`Discussions admission preserves ${certified ? 'certified removal' : 'uncertified omission'} while its point read waits`, { timeout: 5000 }, async t => {
+  const f = await fixture(), request = 'discussions_admit_remove', parent = (await f.service.create('alice', f.accounts.alice,
+    { podId: f.pod.id, kind: 'message', createRequestId: request, content: { text: 'PRIVATE_ADMISSION_PARENT' } })).data.entry;
+  if (certified) await f.comment('bob', parent.id, 'discussions_admit_child');
+  let locators = 0;
+  const held = holdOnce(f.store, 'read', path => path.endsWith('/locators/' + parent.id + '.json') && ++locators === 2);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 }); await held.entered;
+  await f.point.erase(f.scope('alice', request, 'message')); held.release();
+  const result = await pending;
+  assert.deepEqual(result.data.entries, certified ? [{ id: parent.id, kind: 'message', removed: true }] : []);
+  assert.equal(result.data.nextCursor, null); assert.equal(JSON.stringify(result).includes('PRIVATE_'), false);
+});
+
+for (const damage of ['erased key', 'certificate']) test(`Discussions failed-admission fallback rejects a changed ${damage}`, { timeout: 5000 }, async t => {
+  const f = await fixture(), request = 'discussions_admit_damage', parent = (await f.service.create('alice', f.accounts.alice,
+    { podId: f.pod.id, kind: 'message', createRequestId: request, content: { text: 'PRIVATE_ADMISSION_DAMAGE' } })).data.entry;
+  await f.comment('bob', parent.id, 'discussions_damage_child');
+  const locator = 'pod-group-v1/' + f.pod.id + '/locators/' + parent.id + '.json'; let reads = 0;
+  const held = holdOnce(f.store, 'read', path => path === locator && ++reads === 2);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.openDiscussions('carol', { podId: f.pod.id }), rejected = assert.rejects(pending, safeStatus(503));
+  await held.entered; await f.point.erase(f.scope('alice', request, 'message'));
+  if (damage === 'erased key') f.store.values.get(locator).key = 'i_0000000000009000_' + parent.id;
+  else f.store.values.get('pod-feed-v1/' + f.pod.id + '/threads/' + parent.id + '/parent.json').id = 'message_' + 'f'.repeat(64);
+  held.release(); await rejected;
+});
+
+for (const loss of ['closed author', 'missing author head']) test(`Discussions admission preserves ${loss} semantics`, async () => {
+  const f = await fixture(), parent = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message',
+    createRequestId: 'discussions_author_loss', content: { text: 'PRIVATE_CLOSED_AUTHOR' } })).data.entry;
+  if (loss === 'closed author') await f.registry.closeAuthor(f.accounts.alice);
+  else {
+    const path = [...f.store.values.keys()].find(key => key.startsWith('pod-group-registry-v1/author_') && key.endsWith('/head.json'));
+    assert.ok(path); f.store.values.delete(path);
+  }
+  const pending = f.service.openDiscussions('carol', { podId: f.pod.id });
+  if (loss === 'missing author head') await assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED', status: 409 });
+  else assert.deepEqual((await pending).data.entries, [{ id: parent.id, kind: 'message', removed: true }]);
+});
+
+for (const damage of ['state', 'certificate', 'missing locator', 'replacement key']) test(`Discussions delivery preserves safe ${damage} handling after captured-row admission`, async () => {
+  const f = await fixture(), parent = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message',
+    createRequestId: 'discussions_delivery_damage', content: { text: 'PRIVATE_DELIVERY_DAMAGE' } })).data.entry;
+  const prepare = f.registry.prepareMemberDiscussions.bind(f.registry);
+  f.registry.prepareMemberDiscussions = async (...args) => {
+    const handle = await prepare(...args), locator = 'pod-group-v1/' + f.pod.id + '/locators/' + parent.id + '.json';
+    if (damage === 'state') {
+      const key = f.store.values.get(locator).key;
+      f.store.values.set('pod-group-v1/' + f.pod.id + '/entries/' + key + '/state.json', 'PRIVATE_INVALID_STATE');
+    } else if (damage === 'certificate') f.store.values.set('pod-feed-v1/' + f.pod.id + '/threads/' + parent.id + '/parent.json', { private: 'PRIVATE_CERTIFICATE' });
+    else if (damage === 'missing locator') f.store.values.delete(locator);
+    else f.store.values.get(locator).key = 'i_0000000000009000_' + parent.id;
+    return handle;
+  };
+  const pending = f.service.openDiscussions('carol', { podId: f.pod.id });
+  if (damage === 'missing locator') assert.deepEqual((await pending).data, { podId: f.pod.id, entries: [], nextCursor: null });
+  else await assert.rejects(pending, safeStatus(503));
+});
+
+test('Discussions keeps its captured revision and the next opening sees an edit', async () => {
+  const f = await fixture(), request = 'discussions_captured_edit', parent = (await f.service.create('alice', f.accounts.alice,
+    { podId: f.pod.id, kind: 'message', createRequestId: request, content: { text: 'First revision' } })).data.entry;
+  const prepare = f.registry.prepareMemberDiscussions.bind(f.registry); let edited = false;
+  f.registry.prepareMemberDiscussions = async (...args) => {
+    const handle = await prepare(...args);
+    if (!edited) { edited = true; await f.registry.revise(f.scope('alice', request, 'message'),
+      { requestId: 'discussions_captured_edit2', expectedRevision: 1, content: { text: 'Second revision' } }); }
+    return handle;
+  };
+  const first = (await f.service.openDiscussions('carol', { podId: f.pod.id })).data.entries[0];
+  assert.equal(first.id, parent.id); assert.equal(first.revision, 1); assert.equal(first.content.text, 'First revision');
+  const next = (await f.service.openDiscussions('carol', { podId: f.pod.id })).data.entries[0];
+  assert.equal(next.id, parent.id); assert.equal(next.revision, 2); assert.equal(next.content.text, 'Second revision');
+});
+
 test('legacy publication witness survives its first reply author erasure and exports only the remaining author', async () => {
   const f = await fixture(), parent = (await f.service.create('alice', f.accounts.alice, { podId: f.pod.id, kind: 'message',
     createRequestId: 'legacy_witness_parent', content: { text: 'PRIVATE_PARENT_PAYLOAD' } })).data.entry;

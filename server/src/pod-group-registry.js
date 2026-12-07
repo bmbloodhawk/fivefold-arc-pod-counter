@@ -616,12 +616,20 @@ export class PodGroupRegistry {
       captureGroupDiscussions(key, { ...options, cursor: nextCursor });
       for (const candidate of page.candidates) {
         const recordId = candidate.entry?.id ?? candidate.id;
+        if (!candidate.removed) {
+          // The bounded page captured this published body and exact placement.
+          // Enroll it now; the unchanged finalizer owns fresh state/erasure gates.
+          let admitted;
+          try { admitted = await this.#admitMemberRow(candidate); }
+          catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+          if (admitted) { ready.push(admitted); continue; }
+        }
+        // Failed admission can still retain an anonymous published root. Keep
+        // fallback failures observable, including a missing/corrupt author root.
         const state = await this.#discussionState(key, recordId, candidate.scope, candidate.placement);
         if (!state) continue;
-        if (state.removed) { ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true }); continue; }
-        if (candidate.removed) throw corrupt();
-        try { const admitted = await this.#admitMemberRow(candidate); if (admitted) ready.push(admitted); }
-        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+        if (state.removed) ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true });
+        else if (candidate.removed) throw corrupt();
       }
       const confirmed = [];
       for (const candidate of ready) {
