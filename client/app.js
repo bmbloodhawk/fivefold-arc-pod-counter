@@ -435,11 +435,11 @@ async function discoverPersonalAccount({ restore = false, session, fresh = false
   accountDiscovery = discovery;
   return discovery.promise;
 }
-async function personalAccountLease({ session, explicitSetup = false, restore = true } = {}) {
+async function personalAccountLease({ session, explicitSetup = false, restore = true, fresh = false } = {}) {
   const generation = accountViewGeneration, epoch = accountHostEpoch;
   if (accountDeleteView && (!accountDeleteView.targetAccountId || accountDeleteView.targetAccountId === accountRecovery.state().targetAccountId)) throw accountRecoveryError();
   let state;
-  try { state = await discoverPersonalAccount({ restore, session, fresh: explicitSetup }); }
+  try { state = await discoverPersonalAccount({ restore, session, fresh: fresh || explicitSetup }); }
   finally { if (generation !== accountViewGeneration || epoch !== accountHostEpoch) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); }
   if (state.phase === 'guest') return null;
   if (explicitSetup && state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0) {
@@ -1192,7 +1192,7 @@ async function finishAccountSignIn(token, registeredLease) {
   const profileEpoch = awardProfileEpoch;
   clearPrivateDeckState({ signedIn: true }); clearAccountAppearance(); renderHomeAccount(true);
   let accountLease;
-  try { accountLease = await personalAccountLease({ session: paired }); }
+  try { accountLease = await personalAccountLease({ session: paired, restore: false, fresh: true }); }
   catch (error) { if (profileEpoch === awardProfileEpoch) { renderAccountRecovery(); if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; } throw error; }
   if (!accountLease || profileEpoch !== awardProfileEpoch) return;
   try {

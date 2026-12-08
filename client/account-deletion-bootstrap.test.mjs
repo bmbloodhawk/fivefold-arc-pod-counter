@@ -62,10 +62,11 @@ function element() {
     classList: { replace() {} },
   };
 }
-async function mounted(t, { confirm = false, store = new MemoryAccountHistoryStore(), storage = new Storage() } = {}) {
+async function mounted(t, { confirm = false, store = new MemoryAccountHistoryStore(), storage = new Storage(), guest = false, responseFor } = {}) {
   const history = new AccountHistory({ store });
   const requests = [], order = [], nodes = new Map();
-  const auth = { currentUser: { uid: 'owner', getIdToken: async () => 'owner-token' } };
+  const owner = { uid: 'owner', getIdToken: async () => 'owner-token' };
+  const auth = { currentUser: guest ? null : owner };
   let next;
   const reader = createAccountSessionReader({ load: async () => ({ auth, subscribe(callback) { next = callback; callback(auth.currentUser); return () => {}; } }) });
   const backend = createRealtimeServer({ appEnv: 'test', accountHistory: history,
@@ -78,6 +79,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   const origin = `http://127.0.0.1:${backend.server.address().port}`;
   const fetchImpl = async (url, init = {}) => {
     requests.push({ url: String(url), ...init }); order.push(String(url));
+    const intercepted = await responseFor?.(url, init); if (intercepted) return intercepted;
     return nativeFetch(new URL(url, origin), init);
   };
   const controllerOptions = { storage, fetchImpl, getSession: () => reader.currentSession(),
@@ -106,9 +108,78 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   runInContext(appStatement('let decksDialogOpening =') + '\n' + ['finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
   runInContext(appStatement("myGamesDialog.addEventListener('close'") + '\n' + appStatement("myGamesDialog.addEventListener('cancel'"), context);
   t.after(async () => { controller.dispose(); reader.dispose(); backend.server.closeAllConnections(); await new Promise(resolve => backend.server.close(resolve)); });
-  return { context, history, store, storage, requests, order, reader, auth, nodes, backend, origin,
+  return { context, history, store, storage, requests, order, reader, auth, owner, nodes, backend, origin,
+    setCredential(user = owner) { auth.currentUser = user; }, notifyUser() { next(auth.currentUser); },
     switchUser(user) { auth.currentUser = user; next(user); } };
 }
+
+for (const observerFirst of [false, true]) test(`fresh sign-in discovers the current credential with observer first=${observerFirst}`, async t => {
+  const f = await mounted(t, { guest: true }), accountId = await f.history.ensureAccount('owner');
+  await f.context.restoreSavedAccountSession(); assert.equal(f.context.currentPersonalAccess().status, 'guest');
+  f.setCredential(); if (observerFirst) f.notifyUser();
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await f.context.finishAccountSignIn(session);
+  if (!observerFirst) f.notifyUser();
+  assert.equal(f.context.currentPersonalAccess().status, 'authorized');
+  assert.equal(f.context.currentPersonalAccess().targetAccountId, accountId); assert.equal(f.context.myGamesDialog.open, false);
+  assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context', '/api/account/preferences']);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true); assert.equal(f.storage.length, 0);
+});
+
+test('fresh sign-in retries a resolved failed discovery for the same credential', async t => {
+  let unavailable = true;
+  const f = await mounted(t, { responseFor: url => url === '/api/account/deletion-context' && unavailable ? new Response('{}', { status: 503 }) : null });
+  const accountId = await f.history.ensureAccount('owner');
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await assert.rejects(f.context.finishAccountSignIn(session), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+  unavailable = false;
+  await f.context.finishAccountSignIn(session);
+  assert.equal(f.context.currentPersonalAccess().targetAccountId, accountId); assert.equal(f.context.currentPersonalAccess().status, 'authorized');
+  assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context', '/api/account/deletion-context', '/api/account/preferences']);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+});
+
+for (const unsafe of ['missing mapping', 'corrupt intent', 'unavailable context']) test(`fresh sign-in stays blocked for ${unsafe} without account admission`, async t => {
+  const f = await mounted(t, { guest: true, responseFor: url => unsafe === 'unavailable context' && url === '/api/account/deletion-context' ? new Response('{}', { status: 503 }) : null });
+  if (unsafe !== 'missing mapping') await f.history.ensureAccount('owner');
+  await f.context.restoreSavedAccountSession(); f.setCredential();
+  if (unsafe === 'corrupt intent') f.storage.setItem('fivefold-arc:account-deletion:v1:owner:bad', '{}');
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await assert.rejects(f.context.finishAccountSignIn(session), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+  assert.equal(f.context.currentPersonalAccess().status, 'blocked'); assert.equal(f.context.myGamesDialog.open, true);
+  assert.equal(f.requests.some(row => row.url === '/api/account/preferences'), false);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+  if (unsafe === 'missing mapping') assert.equal(await f.history.existingAccount('owner'), null);
+});
+
+for (const timing of ['before discovery', 'during discovery']) test(`fresh sign-in rejects a replacement User object ${timing}`, async t => {
+  const f = await mounted(t, { guest: true }); await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession(); f.setCredential();
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve());
+  if (timing === 'during discovery') f.backend.server.prependListener('request', (req, res) => {
+    if (req.url !== '/api/account/deletion-context') return;
+    const end = res.end.bind(res); res.end = (...args) => { entered.resolve(); void release.promise.then(() => end(...args)); return res; };
+  });
+  if (timing === 'before discovery') f.switchUser({ ...f.owner });
+  const finishing = f.context.finishAccountSignIn(session);
+  if (timing === 'during discovery') { await entered.promise; f.switchUser({ ...f.owner }); release.resolve(); }
+  await finishing.catch(() => {});
+  assert.notEqual(f.context.currentPersonalAccess().status, 'authorized');
+  assert.equal(f.requests.some(row => row.url === '/api/account/preferences'), false);
+  if (timing === 'before discovery') assert.equal(f.requests.length, 0);
+});
+
+test('fresh sign-in leaves a pending deletion blocked without resuming it', async t => {
+  const operation = { deletionId: crypto.randomUUID(), targetAccountId: 'acct_pending', step: 2, status: 'pending' };
+  const f = await mounted(t, { guest: true, responseFor: url => url === '/api/account/deletion-context'
+    ? Response.json({ targetAccountId: operation.targetAccountId, available: false, pendingDeletions: [operation] }) : null });
+  await f.context.restoreSavedAccountSession(); f.setCredential();
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await assert.rejects(f.context.finishAccountSignIn(session), { code: 'ACCOUNT_RECOVERY_BLOCKED' });
+  assert.equal(f.context.currentPersonalAccess().status, 'blocked'); assert.equal(f.storage.length, 0);
+  assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context']);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+});
 
 function actualHub(f, transport, onCompetitionContext = () => {}, location = { hash: '', pathname: '/', search: '' }) {
   const doc = { hidden: false, querySelector: selector => f.context.$(selector), addEventListener() {} };
