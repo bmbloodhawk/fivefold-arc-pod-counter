@@ -317,6 +317,7 @@ let pendingIntermissionKey = null;
 let personalSession = null, accountDiscovery = null, accountAdmission = null, accountHostEpoch = 0;
 let discoveredTarget = null, accountViewGeneration = 0, accountDeleteView = null, accountDeleteTask = null, pendingSeatAssociation = null;
 let accountSignInIntent = null;
+let profileSignInUI = null;
 const accountRecovery = createAccountDeletionRecovery({ storage: localStorage,
   getSession: currentAccountSession, getRestoredSession: restoredAccountSession, isSessionCurrent: isAccountSessionCurrent,
   onState(event) {
@@ -371,7 +372,7 @@ function retirePersonalAccount({ clearPrivate = true } = {}) {
     clearPrivateDeckState(); clearAccountAppearance(); myGamesContent.hidden = true;
     exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true;
     retirePrivateSettings(); signOutButton.disabled = false; homeSignOutButton.textContent = 'Sign out';
-    myGamesStatus.textContent = 'Account session changed. Check account recovery to continue.';
+    myGamesStatus.textContent = ownsProfileSignInUI() ? 'Signing in…' : 'Account session changed. Check account recovery to continue.';
     renderHomeAccount(false); competitionHub.authChanged(false);
     if (registration.hasCapturedSession()) registration.retire();
   }
@@ -387,9 +388,43 @@ async function captureRegistrationSession(token) {
   if (!session || session.token !== token || !isAccountSessionCurrent(session)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   return session;
 }
-async function acquireAccountSignIn(operation) {
+function ownsProfileSignInUI(ticket = profileSignInUI) {
+  const intent = ticket?.intent;
+  return Boolean(ticket && profileSignInUI === ticket && myGamesDialog.open && profileLoadAttempt === ticket.opening
+    && (!personalSession || (ticket.session?.uid === personalSession.uid && ticket.session?.sessionKey === personalSession.sessionKey)
+      || (!ticket.session && accountHostEpoch === intent?.epoch))
+    && intent && accountSignInIntent === intent && accountHostEpoch - intent.epoch >= 0
+    && accountHostEpoch - intent.epoch <= 1 && accountViewGeneration === intent.generation + accountHostEpoch - intent.epoch);
+}
+async function runProfileSignIn(operation, failureMessage) {
+  if (!myGamesDialog.open || ownsProfileSignInUI()) return;
+  const ticket = { opening: profileLoadAttempt, intent: null, session: personalSession };
+  profileSignInUI = ticket; myGamesStatus.textContent = 'Signing in…';
+  try {
+    const session = await acquireAccountSignIn(operation, ticket);
+    if (!ownsProfileSignInUI(ticket)) return;
+    ticket.session = session;
+    await finishAccountSignIn(session, undefined, ticket);
+  } catch (error) {
+    if (ownsProfileSignInUI(ticket)) {
+      profileSignInUI = null; renderAccountRecovery();
+      myGamesStatus.textContent = error?.code === 'ACCOUNT_RECOVERY_STALE'
+        ? 'Sign-in could not finish. Check account recovery or try again.' : error?.message || failureMessage;
+    }
+  } finally {
+    if (profileSignInUI === ticket) {
+      const owned = ownsProfileSignInUI(ticket); profileSignInUI = null;
+      if (owned) {
+        renderAccountRecovery();
+        if (myGamesStatus.textContent === 'Signing in…') myGamesStatus.textContent = 'Sign-in could not finish. Check account recovery or try again.';
+      }
+    }
+  }
+}
+async function acquireAccountSignIn(operation, profileUI) {
   const intent = { epoch: accountHostEpoch, generation: accountViewGeneration };
   accountSignInIntent = intent;
+  if (profileSignInUI === profileUI && profileUI) profileUI.intent = intent;
   const current = () => accountSignInIntent === intent && accountHostEpoch - intent.epoch >= 0
     && accountHostEpoch - intent.epoch <= 1 && accountViewGeneration === intent.generation + accountHostEpoch - intent.epoch;
   try {
@@ -510,7 +545,9 @@ function renderAccountRecovery() {
   const panel = $('#accountRecoveryPanel'), operations = $('#accountRecoveryOperations'), setup = $('#setupAccountButton');
   const state = accountRecovery.state();
   const association = currentSeatAssociation();
-  panel.hidden = !association && (state.phase === 'guest' || (state.phase === 'ready' && state.available && state.operations.length === 0));
+  const pendingSignIn = state.operations.length === 0 && ownsProfileSignInUI()
+    && (state.phase === 'discovery-required' || state.phase === 'discovering');
+  panel.hidden = !association && (pendingSignIn || state.phase === 'guest' || (state.phase === 'ready' && state.available && state.operations.length === 0));
   $('#retryAccountAssociationButton').hidden = !association;
   setup.hidden = !(state.phase === 'ready' && state.targetAccountId === null && state.operations.length === 0);
   operations.replaceChildren();
@@ -1184,24 +1221,26 @@ function applyAccountPreferences(preferences, skins = []) {
   setInterfaceStyle(preferences.interfaceStyle, { persistAccount: false });
   void applySelectedAppearance();
 }
-async function finishAccountSignIn(token, registeredLease) {
+async function finishAccountSignIn(token, registeredLease, profileUI) {
   if (!token) throw new Error('Sign-in did not return an account session.');
+  const currentUI = () => !profileUI || ownsProfileSignInUI(profileUI);
+  if (!currentUI()) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   const generation = accountViewGeneration, epoch = accountHostEpoch;
   const paired = registeredLease?.session || await captureRegistrationSession(token);
-  if (generation !== accountViewGeneration || epoch !== accountHostEpoch || !isAccountSessionCurrent(paired)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
+  if (generation !== accountViewGeneration || epoch !== accountHostEpoch || !isAccountSessionCurrent(paired) || !currentUI()) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   if (registeredLease && !isPersonalLeaseCurrent(registeredLease)) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   resetAwardProfile();
   const profileEpoch = awardProfileEpoch;
   clearPrivateDeckState({ signedIn: true }); clearAccountAppearance(); renderHomeAccount(true);
   let accountLease;
   try { accountLease = await personalAccountLease({ session: paired, restore: false, fresh: true }); }
-  catch (error) { if (profileEpoch === awardProfileEpoch) { renderAccountRecovery(); if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; } throw error; }
-  if (!accountLease || profileEpoch !== awardProfileEpoch) return;
+  catch (error) { if (profileEpoch === awardProfileEpoch && currentUI()) { renderAccountRecovery(); if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error.message; } throw error; }
+  if (!accountLease || profileEpoch !== awardProfileEpoch || !currentUI()) return;
   try {
     const response = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: 'Bearer ' + accountLease.session.token } });
     if (response.ok) {
       const { preferences, skins } = await response.json();
-      if (profileEpoch !== awardProfileEpoch) return;
+      if (profileEpoch !== awardProfileEpoch || !currentUI()) return;
       applyAccountPreferences(preferences, skins);
       if (preferences.preferredName) { dom.createName.value ||= preferences.preferredName; dom.joinName.value ||= preferences.preferredName; }
       const playerDefault = $(`input[name="playerCount"][value="${preferences.defaultPlayerCount || 4}"]`);
@@ -1209,8 +1248,9 @@ async function finishAccountSignIn(token, registeredLease) {
       dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     }
   } catch { if (!isPersonalLeaseCurrent(accountLease)) return; }
+  if (!currentUI()) return;
   await loadSetupDecks();
-  if (!isPersonalLeaseCurrent(accountLease)) return;
+  if (!isPersonalLeaseCurrent(accountLease) || !currentUI()) return;
   myGamesDialog.close();
   const returnTo = pendingSignInReturn; pendingSignInReturn = null;
   if (returnTo?.view === 'join' && $('#podCode').value.trim().toUpperCase() === returnTo.code) { showView(dom.joinSeatView); showJoinStep(returnTo.step); }
@@ -1249,8 +1289,8 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; retireAccountView(); } });
-myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; retireAccountView(); });
+myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); } });
+myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;
   const currentProfile = () => profileEpoch === awardProfileEpoch && attempt === profileLoadAttempt && myGamesDialog.open;
@@ -1813,14 +1853,10 @@ function renderHomeAccount(signedIn) {
   signInButton.hidden = signedIn;
 }
 function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
-let emailSignInInFlight = false;
 async function signInWithEmailPassword() {
-  if (emailSignInInFlight) return;
+  if (ownsProfileSignInUI()) return;
   if (!accountEmail.value || !accountPassword.value) { myGamesStatus.textContent = 'Enter both your email and password to sign in.'; return; }
-  emailSignInInFlight = true;
-  try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await acquireAccountSignIn(() => emailAccountSession(accountEmail.value, accountPassword.value))); }
-  catch (error) { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error?.message || 'Email sign-in did not work.'; }
-  finally { emailSignInInFlight = false; }
+  await runProfileSignIn(() => emailAccountSession(accountEmail.value, accountPassword.value), 'Email sign-in did not work.');
 }
 function openMyProfile() {
   prepareProfileLoading();
@@ -3943,7 +3979,7 @@ dom.eliminatePlayerForm.addEventListener('submit', event => { if (event.submitte
 // whole tap, then close the menu.
 dom.gameMenuBackdrop.addEventListener('pointerdown', event => event.stopPropagation());
 dom.gameMenuBackdrop.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); closeGameMenu(); });
-dom.moreButton.addEventListener('click', () => { dom.gameMenu.hidden = !dom.gameMenu.hidden; dom.moreButton.setAttribute('aria-expanded', String(!dom.gameMenu.hidden)); }); dom.coinTossButton.addEventListener('click', () => { closeGameMenu(); tossCoin(); }); dom.editPlayerNameButton.addEventListener('click', openEditPlayerName); dom.editPlayerNameForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') { event.preventDefault(); void updatePlayerName(); } }); dom.declareWinnerButton.addEventListener('click', openDeclareWinner); dom.tossAgainButton.addEventListener('click', () => tossCoin()); dom.saveGameButton.addEventListener('click', event => { event.stopPropagation(); void saveGameToHistory(); }); myGamesButton.addEventListener('click', openMyProfile); myGamesSignInButton.addEventListener('click', async () => { try { myGamesStatus.textContent = 'Signing in…'; await finishAccountSignIn(await acquireAccountSignIn(googleAccountSession)); } catch (error) { if (error?.code !== 'ACCOUNT_RECOVERY_STALE') myGamesStatus.textContent = error?.message || 'Sign-in did not work.'; } }); $('#resetButton').addEventListener('click', () => { closeGameMenu(); openResetDialog(); }); dom.confirmResetButton.addEventListener('click', resetGame);
+dom.moreButton.addEventListener('click', () => { dom.gameMenu.hidden = !dom.gameMenu.hidden; dom.moreButton.setAttribute('aria-expanded', String(!dom.gameMenu.hidden)); }); dom.coinTossButton.addEventListener('click', () => { closeGameMenu(); tossCoin(); }); dom.editPlayerNameButton.addEventListener('click', openEditPlayerName); dom.editPlayerNameForm.addEventListener('submit', event => { if (event.submitter?.value === 'confirm') { event.preventDefault(); void updatePlayerName(); } }); dom.declareWinnerButton.addEventListener('click', openDeclareWinner); dom.tossAgainButton.addEventListener('click', () => tossCoin()); dom.saveGameButton.addEventListener('click', event => { event.stopPropagation(); void saveGameToHistory(); }); myGamesButton.addEventListener('click', openMyProfile); myGamesSignInButton.addEventListener('click', async () => { await runProfileSignIn(googleAccountSession, 'Sign-in did not work.'); }); $('#resetButton').addEventListener('click', () => { closeGameMenu(); openResetDialog(); }); dom.confirmResetButton.addEventListener('click', resetGame);
 myGamesDialog.querySelector('form').addEventListener('submit', event => { event.preventDefault(); if (!event.submitter && !emailSignInFields.hidden && accountEmail.value && accountPassword.value) void signInWithEmailPassword(); }); myGamesDialog.querySelector('button[value="close"]').addEventListener('click', () => myGamesDialog.close());
 emailSignInFields.addEventListener('keydown', event => {
   if (event.key !== 'Enter' || event.isComposing || emailSignInFields.hidden ||
@@ -3951,9 +3987,9 @@ emailSignInFields.addEventListener('keydown', event => {
   event.preventDefault();
   void signInWithEmailPassword();
 });
-emailSignInButton.addEventListener('click', async () => { const showingEmailFields = !emailSignInFields.hidden; emailSignInFields.hidden = false; forgotPasswordButton.hidden = false; createAccountButton.hidden = false; emailSignInButton.textContent = 'Sign in with email'; emailSignInButton.classList.replace('secondary-action', 'primary-action'); myGamesSignInButton.classList.replace('primary-action', 'secondary-action'); if (!showingEmailFields) { myGamesStatus.textContent = 'Enter your email and password, then choose Sign in with email.'; accountEmail.focus(); return; } await signInWithEmailPassword(); });
+emailSignInButton.addEventListener('click', async () => { if (ownsProfileSignInUI()) return; const showingEmailFields = !emailSignInFields.hidden; emailSignInFields.hidden = false; forgotPasswordButton.hidden = false; createAccountButton.hidden = false; emailSignInButton.textContent = 'Sign in with email'; emailSignInButton.classList.replace('secondary-action', 'primary-action'); myGamesSignInButton.classList.replace('primary-action', 'secondary-action'); if (!showingEmailFields) { myGamesStatus.textContent = 'Enter your email and password, then choose Sign in with email.'; accountEmail.focus(); return; } await signInWithEmailPassword(); });
 forgotPasswordButton.addEventListener('click', async () => {
-  if (forgotPasswordButton.disabled) return;
+  if (ownsProfileSignInUI() || forgotPasswordButton.disabled) return;
   if (!accountEmail.value) { accountEmail.focus(); myGamesStatus.textContent = 'Enter the email address for your account first.'; return; }
   forgotPasswordButton.disabled = true;
   myGamesStatus.textContent = 'Sending reset email…';
@@ -3965,7 +4001,7 @@ forgotPasswordButton.addEventListener('click', async () => {
   } finally { forgotPasswordButton.disabled = false; }
 });
 createAccountButton.addEventListener('click', () => {
-  if (emailSignInInFlight || registration.pending) return;
+  if (ownsProfileSignInUI() || registration.pending) return;
   registrationReturnView = dom.views.find(view => !view.hidden) || dom.landing;
   myGamesDialog.close(); accountPassword.value = '';
   showView(registrationView); registration.open(accountEmail.value);

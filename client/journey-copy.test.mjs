@@ -638,7 +638,7 @@ test('email accounts can request a password-reset email', () => {
 test('email autofill remains in the dialog and can complete sign-in after Face ID', () => {
   assert.match(app, /myGamesDialog\.querySelector\('form'\)\.addEventListener\('submit', event => \{ event\.preventDefault\(\); if \(!event\.submitter && !emailSignInFields\.hidden && accountEmail\.value && accountPassword\.value\) void signInWithEmailPassword\(\); \}\);/);
   assert.match(app, /async function signInWithEmailPassword\(\)/);
-  assert.match(app, /if \(emailSignInInFlight\) return;/);
+  assert.match(app, /async function signInWithEmailPassword\(\) \{\s*if \(ownsProfileSignInUI\(\)\) return;/);
   assert.match(app, /myGamesDialog\.querySelector\('button\[value="close"\]'\)\.addEventListener\('click', \(\) => myGamesDialog\.close\(\)\)/);
 });
 
@@ -650,12 +650,12 @@ test('a saved account session checks recovery before loading personal preference
 });
 
 test('a completed account sign-in goes directly to the pod choice without loading the profile', () => {
-  assert.match(app, /async function finishAccountSignIn\(token, registeredLease\)/);
+  assert.match(app, /async function finishAccountSignIn\(token, registeredLease, profileUI\)/);
   assert.match(app, /if \(!token\) throw new Error\('Sign-in did not return an account session\.'\);[\s\S]*?renderHomeAccount\(true\);/);
-  assert.match(app, /await loadSetupDecks\(\);\s*if \(!isPersonalLeaseCurrent\(accountLease\)\) return;\s*myGamesDialog\.close\(\);/);
+  assert.match(app, /await loadSetupDecks\(\);\s*if \(!isPersonalLeaseCurrent\(accountLease\) \|\| !currentUI\(\)\) return;\s*myGamesDialog\.close\(\);/);
   assert.match(app, /else showView\(dom\.landing\);/);
-  assert.match(app, /finishAccountSignIn\(await acquireAccountSignIn\(googleAccountSession\)\)/);
-  assert.match(app, /finishAccountSignIn\(await acquireAccountSignIn\(\(\) => emailAccountSession\(accountEmail\.value, accountPassword\.value\)\)\)/);
+  assert.match(app, /runProfileSignIn\(googleAccountSession, 'Sign-in did not work\.'\)/);
+  assert.match(app, /runProfileSignIn\(\(\) => emailAccountSession\(accountEmail\.value, accountPassword\.value\), 'Email sign-in did not work\.'\)/);
   assert.doesNotMatch(app, /showMyGames\(true, true\)/);
 });
 

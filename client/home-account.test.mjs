@@ -35,7 +35,7 @@ function accountFixture(t, providerSignOut = async () => {}) {
     myGamesDialog: { open: false }, myDecksDialog: { open: false },
     homeAccountSignedIn: false, signOutInFlight: false, signOutAttempt: null, awardProfileEpoch: 0,
     accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null, accountDeleteTask: null,
-    accountDiscovery: null, accountAdmission: null, personalSession: null, discoveredTarget: 'acct_home_owner',
+    accountDiscovery: null, accountAdmission: null, personalSession: null, profileSignInUI: null, discoveredTarget: 'acct_home_owner',
     pendingSeatAssociation: null, registration: { hasCapturedSession: () => false, retire() {} }, discoveryReads: 0,
     currentAccountSession: () => reader.currentSession(), restoredAccountSession: () => reader.restoredSession(),
     isAccountSessionCurrent: value => reader.isCurrent(value),
@@ -55,7 +55,7 @@ function accountFixture(t, providerSignOut = async () => {}) {
   context.accountRecovery = recovery;
   runInContext(['accountRecoveryError', 'currentPersonalAccess', 'isPersonalLeaseCurrent', 'retireAccountView',
     'retirePrivateSettings', 'retirePersonalAccount', 'applyAccountObservation', 'discoverPersonalAccount',
-    'currentSeatAssociation', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + source, context);
+    'currentSeatAssociation', 'ownsProfileSignInUI', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + source, context);
   reader.subscribeInvalidation(context.retirePersonalAccount);
   t.after(() => { recovery.dispose(); reader.dispose(); });
   return {
@@ -144,7 +144,7 @@ test('failed sign-out stays signed in, shows a Home error, and allows retry', as
 });
 
 test('reopening Sign in hides profile settings while preserving either saved interface choice', () => {
-  const openSignInSource = app.slice(app.indexOf('function openSignIn('), app.indexOf('let emailSignInInFlight ='));
+  const openSignInSource = app.slice(app.indexOf('function openSignIn('), app.indexOf('async function signInWithEmailPassword('));
   const profileFields = ['accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField',
     'accountInterfaceStyleField', 'accountPersonalSkinField', 'accountUsePersonalSkinField'];
   for (const style of ['dial', 'button']) for (const pending of [false, true]) {
@@ -158,10 +158,10 @@ test('reopening Sign in hides profile settings while preserving either saved int
       accountPreferences: { interfaceStyle: style },
       localStorage: { setItem() { throw new Error('Opening Sign in must not write preferences'); } },
       myGamesDialog: { open: false, querySelector() { return {}; }, showModal() { this.open = true; } },
-      pendingSeatAssociation: null, accountRecovery: { state: () => ({ phase: 'guest', operations: [], targetAccountId: null, available: false }) },
+      pendingSeatAssociation: null, profileSignInUI: null, accountRecovery: { state: () => ({ phase: 'guest', operations: [], targetAccountId: null, available: false }) },
       $: selector => elements[selector.slice(1)] ||= element(),
     });
-    runInContext(['currentSeatAssociation', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + openSignInSource, context);
+    runInContext(['currentSeatAssociation', 'ownsProfileSignInUI', 'renderAccountRecovery'].map(sourceFunction).join('\n') + '\n' + openSignInSource, context);
     context.openSignIn();
     for (const name of profileFields) assert.equal(context[name].hidden, true, `${name} must stay out of Sign in`);
     assert.equal(context.myGamesDialog.open, true);

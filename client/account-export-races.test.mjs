@@ -25,7 +25,7 @@ function installPersonalGate(context) {
       if (profileEpoch === context.awardProfileEpoch && hostEpoch === context.accountHostEpoch) { context.personalSession = session; access = 'authorized'; }
       return { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_fixture', sessionKey, session, profileEpoch, hostEpoch, viewGeneration };
     },
-    renderAccountRecovery() {},
+    renderAccountRecovery() {}, ownsProfileSignInUI: () => false,
   });
   context.$ ||= selector => context[selector.slice(1)] ||= { hidden: false, value: '', checked: false };
   context.personalAccountToken = async () => (await context.personalAccountLease())?.session.token || null;

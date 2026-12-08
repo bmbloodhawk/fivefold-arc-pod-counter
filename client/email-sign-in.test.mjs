@@ -6,7 +6,7 @@ import { createAccountSessionReader } from './account-auth.js';
 
 const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
 const handlerStart = app.indexOf("emailSignInFields.addEventListener('keydown'");
-const source = app.slice(app.indexOf('let emailSignInInFlight ='), app.indexOf('function openMyProfile(')) +
+const source = sourceFunction('signInWithEmailPassword') + '\n' +
   (handlerStart < 0 ? '' : app.slice(handlerStart, app.indexOf("emailSignInButton.addEventListener('click'")));
 const submitSource = app.match(/^myGamesDialog\.querySelector\('form'\).*$/m)?.[0];
 assert.ok(submitSource, 'The actual autofill form submit handler must remain mounted.');
@@ -45,16 +45,17 @@ function fixture(authenticate = async () => 'fixture-token') {
     accountEmail: { value: 'player@example.invalid' }, accountPassword: { value: 'fixture-password' },
     emailSignInFields: { hidden: false, addEventListener(type, handler) { if (type === 'keydown') keydown = handler; } },
     emailSignInButton: { disabled: false, textContent: 'Sign in with email' },
-    myGamesDialog: { querySelector: selector => ({ addEventListener(type, handler) { if (selector === 'form' && type === 'submit') formSubmit = handler; } }), close() { result.closes++; } },
+    myGamesDialog: { open: true, querySelector: selector => ({ addEventListener(type, handler) { if (selector === 'form' && type === 'submit') formSubmit = handler; } }), close() { result.closes++; } },
     myGamesStatus: { textContent: '' },
-    accountHostEpoch: 0, accountViewGeneration: 0, awardProfileEpoch: 0, profileLoadAttempt: 0, accountSignInIntent: null, personalSession: null,
+    accountHostEpoch: 0, accountViewGeneration: 0, awardProfileEpoch: 0, profileLoadAttempt: 0, accountSignInIntent: null, personalSession: null, profileSignInUI: null,
+    renderAccountRecovery() {},
     currentAccountSession: () => reader.currentSession(), isAccountSessionCurrent: session => reader.isCurrent(session),
     accountRecoveryError: code => Object.assign(new Error('This account screen changed.'), { code }),
     emailAccountSession: pairedAuthentication, googleAccountSession: pairedAuthentication,
     async emailAccountToken(...args) { return (await pairedAuthentication(...args)).token; },
     async finishAccountSignIn(value) { assert.equal(reader.isCurrent(value), true); result.session = value; result.completions++; },
   });
-  runInContext(sourceFunction('acquireAccountSignIn') + '\n' + sourceFunction('captureRegistrationSession') + '\n' + source + '\n' + submitSource, context);
+  runInContext(['ownsProfileSignInUI', 'runProfileSignIn', 'acquireAccountSignIn', 'captureRegistrationSession'].map(sourceFunction).join('\n') + '\n' + source + '\n' + submitSource, context);
   return {
     context, result, reader,
     async replaceAccount() {

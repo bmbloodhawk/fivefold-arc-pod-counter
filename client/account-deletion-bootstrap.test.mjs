@@ -113,6 +113,186 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     switchUser(user) { auth.currentUser = user; next(user); } };
 }
 
+function mountProfileSignIn(f, operation) {
+  for (const name of ['accountSkinRewards', 'myGamesSignInButton', 'emailSignInButton', 'emailSignInFields', 'forgotPasswordButton', 'createAccountButton',
+    'accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField', 'accountInterfaceStyleField', 'accountPersonalSkinField',
+    'accountUsePersonalSkinField', 'saveAccountPreferencesButton', 'accountEmail', 'accountPassword']) f.context[name] = f.context.$('#' + name);
+  Object.assign(f.context, { emailAccountSession: operation, googleAccountSession: operation });
+  f.context.resetEmails = 0; f.context.registrations = 0;
+  f.context.sendAccountPasswordReset = async () => { f.context.resetEmails++; };
+  f.context.registration.open = () => { f.context.registrations++; };
+  f.context.registrationReturnView = null; f.context.registrationView = element(); f.context.dom.views = [f.context.dom.landing];
+  const legacyEmailGate = appSource.includes('let emailSignInInFlight =') ? appStatement('let emailSignInInFlight =') : '';
+  runInContext(appFunction('openSignIn') + '\n' + legacyEmailGate + '\n' + appFunction('signInWithEmailPassword'), f.context);
+  runInContext(`myGamesSignInButton.addEventListener('click', ${appCallback("myGamesSignInButton.addEventListener('click', ")});`, f.context);
+  runInContext(`emailSignInButton.addEventListener('click', ${appCallback("emailSignInButton.addEventListener('click', ")});`, f.context);
+  runInContext(`forgotPasswordButton.addEventListener('click', ${appCallback("forgotPasswordButton.addEventListener('click', ")});`, f.context);
+  runInContext(`createAccountButton.addEventListener('click', ${appCallback("createAccountButton.addEventListener('click', ")});`, f.context);
+  f.context.openSignIn();
+  f.context.accountEmail.value = 'synthetic@example.invalid'; f.context.accountPassword.value = 'synthetic password';
+}
+
+for (const method of ['email', 'Google']) test(`profile ${method} sign-in keeps expected transition pending without publishing recovery`, async t => {
+  const provider = Promise.withResolvers(), token = Promise.withResolvers(), context = Promise.withResolvers();
+  const tokenEntered = Promise.withResolvers(), contextEntered = Promise.withResolvers();
+  const f = await mounted(t, { guest: true, responseFor: async url => {
+    if (url === '/api/account/deletion-context') { contextEntered.resolve(); await context.promise; }
+  } });
+  await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  const user = { ...f.owner, getIdToken: () => { tokenEntered.resolve(); return token.promise; } };
+  mountProfileSignIn(f, async () => { await provider.promise; f.setCredential(user); return f.reader.currentSession(user); });
+  const writes = [], status = f.context.myGamesStatus;
+  let text = status.textContent;
+  Object.defineProperty(status, 'textContent', { get: () => text, set: value => { text = value; writes.push(value); } });
+  const snapshot = () => ({ text: status.textContent, hidden: f.context.$('#accountRecoveryPanel').hidden,
+    access: f.context.currentPersonalAccess().status, clears: f.context.clears });
+  const clears = f.context.clears, phases = [];
+  const signingIn = method === 'email' ? f.context.signInWithEmailPassword() : f.context.myGamesSignInButton.click();
+  t.after(async () => { provider.resolve(); token.resolve('owner-token'); context.resolve(); await signingIn; });
+  phases.push(snapshot());
+  provider.resolve(); await tokenEntered.promise; phases.push(snapshot());
+  token.resolve('owner-token'); await contextEntered.promise; phases.push(snapshot());
+  context.resolve(); await signingIn;
+  assert.deepEqual(phases.map(row => row.text), ['Signing in…', 'Signing in…', 'Signing in…']);
+  assert.deepEqual(phases.map(row => row.hidden), [true, true, true]);
+  assert.deepEqual(phases.map(row => row.access), ['guest', 'blocked', 'blocked']);
+  assert.ok(phases[1].clears > clears, 'Expected transition still clears private state');
+  assert.equal(writes.some(value => /session changed|recovery/i.test(value)), false, 'No hard warning is published during the successful pending flow');
+  assert.equal(f.context.currentPersonalAccess().status, 'authorized'); assert.equal(f.context.myGamesDialog.open, false);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true); assert.equal(f.storage.length, 0);
+});
+
+for (const method of ['email', 'Google']) test(`pending profile ${method} sign-in owns feedback when empty email is resubmitted`, async t => {
+  const provider = Promise.withResolvers(); let calls = 0;
+  const f = await mounted(t, { guest: true }); await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => { calls++; await provider.promise; f.setCredential(); return f.reader.currentSession(f.owner); });
+  const task = method === 'email' ? f.context.signInWithEmailPassword() : f.context.myGamesSignInButton.click();
+  t.after(async () => { provider.resolve(); await task; });
+  await f.context.emailSignInButton.click(); const revealStatus = f.context.myGamesStatus.textContent;
+  f.context.accountPassword.value = ''; await f.context.signInWithEmailPassword();
+  await f.context.forgotPasswordButton.click(); f.context.createAccountButton.click();
+  const status = f.context.myGamesStatus.textContent;
+  const stillOpen = f.context.myGamesDialog.open;
+  provider.resolve(); await task;
+  assert.equal(revealStatus, 'Signing in…'); assert.equal(status, 'Signing in…'); assert.equal(calls, 1); assert.equal(f.context.myGamesDialog.open, false);
+  assert.equal(stillOpen, true); assert.equal(f.context.resetEmails, 0); assert.equal(f.context.registrations, 0);
+});
+
+test('Create account remains reachable outside a pending profile sign-in', async t => {
+  const f = await mounted(t, { guest: true }); await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => {}); f.context.createAccountButton.click();
+  assert.equal(f.context.registrations, 1); assert.equal(f.context.myGamesDialog.open, false);
+});
+
+for (const method of ['email', 'Google']) for (const failure of ['provider', 'token', 'context'])
+test(`profile ${method} sign-in ends pending after ${failure} failure`, async t => {
+  const f = await mounted(t, { guest: true, responseFor: url => failure === 'context' && url === '/api/account/deletion-context'
+    ? new Response('{}', { status: 503 }) : null });
+  await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  const user = { ...f.owner, getIdToken: async () => { if (failure === 'token') throw new Error('Token unavailable'); return 'owner-token'; } };
+  mountProfileSignIn(f, async () => {
+    if (failure === 'provider') throw new Error('Provider unavailable');
+    f.setCredential(user); return f.reader.currentSession(user);
+  });
+  await (method === 'email' ? f.context.signInWithEmailPassword() : f.context.myGamesSignInButton.click());
+  assert.equal(f.context.myGamesDialog.open, true); assert.notEqual(f.context.myGamesStatus.textContent, 'Signing in…');
+  assert.equal(runInContext('profileSignInUI', f.context), null);
+  assert.notEqual(f.context.currentPersonalAccess().status, 'authorized');
+  if (failure === 'provider') assert.match(f.context.myGamesStatus.textContent, /Provider unavailable/);
+  else {
+    assert.match(f.context.myGamesStatus.textContent, /recovery/i);
+    assert.equal(f.context.$('#accountRecoveryPanel').hidden, false);
+  }
+  assert.equal(f.requests.some(row => row.url === '/api/account/preferences'), false);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true); assert.equal(f.storage.length, 0);
+});
+
+for (const unsafe of ['missing mapping', 'corrupt intent', 'pending deletion']) test(`profile pending presentation preserves denial for ${unsafe}`, async t => {
+  const operation = { deletionId: crypto.randomUUID(), targetAccountId: 'acct_pending', step: 2, status: 'pending' };
+  const f = await mounted(t, { guest: true, responseFor: url => unsafe === 'pending deletion' && url === '/api/account/deletion-context'
+    ? Response.json({ targetAccountId: operation.targetAccountId, available: false, pendingDeletions: [operation] }) : null });
+  if (unsafe === 'corrupt intent') {
+    await f.history.ensureAccount('owner'); f.storage.setItem('fivefold-arc:account-deletion:v1:owner:bad', '{}');
+  }
+  await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => { f.setCredential(); return f.reader.currentSession(f.owner); });
+  await f.context.signInWithEmailPassword();
+  assert.equal(f.context.currentPersonalAccess().status, 'blocked'); assert.equal(f.context.myGamesDialog.open, true);
+  assert.match(f.context.myGamesStatus.textContent, /recovery/i); assert.equal(runInContext('profileSignInUI', f.context), null);
+  assert.equal(f.requests.some(row => row.url === '/api/account/preferences'), false);
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+  if (unsafe === 'missing mapping') assert.equal(await f.history.existingAccount('owner'), null);
+  if (unsafe === 'pending deletion') assert.equal(f.context.$('#accountRecoveryPanel').hidden, false);
+});
+
+for (const method of ['email', 'Google']) for (const phase of ['provider rejection', 'context completion'])
+test(`retired profile ${method} ${phase} cannot overwrite a newer sign-in`, async t => {
+  const oldProvider = Promise.withResolvers(), oldContext = Promise.withResolvers(), entered = Promise.withResolvers(), newerProvider = Promise.withResolvers();
+  let contextCount = 0;
+  const f = await mounted(t, { guest: true, responseFor: async url => {
+    if (phase === 'context completion' && url === '/api/account/deletion-context' && ++contextCount === 1) { entered.resolve(); await oldContext.promise; }
+  } });
+  await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => {
+    if (phase === 'provider rejection') await oldProvider.promise;
+    f.setCredential(); return f.reader.currentSession(f.owner);
+  });
+  const oldTask = method === 'email' ? f.context.signInWithEmailPassword() : f.context.myGamesSignInButton.click();
+  if (phase === 'context completion') await entered.promise;
+  f.context.myGamesDialog.close(); f.context.openSignIn();
+  f.context.googleAccountSession = async () => { await newerProvider.promise; f.setCredential(); return f.reader.currentSession(f.owner); };
+  const newerTask = f.context.myGamesSignInButton.click();
+  f.context.myGamesStatus.textContent = 'Newer sign-in status';
+  t.after(async () => { oldProvider.resolve(); oldContext.resolve(); newerProvider.resolve(); await Promise.allSettled([oldTask, newerTask]); });
+  if (phase === 'provider rejection') oldProvider.reject(new Error('Old provider failure')); else oldContext.resolve();
+  await oldTask;
+  assert.equal(f.context.myGamesStatus.textContent, 'Newer sign-in status'); assert.equal(f.context.myGamesDialog.open, true);
+  assert.equal(runInContext('ownsProfileSignInUI()', f.context), true, 'Old cleanup retains the newer pending owner');
+  newerProvider.resolve(); await newerTask;
+  assert.equal(f.context.currentPersonalAccess().status, 'authorized'); assert.equal(f.context.myGamesDialog.open, false);
+});
+
+for (const method of ['email', 'Google']) test(`retired profile ${method} provider success cannot complete a newer opening`, async t => {
+  const oldProvider = Promise.withResolvers(), newerProvider = Promise.withResolvers();
+  const f = await mounted(t, { guest: true }); await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => { await oldProvider.promise; f.setCredential(); return f.reader.currentSession(f.owner); });
+  const oldTask = method === 'email' ? f.context.signInWithEmailPassword() : f.context.myGamesSignInButton.click();
+  f.context.myGamesDialog.close(); f.context.openSignIn();
+  f.context.accountPassword.value = 'Newer draft';
+  f.context.googleAccountSession = async () => { await newerProvider.promise; f.setCredential(); return f.reader.currentSession(f.owner); };
+  const newerTask = f.context.myGamesSignInButton.click();
+  oldProvider.resolve(); await oldTask;
+  assert.equal(f.context.myGamesDialog.open, true); assert.equal(f.context.accountPassword.value, 'Newer draft');
+  assert.equal(runInContext('ownsProfileSignInUI()', f.context), true); assert.equal(f.requests.length, 0);
+  f.context.myGamesDialog.close(); newerProvider.resolve(); await newerTask;
+  assert.equal(f.requests.length, 0); assert.equal(runInContext('profileSignInUI', f.context), null);
+});
+
+for (const uid of ['owner', 'other']) test(`pending profile sign-in exposes a real replacement with uid=${uid}`, async t => {
+  const token = Promise.withResolvers(), entered = Promise.withResolvers();
+  const f = await mounted(t, { guest: true }); await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  const user = { ...f.owner, getIdToken: () => { entered.resolve(); return token.promise; } };
+  mountProfileSignIn(f, async () => { f.setCredential(user); return f.reader.currentSession(user); });
+  const task = f.context.signInWithEmailPassword(); await entered.promise;
+  const clears = f.context.clears; f.switchUser({ uid, getIdToken: async () => 'replacement-token' });
+  const status = f.context.myGamesStatus.textContent, hidden = f.context.$('#accountRecoveryPanel').hidden;
+  token.resolve('owner-token'); await task;
+  assert.match(status, /Account session changed/); assert.equal(hidden, false); assert.ok(f.context.clears > clears);
+  assert.equal(f.context.myGamesStatus.textContent, status); assert.equal(f.context.currentPersonalAccess().status, 'blocked');
+  assert.equal(f.requests.length, 0); assert.equal(runInContext('profileSignInUI', f.context), null);
+});
+
+test('completed profile sign-in does not hide a later real session loss', async t => {
+  const f = await mounted(t, { guest: true }); await f.history.ensureAccount('owner'); await f.context.restoreSavedAccountSession();
+  mountProfileSignIn(f, async () => { f.setCredential(); return f.reader.currentSession(f.owner); });
+  await f.context.signInWithEmailPassword(); const lease = await f.context.personalAccountLease();
+  f.context.$('#accountPreferredName').value = 'Private name';
+  const clears = f.context.clears; f.switchUser(null);
+  assert.match(f.context.myGamesStatus.textContent, /Account session changed/); assert.equal(f.context.$('#accountRecoveryPanel').hidden, false);
+  assert.equal(f.context.$('#accountPreferredName').value, ''); assert.ok(f.context.clears > clears);
+  assert.equal(f.context.isPersonalLeaseCurrent(lease), false); assert.equal(runInContext('profileSignInUI', f.context), null);
+});
+
 for (const observerFirst of [false, true]) test(`fresh sign-in discovers the current credential with observer first=${observerFirst}`, async t => {
   const f = await mounted(t, { guest: true }), accountId = await f.history.ensureAccount('owner');
   await f.context.restoreSavedAccountSession(); assert.equal(f.context.currentPersonalAccess().status, 'guest');

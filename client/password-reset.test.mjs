@@ -11,6 +11,7 @@ function fixture(send = async () => {}) {
   let click;
   const requests = [];
   const context = createContext({
+    ownsProfileSignInUI: () => false,
     forgotPasswordButton: { disabled: false, addEventListener(type, handler) { click = handler; } },
     accountEmail: { value: 'player@example.invalid', focused: false, focus() { this.focused = true; } },
     myGamesStatus: { textContent: '' },

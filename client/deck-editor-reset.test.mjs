@@ -14,7 +14,7 @@ const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError
 function installPersonalGate(context) {
   const sessionKey = Object.freeze({}); let access = 'authorized';
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
-    accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, accountSignInIntent: null, discoveredTarget: 'acct_fixture',
+    accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, accountSignInIntent: null, profileSignInUI: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
     accountRecovery: { currentAccess: () => ({ status: access, uid: 'fixture', targetAccountId: 'acct_fixture' }),
@@ -27,7 +27,7 @@ function installPersonalGate(context) {
       if (profileEpoch === context.awardProfileEpoch && hostEpoch === context.accountHostEpoch) { context.personalSession = session; access = 'authorized'; }
       return { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_fixture', sessionKey, session, profileEpoch, hostEpoch, viewGeneration };
     },
-    renderAccountRecovery() {},
+    renderAccountRecovery() {}, ownsProfileSignInUI: () => false,
   });
   context.$ ||= selector => context[selector.slice(1)] ||= { hidden: false, value: '', checked: false };
   context.personalAccountToken = async () => (await context.personalAccountLease())?.session.token || null;
