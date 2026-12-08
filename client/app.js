@@ -420,14 +420,16 @@ function applyAccountObservation(state) {
 }
 async function discoverPersonalAccount({ restore = false, session, fresh = false } = {}) {
   const epoch = accountHostEpoch;
-  const paired = session || await (restore ? restoredAccountSession() : currentAccountSession());
+  // Keep the initial restoration gate; a current identity pair uses current credentials.
+  const useRestored = restore && !(personalSession && isAccountSessionCurrent(personalSession));
+  const paired = session || await (useRestored ? restoredAccountSession() : currentAccountSession());
   if (epoch !== accountHostEpoch || (paired && !isAccountSessionCurrent(paired))) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
   if (accountDiscovery && accountDiscovery.session?.uid === paired?.uid && accountDiscovery.session?.sessionKey === paired?.sessionKey) {
     if (!fresh || accountDiscovery.pending) return accountDiscovery.promise;
   }
   const discovery = { session: paired, pending: true, promise: null };
   discovery.promise = Promise.resolve().then(async () => {
-    const state = await accountRecovery.reconcile({ restore });
+    const state = await accountRecovery.reconcile({ restore: useRestored });
     if (epoch !== accountHostEpoch || accountDiscovery !== discovery || (paired && !isAccountSessionCurrent(paired))) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE');
     personalSession = paired;
     applyAccountObservation(state); return state;

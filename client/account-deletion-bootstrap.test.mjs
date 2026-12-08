@@ -62,13 +62,13 @@ function element() {
     classList: { replace() {} },
   };
 }
-async function mounted(t, { confirm = false, store = new MemoryAccountHistoryStore(), storage = new Storage(), guest = false, responseFor } = {}) {
+async function mounted(t, { confirm = false, store = new MemoryAccountHistoryStore(), storage = new Storage(), guest = false, initialNotification = true, responseFor } = {}) {
   const history = new AccountHistory({ store });
   const requests = [], order = [], nodes = new Map();
   const owner = { uid: 'owner', getIdToken: async () => 'owner-token' };
   const auth = { currentUser: guest ? null : owner };
   let next;
-  const reader = createAccountSessionReader({ load: async () => ({ auth, subscribe(callback) { next = callback; callback(auth.currentUser); return () => {}; } }) });
+  const reader = createAccountSessionReader({ load: async () => ({ auth, subscribe(callback) { next = callback; if (initialNotification) callback(auth.currentUser); return () => {}; } }) });
   const backend = createRealtimeServer({ appEnv: 'test', accountHistory: history,
     appearanceSkins: [{ id: 'field-notes', name: 'Field Notes' }],
     competitionStore: new MemoryAccountHistoryStore(),
@@ -179,6 +179,79 @@ test('fresh sign-in leaves a pending deletion blocked without resuming it', asyn
   assert.equal(f.context.currentPersonalAccess().status, 'blocked'); assert.equal(f.storage.length, 0);
   assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context']);
   assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+});
+
+// Exercise the real profile entry and acquisition path. The controlled history
+// marker stops before rendering, so these checks make no profile-renderer claim.
+function mountProfileEntry(f) {
+  for (const name of ['accountSkinRewards', 'myGamesSignInButton', 'emailSignInButton', 'emailSignInFields', 'forgotPasswordButton', 'createAccountButton',
+    'accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField', 'accountInterfaceStyleField', 'accountPersonalSkinField',
+    'accountUsePersonalSkinField', 'saveAccountPreferencesButton', 'accountPassword']) f.context[name] = f.context.$('#' + name);
+  runInContext(['prepareProfileLoading', 'showMyGames', 'openMyProfile'].map(appFunction).join('\n'), f.context);
+}
+const profileBoundary = url => { if (url === '/api/account/history') throw new Error('PROFILE_HISTORY_READ_REACHED'); };
+async function openProfileBoundary(f) { f.context.openMyProfile(); await turn(); }
+
+test('profile after fresh sign-in opens repeatedly before the auth observer catches up', async t => {
+  const f = await mounted(t, { guest: true, responseFor: profileBoundary }); await f.history.ensureAccount('owner');
+  await f.context.restoreSavedAccountSession(); f.setCredential();
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await f.context.finishAccountSignIn(session); mountProfileEntry(f);
+  for (let count = 1; count <= 2; count++) {
+    await openProfileBoundary(f);
+    assert.equal(f.context.myGamesStatus.textContent, 'PROFILE_HISTORY_READ_REACHED');
+    assert.equal(f.requests.filter(row => row.url === '/api/account/history').length, count);
+  }
+  const refreshed = await f.context.discoverPersonalAccount({ restore: true, fresh: true });
+  assert.equal(refreshed.phase, 'ready');
+  assert.equal(f.requests.filter(row => row.url === '/api/account/deletion-context').length, 2, 'Fresh reconciliation also uses the current pair');
+  assert.equal(f.context.currentPersonalAccess().status, 'authorized');
+  assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true); assert.equal(f.storage.length, 0);
+});
+
+test('initial profile acquisition still waits for its first restoration notification', async t => {
+  const f = await mounted(t, { initialNotification: false, responseFor: profileBoundary }); await f.history.ensureAccount('owner'); mountProfileEntry(f);
+  await openProfileBoundary(f); assert.equal(f.requests.length, 0); assert.equal(f.context.myGamesStatus.textContent, 'Loading your profile…');
+  f.notifyUser();
+  await eventually(() => f.context.myGamesStatus.textContent === 'PROFILE_HISTORY_READ_REACHED');
+  assert.equal(f.requests.filter(row => row.url === '/api/account/history').length, 1);
+});
+
+for (const replacement of ['same UID', 'different UID']) for (const timing of ['before acquisition', 'during token'])
+test(`profile acquisition rejects ${replacement} replacement ${timing}`, async t => {
+  const f = await mounted(t, { guest: true, responseFor: profileBoundary }); await f.history.ensureAccount('owner');
+  await f.context.restoreSavedAccountSession(); f.setCredential();
+  await f.context.finishAccountSignIn(await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner)));
+  const previous = f.context.currentPersonalAccess(), entered = Promise.withResolvers(), release = Promise.withResolvers(); t.after(() => release.resolve('owner-token'));
+  mountProfileEntry(f);
+  const next = { ...f.owner, uid: replacement === 'same UID' ? 'owner' : 'other', getIdToken: async () => 'replacement-token' };
+  if (timing === 'before acquisition') f.setCredential(next);
+  else f.owner.getIdToken = () => { entered.resolve(); return release.promise; };
+  f.context.openMyProfile();
+  if (timing === 'during token') { await entered.promise; f.setCredential(next); release.resolve('owner-token'); }
+  await turn();
+  assert.equal(f.requests.some(row => row.url === '/api/account/history'), false);
+  assert.equal(f.context.isPersonalLeaseCurrent(previous), false); assert.notEqual(f.context.currentPersonalAccess().status, 'authorized');
+});
+
+for (const blocked of ['missing mapping', 'corrupt intent', 'context503', 'pending deletion'])
+test(`blocked profile remains unavailable after current-identity acquisition: ${blocked}`, async t => {
+  const operation = { deletionId: crypto.randomUUID(), targetAccountId: 'acct_pending', step: 2, status: 'pending' };
+  const f = await mounted(t, { guest: true, responseFor: url => {
+    if (url === '/api/account/deletion-context' && blocked === 'context503') return new Response('{}', { status: 503 });
+    if (url === '/api/account/deletion-context' && blocked === 'pending deletion') return Response.json({ targetAccountId: operation.targetAccountId, available: false, pendingDeletions: [operation] });
+    return profileBoundary(url);
+  } });
+  if (blocked !== 'missing mapping') await f.history.ensureAccount('owner');
+  await f.context.restoreSavedAccountSession(); f.setCredential();
+  if (blocked === 'corrupt intent') f.storage.setItem('fivefold-arc:account-deletion:v1:owner:bad', '{}');
+  const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await assert.rejects(f.context.finishAccountSignIn(session), { code: 'ACCOUNT_RECOVERY_BLOCKED' }); mountProfileEntry(f);
+  await openProfileBoundary(f);
+  assert.match(f.context.myGamesStatus.textContent, /Open Account recovery/);
+  assert.equal(f.requests.some(row => row.url === '/api/account/history' || row.url === '/api/account/preferences'), false);
+  assert.equal(f.context.currentPersonalAccess().status, 'blocked'); assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true);
+  if (blocked === 'missing mapping') assert.equal(await f.history.existingAccount('owner'), null);
 });
 
 function actualHub(f, transport, onCompetitionContext = () => {}, location = { hash: '', pathname: '/', search: '' }) {
