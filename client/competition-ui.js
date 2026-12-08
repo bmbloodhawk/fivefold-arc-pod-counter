@@ -381,7 +381,8 @@ export function createCompetitionHub(adapter) {
         content.innerHTML = ''; heading.textContent = 'Conversation closed';
       }
     };
-    const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected };
+    const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected,
+      handleBack: () => current() && mounted?.blocksBack?.() === true };
     const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden
       && content.querySelector('#podConversationSurface') === root;
     const onBack = () => { if (current()) void run(returnToPod); };
@@ -1064,7 +1065,7 @@ export function createCompetitionHub(adapter) {
     });
   }
 
-  backButton.addEventListener('click', () => { if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
+  backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
   dialog.addEventListener('cancel', () => { stopInviteScanner(); stopView(); viewer = null; navigationEpoch++; });
   dialog.addEventListener('close', () => {
     stopInviteScanner(); stopView(); viewer = null; const next = afterClose; afterClose = null;

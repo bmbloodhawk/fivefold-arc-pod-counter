@@ -953,6 +953,20 @@ test('both enabled Community sources open one Discussions owner without a Feed M
   f.hub.retirePodFeed(); assert.equal(closed, 1); assert.equal(mounted.isForeground(), false);
 });
 
+test('enclosing Discussions Back lets the compose screen return before retiring its owner', async () => {
+  let composeOpen = true, closed = 0, handled = 0;
+  const f = await conversationHub({ flag: true, feedFlag: true, mount: () => assert.fail('Legacy Messages'), feedMount: () => assert.fail('Legacy Feed'),
+    discussionsMount: () => ({ close() { closed++; }, blocksBack() { handled++; if (!composeOpen) return false; composeOpen = false; return true; } }) });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  const surface = f.content.querySelector('#podConversationSurface'), back = f.elements.get('#competitionBack');
+  back.click(); await f.settle();
+  assert.equal(handled, 1); assert.equal(composeOpen, false); assert.equal(closed, 0);
+  assert.equal(f.content.querySelector('#podConversationSurface'), surface);
+  back.click(); await f.settle();
+  assert.equal(handled, 2); assert.equal(closed, 1); assert.ok(f.content.querySelector('#podPlay'));
+  f.elements.get('#competitionClose').click();
+});
+
 test('Pod discussion navigation defers Feed until Conversation and switches a single owner with scoped focus', async () => {
   const mounts = [], mount = kind => args => { const item = { kind, ...args, closed: 0 }; mounts.push(item); return { close() { item.closed++; } }; };
   const f = await conversationHub({ flag: true, mount: mount('messages'), feedFlag: true, feedMount: mount('feed') });

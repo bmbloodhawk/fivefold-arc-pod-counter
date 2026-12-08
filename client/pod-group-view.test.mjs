@@ -1176,6 +1176,15 @@ test('compose screen Back preserves the field draft selection reader and live mo
   mounted.close();
 });
 
+test('compose screen consumes the enclosing Back before allowing the Pod to close', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
+  assert.equal(mounted.blocksBack(), false);
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Keep enclosing Back draft';
+  assert.equal(mounted.blocksBack(), true); assert.equal(postScreen(f).hidden, true);
+  assert.equal(field.value, 'Keep enclosing Back draft'); assert.equal(f.calls.close, 0);
+  assert.equal(mounted.blocksBack(), false); mounted.close();
+});
+
 test('compose screen confirmed Post reveals its canonical row without a history reload even after touch blur', async () => {
   const held = deferredView(), f = viewFixture([viewEntry('a', 'Earlier root')], { nextCursor: 'kept_cursor' });
   f.behavior.create = () => held.promise; const mounted = f.mount({ discussions: true }); await mounted.ready;

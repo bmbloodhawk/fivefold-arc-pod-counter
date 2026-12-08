@@ -834,5 +834,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   try { unsubscribe = onAuthChange?.(visibility); } catch { unavailable(); }
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
-  return { close, ready: start() };
+  return { close, ready: start(), blocksBack() {
+    if (!postOpen || !live()) return false;
+    leavePostComposer(); return true;
+  } };
 }
