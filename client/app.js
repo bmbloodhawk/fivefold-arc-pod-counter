@@ -12,9 +12,9 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=17';
+import { createCompetitionHub } from './competition-ui.js?v=18';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=6';
-import { mountPodGroupView } from './pod-group-view.mjs?v=28';
+import { mountPodGroupView } from './pod-group-view.mjs?v=29';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
@@ -102,8 +102,8 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
-    root, handle: podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext, discussions: true,
+  mountPodDiscussions: ({ root, podId, podName, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
+    root, handle: podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext, discussions: true, podName,
   }),
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),

@@ -400,6 +400,7 @@ export function createCompetitionHub(adapter) {
     }
     try {
       const options = { root, podId: pod.id, showBack: false, isForeground: current, onBack, onUnavailable };
+      if (selected === 'discussions') options.podName = pod.name;
       if (selected !== 'feed' && podChallengesEnabled) {
         options.challengeContext = { viewerMemberId: pod.me,
           members: pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name })) };

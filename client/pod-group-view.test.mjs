@@ -176,14 +176,14 @@ test('Discussions collapsed pending post preserves a newer draft and existing ed
   assert.equal(post.form.hidden, false); assert.equal(post.value, 'Newer unsent post'); mounted.close();
 });
 
-test('Discussions post error and successful retry keep the composer open and clear only the sent draft', async () => {
+test('Discussions post error stays in compose and confirmed retry returns to the saved post', async () => {
   const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
   viewButton(f.root, 'Share a post').click(); const post = viewField(f.root, 'Post'); post.value = 'Send this post';
   f.behavior.create = async () => { throw Object.assign(new Error(), { code: 'POD_GROUP_INPUT' }); };
   post.form.requestSubmit(); await settleView(); assert.equal(post.form.hidden, false); assert.equal(post.value, 'Send this post');
   assert.ok(f.root.textContent.includes('Check the fields'));
   delete f.behavior.create; post.form.requestSubmit(); await settleView();
-  assert.equal(post.form.hidden, false); assert.equal(post.value, ''); assert.equal(f.calls.create[1][0].kind, 'post'); mounted.close();
+  assert.equal(post.form.hidden, true); assert.equal(postScreen(f).hidden, true); assert.equal(post.value, ''); assert.equal(f.calls.create[1][0].kind, 'post'); mounted.close();
 });
 
 test('Discussions meetup validation and successful send retain disclosure and existing field reset behavior', async () => {
@@ -822,12 +822,11 @@ test('Messages stale automatic read cannot restart a chain after a newer send ch
   assert.equal(f.calls.history.length, 1); assert.equal(f.root.textContent.includes('Stale older'), false); assert.ok(f.root.textContent.includes('New send')); mounted.close();
 });
 
-for (const discussions of [false, true]) test(`History notices keep a focused draft fixed through two automatic reads (Discussions ${discussions})`, async () => {
+test('Messages history notices keep a focused draft fixed through two automatic reads', async () => {
   const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'older-1', rowHeight: 40 });
   const gates = [deferredView(), deferredView()]; f.behavior.history = () => gates[f.calls.history.length - 1].promise;
-  const mounted = f.mount({ discussions }); await mounted.ready;
-  if (discussions) viewButton(f.root, 'Share a post').click();
-  const draft = viewField(f.root, discussions ? 'Post' : 'Message'), notice = f.root.querySelector('.pod-group-view').children.filter(el => el.getAttribute('role') === 'status')[1];
+  const mounted = f.mount(); await mounted.ready;
+  const draft = viewField(f.root, 'Message'), notice = f.root.querySelector('.pod-group-history-status');
   draft.getBoundingClientRect = () => { const top = 300 + f.root.querySelectorAll('article').length * 40 + (notice.textContent ? 48 : 0) - f.root.scrollTop; return { top, bottom: top + 80 }; };
   draft.value = 'Unsent 日本 draft'; draft.focus(); draft.setSelectionRange(2, 5); draft.dispatchEvent({ type: 'compositionstart', bubbles: true });
   const before = draft.getBoundingClientRect().top;
@@ -839,17 +838,16 @@ for (const discussions of [false, true]) test(`History notices keep a focused dr
   assert.equal(f.calls.history[1][0].cursor, 'older-2'); assert.equal(notice.textContent, 'Loading older messages…');
   gates[1].resolve(viewDTO([viewEntry('c', 'Older two', { createdAt: 800 })])); await f.fill();
   assert.equal(notice.textContent, ''); assert.equal(draft.getBoundingClientRect().top, before);
-  assert.equal(viewField(f.root, discussions ? 'Post' : 'Message'), draft); assert.equal(f.document.activeElement, draft);
+  assert.equal(viewField(f.root, 'Message'), draft); assert.equal(f.document.activeElement, draft);
   assert.equal(draft.value, 'Unsent 日本 draft'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 5]);
   assert.equal(f.calls.history.length, 2); draft.dispatchEvent({ type: 'compositionend', bubbles: true }); mounted.close();
 });
 
-for (const discussions of [false, true]) test(`History notices keep a focused draft fixed through failure and retry (Discussions ${discussions})`, async () => {
+test('Messages history notices keep a focused draft fixed through failure and retry', async () => {
   const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'retry-cursor', rowHeight: 40 });
   const failed = deferredView(), retried = deferredView(); f.behavior.history = () => failed.promise;
-  const mounted = f.mount({ discussions }); await mounted.ready;
-  if (discussions) viewButton(f.root, 'Share a post').click();
-  const draft = viewField(f.root, discussions ? 'Post' : 'Message'), notice = f.root.querySelector('.pod-group-view').children.filter(el => el.getAttribute('role') === 'status')[1];
+  const mounted = f.mount(); await mounted.ready;
+  const draft = viewField(f.root, 'Message'), notice = f.root.querySelector('.pod-group-history-status');
   draft.getBoundingClientRect = () => { const top = 300 + f.root.querySelectorAll('article').length * 40
     + (notice.textContent.startsWith('Could not') ? 96 : notice.textContent ? 48 : 0) - f.root.scrollTop; return { top, bottom: top + 80 }; };
   draft.value = 'Keep error draft'; draft.focus(); draft.setSelectionRange(4, 7); const before = draft.getBoundingClientRect().top;
@@ -1155,3 +1153,133 @@ for (const holdWrite of [false, true]) {
     view.close();
   });
 }
+
+function postScreen(f) { return f.root.querySelector('.pod-post-compose'); }
+function screenBack(f) { return viewButton(postScreen(f), 'Back'); }
+function confirmedPost(text, letter = 'c') { return { targetAccountId: 'acct_viewer', data: { podId: 'pod_view', entry: {
+  ...viewEntry(letter, text), id: 'post_' + letter.repeat(64), kind: 'post', content: { text } } } }; }
+
+test('compose screen Back preserves the field draft selection reader and live mount', async () => {
+  const f = viewFixture([viewEntry('a', 'Current root')]), mounted = f.mount({ discussions: true }); await mounted.ready;
+  const screen = postScreen(f), panel = f.root.querySelector('.pod-group-list-panel');
+  assert.ok(screen, 'Post has a dedicated screen'); assert.equal(screen.hidden, true);
+  f.root.scrollTop = 190; viewButton(f.root, 'Share a post').click();
+  const field = viewField(f.root, 'Post'); field.value = 'Keep this draft'; field.setSelectionRange(3, 8);
+  assert.equal(screen.hidden, false); assert.equal(panel.hidden, true); assert.equal(f.root.hidden, false);
+  assert.equal(field.form.contains(viewButton(screen, 'Post')), true, 'Header Post stays in the existing form');
+  assert.equal(f.root.scrollTop, 0);
+  screenBack(f).click();
+  assert.equal(screen.hidden, true); assert.equal(panel.hidden, false); assert.equal(f.root.scrollTop, 190);
+  assert.equal(f.calls.close, 0); assert.equal(viewField(f.root, 'Post'), field); assert.equal(field.value, 'Keep this draft');
+  viewButton(f.root, 'Share a post').click();
+  assert.equal(viewField(f.root, 'Post'), field); assert.deepEqual([field.selectionStart, field.selectionEnd], [3, 8]);
+  mounted.close();
+});
+
+test('compose screen confirmed Post reveals its canonical row without a history reload even after touch blur', async () => {
+  const held = deferredView(), f = viewFixture([viewEntry('a', 'Earlier root')], { nextCursor: 'kept_cursor' });
+  f.behavior.create = () => held.promise; const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Posted from phone';
+  field.form.requestSubmit(); f.document.activeElement = f.document.body;
+  held.resolve(confirmedPost('Posted from phone')); await settleView();
+  assert.equal(postScreen(f).hidden, true); assert.equal(f.root.querySelector('.pod-group-list-panel').hidden, false);
+  assert.equal(field.value, ''); assert.equal(f.root.querySelector('.pod-group-history').textContent.includes('Posted from phone'), true);
+  assert.equal(f.calls.history.length, 0); assert.equal(f.calls.create.length, 1);
+  f.behavior.history = async options => { assert.equal(options.cursor, 'kept_cursor'); return viewDTO([]); };
+  viewButton(f.root, 'Load older').click(); await settleView();
+  assert.equal(f.calls.history.length, 1); assert.equal(f.root.querySelector('.pod-group-history').textContent.includes('Posted from phone'), true);
+  mounted.close();
+});
+
+for (const returnToCompose of [false, true]) test('compose screen late ACK after Back' + (returnToCompose ? ' and reopening' : '') + ' keeps the original draft and current view', async () => {
+  const held = deferredView(), f = viewFixture(); f.behavior.create = () => held.promise;
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Same draft';
+  field.form.requestSubmit(); screenBack(f).click();
+  if (returnToCompose) viewButton(f.root, 'Share a post').click();
+  const active = f.document.activeElement;
+  held.resolve(confirmedPost('Same draft')); await settleView();
+  assert.equal(field.value, 'Same draft'); assert.equal(postScreen(f).hidden, !returnToCompose);
+  assert.equal(f.document.activeElement, active); assert.equal(f.calls.create.length, 1);
+  mounted.close();
+});
+
+test('compose screen retains A to B to A typing and composition during a held write', async () => {
+  const held = deferredView(), f = viewFixture(); f.behavior.create = () => held.promise;
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'A'; field.form.requestSubmit();
+  field.value = 'B'; field.dispatchEvent({ type: 'input' }); field.value = 'A'; field.dispatchEvent({ type: 'input' });
+  held.resolve(confirmedPost('A')); await settleView();
+  assert.equal(postScreen(f).hidden, false); assert.equal(field.value, 'A');
+  field.form.dispatchEvent({ type: 'compositionstart' }); field.form.requestSubmit(); await settleView();
+  assert.equal(f.calls.create.length, 1, 'IME cannot send unfinished text');
+  field.form.dispatchEvent({ type: 'compositionend' }); mounted.close();
+});
+
+test('compose screen keeps unknown delivery and same-request retry with the form', async () => {
+  const f = viewFixture(); f.behavior.create = async () => { throw Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' }); };
+  f.behavior.retry = async () => confirmedPost('Retry once');
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Retry once';
+  field.form.requestSubmit(); await settleView();
+  const screen = postScreen(f), retry = viewButton(screen, 'Retry same request');
+  assert.equal(screen.hidden, false); assert.ok(retry); assert.equal(retry.hidden, false);
+  assert.ok(screen.textContent.includes('may have applied')); assert.equal(field.value, 'Retry once');
+  retry.click(); await settleView();
+  assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 1); assert.equal(screen.hidden, true); assert.equal(field.value, '');
+  mounted.close();
+});
+
+test('compose screen unknown retry after Back and reopening retains the original visit and draft', async () => {
+  const f = viewFixture(); f.behavior.create = async () => { throw Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' }); };
+  f.behavior.retry = async () => confirmedPost('Original uncertain draft');
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Original uncertain draft';
+  field.form.requestSubmit(); await settleView(); screenBack(f).click(); viewButton(f.root, 'Share a post').click();
+  viewButton(postScreen(f), 'Retry same request').click(); await settleView();
+  assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 1);
+  assert.equal(postScreen(f).hidden, false); assert.equal(field.value, 'Original uncertain draft');
+  assert.equal(f.root.querySelectorAll('article').filter(el => el.textContent.includes('Original uncertain draft')).length, 1);
+  mounted.close();
+});
+
+for (const fails of [false, true]) test('compose screen pauses new automatic reads and retains a draft through held history ' + (fails ? 'failure and retry' : 'settlement'), async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Newest')], { nextCursor: 'older-one', rowHeight: 40 });
+  const first = deferredView(), second = deferredView(); f.behavior.history = () => first.promise;
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  await f.paint(); await f.paint(); assert.equal(f.calls.history.length, 1);
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post');
+  field.value = 'Unsent 日本 draft'; field.setSelectionRange(2, 5); field.dispatchEvent({ type: 'compositionstart' });
+  const screen = postScreen(f), notice = f.root.querySelector('.pod-group-history-status'), scroll = f.root.scrollTop;
+  if (fails) first.reject(new Error('Controlled failure'));
+  else first.resolve(viewDTO([viewEntry('b', 'Older one', { createdAt: 900 })], 'older-two'));
+  await f.fill();
+  assert.equal(f.calls.history.length, 1, 'Compose pauses another automatic page');
+  assert.equal(screen.hidden, false); assert.equal(field.form.hidden, false); assert.equal(f.root.scrollTop, scroll);
+  assert.equal(f.document.activeElement, field); assert.equal(field.value, 'Unsent 日本 draft');
+  assert.deepEqual([field.selectionStart, field.selectionEnd], [2, 5]);
+  if (fails) assert.match(notice.textContent, /Could not load older/);
+  f.behavior.history = options => { assert.equal(options.cursor, fails ? 'older-one' : 'older-two'); return second.promise; };
+  screenBack(f).click();
+  if (fails) viewButton(f.root, 'Load older').click();
+  else for (let count = 0; count < 5 && f.calls.history.length < 2; count++) await f.paint();
+  assert.equal(f.calls.history.length, 2);
+  viewButton(f.root, 'Share a post').click();
+  second.resolve(viewDTO([viewEntry('c', 'Recovered older', { createdAt: 800 })])); await f.fill();
+  assert.equal(screen.hidden, false); assert.equal(viewField(f.root, 'Post'), field);
+  assert.equal(field.value, 'Unsent 日本 draft'); assert.equal(f.document.activeElement, field);
+  assert.deepEqual([field.selectionStart, field.selectionEnd], [2, 5]); assert.equal(notice.textContent, '');
+  field.dispatchEvent({ type: 'compositionend' }); mounted.close();
+});
+
+test('compose screen privacy retirement wipes both panels and ignores late acknowledgement', async () => {
+  const held = deferredView(), f = viewFixture(); let retire;
+  f.behavior.create = () => held.promise;
+  const mounted = f.mount({ discussions: true, onAuthChange: callback => { retire = callback; } }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'PRIVATE_COMPOSE_BODY'; field.form.requestSubmit();
+  f.setCurrent(false); retire();
+  assert.equal(field.value, ''); assert.equal(f.root.children.length, 0);
+  held.resolve(confirmedPost('PRIVATE_COMPOSE_BODY')); await settleView();
+  assert.equal(f.root.children.length, 0); assert.equal(f.root.textContent.includes('PRIVATE_COMPOSE_BODY'), false);
+  assert.equal(f.calls.create.length, 1); mounted.close();
+});

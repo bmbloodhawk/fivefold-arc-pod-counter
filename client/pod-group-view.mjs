@@ -60,7 +60,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, discussions = false } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, discussions = false, podName = '' } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -83,9 +83,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     return el;
   }
   const section = node('section', undefined, 'pod-group-view');
+  const listPanel = discussions ? node('div', undefined, 'pod-group-list-panel') : section;
+  const postPanel = discussions ? node('section', undefined, 'pod-post-compose') : null;
+  const feedbackHome = discussions ? node('div', undefined, 'pod-group-feedback') : null;
+  const postFeedback = discussions ? node('div', undefined, 'pod-post-compose-feedback') : null;
+  let postOpen = false, postVisit = 0, postPosition = null, postTrigger;
+  if (postPanel) postPanel.hidden = true;
   const status = node('p'); status.setAttribute('role', 'status');
   const streamNotice = node('p');
-  const historyStatus = node('p'); historyStatus.setAttribute('role', 'status');
+  const historyStatus = node('p', undefined, 'pod-group-history-status'); historyStatus.setAttribute('role', 'status');
   const delivery = node('p', '', 'pod-group-text'); delivery.hidden = true;
   const list = node('div', undefined, 'pod-group-history');
   list.tabIndex = -1; list.setAttribute('role', 'region'); list.setAttribute('aria-label', discussions ? 'Discussions history' : 'Conversation history');
@@ -99,7 +105,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function close() {
     if (closed) return;
-    closed = true; uiEpoch++; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear();
+    closed = true; uiEpoch++; postVisit++; postOpen = false; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear();
     for (const thread of replies.values()) thread.close(); replies.clear(); order.clear(); selectedReplies = null;
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
@@ -240,6 +246,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     retry.hidden = !uncertain || Boolean(uncertain.invitation); disable(retry, busy);
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
     for (const form of forms) disable(form.submit, busy || Boolean(uncertain));
+    if (postTrigger) disable(postTrigger, Boolean(action && action.composer !== messageComposer || uncertain && uncertain.composer !== messageComposer));
     for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain) || Boolean(physicalRead));
     stopOlder?.check?.();
   }
@@ -263,7 +270,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const textKind = kind === 'message' || kind === 'post';
     const form = node('form', undefined, textKind ? 'pod-group-composer' : 'pod-group-meetup');
     const title = row ? (textKind ? discussions ? 'Edit post' : 'Edit message' : 'Edit meetup') : (textKind ? discussions ? 'Share a post' : 'Post a message' : 'Announce a meetup');
-    form.setAttribute('aria-label', title); form.append(node('h3', title));
+    const heading = node('h3', title);
+    form.setAttribute('aria-label', title); form.append(heading);
     const inputs = {};
     const add = (label, name, input) => { inputs[name] = field(label, input, form, name); return input; };
     const input = (label, name, type) => { const el = node('input'); el.type = type; el.required = true; return add(label, name, el); };
@@ -288,7 +296,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     const submit = node('button', row ? 'Save changes' : textKind ? discussions ? 'Post' : 'Post message' : 'Post meetup');
     submit.type = 'submit'; form.append(submit);
-    const model = { form, submit, inputs, kind, row, composing: false, version: 0,
+    const model = { form, heading, submit, inputs, kind, row, composing: false, version: 0,
       originalDate: inputs.date?.value, originalTime: inputs.time?.value };
     forms.add(model);
     form.addEventListener('input', () => { model.version++; });
@@ -318,13 +326,17 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try { body = submittedContent(model); }
     catch (error) { if (live()) { uiEpoch++; status.textContent = error.message; } return; }
     const row = model.row, captured = signature(model), version = model.version;
+    const visit = discussions && model === messageComposer ? postVisit : null;
+    const currentVisit = () => visit === null || postOpen && postVisit === visit;
+    const unchanged = () => model.version === version && !model.composing && captured === signature(model);
     const submittedDate = model.inputs.date?.value, submittedTime = model.inputs.time?.value;
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
       : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body });
-    run({ send, operation: row ? 'edit' : 'create', composer: model, preview: row ? undefined : (body.text ?? body.title),
-      canReveal: () => model.version === version && !model.composing && model.form.contains(doc.activeElement), done: saved => {
+    run({ send, operation: row ? 'edit' : 'create', composer: model, composeVisit: visit, preview: row ? undefined : (body.text ?? body.title),
+      canReveal: () => currentVisit() && unchanged() && (model.form.contains(doc.activeElement)
+        || visit !== null && (doc.activeElement === doc.body || !doc.activeElement)), done: saved => {
       if (!forms.has(model)) return;
-      if (model.version !== version || model.composing || captured !== signature(model)) {
+      if (!currentVisit() || !unchanged()) {
         if (row) {
           model.row = saved;
           model.originalDate = submittedDate;
@@ -545,7 +557,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const shown = new Set(rows.map(row => row.id));
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
-    if (live()) {
+    if (live() && !postOpen) {
       list.scrollTop = scroll;
       // Native anchoring may already have compensated. Correct only the
       // remaining visible-anchor delta against the current host position.
@@ -574,7 +586,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   const rollingPause = 'Older loading paused to preserve visible or protected messages. Scroll farther, finish the edit or close the invitation, or use Continue to older messages.';
   function protectedRow(id) {
-    return edit?.row.id === id || invitation?.row.id === id || replies.get(id)?.protected || articles.get(id)?.item.contains(doc.activeElement);
+    return postOpen && postPosition?.anchor?.id === id || edit?.row.id === id || invitation?.row.id === id || replies.get(id)?.protected || articles.get(id)?.item.contains(doc.activeElement);
   }
   function canTrimNewerPage(additional = []) {
     if (physicalPages.length < HISTORY_WINDOW_PAGES) return true;
@@ -689,7 +701,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       drawRows();
       if (live()) status.textContent = job.operation === 'remove' ? 'Removed.' : 'Saved.';
-      if (live() && revealId) list.querySelector(`article[data-entry-id="${revealId}"]`)?.scrollIntoView({ block: 'nearest' });
+      if (live() && revealId) {
+        if (job.composeVisit !== null && job.composeVisit !== undefined) leavePostComposer({ restore: false });
+        const item = list.querySelector(`article[data-entry-id="${revealId}"]`);
+        item?.scrollIntoView({ block: job.composeVisit !== null && job.composeVisit !== undefined ? 'start' : 'nearest' });
+        if (job.composeVisit !== null && job.composeVisit !== undefined && item) { item.tabIndex = -1; item.focus({ preventScroll: true }); }
+      }
     } catch (error) {
       if (!live() || action !== job) return;
       delivery.textContent = ''; delivery.hidden = true;
@@ -732,8 +749,44 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   pagination.append(newer, refresh);
   const messageComposer = makeForm(discussions ? 'post' : 'message'), meetupComposer = makeForm('meetup');
   const composeShortcuts = node('div', undefined, 'pod-group-actions');
+  function enterPostComposer() {
+    if (!live() || postOpen || action && action.composer !== messageComposer || uncertain && uncertain.composer !== messageComposer) return;
+    const host = root.closest?.('.competition-content') ?? root, page = doc.scrollingElement;
+    const scrollers = [...new Set([host, page].filter(Boolean))];
+    const bounds = host.getBoundingClientRect?.(), top = Math.max(0, bounds?.top ?? 0);
+    const bottom = Math.min(win?.innerHeight ?? bounds?.bottom ?? Infinity, bounds?.bottom ?? Infinity);
+    const anchor = [...articles.values()].find(({ item }) => { const rect = item.getBoundingClientRect?.(); return rect && rect.bottom > top && rect.top < bottom; });
+    postPosition = { scrolls: scrollers.map(el => ({ el, top: el.scrollTop })), listTop: list.scrollTop,
+      anchor: anchor ? { id: anchor.row.id, top: anchor.item.getBoundingClientRect().top } : null,
+      anchorScroller: host.scrollHeight > host.clientHeight ? host : page ?? host };
+    const input = messageComposer.inputs.text, start = input.selectionStart, end = input.selectionEnd;
+    postVisit++; postOpen = true; listPanel.hidden = true; postPanel.hidden = false; messageComposer.form.hidden = false;
+    postTrigger.setAttribute('aria-expanded', 'true'); postFeedback.append(status, retry, delivery);
+    for (const el of scrollers) el.scrollTop = 0;
+    postPanel.scrollIntoView({ block: 'start' }); input.focus({ preventScroll: true });
+    if (Number.isInteger(start) && Number.isInteger(end)) input.setSelectionRange(start, end);
+    controls();
+  }
+  function leavePostComposer({ restore = true } = {}) {
+    if (!live() || !postOpen) return;
+    const position = postPosition;
+    postVisit++; postOpen = false; postPosition = null; messageComposer.form.hidden = true; postPanel.hidden = true; listPanel.hidden = false;
+    postTrigger.setAttribute('aria-expanded', 'false'); feedbackHome.append(status, retry, delivery);
+    if (restore && position) {
+      for (const { el, top } of position.scrolls) el.scrollTop = top;
+      list.scrollTop = position.listTop;
+      const anchor = position.anchor && articles.get(position.anchor.id)?.item;
+      if (anchor?.isConnected) position.anchorScroller.scrollTop += anchor.getBoundingClientRect().top - position.anchor.top;
+      postTrigger.focus({ preventScroll: true });
+    }
+    controls();
+  }
   function composerShortcut(model, label) {
     const trigger = button(label, () => {
+      if (discussions && model === messageComposer) {
+        if (postOpen) leavePostComposer(); else enterPostComposer();
+        return;
+      }
       if (discussions) {
         const expanded = model.form.hidden;
         if (!expanded) trigger.focus();
@@ -748,14 +801,30 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     return trigger;
   }
-  composeShortcuts.append(composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message'),
+  postTrigger = composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message');
+  composeShortcuts.append(postTrigger,
     composerShortcut(meetupComposer, discussions ? 'Announce a meetup' : 'Announce meetup'));
-  if (showBack) section.append(button('Back', () => { close(); onBack?.(); }));
+  if (showBack) listPanel.append(button('Back', () => { close(); onBack?.(); }));
   const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
-  section.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
+  if (discussions) {
+    const header = node('header', undefined, 'pod-post-compose-header'), back = button('Back', () => leavePostComposer());
+    back.className = 'pod-post-compose-back'; messageComposer.submit.className = 'primary-action';
+    messageComposer.heading.id = messageComposer.form.id + '-title'; postPanel.setAttribute('aria-labelledby', messageComposer.heading.id);
+    const fields = [...messageComposer.form.children].filter(el => el !== messageComposer.heading && el !== messageComposer.submit);
+    header.append(back, messageComposer.heading, messageComposer.submit);
+    const context = node('div', undefined, 'pod-post-compose-context'), mark = node('span', 'V', 'pod-post-compose-mark');
+    mark.setAttribute('aria-hidden', 'true');
+    const audience = node('div'); audience.append(node('strong', typeof podName === 'string' && podName.trim() ? podName : 'Your Pod'), node('small', 'Only members of this Pod'));
+    context.append(mark, audience);
+    messageComposer.form.replaceChildren(header, context, ...fields, postFeedback);
+    postPanel.append(messageComposer.form);
+    feedbackHome.append(status, streamNotice, delivery, retry);
+    listPanel.append(heading, feedbackHome, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor, meetupComposer.form);
+    section.append(listPanel, postPanel);
+  } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     messageComposer.form, meetupComposer.form);
   stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
-    canLoad: () => live() && ready && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
+    canLoad: () => live() && ready && !postOpen && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older') });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);

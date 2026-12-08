@@ -127,6 +127,20 @@
 .pod-plan-invitation [aria-live] { display: flex; flex-wrap: wrap; gap: .5rem; }
 .pod-plan-invitation [aria-live] p { flex-basis: 100%; }
 .pod-group-view textarea { min-height: 7rem; resize: vertical; }
+.pod-group-list-panel { display: grid; gap: 16px; min-inline-size: 0; }
+.pod-post-compose { min-inline-size: 0; min-block-size: calc(var(--app-viewport-height, 100dvh) - 2rem); }
+.pod-group-view .pod-post-compose form { gap: 18px; border: 0; padding: 0; border-radius: 0; }
+.pod-post-compose-header { position: sticky; inset-block-start: 0; z-index: 2; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding-block: 12px; background: var(--bg); border-block-end: 1px solid var(--line); }
+.pod-group-view .pod-post-compose-header h3 { margin: 0; text-align: center; font-size: clamp(18px, 5.4vw, 21px); white-space: nowrap; }
+.pod-post-compose-header > button { inline-size: auto; min-block-size: 48px; white-space: nowrap; }
+.pod-post-compose-header > .pod-post-compose-back { color: var(--brass); background: transparent; border-color: transparent; padding-inline: 10px; }
+.pod-post-compose-header > .primary-action { min-inline-size: 72px; }
+.pod-group-view .pod-post-compose-context { display: flex; align-items: center; gap: 10px; margin: 0; color: var(--muted); font-size: .9rem; }
+.pod-post-compose-context strong, .pod-post-compose-context small { display: block; }
+.pod-post-compose-context strong { color: var(--ink); margin-block-end: 2px; }
+.pod-post-compose-mark { display: grid; place-items: center; flex-shrink: 0; inline-size: 38px; block-size: 38px; border: 1px solid var(--line); border-radius: 50%; color: var(--brass); font: 22px Georgia, serif; }
+.pod-post-compose textarea { min-block-size: 12rem; block-size: clamp(12rem, 38dvh, 24rem); line-height: 1.65; }
+.pod-post-compose-feedback { display: grid; gap: 8px; }
 .pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
 
 /* Pod Feed shares the discussion surface and native touch controls. */
