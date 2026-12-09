@@ -13,6 +13,7 @@ const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError
 function installPersonalGate(context) {
   const sessionKey = Object.freeze({}); let access = 'authorized';
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
+    homeAccountSignedIn: false, privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null,
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
@@ -35,7 +36,8 @@ function installPersonalGate(context) {
   context.myGamesContent ||= { hidden: false };
   context.exportAccountButton ||= { hidden: false }; context.deleteAccountButton ||= { hidden: false };
   context.retireAccountView = () => { context.accountViewGeneration++; context.accountDeleteView = null; context.accountDeleteTask = null; };
-  runInContext(personalGuardSource + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
+  runInContext(personalGuardSource + '\n' + sourceFunction('refreshPrivateChallengeEntry')
+    + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
 }
 function sourceFunction(name) {
   const match = new RegExp(`(?:async )?function ${name}\\(`).exec(app);
@@ -80,7 +82,7 @@ test('the profile shows individual achievement progress without relocking a prev
 });
 
 function fixture({ holdTokens = false } = {}) {
-  const tokens = [], histories = [], preferences = [], modalFrames = [];
+  const tokens = [], histories = [], preferences = [], modalFrames = [], meetupSettings = [];
   const fields = {};
   let context, latestLoad;
   function element(text = '') {
@@ -92,7 +94,7 @@ function fixture({ holdTokens = false } = {}) {
       dispatch(type) { for (const callback of listeners.get(type) || []) callback({ currentTarget: this }); },
       click() { this.dispatch('click'); },
       setAttribute(name, value) { attributes.set(name, String(value)); },
-      removeAttribute(name) { attributes.delete(name); },
+      removeAttribute(name) { attributes.delete(name); }, remove() {},
       toggleAttribute(name, value) { if (value) attributes.set(name, ''); else attributes.delete(name); },
       getAttribute(name) { return attributes.get(name) ?? null; },
       replaceChildren(text) { this.textContent = text; },
@@ -153,7 +155,7 @@ function fixture({ holdTokens = false } = {}) {
     applyAccountPreferences(value, skins = []) { context.accountPreferences = value; context.accountSkinChoices = skins; fields.accountPreferredName.value = value.preferredName || ''; },
     homeRenders: [], renderHomeAccount(value) { context.homeRenders.push(value); },
     loadSetupDecks: async () => {}, appearanceCatchUp: { check() {} },
-    mountExplorationCommission,
+    mountExplorationCommission, mountMeetupInvitationSettings(root) { meetupSettings.push(root); },
     dom: { createName: element(), joinName: element(), roundLimitMinutes: element() },
     $: () => element(), $$: () => [], escapeHtml: value => String(value),
     document: { activeElement: null, createElement: () => element() }, window: { scrollTo() {} },
@@ -162,7 +164,7 @@ function fixture({ holdTokens = false } = {}) {
   runInContext(source, context);
   const actualShow = context.showMyGames;
   context.showMyGames = (...args) => { latestLoad = actualShow(...args); return latestLoad; };
-  return { context, title, status, content, fields, closeButton, dialog, tokens, histories, preferences, modalFrames, snapshot,
+  return { context, title, status, content, fields, closeButton, dialog, tokens, histories, preferences, modalFrames, meetupSettings, snapshot,
     open() { context.openMyProfile(); return latestLoad; },
     async historyReady(index = 0, wins = 1) { await settle(); histories[index].respond({ history: history(wins) }); await settle(); },
     async complete(index = 0, name = 'Fixture profile') { preferences[index].respond({ preferences: { preferredName: name, defaultPlayerCount: 4 }, skins: [] }); await settle(); },
@@ -194,12 +196,16 @@ test('loaded profile opens Overview and keeps Settings hidden until its tab is c
   const f = fixture(), loading = f.open(); await f.historyReady(); await f.complete(); await loading;
   assert.deepEqual(f.content.tabs.map(tab => tab.textContent), ['Overview', 'Achievements', 'Deck stats', 'Games', 'Settings']);
   assert.deepEqual(f.content.sections.map(section => section.hidden), [false, true, true, true]);
+  assert.equal(f.meetupSettings.length, 1);
+  assert.equal(f.meetupSettings[0].hidden, true);
   for (const name of settingsNames) assert.equal(f.fields[name].hidden, true);
   f.content.tabs.find(tab => tab.textContent === 'Settings').click();
+  assert.equal(f.meetupSettings[0].hidden, false);
   for (const name of settingsNames) assert.equal(f.fields[name].hidden, false);
   for (const tab of f.content.tabs) assert.equal(tab.getAttribute('aria-current'), tab.textContent === 'Settings' ? 'page' : null,
     'The selected Settings tab must retain the same active-state value used by its visual highlight.');
   f.content.tabs.find(tab => tab.textContent === 'Games').click();
+  assert.equal(f.meetupSettings[0].hidden, true);
   assert.equal(f.content.sections.find(section => section.querySelector('h3').textContent === 'Game history').hidden, false);
   for (const name of settingsNames) assert.equal(f.fields[name].hidden, true);
   for (const tab of f.content.tabs) assert.equal(tab.getAttribute('aria-current'), tab.textContent === 'Games' ? 'page' : null,

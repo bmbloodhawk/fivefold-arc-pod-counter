@@ -576,7 +576,12 @@ test('signed-in accounts keep private deck details and personal history tools', 
   assert.match(styles, /\.achievement-card-new/);
   assert.match(styles, /\.achievement-card/);
   assert.match(app, /'Settings'/);
-  assert.match(app, /const profileSettings = \[accountPreferredNameField, accountDefaultPlayerCountField/);
+  const profileSettings = app.match(/const profileSettings = \[([^\]]+)\]/);
+  assert.ok(profileSettings, 'The profile declares its Settings controls.');
+  assert.deepEqual(profileSettings[1].split(',').map(name => name.trim()),
+    ['meetupBlocks', 'accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField',
+    'accountInterfaceStyleField', 'accountPersonalSkinField', 'accountUsePersonalSkinField', 'saveAccountPreferencesButton',
+    'exportAccountButton', 'deleteAccountButton', 'signOutButton']);
   assert.match(app, /emailSignInFields\.hidden = true; accountPassword\.value = '';/);
   assert.match(app, /Deck statistics/);
   assert.match(app, /id="gameHistorySearch"/);
@@ -587,7 +592,6 @@ test('signed-in accounts keep private deck details and personal history tools', 
   assert.match(html, /id="accountDefaultPlayerCount"/);
   assert.match(html, /id="signOutButton"[^>]*>Sign out/);
   assert.match(app, /signOutAccount/);
-  assert.match(app, /const profileSettings = \[accountPreferredNameField[^\]]*signOutButton\]/);
   assert.match(app, /Saved\. \$\{preferredName\} will prefill your name when you create or join a pod\./);
   assert.match(app, /myGamesStatus\.setAttribute\('role', 'status'\)/);
 });
@@ -603,7 +607,7 @@ test('My decks opens the saved library before its separate editor and confirms c
   assert.match(app, /const cards = results\.map\(result => result\.value\)/);
   assert.match(app, /deckCommanderColors = cards\.map\(card => normaliseIdentity\(card\.colors\)\)/);
   // Submitted payloads and color fallback are exercised against actual save code in deck-save-races.test.mjs.
-  assert.match(app, /setDeckColors\(colors\);/);
+  assert.match(app, /setDeckColors\(colors, cards\.map\(card => card\.name\)\);/);
 });
 
 test('completed signed-in games save automatically without a final player action', () => {

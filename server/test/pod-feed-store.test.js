@@ -27,6 +27,25 @@ async function fixture() { const store = new FeedMemory(); let time = 1000; cons
   const publish = async (value, text = 'Literal saved text') => { const staged = await point.stage(value, { text }); return point.publish(value, staged.revision); };
   return { store, point, publish }; }
 
+test('reply delivery marker precedes jobs and cannot publish without its acknowledged bound work', async () => {
+  const f = await fixture(), parent = await f.publish(scope()), child = scope('comment', 'delivery_marker_01', { parentId: parent.id, ownerId: 'acct_bob' });
+  const staged = await f.point.stage(child, { text: 'Prepared reply' }), prepared = await f.point.prepareReplyDelivery(child, 300000);
+  assert.equal(prepared.decision.decision, 'preparing'); assert.equal(prepared.state, 'staged'); assert.equal(prepared.placement.id, staged.id);
+  assert.ok(![...f.store.values.keys()].some(path => path.startsWith('community-reply-work-v1/')));
+  await assert.rejects(f.point.publish(child, 1), { code: 'GROUP_CONTENT_CONFLICT' });
+  assert.equal(await f.point.readPublished(child), null);
+});
+
+test('reply marker-only source erasure fences a future absent job while legacy erasure never touches the queue', async () => {
+  const f = await fixture(), parent = await f.publish(scope()), child = scope('comment', 'delivery_erase_01', { parentId: parent.id, ownerId: 'acct_bob' });
+  await f.point.stage(child, { text: 'Never published' }); const prepared = await f.point.prepareReplyDelivery(child, 300000);
+  await f.point.erase(child);
+  assert.deepEqual(f.store.values.get('community-reply-work-v1/jobs/' + prepared.decision.workId + '.json'), { schemaVersion: 1, state: 'closed' });
+  const ordinary = scope('comment', 'delivery_legacy_01', { parentId: parent.id, ownerId: 'acct_carol' }); await f.publish(ordinary);
+  const before = [...f.store.values.keys()].filter(path => path.startsWith('community-reply-work-v1/')); await f.point.erase(ordinary);
+  assert.deepEqual([...f.store.values.keys()].filter(path => path.startsWith('community-reply-work-v1/')), before);
+});
+
 test('feed kinds bind comment parent in canonical ID without changing old message IDs', async () => {
   const f = await fixture(), old = scope('message');
   assert.equal(groupIdForScope(old), 'message_' + digest(old));

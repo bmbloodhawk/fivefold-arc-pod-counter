@@ -51,6 +51,31 @@ test('conversation HTTP disabled requests return no-store unavailable before aut
     assert.equal(result.status, 404); assert.deepEqual(result.headers, { 'cache-control': 'no-store' }); safeError(result);
   }
 });
+
+test('normal Pod handoff and synthetic raw contact creation have separate early denial gates', async () => {
+  const handoff = ['request', 'review-request', 'approve-request', 'revoke-request', 'review-approval', 'send-approved'];
+  const service = new Proxy({}, { get: noCall });
+  for (const [actions, flags] of [[handoff, { playerToPodFactoryEnabled: true }], [['contact', 'create'], { playerToPodHandoffEnabled: true }]]) {
+    for (const action of actions) {
+      const url = prefix('pod_test') + '/player-to-pod-challenges/' + action;
+      const result = await podGroupRoute({ req: { method: 'POST', url, headers: { 'content-type': 'application/json' } },
+        url: new URL('http://fixture' + url), enabled: true, feedEnabled: true, friendlyChallenges: service, playerToPodChallenges: service,
+        ...flags, verifySubject: noCall, readBody: noCall, admit: noCall, service });
+      assert.equal(result.status, 404); safeError(result);
+    }
+  }
+});
+
+test('represented preflight denies before dependencies without its normal capability', async () => {
+  for (const [direction, enabled] of [['pod-to-pod', false], ['pod-to-pod', undefined], ['player-to-pod', true]]) {
+    const url = prefix('pod_test') + '/' + direction + '-challenges/preflight';
+    const result = await podGroupRoute({ req: { method: 'POST', url, headers: { 'content-type': 'application/json' } },
+      url: new URL('http://fixture' + url), enabled: true, feedEnabled: true, podToPodHandoffEnabled: enabled,
+      podToPodChallenges: new Proxy({}, { get: noCall }), playerToPodChallenges: new Proxy({}, { get: noCall }),
+      playerToPodHandoffEnabled: true, verifySubject: noCall, readBody: noCall, admit: noCall });
+    assert.equal(result.status, 404); safeError(result);
+  }
+});
 // The disposable adapter retains the real domain/account implementations and
 // models the existing bounded page/conditional-callback contract only.
 class HttpMemoryStore extends MemoryAccountHistoryStore {

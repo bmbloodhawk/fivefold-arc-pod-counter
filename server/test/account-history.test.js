@@ -846,7 +846,8 @@ test('adapter opted PATCH preserves missing and positional compatible tuples and
     const expected = { ...metadata, notes: 'Updated café', updatedAt: 100 };
     assert.deepEqual(changed, expected);
     const raw = await f.store.read(f.path), literal = version === 'legacy' ? raw[metadata.deckId] : JSON.parse(raw.decks[metadata.deckId]).metadata;
-    assert.deepEqual(literal, expected);
+    assert.deepEqual(literal, version === 'legacy' ? { ...expected, colors: '' } : expected);
+    assert.deepEqual(changed.colors, [], 'the flat sentinel is decoded before returning the mutation DTO');
     if (version === 2) assert.equal(JSON.parse(raw.decks[metadata.deckId]).rowType, 'compatible');
     assert.deepEqual((await f.history.export(f.accountId)).decks.find(item => item.deckId === metadata.deckId), expected);
     if (version === 2) {
@@ -904,7 +905,13 @@ test('adapter actual native null DTO GET omission and literal v2 export stay dis
     const expected = await legacy.updateDeck(left, body.deckId, input), actual = await opted.updateDeck(right, body.deckId, input);
     assert.deepEqual(actual, expected);
     for (const key of ['favorite', 'archived', 'name', 'notes']) assert.equal(actual[key], null);
-    assert.deepEqual(await opted.decks(right), await legacy.decks(left));
+    const legacyRows = await legacy.decks(left), projectedRows = await opted.decks(right);
+    assert.equal(legacyRows.length, 1);
+    const { colors: decodedColors, ...projected } = legacyRows[0];
+    assert.deepEqual(decodedColors, [], 'legacy flat storage decodes an explicitly empty color list');
+    assert.deepEqual(projectedRows, [projected]);
+    assert.equal(Object.hasOwn(projectedRows[0], 'colors'), false, 'the v2 public projection omits an empty array');
+    assert.equal((await store.read(accountDeckPath(left)))[body.deckId].colors, '', 'native flat storage retains the empty-list sentinel');
     const raw = await store.read(accountDeckPath(right)); assert.deepEqual(JSON.parse(raw.decks[body.deckId]).metadata, actual);
     assert.deepEqual((await opted.export(right)).decks, [actual]);
     assert.deepEqual(actual.commanderColors, paired);
@@ -917,11 +924,14 @@ test('adapter opted legacy roots stay legacy while valid v1 and v2 creates keep 
     const created = await f.history.createDeck(f.accountId, { commanderName: '  Éowyn ', notes: '  Keep  land ' });
     assert.equal(created.favorite, false); assert.equal(created.name, null); assert.equal(created.notes, 'Keep land');
     assert.deepEqual(created.commanderColors, [[]]); assert.deepEqual(created.colors, []);
+    const { colors: defaultColors, ...saved } = created;
+    assert.deepEqual(defaultColors, []);
     const raw = await f.store.read(f.path);
-    if (version === 'legacy') { assert.equal(Object.hasOwn(raw, 'schemaVersion'), false); assert.deepEqual(raw[created.deckId], created); }
+    if (version === 'legacy') { assert.equal(Object.hasOwn(raw, 'schemaVersion'), false); assert.deepEqual(raw[created.deckId], saved); }
     else { assert.equal(raw.schemaVersion, version); assert.equal(raw.revision, before.revision + 1);
-      const encoded = JSON.parse(raw.decks[created.deckId]); assert.deepEqual(version === 2 ? encoded.metadata : encoded, created);
+      const encoded = JSON.parse(raw.decks[created.deckId]); assert.deepEqual(version === 2 ? encoded.metadata : encoded, saved);
       if (version === 2) assert.equal(encoded.rowType, 'normalized'); }
+    assert.equal(Object.hasOwn((await f.history.export(f.accountId)).decks.find(row => row.deckId === created.deckId), 'colors'), false);
   }
 });
 

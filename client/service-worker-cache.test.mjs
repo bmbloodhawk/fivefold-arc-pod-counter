@@ -125,6 +125,11 @@ test('activation pins the complete current local module graph and essential HTML
   const realtimeUrls = paths => [...paths].map(path => url(path)).filter(path => new URL(path).pathname.endsWith('/realtime.js'));
   assert.deepEqual(realtimeUrls(seen), [url('realtime.js?v=97')]);
   assert.deepEqual(realtimeUrls(shell), [url('realtime.js?v=97')]);
+  for (const name of ['app.js', 'competition-ui.js', 'community-inbox-request.mjs', 'community-updates-flow.mjs',
+    'pod-group-request.mjs', 'pod-group-view.mjs', 'pod-friendly-challenges-view.mjs']) {
+    const versions = [...seen].map(path => url(path)).filter(path => new URL(path).pathname.endsWith('/' + name));
+    assert.equal(new Set(versions).size, 1, `${name} has one exact module URL across current entry paths: ${versions.join(', ')}`);
+  }
   const w = worker();
   await w.seed('unrelated-data', { '/other': 'keep' });
   await w.seed('fivefold-arc-v100', { '/obsolete': 'old' });

@@ -1,4 +1,12 @@
+import { captureOwnedFriendlyChallenge, captureOwnedPodToPlayerChallenge, friendlyChallengeKind, captureOwnedPlayerToPodContact, playerToPodContactKind,
+  captureOwnedPlayerToPodHandoff, playerToPodHandoffKind, podToPodContactKind, podToPodHandoffKind } from './pod-friendly-challenge-values.js';
+import { podToPlayerChallengeKind } from './pod-to-player-challenge-values.js';
+import { podToPlayerHandoffKind, captureOwnedPodToPlayerHandoff, podToPlayerContactKind, captureOwnedPodToPlayerConsent } from './pod-to-player-contact-values.js';
+import { captureOwnedChallengePolicy, challengePolicyKind } from './pod-scoped-challenge-values.js';
 import { captureGroupId, captureGroupIdChange } from './pod-group-store.js';
+import { capturePublicStory, wantsStoryRepresentation } from './pod-game-story.js';
+import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
+import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
 
 const path = '/api/account/export/pod-content';
 const bodyLimit = 32 * 1024;
@@ -43,31 +51,48 @@ function cursorPosition(cursor, target) {
   if (cursor === null) return null;
   if (typeof cursor !== 'string' || cursor.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(cursor)) throw new TypeError();
   const position = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8'));
-  if (!fields(position, ['version', 'targetAccountId', 'bucket', 'after'])) throw new TypeError();
-  const { version, targetAccountId, bucket, after } = position;
-  if (version !== 1 || targetAccountId !== target || typeof bucket !== 'string' || !/^b_[a-f0-9]{2}$/.test(bucket)
+  if (!fields(position, ['version', 'targetAccountId', 'bucket', 'after'], ['phase'])) throw new TypeError();
+  const { version, targetAccountId, bucket, after, phase } = position;
+  if (version !== 1 || Object.hasOwn(position, 'phase') && phase !== 'policy' || targetAccountId !== target || typeof bucket !== 'string' || !/^b_[a-f0-9]{2}$/.test(bucket)
     || after !== null && (typeof after !== 'string' || !/^ref_[a-f0-9]{64}$/.test(after)
       || after.slice(4, 6) !== bucket.slice(2))
-    || cursor !== 'oe1.' + Buffer.from(JSON.stringify({ version, targetAccountId, bucket, after })).toString('base64url')) throw new TypeError();
-  return { bucket, after };
+    || cursor !== 'oe1.' + Buffer.from(JSON.stringify({ version, targetAccountId, bucket, after, ...(phase ? { phase } : {}) })).toString('base64url')) throw new TypeError();
+  return { bucket, after, phase };
 }
 
 function validEntry(entry) {
+  if (entry?.kind === podToPlayerHandoffKind) return Boolean(captureOwnedPodToPlayerHandoff(entry));
+  if (entry?.kind === podToPlayerContactKind) return Boolean(captureOwnedPodToPlayerConsent(entry));
+  if (entry?.kind === podToPlayerChallengeKind) return Boolean(captureOwnedPodToPlayerChallenge(entry));
+  if (entry?.kind === challengePolicyKind) return Boolean(captureOwnedChallengePolicy(entry));
+  if (entry?.kind === friendlyChallengeKind) return Boolean(captureOwnedFriendlyChallenge(entry));
+  if ([playerToPodContactKind, podToPodContactKind].includes(entry?.kind)) return Boolean(captureOwnedPlayerToPodContact(entry));
+  if ([playerToPodHandoffKind, podToPodHandoffKind].includes(entry?.kind)) return Boolean(captureOwnedPlayerToPodHandoff(entry));
+  if (entry?.kind === 'pod-report') return Boolean(captureOwnedPodReport(entry));
   if (entry?.kind === 'plan-participation') {
-    if (!fields(entry, ['kind', 'podId', 'planId', 'memberId', 'state', 'version', 'planRevision'])
-      || !/^member_[A-Za-z0-9_-]{1,93}$/.test(entry.memberId) || !['available', 'interested', 'declined', 'withdrawn'].includes(entry.state)
-      || !Number.isSafeInteger(entry.version) || entry.version < 1 || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128) return false;
+    const invite = Object.hasOwn(entry, 'state'), seat = Object.hasOwn(entry, 'attendance');
+    if (!invite && !seat || !fields(entry, ['kind', 'podId', 'planId', 'memberId', ...(invite ? ['state', 'version', 'planRevision'] : []),
+      ...(seat ? ['attendance'] : [])]) || !/^member_[A-Za-z0-9_-]{1,93}$/.test(entry.memberId)
+      || invite && (!['available', 'interested', 'declined', 'withdrawn'].includes(entry.state) || !attendancePositive(entry.version)
+        || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128)
+      || seat && (!fields(entry.attendance, ['state', 'version', 'termsRevision']) || !attendanceStates.includes(entry.attendance.state)
+        || !attendancePositive(entry.attendance.version) || !attendancePositive(entry.attendance.termsRevision))) return false;
     return captureGroupId({ podId: entry.podId, id: entry.planId }).kind === 'meetup';
   }
   const identity = entry?.kind === 'comment' ? ['id', 'podId', 'kind', 'parentId'] : ['id', 'podId', 'kind'];
-  if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content', ...(entry?.kind === 'meetup' ? ['invitations'] : [])])) return false;
+  const optional = [...(entry?.kind === 'meetup' ? ['invitations', 'attendance'] : []), ...(entry?.kind === 'post' ? ['story'] : [])];
+  if (!fields(entry, identity, ['state', 'createdAt', 'updatedAt', 'revision', 'content', ...optional])) return false;
   const { id, podId, kind, createdAt, updatedAt, revision, content, state } = entry;
   const point = kind === 'comment' ? { podId, id, parentId: entry.parentId } : { podId, id };
   if (captureGroupId(point).kind !== kind) return false;
   if (state === 'body-unobserved') return fields(entry, [...identity, 'state']);
   if (Object.hasOwn(entry, 'state') && state !== 'staged') return false;
-  if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state', ...(kind === 'meetup' ? ['invitations'] : [])])
+  if (!fields(entry, [...identity, 'createdAt', 'updatedAt', 'revision', 'content'], ['state', ...optional])
     || !time(createdAt) || !time(updatedAt) || updatedAt < createdAt) return false;
+  if (Object.hasOwn(entry, 'story')) capturePublicStory(entry.story);
+  if (Object.hasOwn(entry, 'attendance') && (!fields(entry.attendance, ['capacity', 'logistics', 'termsRevision', 'closed'])
+    || !attendanceCapacity(entry.attendance.capacity) || !attendanceLogistics(entry.attendance.logistics)
+    || !attendancePositive(entry.attendance.termsRevision) || typeof entry.attendance.closed !== 'boolean')) return false;
   if (Object.hasOwn(entry, 'invitations') && (!Array.isArray(entry.invitations) || !entry.invitations.length || entry.invitations.length > 32
     || entry.invitations.some(item => !fields(item, ['memberId', 'planRevision']) || !/^member_[A-Za-z0-9_-]{1,93}$/.test(item.memberId)
       || !Number.isInteger(item.planRevision) || item.planRevision < 1 || item.planRevision > 128)
@@ -87,8 +112,9 @@ function publicReceipt(value, target, limit, previous) {
     || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === 'plan-participation'
       ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
   const next = cursorPosition(nextCursor, target);
-  if (next && previous && (next.bucket < previous.bucket || next.bucket === previous.bucket
-    && (next.after === null || previous.after !== null && next.after <= previous.after))) throw new TypeError();
+  if (next && previous && (previous.phase && !next.phase || previous.phase === next.phase
+    && (next.bucket < previous.bucket || next.bucket === previous.bucket
+      && (next.after === null || previous.after !== null && next.after <= previous.after)))) throw new TypeError();
   return result;
 }
 
@@ -96,6 +122,9 @@ function publicReceipt(value, target, limit, previous) {
 export async function podGroupExportRoute({ req, url, verifySubject, readBody, service }) {
   if (url.pathname !== path) return null;
   if (url.search || req.url !== undefined && req.url !== path) return invalid();
+  let representation; try { representation = wantsStoryRepresentation(req.headers); } catch { return invalid(); }
+  const reports = req.headers?.['x-pod-report-representation'];
+  if (reports !== undefined && reports !== '1') return invalid();
   if (req.method !== 'POST') return error(405, 'GROUP_EXPORT_HTTP_METHOD', 'Use POST to request a page of Pod content.');
   if (typeof verifySubject !== 'function' || typeof readBody !== 'function'
     || typeof service?.exportPage !== 'function') return unavailable();
@@ -123,8 +152,20 @@ export async function podGroupExportRoute({ req, url, verifySubject, readBody, s
   } catch { return invalid(); }
 
   let value;
-  try { value = await service.exportPage(subject, target, { limit, cursor }); }
+  try { value = await service.exportPage(subject, target, { limit, cursor, ...(reports === '1' ? { includeReports: true } : {}) }); }
   catch (cause) { return serviceFailure(cause); }
-  try { return response(200, publicReceipt(value, target, limit, previous)); }
+  try {
+    const saved = publicReceipt(value, target, limit, previous);
+    saved.data.entries = saved.data.entries.filter(entry => reports === '1' || entry.kind !== 'pod-report').map(entry => {
+      if (entry.story?.kind === 'deck-field-note' && representation < 3) {
+        const { story, ...legacy } = entry; return { ...legacy, deckFieldNoteStory: story };
+      }
+      if (entry.story?.kind === 'personal-moment' && representation < 2) {
+        const { story, ...legacy } = entry; return { ...legacy, personalMomentStory: story };
+      }
+      return entry;
+    });
+    return response(200, saved);
+  }
   catch { return unavailable(); }
 }

@@ -4,6 +4,13 @@ import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-histor
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupService } from '../src/pod-group-service.js';
+import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
+import { CommunityInboxStore } from '../src/community-inbox-store.js';
+import { CommunityInboxService } from '../src/community-inbox-service.js';
+import { CommunityInvitationDelivery } from '../src/community-invitation-delivery.js';
+import { CommunityInboxOwnedExportService } from '../src/community-inbox-owned-export-service.js';
+import { communityInboxRoute } from '../src/community-inbox-http.js';
+import { communityInboxExportRoute } from '../src/community-inbox-export-http.js';
 
 class Store extends MemoryAccountHistoryStore {
   async read(path) {
@@ -30,20 +37,153 @@ class Store extends MemoryAccountHistoryStore {
 }
 const meeting = { title: 'Friday plan', startsAt: 1900000000000, timeZone: 'America/Los_Angeles', place: { kind: 'public-venue', label: 'Shop' }, status: 'scheduled' };
 const denied = error => error?.status === 403 && error.code === 'COMPETITION_ACCESS';
-async function fixture({ store = new Store(), identityStore = null } = {}) {
+async function fixture({ store = new Store(), identityStore = null, invitations = false } = {}) {
   let ids = 0;
   const history = new AccountHistory({ store, createId: () => `challenge_account${++ids}` }), accounts = {};
   for (const subject of ['alice', 'bob', 'carol', 'outsider']) accounts[subject] = await history.ensureAccount(subject);
   const competitions = new Competitions({ store, identityStore, now: () => 1000, createId: () => `challenge_group${++ids}` });
   const pod = await competitions.createPod(accounts.alice, { name: 'Challenge Pod', displayName: 'Alice' }), invite = await competitions.invite(accounts.alice, 'pod', pod.id);
   for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject });
-  const registry = new PodGroupRegistry({ store, now: () => 1000 }), service = new PodGroupService({ accountHistory: history, competitions, registry });
+  const registry = new PodGroupRegistry({ store, now: () => 1000 });
+  const inbox = invitations ? new CommunityInboxStore({ store, now: () => 1000 }) : undefined;
+  const invitationDelivery = invitations ? new CommunityInvitationDelivery({ registry, inbox, accountHistory: history, competitions, now: () => 1000 }) : undefined;
+  const service = new PodGroupService({ accountHistory: history, competitions, registry, invitationDelivery });
+  const updates = invitations ? new CommunityInboxService({ accountHistory: history, inbox, groups: service, competitions, invitationDelivery }) : undefined;
   const plan = (await service.create('alice', accounts.alice, { podId: pod.id, kind: 'meetup', createRequestId: 'challenge_plan_01', content: meeting })).data.entry;
   const identity = {}; for (const subject of ['alice', 'bob', 'carol']) identity[subject] = await competitions.identity(accounts[subject]);
   const member = async subject => Object.values((await competitions.readScope('pod', pod.id)).members).find(row => row.identityId === identity[subject]);
   const state = (subject, extra = {}) => service.challengeState(subject, accounts[subject], { podId: pod.id, planId: plan.id, planRevision: 1, ...extra });
   const change = (subject, operation, expectedVersion, extra = {}) => service.changeChallenge(subject, accounts[subject], { podId: pod.id, planId: plan.id, planRevision: 1, operation, expectedVersion, requestId: `challenge_${operation}_${expectedVersion}`, ...extra });
-  return { store, history, accounts, competitions, pod, invite, registry, service, plan, member, identity, state, change };
+  return { store, history, accounts, competitions, pod, invite, registry, service, plan, member, identity, state, change, inbox, updates };
+}
+
+function attendance(f) {
+  const base = { podId: f.pod.id, planId: f.plan.id };
+  let requests = 0;
+  return {
+    state: async subject => (await f.service.attendanceState(subject, f.accounts[subject], base)).data,
+    change: async (subject, operation, termsRevision, expectedVersion, extra = {}) =>
+      (await f.service.changeAttendance(subject, f.accounts[subject], { ...base, operation, termsRevision,
+        expectedVersion, requestId: 'attendance_case_' + ++requests, ...extra })).data,
+    edit: async (revision, change) => (await f.service.reviseOwnById('alice', f.accounts.alice, { podId: f.pod.id,
+      id: f.plan.id, requestId: 'attendance_edit_' + revision, expectedRevision: revision, content: { ...meeting, ...change } })).data.entry,
+  };
+}
+
+test('meetup attendance holds changed seats, refreshes stale requests and keeps restricted logistics out of public views', async () => {
+  const f = await fixture(), a = attendance(f);
+  const bob = (await f.member('bob')).id, carol = (await f.member('carol')).id;
+  assert.equal((await a.state('bob')).status, 'unconfigured');
+  await assert.rejects(a.change('bob', 'configure', 0, 0, { capacity: 2, logistics: '' }), denied);
+  const settings = { capacity: 1, logistics: 'Private address example', requestId: 'attendance_exact_save' };
+  const configured = await a.change('alice', 'configure', 0, 0, settings);
+  assert.deepEqual(await a.change('alice', 'configure', 0, 0, settings), configured);
+  assert.equal((await a.state('bob')).logistics, null);
+  assert.equal((await a.change('bob', 'request', 1, 0)).occupied, 0);
+  await a.change('carol', 'request', 1, 0);
+  await a.edit(1, { title: 'A different title' });
+  const approved = await a.change('alice', 'confirm', 1, 1, { memberId: bob });
+  assert.equal(approved.occupied, 1);
+  await assert.rejects(a.change('alice', 'confirm', 1, 1, { memberId: carol }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
+  assert.equal((await a.state('bob')).logistics, settings.logistics);
+  assert.equal((await a.state('carol')).logistics, null);
+  const history = await f.service.openDiscussions('carol', { podId: f.pod.id });
+  assert.ok(!JSON.stringify(history).includes(settings.logistics));
+  const notice = await f.service.liveEntry('carol', f.accounts.carol, { podId: f.pod.id, surface: 'discussions', kind: 'meetup', id: f.plan.id });
+  assert.ok(!JSON.stringify(notice).includes(settings.logistics));
+  await a.edit(2, { title: 'A different title', startsAt: meeting.startsAt + 1000 });
+  const held = await a.state('bob');
+  assert.equal(held.mySeat.state, 'held');
+  assert.equal(held.occupied, 1);
+  assert.equal(held.logistics, null);
+  assert.equal((await a.state('carol')).mySeat.state, 'stale');
+  await assert.rejects(a.change('alice', 'confirm', 2, 1, { memberId: carol }), { code: 'GROUP_CONTENT_CONFLICT' });
+  const fresh = await a.change('carol', 'request', 2, 1);
+  assert.equal(fresh.mySeat.state, 'requested');
+  const reconfirmed = await a.change('bob', 'reconfirm', 2, held.mySeat.version);
+  assert.equal(reconfirmed.logistics, settings.logistics);
+  const withdrawn = await a.change('bob', 'withdraw', 2, reconfirmed.mySeat.version);
+  assert.equal(withdrawn.logistics, null);
+  assert.equal(withdrawn.occupied, 0);
+  assert.equal((await a.change('alice', 'confirm', 2, fresh.mySeat.version, { memberId: carol })).occupied, 1);
+});
+
+test('attendance reconciles departures and owner export, and a returning host cannot reopen an old plan', async () => {
+  const f = await fixture(), a = attendance(f);
+  const bob = (await f.member('bob')).id, carol = (await f.member('carol')).id;
+  await a.change('alice', 'configure', 0, 0, { capacity: 2, logistics: 'https://example.test/private-access' });
+  await a.change('bob', 'request', 1, 0);
+  await a.change('carol', 'request', 1, 0);
+  await a.change('alice', 'confirm', 1, 1, { memberId: bob });
+  await a.change('alice', 'confirm', 1, 1, { memberId: carol });
+  await assert.rejects(a.change('alice', 'configure', 1, 1, { capacity: 1, logistics: '' }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
+  const exporter = new PodGroupOwnedExportService({ accountHistory: f.history, registry: f.registry });
+  async function exportOwned(subject) {
+    const page = await exporter.exportPage(subject, f.accounts[subject]);
+    return page.data.entries;
+  }
+  assert.equal((await exportOwned('alice')).find(entry => entry.kind === 'meetup').attendance.capacity, 2);
+  const exported = (await exportOwned('bob')).find(entry => entry.kind === 'plan-participation');
+  assert.equal(exported.attendance.state, 'confirmed');
+  assert.ok(!JSON.stringify(exported).includes('private-access'));
+  await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
+  await assert.rejects(a.state('bob'), denied);
+  assert.equal((await a.state('alice')).occupied, 1);
+  await f.competitions.joinPod(f.accounts.bob, f.invite.token, { displayName: 'Bob' });
+  assert.equal((await a.state('bob')).mySeat.state, 'none');
+  assert.equal((await a.state('bob')).logistics, null);
+  let erased = false;
+  for (let page = 0; !erased && page < 260; page++) erased = (await f.registry.eraseAuthor(f.accounts.carol)).erased;
+  assert.equal(erased, true);
+  assert.equal((await a.state('alice')).occupied, 0);
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'admin', targetId: bob, enabled: true });
+  const returnInvite = await f.competitions.invite(f.accounts.bob, 'pod', f.pod.id);
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'leave' });
+  await f.competitions.joinPod(f.accounts.alice, returnInvite.token, { displayName: 'Alice' });
+  assert.equal((await a.state('bob')).status, 'closed');
+  assert.equal((await a.state('alice')).logistics, null);
+  await assert.rejects(a.change('alice', 'configure', 1, 1, { capacity: 2, logistics: '' }), { code: 'GROUP_CONTENT_ATTENDANCE_ACCESS' });
+});
+
+test('a new meetup remembers its first host enrollment before seat settings exist', async () => {
+  const f = await fixture(), a = attendance(f), bob = (await f.member('bob')).id;
+  assert.equal((await a.state('bob')).status, 'unconfigured');
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'admin', targetId: bob, enabled: true });
+  const invite = await f.competitions.invite(f.accounts.bob, 'pod', f.pod.id);
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'leave' });
+  await f.competitions.joinPod(f.accounts.alice, invite.token, { displayName: 'Alice' });
+  assert.equal((await a.state('bob')).status, 'closed');
+  await assert.rejects(a.change('alice', 'configure', 0, 0, { capacity: 4, logistics: '' }), { code: 'GROUP_CONTENT_ATTENDANCE_ACCESS' });
+  assert.equal((await f.service.openDiscussions('bob', { podId: f.pod.id })).data.entries[0].id, f.plan.id);
+});
+
+for (const variant of ['terms change', 'account closure']) {
+  test('a held attendance read observes a late ' + variant + ' before returning details', async () => {
+    const f = await fixture(), a = attendance(f), bob = (await f.member('bob')).id;
+    await a.change('alice', 'configure', 0, 0, { capacity: 1, logistics: 'Private access example' });
+    await a.change('bob', 'request', 1, 0);
+    await a.change('alice', 'confirm', 1, 1, { memberId: bob });
+    const confirm = f.registry.confirmPlanAttendance.bind(f.registry);
+    let enter, release, armed = true;
+    const entered = new Promise(resolve => { enter = resolve; }), gate = new Promise(resolve => { release = resolve; });
+    f.registry.confirmPlanAttendance = (found, observation, recheck) => confirm(found, observation, async () => {
+      if (armed) { armed = false; enter(); await gate; }
+      return recheck();
+    });
+    const reading = a.state('bob');
+    const result = variant === 'account closure' ? assert.rejects(reading, { code: 'ACCOUNT_TARGET_CHANGED' }) : reading;
+    await entered;
+    try {
+      if (variant === 'account closure') await f.history.closeDeletionTarget(f.accounts.bob);
+      else await a.edit(1, { startsAt: meeting.startsAt + 2000 });
+    } finally { release(); }
+    const saved = await result;
+    if (variant === 'terms change') {
+      assert.equal(saved.mySeat.state, 'held');
+      assert.equal(saved.logistics, null);
+      assert.equal(saved.planRevision, 2);
+    }
+  });
 }
 
 test('challenge membership incarnation changes only on canonical reactivation and stays private', async () => {
@@ -208,4 +348,225 @@ test('challenge native scoped identity checks never acquire aliases and requeste
   let writes = 0; const change = f.registry.changePlanParticipant.bind(f.registry); f.registry.changePlanParticipant = (...args) => { writes++; return change(...args); };
   const running = f.change('alice', 'invite', 1, { memberId: (await f.member('bob')).id }); await gate.entered;
   await f.competitions.eraseAccount(f.accounts.alice); gate.release(); await assert.rejects(running, denied); assert.equal(writes, 0);
+});
+
+const invitationRepresentation = { 'x-community-updates-representation': '2' };
+function updatesFixture(f) {
+  const privacy = new CommunityInboxOwnedExportService({ accountHistory: f.history, inbox: f.inbox });
+  return async (subject, operation, body = {}, modern = true) => {
+    const exporting = operation === 'export', path = exporting ? '/api/account/export/community-inbox' : '/api/community/updates/' + operation;
+    return (exporting ? communityInboxExportRoute : communityInboxRoute)({
+      req: { method: 'POST', url: path, headers: { 'content-type': 'application/json', ...(modern ? invitationRepresentation : {}) } },
+      url: new URL(path, 'http://localhost'), enabled: true, admit: async () => true, verifySubject: async () => subject,
+      readBody: async () => ({ targetAccountId: f.accounts[subject], ...body }), service: exporting ? privacy : f.updates,
+    });
+  };
+}
+
+test('private invitation Updates require separate current-Pod consent and open only the canonical occurrence', async () => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob'), target = { memberId: bob.id };
+  const history = async (subject = 'bob', modern = true) => (await request(subject, 'list', {}, modern)).data.data.items;
+  const patch = change => request('bob', 'preferences/set', { change: { podId: f.pod.id, ...change } });
+  await f.change('bob', 'allow', 0);
+  await f.change('alice', 'invite', 1, target);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual((await request('bob', 'preferences')).data.data.preferences.pods, {});
+  assert.equal((await request('outsider', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } })).status, 403);
+  assert.equal((await patch({ privateInvitations: true })).status, 204);
+  assert.deepEqual(await history(), []);
+  assert.deepEqual((await request('bob', 'preferences')).data.data.preferences.pods[f.pod.id], { muted: false, epoch: 0, privateInvitations: true });
+  assert.deepEqual((await request('bob', 'preferences', {}, false)).data.data.preferences.pods, {});
+  assert.equal((await request('bob', 'export', { section: 'state' })).data.data.preferences.pods[f.pod.id].privateInvitations, true);
+  assert.deepEqual((await f.change('alice', 'invite', 1, target)).data.state, 'invited');
+  assert.deepEqual(await history(), [], 'exact replay of a prior opted-out send must not enroll');
+  await f.change('bob', 'decline', 2);
+  await patch({ muted: true });
+  await f.change('bob', 'allow', 3);
+  await f.change('alice', 'invite', 4, target);
+  assert.deepEqual(await history(), []);
+  await patch({ muted: false });
+  await f.change('bob', 'decline', 5);
+  await f.change('bob', 'allow', 6);
+  const sent = await f.change('alice', 'invite', 7, target);
+  assert.deepEqual(await f.change('alice', 'invite', 7, target), sent);
+  const [notice] = await history();
+  assert.equal(notice.kind, 'pod-invitation'); assert.equal(notice.attention, 'quiet'); assert.equal(notice.planId, f.plan.id);
+  assert.equal((await history()).length, 1);
+  assert.deepEqual(await history('alice'), []); assert.deepEqual(await history('carol'), []);
+  assert.deepEqual(await history('bob', false), []);
+  assert.deepEqual((await request('bob', 'export')).data.data.items, [notice]);
+  assert.deepEqual((await request('bob', 'export', {}, false)).data.data.items, []);
+  assert.equal((await request('bob', 'open', { noticeId: notice.id }, false)).status, 404);
+  assert.equal((await request('carol', 'open', { noticeId: notice.id })).status, 404);
+  const opened = await request('bob', 'open', { noticeId: notice.id });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.entry.id, f.plan.id);
+  assert.equal(opened.data.data.participation.state, 'invited');
+  assert.equal(opened.data.data.invitationId, notice.invitationId);
+  await f.change('bob', 'decline', 8);
+  await f.change('bob', 'allow', 9);
+  await f.change('alice', 'invite', 10, target);
+  assert.equal((await request('bob', 'open', { noticeId: notice.id })).status, 404);
+  const latest = (await history()).find(item => item.id !== notice.id);
+  assert.equal((await request('bob', 'open', { noticeId: latest.id })).status, 200);
+  await f.service.cancelOwnById('alice', f.accounts.alice, { podId: f.pod.id, id: f.plan.id, requestId: 'cancel_invitations', expectedRevision: 1 });
+  assert.equal((await request('bob', 'open', { noticeId: latest.id })).status, 404);
+  await f.inbox.eraseAccount(f.accounts.bob);
+  assert.equal((await request('bob', 'export')).status, 409);
+});
+
+test('native lost invitation row acknowledgement recovers once after a recipient response', { timeout: 30000 }, async t => {
+  const { FirebasePlaytestLedger } = await import('../src/playtest-ledger.js');
+  const { startCompetitionRestFixture } = await import('../../qa/competition-rest-fixture.mjs');
+  const database = await startCompetitionRestFixture(); t.after(() => database.close());
+  const writer = fetchImpl => {
+    const ledger = new FirebasePlaytestLedger({ databaseUrl: database.url, clientEmail: 'fixture', privateKey: 'fixture', fetchImpl });
+    ledger.accessToken = async () => 'local-fixture-only'; return ledger;
+  };
+  let lost = false;
+  const f = await fixture({ invitations: true, store: writer(async (url, options) => {
+    const reply = await fetch(url, options);
+    if (!lost && reply.ok && options?.method === 'PUT' && new URL(url).pathname.includes('/rows/')) {
+      lost = true; await reply.arrayBuffer(); throw new Error('Lost invitation row acknowledgment');
+    }
+    return reply;
+  }) });
+  const request = updatesFixture(f), bob = await f.member('bob');
+  await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } });
+  await f.change('bob', 'allow', 0);
+  assert.equal((await f.change('alice', 'invite', 1, { memberId: bob.id })).data.state, 'invited');
+  assert.equal(lost, true);
+  assert.deepEqual((await request('bob', 'list')).data.data.items, []);
+  await f.change('bob', 'interested', 2);
+  const store = writer(), inbox = new CommunityInboxStore({ store }), registry = new PodGroupRegistry({ store });
+  const fresh = new CommunityInvitationDelivery({ registry, inbox, accountHistory: f.history, competitions: f.competitions });
+  await fresh.sweep(); await fresh.sweep();
+  const items = (await request('bob', 'list')).data.data.items;
+  assert.equal(items.length, 1);
+  const opened = await request('bob', 'open', { noticeId: items[0].id });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.participation.state, 'interested');
+  await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
+  await f.competitions.joinPod(f.accounts.bob, f.invite.token, { displayName: 'bob' });
+  assert.equal((await request('bob', 'open', { noticeId: items[0].id })).status, 404);
+  assert.equal((await request('bob', 'preferences')).data.data.preferences.pods[f.pod.id].privateInvitations, false);
+});
+
+test('private invitation opener observes account replacement during canonical lookup and a closed Pod', async t => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob');
+  await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } });
+  await f.change('bob', 'allow', 0);
+  await f.change('alice', 'invite', 1, { memberId: bob.id });
+  const [{ id }] = (await request('bob', 'list')).data.data.items;
+  const gate = hold(f.registry, 'inspectPlanInvitation', true); t.after(() => { gate.release(); gate.restore(); });
+  const opened = request('bob', 'open', { noticeId: id });
+  await gate.entered;
+  await f.history.deleteAccount('bob'); await f.history.ensureAccount('bob');
+  gate.release();
+  const retired = await opened;
+  assert.equal(retired.status, 409); assert.equal(retired.data.error.code, 'ACCOUNT_TARGET_CHANGED');
+
+  const other = await fixture({ invitations: true }), otherRequest = updatesFixture(other), player = await other.member('bob');
+  await otherRequest('bob', 'preferences/set', { change: { podId: other.pod.id, privateInvitations: true } });
+  await other.change('bob', 'allow', 0);
+  await other.change('alice', 'invite', 1, { memberId: player.id });
+  const [old] = (await otherRequest('bob', 'list')).data.data.items;
+  await other.registry.closePod(other.pod.id);
+  assert.equal((await otherRequest('bob', 'open', { noticeId: old.id })).status, 404);
+});
+
+for (const who of ['alice', 'bob']) test(`private invitation opener rejects ${who} leaving and rejoining during its final source lookup`, async t => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob'), carol = await f.member('carol');
+  await f.competitions.podMemberAction(f.accounts.alice, f.pod.id, { action: 'admin', targetId: carol.id, enabled: true });
+  const invite = await f.competitions.invite(f.accounts.carol, 'pod', f.pod.id);
+  await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } });
+  await f.change('bob', 'allow', 0);
+  await f.change('alice', 'invite', 1, { memberId: bob.id });
+  const [{ id }] = (await request('bob', 'list')).data.data.items;
+  let calls = 0;
+  const gate = hold(f.registry, 'inspectPlanInvitation', false, () => ++calls === 2);
+  t.after(() => { gate.release(); gate.restore(); });
+  const opened = request('bob', 'open', { noticeId: id });
+  await gate.entered;
+  await f.competitions.podMemberAction(f.accounts[who], f.pod.id, { action: 'leave' });
+  await f.competitions.joinPod(f.accounts[who], invite.token, { displayName: who });
+  gate.release();
+  const retired = await opened;
+  assert.equal(retired.status, 404);
+  assert.equal(retired.data.error.code, 'INBOX_NOTICE_UNAVAILABLE');
+});
+
+test('an uncommitted invite attempt leaves a fresh authorized send at the same slot version deliverable', async () => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob');
+  const preference = enabled => request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: enabled } });
+  assert.equal((await preference(true)).status, 204);
+  await f.change('bob', 'allow', 0);
+  const update = f.store.update.bind(f.store);
+  let fail = true;
+  f.store.update = async (path, change) => {
+    if (fail && path.includes('/entries/')) { fail = false; throw new Error('Failed invitation CAS before commit'); }
+    return update(path, change);
+  };
+  const target = { memberId: bob.id }, replacement = { ...target, requestId: 'retry_private_invite' };
+  await assert.rejects(f.change('alice', 'invite', 1, target), { code: 'GROUP_CONTENT_STORAGE' });
+  assert.equal(fail, false);
+  assert.deepEqual((await f.state('bob')).data.state, 'available');
+  assert.equal((await preference(false)).status, 204);
+  assert.equal((await preference(true)).status, 204);
+  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.history, competitions: f.competitions });
+  await delivery.sweep();
+  const jobs = () => [...f.store.values].filter(([path]) => path.includes('/jobs/inv_')).map(([, job]) => job.state);
+  assert.deepEqual(jobs(), ['closed']);
+  assert.equal((await f.state('bob')).data.state, 'available');
+  const invited = await f.change('alice', 'invite', 1, replacement);
+  assert.deepEqual(await f.change('alice', 'invite', 1, replacement), invited);
+  await delivery.sweep();
+  assert.deepEqual(jobs(), ['closed', 'closed']);
+  const items = (await request('bob', 'list')).data.data.items;
+  assert.equal(items.length, 1);
+  const opened = await request('bob', 'open', { noticeId: items[0].id });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.participation.version, invited.data.version);
+});
+
+test('invitation recovery closes uncommitted work when the recipient leaves the Pod', async () => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob');
+  await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } });
+  await f.change('bob', 'allow', 0);
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change) => {
+    if (path.includes('/entries/')) throw new Error('Failed invitation CAS before commit');
+    return update(path, change);
+  };
+  await assert.rejects(f.change('alice', 'invite', 1, { memberId: bob.id }), { code: 'GROUP_CONTENT_STORAGE' });
+  const [path] = [...f.store.values.keys()].filter(key => key.includes('/jobs/inv_'));
+  assert.equal((await f.store.read(path)).state, 'pending');
+  await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
+  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.history, competitions: f.competitions });
+  await delivery.sweep();
+  assert.deepEqual(await f.store.read(path), { state: 'closed' });
+  assert.deepEqual((await request('bob', 'list')).data.data.items, []);
+});
+
+for (const change of ['cancel', 'withdraw']) test(`private invitation opener observes ${change} during its post-source authority check`, async t => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob');
+  await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } });
+  await f.change('bob', 'allow', 0);
+  await f.change('alice', 'invite', 1, { memberId: bob.id });
+  const [{ id }] = (await request('bob', 'list')).data.data.items;
+
+  let observations = 0;
+  const inspect = f.registry.inspectPlanInvitation.bind(f.registry);
+  f.registry.inspectPlanInvitation = async route => { const source = await inspect(route); observations++; return source; };
+  const gate = hold(f.history, 'isAccountAvailable', false, () => observations === 2);
+  t.after(() => { gate.release(); gate.restore(); });
+  const opened = request('bob', 'open', { noticeId: id });
+  await gate.entered;
+  if (change === 'cancel') await f.service.cancelOwnById('alice', f.accounts.alice, {
+    podId: f.pod.id, id: f.plan.id, requestId: 'cancel_held_update_open', expectedRevision: 1,
+  }); else await f.change('bob', 'withdraw', 2);
+  gate.release();
+  const retired = await opened;
+  assert.equal(retired.status, 404);
+  assert.equal(retired.data.error.code, 'INBOX_NOTICE_UNAVAILABLE');
 });

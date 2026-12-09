@@ -20,7 +20,7 @@ function journalPath(subject) {
   if (typeof subject !== 'string' || !subject) throw invalid();
   return `account-history/deletions/${createHash('sha256').update(subject).digest('hex')}.json`;
 }
-const cleanupNames = ['authorContent', 'trackerAccount'];
+const cleanupNames = ['authorContent', 'trackerAccount', 'communityInbox'];
 const cleanupReceipt = (name, { deletionId, targetAccountId }) => ({ participant: name, deletionId, targetAccountId, erased: true });
 
 // The only persisted participant data is the exact positive receipt for this operation.
@@ -32,31 +32,32 @@ function confirmCleanup(value, expected) {
   }
 }
 
-function validateParticipants(row) {
+function validateParticipants(row, version) {
   const field = Object.getOwnPropertyDescriptor(row, 'participants');
   if (!field) return;
   if (!field.enumerable || !plain(field.value)) throw unavailable();
   const entries = field.value;
   for (const name of Reflect.ownKeys(entries)) {
-    if (!cleanupNames.includes(name) || row.step < 1) throw unavailable();
+    if (!(version === 2 ? cleanupNames.slice(0, 2) : cleanupNames).includes(name) || row.step < 1) throw unavailable();
     const descriptor = Object.getOwnPropertyDescriptor(entries, name);
     if (!descriptor.enumerable) throw unavailable();
     confirmCleanup(descriptor.value, cleanupReceipt(name, row));
   }
   if (Object.hasOwn(entries, 'trackerAccount') && !Object.hasOwn(entries, 'authorContent')) throw unavailable();
+  if (Object.hasOwn(entries, 'communityInbox') && (!Object.hasOwn(entries, 'authorContent') || !Object.hasOwn(entries, 'trackerAccount'))) throw unavailable();
 }
 
 function journal(value, allowParticipants) {
   if (value === null) return { schemaVersion: 1, operations: {} };
   if (!plain(value) || !keys(value, ['schemaVersion', 'operations']) || !plain(value.operations)
-    || !(value.schemaVersion === 1 || allowParticipants && value.schemaVersion === 2)) throw unavailable();
+    || !(value.schemaVersion === 1 || allowParticipants && [2, 3].includes(value.schemaVersion))) throw unavailable();
   const fields = ['deletionId', 'targetAccountId', 'step', 'createdAt', 'completedAt'];
-  if (value.schemaVersion === 2) fields.push('participants');
+  if (value.schemaVersion >= 2) fields.push('participants');
   for (const [id, row] of Object.entries(value.operations)) {
     if (!uuid(id) || !plain(row) || !keys(row, fields)
       || row.deletionId !== id || !target(row.targetAccountId) || !Number.isInteger(row.step) || row.step < 0 || row.step > 5
       || !timestamp(row.createdAt) || (row.step === 5 ? !timestamp(row.completedAt) || row.completedAt < row.createdAt : Object.hasOwn(row, 'completedAt'))) throw unavailable();
-    if (value.schemaVersion === 2) validateParticipants(row);
+    if (value.schemaVersion >= 2) validateParticipants(row, value.schemaVersion);
   }
   return value;
 }
@@ -132,7 +133,7 @@ export class AccountDeletion {
           requireProgress(observed, records);
           observed = records;
         }
-        const next = change(row), schemaVersion = this.#requireCleanup ? 2 : 1;
+        const next = change(row), schemaVersion = this.#requireCleanup ? 3 : 1;
         const value = next === row && records.schemaVersion === schemaVersion ? current
           : { schemaVersion, operations: { ...records.operations, [intent.deletionId]: next } };
         expected = structuredClone(value);
@@ -181,8 +182,10 @@ export class AccountDeletion {
         row = bound(records, intent);
       }
     }
-    // Explicit recovery fences v1 writers before invoking any new participant, even on legacy step 5.
-    if (this.#requireCleanup && records.schemaVersion === 1) {
+    // Promote before callbacks, including completed legacy rows. Older writers
+    // reject a conflicting retry against v3; already-running old effects/ACKs
+    // still require a separate backend-drain gate before inbox activation.
+    if (this.#requireCleanup && records.schemaVersion < 3) {
       records = await this.#bindOrPromote(path, intent, records);
       row = bound(records, intent);
     }

@@ -349,7 +349,7 @@ function readinessWatch(f) {
   };
 }
 
-for (const seed of ['missing-root', 'unrelated-v1']) for (const missing of ['authorContent', 'trackerAccount', 'competition']) {
+for (const seed of ['missing-root', 'unrelated-v1']) for (const missing of ['authorContent', 'trackerAccount', 'communityInbox', 'competition']) {
   if (seed === 'missing-root' && missing === 'competition') continue; // Existing outstanding-competition control covers this case.
   test(`readiness ${missing} with ${seed} cannot persist a new operation or promote unrelated rows`, async () => {
     const f = await fixture(), calls = [];
@@ -357,7 +357,7 @@ for (const seed of ['missing-root', 'unrelated-v1']) for (const missing of ['aut
       const other = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
       await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [other.deletionId]: participantsRow(other, 5) } });
     }
-    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].filter(name => name !== missing)
+    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].filter(name => name !== missing)
       .map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
     const service = participantsOpen(f, cleanup, missing === 'competition' ? { competitionEraser: null } : {}), unchanged = readinessWatch(f);
     for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Unready construction reached ' + method);
@@ -371,18 +371,19 @@ for (const step of [0, 1]) test(`readiness outstanding competition at bound v1 p
   await f.store.write(journal(f.subject), { schemaVersion: 1, operations: {
     [f.intent.deletionId]: participantsRow(f.intent, step), [other.deletionId]: participantsRow(other, 5),
   } });
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup, { competitionEraser: null }), unchanged = readinessWatch(f);
   for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Missing competition reached ' + method);
   await assert.rejects(service.delete(f.subject, f.intent), unavailable);
   assert.deepEqual(calls, []); assert.deepEqual(f.erased, []); unchanged();
 });
 
-test('readiness exact completed v2 replay and read-only projections need no adapters or journal mutation', async () => {
+test('readiness exact completed v3 replay and read-only projections need no adapters or journal mutation', async () => {
   const f = await fixture(), pending = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
-  await f.store.write(journal(f.subject), { schemaVersion: 2, operations: {
+  await f.store.write(journal(f.subject), { schemaVersion: 3, operations: {
     [f.intent.deletionId]: participantsRow(f.intent, 5, { participants: {
       authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent),
+      communityInbox: participantsReceipt('communityInbox', f.intent),
     } }), [pending.deletionId]: participantsRow(pending, 5),
   } });
   const service = participantsOpen(f, undefined, { competitionEraser: null }), unchanged = readinessWatch(f);
@@ -410,11 +411,11 @@ for (const at of ['mapping reread', 'binding CAS']) test(`readiness ${at} accept
   const outcome = service.delete(f.subject, f.intent).then(value => ({ value }), error => ({ error }));
   assert.equal(await Promise.race([entered.promise.then(() => true), outcome.then(() => false)]), true);
   try {
-    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push({ name, ...intent }); return participantsReceipt(name, intent); }]));
+    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push({ name, ...intent }); return participantsReceipt(name, intent); }]));
     await participantsOpen(f, cleanup).delete(f.subject, f.intent); const b = await freshB(f), unchanged = readinessWatch(f);
     release.resolve(); const result = await outcome;
     assert.equal(result.error, undefined); assert.deepEqual(result.value, { ...f.intent, step: 5, status: 'complete' });
-    assert.deepEqual(calls.map(item => item.name), ['authorContent', 'trackerAccount']);
+    assert.deepEqual(calls.map(item => item.name), ['authorContent', 'trackerAccount', 'communityInbox']);
     assert.ok(calls.every(item => item.targetAccountId === f.a)); unchanged(); await preserved(f, b);
   } finally { release.resolve(); await outcome; }
 });
@@ -429,10 +430,10 @@ test('participants opted legacy step5 inspection projects pending without writin
   assert.deepEqual(f.store.values, before);
 });
 
-test('participants explicit legacy completed replay checkpoints both cleanup receipts without rerunning old phases', async () => {
+test('participants explicit legacy completed replay checkpoints all cleanup receipts without rerunning old phases', async () => {
   const f = await fixture(), original = participantsRow(f.intent, 5), calls = [];
   await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [f.intent.deletionId]: original } });
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => {
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => {
     calls.push(name); assert.deepEqual(intent, f.intent);
     return participantsReceipt(name, intent);
   }]));
@@ -440,11 +441,12 @@ test('participants explicit legacy completed replay checkpoints both cleanup rec
   for (const method of ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Completed binding replayed ' + method);
   service.eraser = null;
   assert.deepEqual(await service.delete(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
-  assert.deepEqual(calls, ['authorContent', 'trackerAccount']);
+  assert.deepEqual(calls, ['authorContent', 'trackerAccount', 'communityInbox']);
   const saved = await f.store.read(journal(f.subject));
-  assert.equal(saved.schemaVersion, 2);
+  assert.equal(saved.schemaVersion, 3);
   assert.deepEqual(saved.operations[f.intent.deletionId], { ...original, participants: {
     authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent),
+    communityInbox: participantsReceipt('communityInbox', f.intent),
   } });
 });
 
@@ -466,15 +468,14 @@ test('participants opted context exposes every old pending phase beside B withou
   assert.deepEqual(f.store.values, before); await preserved(f, b);
 });
 
-test('participants sparse v2 read projection requires both receipts and default callers reject the new version', async () => {
+test('participants sparse v2 read projection remains pending without inbox receipt and default callers reject v2', async () => {
   const f = await fixture(), author = participantsReceipt('authorContent', f.intent), tracker = participantsReceipt('trackerAccount', f.intent);
   for (const receipts of [undefined, {}, { authorContent: author }, { authorContent: author, trackerAccount: tracker }]) {
     const row = participantsRow(f.intent, 5, receipts === undefined ? {} : { participants: receipts });
     await f.store.write(journal(f.subject), { schemaVersion: 2, operations: { [f.intent.deletionId]: row } });
     const before = structuredClone(f.store.values), opted = participantsOpen(f, {}), normal = f.open();
-    const complete = receipts?.trackerAccount !== undefined;
-    assert.deepEqual(await opted.inspect(f.subject, f.intent), { ...f.intent, step: complete ? 5 : 4, status: complete ? 'complete' : 'pending' });
-    assert.equal((await opted.context(f.subject)).pendingDeletions.length, complete ? 0 : 1);
+    assert.deepEqual(await opted.inspect(f.subject, f.intent), { ...f.intent, step: 4, status: 'pending' });
+    assert.equal((await opted.context(f.subject)).pendingDeletions.length, 1);
     for (const operation of [() => normal.context(f.subject), () => normal.inspect(f.subject, f.intent), () => normal.delete(f.subject, f.intent)]) await assert.rejects(operation(), unavailable);
     assert.deepEqual(f.store.values, before); assert.deepEqual(f.erased, []);
   }
@@ -482,38 +483,39 @@ test('participants sparse v2 read projection requires both receipts and default 
 
 test('participants new binding closes leases then checkpoints ordered exact immutable cleanup receipts before legacy effects', async () => {
   const f = await fixture(), calls = [];
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => {
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => {
     calls.push(name); assert.deepEqual(intent, f.intent); assert.equal(Object.isFrozen(intent), true);
     const row = (await f.store.read(journal(f.subject))).operations[f.intent.deletionId];
     assert.equal(row.step, 1); assert.equal(row.createdAt, 100);
     assert.deepEqual(await f.store.read(path('verified-progress', f.a)), { closed: true });
     assert.deepEqual(await f.store.read(path('exploration-enrollments', f.a)), { closed: true });
     if (name === 'authorContent') assert.equal(Object.hasOwn(row, 'participants'), false);
-    else assert.deepEqual(row.participants, { authorContent: participantsReceipt('authorContent', f.intent) });
+    else assert.deepEqual(row.participants, { authorContent: participantsReceipt('authorContent', f.intent),
+      ...(name === 'communityInbox' ? { trackerAccount: participantsReceipt('trackerAccount', f.intent) } : {}) });
     return { erased: true, targetAccountId: intent.targetAccountId, deletionId: intent.deletionId, participant: name };
   }]));
   const service = participantsOpen(f, cleanup, { competitionEraser: { async eraseAccount(id) {
     calls.push('competition'); assert.equal(id, f.a);
     const row = (await f.store.read(journal(f.subject))).operations[f.intent.deletionId];
-    assert.equal(row.step, 1); assert.deepEqual(Object.keys(row.participants).sort(), ['authorContent', 'trackerAccount']); return { erased: true };
+    assert.equal(row.step, 1); assert.deepEqual(Object.keys(row.participants).sort(), ['authorContent', 'communityInbox', 'trackerAccount']); return { erased: true };
   } } });
   for (const [method, name, expectedStep] of [['closeDeletionTarget', 'close', 0], ['purgeDeletionTarget', 'purge', 2], ['detachDeletionTarget', 'detach', 3]]) {
     const original = service.history[method].bind(service.history);
     service.history[method] = async (...args) => {
       calls.push(name); const root = await f.store.read(journal(f.subject)), row = root.operations[f.intent.deletionId];
-      assert.equal(root.schemaVersion, 2); assert.equal(row.step, expectedStep); assert.equal(row.targetAccountId, f.a);
+      assert.equal(root.schemaVersion, 3); assert.equal(row.step, expectedStep); assert.equal(row.targetAccountId, f.a);
       return original(...args);
     };
   }
   assert.deepEqual(await service.delete(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
-  assert.deepEqual(calls, ['close', 'authorContent', 'trackerAccount', 'competition', 'purge', 'detach']);
+  assert.deepEqual(calls, ['close', 'authorContent', 'trackerAccount', 'communityInbox', 'competition', 'purge', 'detach']);
 });
 
 for (const step of [1, 2, 3, 4, 5]) test(`participants old advanced phase ${step} backfills on original A without identity lookup or repeated old effects`, async () => {
   const f = await fixture(), original = participantsRow(f.intent, step), otherIntent = { deletionId: randomUUID(), targetAccountId: 'acct_other' }, other = participantsRow(otherIntent, 5);
   await f.history.detachDeletionTarget(f.subject, f.a); const b = await freshB(f);
   await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [f.intent.deletionId]: original, [otherIntent.deletionId]: other } });
-  const calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => {
+  const calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => {
     calls.push(name); assert.deepEqual(intent, f.intent);
     const row = (await f.store.read(journal(f.subject))).operations[f.intent.deletionId];
     for (const key of Object.keys(original)) assert.deepEqual(row[key], original[key]);
@@ -526,15 +528,15 @@ for (const step of [1, 2, 3, 4, 5]) test(`participants old advanced phase ${step
     service.history[method] = async (...args) => { assert.ok(step < attained, 'Old phase repeated: ' + name); calls.push(name); return originalMethod(...args); };
   }
   assert.equal((await service.delete(f.subject, f.intent)).status, 'complete');
-  assert.deepEqual(calls, ['authorContent', 'trackerAccount', ...(step < 2 ? ['competition'] : []), ...(step < 3 ? ['purge'] : []), ...(step < 4 ? ['detach'] : [])]);
-  const saved = await f.store.read(journal(f.subject)); assert.equal(saved.schemaVersion, 2);
+  assert.deepEqual(calls, ['authorContent', 'trackerAccount', 'communityInbox', ...(step < 2 ? ['competition'] : []), ...(step < 3 ? ['purge'] : []), ...(step < 4 ? ['detach'] : [])]);
+  const saved = await f.store.read(journal(f.subject)); assert.equal(saved.schemaVersion, 3);
   assert.equal(saved.operations[f.intent.deletionId].createdAt, original.createdAt);
   if (step === 5) assert.equal(saved.operations[f.intent.deletionId].completedAt, original.completedAt);
   assert.deepEqual(saved.operations[otherIntent.deletionId], other); await preserved(f, b);
 });
 
 test('participants no client fields wrong subject or reused target can grant cleanup authority', async () => {
-  const f = await fixture(), calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const f = await fixture(), calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup), before = structuredClone(f.store.values);
   for (const extra of [{ participants: {} }, { requireCleanupParticipants: true }, { step: 5 }, { schemaVersion: 2 }, { cleanupParticipants: {} }]) {
     await assert.rejects(service.delete(f.subject, { ...f.intent, ...extra }), { code: 'ACCOUNT_DELETION_INPUT' });
@@ -548,11 +550,11 @@ test('participants no client fields wrong subject or reused target can grant cle
   assert.deepEqual(f.store.values, bound); assert.deepEqual(calls, []);
 });
 
-for (const step of [0, 2, 5]) for (const missing of ['authorContent', 'trackerAccount']) test(`participants missing ${missing} at old phase ${step} blocks every pending effect`, async () => {
+for (const step of [0, 2, 5]) for (const missing of ['authorContent', 'trackerAccount', 'communityInbox']) test(`participants missing ${missing} at old phase ${step} blocks every pending effect`, async () => {
   const f = await fixture(), calls = [], original = participantsRow(f.intent, step);
   const other = { deletionId: randomUUID(), targetAccountId: 'acct_other' };
   await f.store.write(journal(f.subject), { schemaVersion: 1, operations: { [f.intent.deletionId]: original, [other.deletionId]: participantsRow(other, 5) } });
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].filter(name => name !== missing).map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].filter(name => name !== missing).map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup), personal = structuredClone([...f.store.values].filter(([key]) => key !== journal(f.subject)));
   const unchanged = readinessWatch(f);
   for (const method of ['closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) service.history[method] = () => assert.fail('Missing participant allowed ' + method);
@@ -566,7 +568,7 @@ for (const step of [0, 2, 5]) for (const missing of ['authorContent', 'trackerAc
 
 test('participants outstanding competition adapter is required before either cleanup effect', async () => {
   const f = await fixture(), calls = [];
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup, { competitionEraser: null });
   const unchanged = readinessWatch(f);
   service.history.closeDeletionTarget = () => assert.fail('Missing outstanding legacy adapter allowed lease closure');
@@ -575,15 +577,18 @@ test('participants outstanding competition adapter is required before either cle
   unchanged();
 });
 
-for (const participant of ['authorContent', 'trackerAccount']) test(`participants ${participant} rejects every incomplete foreign falsy or extra receipt before advancing`, async () => {
+for (const participant of ['authorContent', 'trackerAccount', 'communityInbox']) test(`participants ${participant} rejects every incomplete foreign falsy or extra receipt before advancing`, async () => {
   const f = await fixture(), exact = participantsReceipt(participant, f.intent);
   const invalid = [undefined, null, false, {}, { erased: true }, { ...exact, erased: false }, { ...exact, erased: 'true' },
     { ...exact, participant: participant === 'authorContent' ? 'trackerAccount' : 'authorContent' }, { ...exact, deletionId: randomUUID() },
     { ...exact, targetAccountId: 'acct_other' }, { ...exact, extra: true }];
   for (const result of invalid) {
-    const original = participantsRow(f.intent, 1, participant === 'trackerAccount' ? { participants: { authorContent: participantsReceipt('authorContent', f.intent) } } : {});
-    await f.store.write(journal(f.subject), { schemaVersion: 2, operations: { [f.intent.deletionId]: original } });
-    const calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return name === participant ? result : participantsReceipt(name, intent); }]));
+    const original = participantsRow(f.intent, 1, participant !== 'authorContent' ? { participants: {
+      authorContent: participantsReceipt('authorContent', f.intent),
+      ...(participant === 'communityInbox' ? { trackerAccount: participantsReceipt('trackerAccount', f.intent) } : {}),
+    } } : {});
+    await f.store.write(journal(f.subject), { schemaVersion: 3, operations: { [f.intent.deletionId]: original } });
+    const calls = [], cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return name === participant ? result : participantsReceipt(name, intent); }]));
     const before = structuredClone(f.store.values);
     await assert.rejects(participantsOpen(f, cleanup).delete(f.subject, f.intent), unavailable);
     assert.deepEqual(calls, [participant]); assert.deepEqual(f.store.values, before); assert.deepEqual(f.erased, []);
@@ -598,8 +603,11 @@ test('participants malformed roots receipts and ordering never repair or run eff
       .map(participants => participantsRow(f.intent, 1, { participants }))];
   const roots = rows.map(row => ({ schemaVersion: 2, operations: { [f.intent.deletionId]: row } }));
   roots.push({ schemaVersion: 1, operations: { [f.intent.deletionId]: participantsRow(f.intent, 1, { participants: { authorContent: receipt } }) } },
-    { schemaVersion: 3, operations: {} }, { schemaVersion: 2, operations: null }, { schemaVersion: 2, operations: {}, extra: true });
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+    { schemaVersion: 4, operations: {} }, { schemaVersion: 2, operations: null }, { schemaVersion: 2, operations: {}, extra: true });
+  for (const version of [2, 3]) roots.push({ schemaVersion: version, operations: { [f.intent.deletionId]: participantsRow(f.intent, 1, {
+    participants: { communityInbox: participantsReceipt('communityInbox', f.intent) },
+  }) } });
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   for (const root of roots) {
     await f.store.write(journal(f.subject), root); const before = structuredClone(f.store.values), service = participantsOpen(f, cleanup);
     for (const operation of [() => service.context(f.subject), () => service.inspect(f.subject, f.intent), () => service.delete(f.subject, f.intent)]) await assert.rejects(operation(), unavailable);
@@ -627,7 +635,7 @@ for (const ack of ['undefined', 'null', 'false', 'stale', 'missing-receipt', 'wr
       if (ack === 'missing-unrelated') delete wrong.operations[otherIntent.deletionId];
       return wrong;
     };
-    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+    const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
     await assert.rejects(participantsOpen(f, cleanup).delete(f.subject, f.intent), unavailable);
     assert.equal(reached, true); assert.deepEqual(calls, ['authorContent']); assert.deepEqual(f.erased, []);
     assert.equal((await f.store.read(journal(f.subject))).operations[f.intent.deletionId].step, 1);
@@ -637,14 +645,14 @@ for (const ack of ['undefined', 'null', 'false', 'stale', 'missing-receipt', 'wr
 test('participants admission requires a computed journal candidate before any effect', async () => {
   const f = await fixture(), update = f.store.update.bind(f.store), calls = [];
   f.store.update = async (key, change) => key === journal(f.subject) ? { schemaVersion: 2, operations: { [f.intent.deletionId]: participantsRow(f.intent, 0, { createdAt: 100 }) } } : update(key, change);
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   const service = participantsOpen(f, cleanup); service.history.closeDeletionTarget = () => assert.fail('Uncomputed admission acknowledged');
   await assert.rejects(service.delete(f.subject, f.intent), unavailable);
   assert.deepEqual(calls, []); assert.deepEqual(f.erased, []); assert.equal(await f.store.read(journal(f.subject)), null);
 });
 
 for (const rollback of ['participant', 'version']) test(`participants repeated CAS rejects observed ${rollback} rollback before later effects`, async () => {
-  const f = await fixture(), initial = { schemaVersion: 2, operations: {
+  const f = await fixture(), initial = { schemaVersion: 3, operations: {
     [f.intent.deletionId]: participantsRow(f.intent, 1, { participants: { authorContent: participantsReceipt('authorContent', f.intent) } }),
   } };
   await f.store.write(journal(f.subject), initial);
@@ -656,7 +664,7 @@ for (const rollback of ['participant', 'version']) test(`participants repeated C
     if (rollback === 'version') stale.schemaVersion = 1;
     reached = true; return change(stale);
   };
-  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => { calls.push(name); return participantsReceipt(name, intent); }]));
   await assert.rejects(participantsOpen(f, cleanup).delete(f.subject, f.intent), unavailable);
   assert.equal(reached, true); assert.deepEqual(calls, ['trackerAccount']); assert.deepEqual(f.erased, []); assert.deepEqual(f.store.values, before);
 });
@@ -672,7 +680,7 @@ function nativeCleanupService(store, effects, legacyCalls, onEffect = () => {}) 
     return receipt;
   };
   return new AccountDeletion({ accountHistory: history, competitionEraser: { eraseAccount: unexpected('competition') },
-    requireCleanupParticipants: true, cleanupParticipants: { authorContent: erase('authorContent'), trackerAccount: erase('trackerAccount') } });
+    requireCleanupParticipants: true, cleanupParticipants: { authorContent: erase('authorContent'), trackerAccount: erase('trackerAccount'), communityInbox: erase('communityInbox') } });
 }
 
 test('participants native 412 preserves concurrent receipts for the original and unrelated completed intents', { timeout: 10000 }, async t => {
@@ -696,7 +704,7 @@ test('participants native 412 preserves concurrent receipts for the original and
   try {
     assert.equal(await Promise.race([entered.promise.then(() => true), outcome.then(() => false)]), true, 'hold the first author receipt PUT');
     const held = await f.store.read(key);
-    assert.equal(held.schemaVersion, 2);
+    assert.equal(held.schemaVersion, 3);
     assert.deepEqual(held.operations, before, 'author effect happened before its receipt was durable');
     const winner = nativeCleanupService(restStore(database), effects, legacyCalls);
     await winner.delete(f.subject, other);
@@ -704,7 +712,7 @@ test('participants native 412 preserves concurrent receipts for the original and
     const committed = await f.store.read(key);
     for (const intent of [f.intent, other]) {
       assert.deepEqual(committed.operations[intent.deletionId], { ...before[intent.deletionId], participants: {
-        authorContent: participantsReceipt('authorContent', intent), trackerAccount: participantsReceipt('trackerAccount', intent) } });
+        authorContent: participantsReceipt('authorContent', intent), trackerAccount: participantsReceipt('trackerAccount', intent), communityInbox: participantsReceipt('communityInbox', intent) } });
     }
     release.resolve();
     const result = await outcome;
@@ -713,7 +721,8 @@ test('participants native 412 preserves concurrent receipts for the original and
     assert.equal(database.conflicts, 1);
     assert.deepEqual(await f.store.read(key), committed);
     assert.deepEqual(effects, [participantsReceipt('authorContent', f.intent), participantsReceipt('authorContent', other),
-      participantsReceipt('trackerAccount', other), participantsReceipt('authorContent', f.intent), participantsReceipt('trackerAccount', f.intent)]);
+      participantsReceipt('trackerAccount', other), participantsReceipt('communityInbox', other), participantsReceipt('authorContent', f.intent),
+      participantsReceipt('trackerAccount', f.intent), participantsReceipt('communityInbox', f.intent)]);
     assert.deepEqual(legacyCalls, []);
     await preserved(f, b);
   } finally { release.resolve(); await outcome; }
@@ -740,28 +749,28 @@ for (const committed of [false, true]) test(`participants fresh instance resumes
     }
     return send(url, options);
   };
-  const author = participantsReceipt('authorContent', f.intent), tracker = participantsReceipt('trackerAccount', f.intent);
+  const author = participantsReceipt('authorContent', f.intent), tracker = participantsReceipt('trackerAccount', f.intent), inbox = participantsReceipt('communityInbox', f.intent);
   await assert.rejects(nativeCleanupService(writer, effects, legacyCalls).delete(f.subject, f.intent), unavailable);
   assert.equal(interrupted, true);
   assert.deepEqual(effects, [author], 'an unknown checkpoint must end the call before tracker cleanup');
   const interruptedRoot = await f.store.read(key);
-  assert.equal(interruptedRoot.schemaVersion, 2);
+  assert.equal(interruptedRoot.schemaVersion, 3);
   assert.deepEqual(interruptedRoot.operations[f.intent.deletionId], { ...original, ...(committed ? { participants: { authorContent: author } } : {}) });
   const fresh = nativeCleanupService(restStore(database), effects, legacyCalls);
   assert.deepEqual(await fresh.inspect(f.subject, f.intent), { ...f.intent, step: 4, status: 'pending' });
   const complete = { ...f.intent, step: 5, status: 'complete' };
   assert.deepEqual(await fresh.delete(f.subject, f.intent), complete);
   const final = await f.store.read(key);
-  assert.deepEqual(final.operations[f.intent.deletionId], { ...original, participants: { authorContent: author, trackerAccount: tracker } });
+  assert.deepEqual(final.operations[f.intent.deletionId], { ...original, participants: { authorContent: author, trackerAccount: tracker, communityInbox: inbox } });
   assert.deepEqual(await nativeCleanupService(restStore(database), effects, legacyCalls).delete(f.subject, f.intent), complete);
-  assert.deepEqual(effects, committed ? [author, tracker] : [author, author, tracker]);
+  assert.deepEqual(effects, committed ? [author, tracker, inbox] : [author, author, tracker, inbox]);
   assert.deepEqual(legacyCalls, []);
   assert.deepEqual(await f.store.read(key), final);
   await preserved(f, b);
 });
 
 for (const location of ['read', 'CAS', 'ACK']) test(`participants rejects an accessor on the stored receipt map during ${location} without executing it`, async () => {
-  const f = await fixture(), initial = { schemaVersion: 2, operations: { [f.intent.deletionId]: participantsRow(f.intent, 1) } };
+  const f = await fixture(), initial = { schemaVersion: 3, operations: { [f.intent.deletionId]: participantsRow(f.intent, 1) } };
   await f.store.write(journal(f.subject), initial);
   let getters = 0;
   function malformed(value) {
@@ -769,7 +778,7 @@ for (const location of ['read', 'CAS', 'ACK']) test(`participants rejects an acc
     Object.defineProperty(row, 'participants', { enumerable: true, get() { getters++; return receipts; } });
     return copy;
   }
-  const effects = [], service = participantsOpen(f, Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => {
+  const effects = [], service = participantsOpen(f, Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => {
     effects.push(name); return participantsReceipt(name, intent);
   }])));
   if (location === 'read') {
@@ -796,7 +805,7 @@ for (const rollback of ['version', 'receipt']) test(`participants failed admissi
   await f.store.write(key, { schemaVersion: 2, operations: { [other.deletionId]: participantsRow(other, 5, {
     participants: { authorContent: participantsReceipt('authorContent', other) },
   }) } });
-  const effects = [], service = participantsOpen(f, Object.fromEntries(['authorContent', 'trackerAccount'].map(name => [name, async intent => {
+  const effects = [], service = participantsOpen(f, Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async intent => {
     effects.push(name); return participantsReceipt(name, intent);
   }])));
   const raced = { schemaVersion: rollback === 'version' ? 1 : 2, operations: {
@@ -811,4 +820,61 @@ for (const rollback of ['version', 'receipt']) test(`participants failed admissi
   assert.deepEqual(effects, []);
   assert.deepEqual(await f.store.read(key), raced);
   await preserved(f, b);
+});
+
+for (const version of [1, 2]) test(`inbox cleanup promotes completed v${version} before callbacks and preserves fixed history`, async () => {
+  const f = await fixture(), calls = [], prior = version === 2 ? {
+    authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent),
+  } : undefined;
+  const original = participantsRow(f.intent, 5, prior ? { participants: prior } : {});
+  const other = { deletionId: randomUUID(), targetAccountId: 'acct_other' }, unrelated = participantsRow(other, 5);
+  await f.store.write(journal(f.subject), { schemaVersion: version, operations: { [f.intent.deletionId]: original, [other.deletionId]: unrelated } });
+  const cleanup = Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(name => [name, async fixed => {
+    const saved = await f.store.read(journal(f.subject));
+    assert.equal(saved.schemaVersion, 3); assert.deepEqual(fixed, f.intent); assert.equal(Object.isFrozen(fixed), true);
+    calls.push(name); return participantsReceipt(name, fixed);
+  }]));
+  const service = participantsOpen(f, cleanup, { competitionEraser: null });
+  assert.deepEqual(await service.inspect(f.subject, f.intent), { ...f.intent, step: 4, status: 'pending' });
+  for (const name of ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget']) {
+    service.history[name] = () => assert.fail('Completed fixed binding replayed ' + name);
+  }
+  assert.deepEqual(await service.delete(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  const saved = await f.store.read(journal(f.subject)), row = saved.operations[f.intent.deletionId];
+  assert.equal(saved.schemaVersion, 3); assert.deepEqual(saved.operations[other.deletionId], unrelated);
+  assert.deepEqual({ ...row, participants: prior }, { ...original, participants: prior });
+  assert.deepEqual(calls, version === 2 ? ['communityInbox'] : ['authorContent', 'trackerAccount', 'communityInbox']);
+  assert.deepEqual(row.participants.communityInbox, participantsReceipt('communityInbox', f.intent));
+});
+
+test('inbox cleanup missing callback cannot promote an old completed v2 journal', async () => {
+  const f = await fixture(), original = { schemaVersion: 2, operations: { [f.intent.deletionId]: participantsRow(f.intent, 5, {
+    participants: { authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent) },
+  }) } };
+  await f.store.write(journal(f.subject), original);
+  const service = participantsOpen(f, { authorContent: () => assert.fail('Acknowledged author repeated'), trackerAccount: () => assert.fail('Acknowledged tracker repeated') });
+  await assert.rejects(service.delete(f.subject, f.intent), unavailable);
+  assert.deepEqual(await f.store.read(journal(f.subject)), original);
+});
+
+test('inbox cleanup lost promotion ACK runs no callback and fresh fixed-A recovery preserves B', async () => {
+  const f = await fixture(); await f.open().delete(f.subject, f.intent);
+  const original = (await f.store.read(journal(f.subject))).operations[f.intent.deletionId];
+  await f.store.write(journal(f.subject), { schemaVersion: 2, operations: { [f.intent.deletionId]: { ...original, participants: {
+    authorContent: participantsReceipt('authorContent', f.intent), trackerAccount: participantsReceipt('trackerAccount', f.intent),
+  } } } });
+  const b = await freshB(f), update = f.store.update.bind(f.store), calls = []; let lost = false;
+  f.store.update = async (path, change) => {
+    const saved = await update(path, change);
+    if (!lost && path === journal(f.subject) && saved.schemaVersion === 3) { lost = true; throw new Error('Lost promotion ACK'); }
+    return saved;
+  };
+  const callbacks = { authorContent: () => assert.fail('Acknowledged author repeated'), trackerAccount: () => assert.fail('Acknowledged tracker repeated'),
+    communityInbox: async fixed => { calls.push(fixed); return participantsReceipt('communityInbox', fixed); } };
+  await assert.rejects(participantsOpen(f, callbacks).delete(f.subject, f.intent), unavailable);
+  assert.equal(lost, true); assert.deepEqual(calls, []);
+  f.store.update = update;
+  assert.deepEqual(await participantsOpen(f, callbacks).delete(f.subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  assert.deepEqual(calls, [f.intent]); await preserved(f, b);
+  assert.equal((await f.store.read(journal(f.subject))).operations[f.intent.deletionId].completedAt, original.completedAt);
 });

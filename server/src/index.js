@@ -1,5 +1,6 @@
 import { createHostedStudioReleases } from './studio-release-registry.js';
-import { createRealtimeServer } from "./app.js";
+import { createRealtimeServer, podFriendlyChallengesFromEnvironment, podPlayerToPodHandoffFromEnvironment, podToPodHandoffFromEnvironment,
+  podToPlayerConfigurationFromEnvironment } from "./app.js";
 import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import { createPlaytestLedgerFromEnv } from "./playtest-ledger.js";
@@ -41,7 +42,14 @@ const competitionStore = process.env.COMPETITIONS_ENABLED === 'true' ? competiti
 // on when hiding either feature once this environment has accepted Pod content.
 const podConversationMode = process.env.POD_CONVERSATION_MODE;
 const podFeedMode = process.env.POD_FEED_MODE;
-const podPrivacyRequired = appEnv === 'staging' && [podConversationMode, podFeedMode].some(mode => ['privacy', 'on'].includes(mode));
+const podFriendlyChallengesEnabled = podFriendlyChallengesFromEnvironment(process.env);
+const podToPlayerConfiguration = podToPlayerConfigurationFromEnvironment(process.env);
+// Keep existing inbox access and recoverable work during a delivery pause.
+const communityUpdatesMode = process.env.POD_COMMUNITY_UPDATES_MODE;
+const communityUpdatesEnabled = appEnv === 'staging' && ['read', 'on'].includes(communityUpdatesMode);
+const podPrivacyRequired = appEnv === 'staging' && (communityUpdatesEnabled
+  || ['on', 'read'].includes(podToPlayerConfiguration.podToPlayerMode)
+  || [podConversationMode, podFeedMode].some(mode => ['privacy', 'on'].includes(mode)));
 const podRegistry = podPrivacyRequired && typeof competitionPrivacyStore?.page === 'function'
   ? new PodGroupRegistry({ store: competitionPrivacyStore }) : null;
 const trackerSetups = podRegistry ? new TrackerSetupStore({
@@ -75,13 +83,20 @@ for (const [name, achievement, load] of rewards) {
 const studioReleaseRegistry = createHostedStudioReleases({
   environment: appEnv === 'staging' ? 'staging' : 'public', ledger, accountHistory, accountVerifier,
 });
-const { server, service, competitions, competitionTables } = createRealtimeServer({
+const { server, service, competitions, competitionTables, closePrivateChallengeLive } = createRealtimeServer({
   studioReleaseRegistry, studioRewardSkins: studioReleaseRegistry.rewardSkins, studioReservedSkins: studioReleaseRegistry.reservedSkins,
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
+  podScopedChallengeAccessEnabled: podFriendlyChallengesEnabled, podFriendlyChallengesEnabled,
+  podPlayerToPodHandoffEnabled: podPlayerToPodHandoffFromEnvironment(process.env),
+  podToPodHandoffEnabled: podToPodHandoffFromEnvironment(process.env),
+  ...podToPlayerConfiguration,
   podFeedEnabled: podPrivacyRequired && podFeedMode === 'on',
+  communityUpdatesEnabled, communityUpdatesDeliveryEnabled: communityUpdatesMode === 'on',
+  // Entry stays default-off; retained copies remain readable/exportable/erasable.
+  podGameStoriesEnabled: podPrivacyRequired && process.env.POD_GAME_STORY_MODE === 'on',
 });
 const competitionRecovery = competitions ? new CompetitionRecovery({ domain: competitions, tables: competitionTables }) : null;
 const competitionTimer = competitionRecovery ? setInterval(() => { void competitionRecovery.tick(); }, 15_000) : null;
@@ -99,6 +114,7 @@ async function shutdown() {
   clearInterval(sweepTimer);
   if (competitionTimer) clearInterval(competitionTimer);
   for (const connection of service.connections.values()) service.closeStreams(connection, "server_shutdown");
+  closePrivateChallengeLive();
   await new Promise((resolve) => server.close(resolve));
   await ledger.flush();
   await service.tableDeviceActivity.flush();

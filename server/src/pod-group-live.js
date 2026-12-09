@@ -1,4 +1,5 @@
 import { memberRow } from './pod-group-http.js';
+import { wantsStoryRepresentation, storyEntryRepresentation } from './pod-game-story.js';
 
 const MAX_CONNECTIONS = 64, MAX_WORK = 64, MAX_QUEUE = 20;
 const routePath = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})\/(conversation|feed|discussions)\/events$/;
@@ -47,7 +48,7 @@ function recipientEntry(value, subscriber, event) {
     || !exact(result.data, ['podId', 'entry', ...(parentId ? ['parentId'] : [])]) || result.data.podId !== subscriber.podId
     || result.data.parentId !== parentId || result.data.entry?.id !== event.id || result.data.entry.kind !== event.kind
     || !marker && !memberRow(subscriber.podId, result.data.entry, ['post', 'comment'].includes(event.kind), parentId)) throw new TypeError('Invalid live receipt.');
-  return result.data.entry;
+  return storyEntryRepresentation(result.data.entry, subscriber.includeStory);
 }
 
 // Process-local, foreground best effort. Only bounded opaque metadata waits in
@@ -117,12 +118,13 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     catch { return json(res, 503, 'GROUP_HTTP_UNAVAILABLE'); }
     if (!path || url.search || url.pathname.includes('%') || req.url !== url.pathname) return json(res, 400, 'GROUP_HTTP_INPUT');
     if (req.method !== 'POST') return json(res, 405, 'GROUP_HTTP_METHOD');
+    let includeStory; try { includeStory = wantsStoryRepresentation(req.headers); } catch { return json(res, 400, 'GROUP_HTTP_INPUT'); }
     if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) return json(res, 415, 'GROUP_HTTP_MEDIA_TYPE');
     const authorization = req.headers?.authorization;
     if (typeof authorization !== 'string' || !/^Bearer [^\s]+$/i.test(authorization)) return json(res, 401, 'GROUP_AUTH_REQUIRED');
     if ([verifySubject, readJson, admit, service?.authorizeLive, service?.liveEntry].some(fn => typeof fn !== 'function')) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
     if (subscribers.size + pending.size >= MAX_CONNECTIONS || work >= MAX_WORK) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
-    const subscriber = { req, res, podId: path[1], surface, queue: [], closed: false, blocked: false, pumping: false, gap: false,
+    const subscriber = { req, res, podId: path[1], surface, includeStory, queue: [], closed: false, blocked: false, pumping: false, gap: false,
       authRequest: Object.freeze({ headers: Object.freeze({ authorization }) }) };
     subscriber.drop = () => drop(subscriber);
     subscriber.drain = () => { subscriber.blocked = false; void pump(subscriber); };

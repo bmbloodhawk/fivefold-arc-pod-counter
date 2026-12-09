@@ -37,7 +37,7 @@ function installPersonalGate(context) {
   context.retireAccountView = () => { context.accountViewGeneration++; context.accountDeleteView = null; context.accountDeleteTask = null; };
   runInContext(personalGuardSource + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
 }
-const start = app.indexOf('function setDeckColors(');
+const start = app.indexOf('const deckColorKey =');
 const end = app.indexOf('async function saveAccountPreferences(', start);
 assert.ok(start >= 0 && end > start, 'Load the actual deck editor/save implementation.');
 const source = app.slice(start, end);
@@ -60,7 +60,7 @@ function fixture({ delayedToken = false, delayedLookup = false, delayedSave = fa
   const count = element('1'), colorInputs = ['W', 'U', 'B', 'R', 'G'].map(element);
   colorInputs.find(input => input.value === 'R').checked = true;
   const context = createContext({
-    renderSavedDeckLibrary,
+    renderSavedDeckLibrary, retireAccountExport() {},
     awardProfileEpoch: 0, editingDeckId: editId, deckCommanderColors: [['R']],
     deckCommanderName: element('Commander A'), deckCommanderNameTwo: element(''), deckCommanderNameTwoField: element(''),
     deckName: element('A deck'), deckNotes: element('A private notes'), deckFavorite: { ...element(''), checked: true },
@@ -268,6 +268,54 @@ test('lookup failure still permits saving the submitted manual color fallback', 
   assert.equal(f.context.requests.length, 1);
   assert.deepEqual(f.context.requests[0].body, { commanderNames: ['Commander A'], commanderColors: [['R']],
     name: 'A deck', colors: ['R'], notes: 'A private notes', favorite: true });
+});
+
+test('ordinary saves distinguish a private edit with missing colors from recorded Colorless', async () => {
+  const old = fixture({ editId: 'deck_legacy' });
+  old.context.savedDecks = [{ deckId: 'deck_legacy', commanderName: 'Commander A' }];
+  old.colorInputs.forEach(input => { input.checked = false; });
+  await old.context.createDeck();
+  assert.equal(Object.hasOwn(old.context.requests[0].body, 'colors'), false);
+
+  const unknown = fixture({ lookupFails: true });
+  unknown.colorInputs.forEach(input => { input.checked = false; });
+  await unknown.context.createDeck();
+  assert.equal(Object.hasOwn(unknown.context.requests[0].body, 'colors'), false);
+
+  const colorless = fixture();
+  colorless.colorInputs.forEach(input => { input.checked = false; });
+  colorless.context.lookupCommanderIdentity = async () => ({ name: 'Karn', colors: [] });
+  await colorless.context.createDeck();
+  assert.deepEqual(colorless.context.requests[0].body.colors, []);
+});
+
+test('a commander or count change cannot reuse an earlier automatic Colorless result', async () => {
+  for (const change of ['replace commander', 'add partner']) {
+    const f = fixture();
+    f.context.lookupCommanderIdentity = async name => {
+      if (name === 'Karn') return { name, colors: [] };
+      throw new Error('Unknown commander');
+    };
+    f.context.deckCommanderName.value = 'Karn';
+    assert.equal(await f.context.confirmDeckCommanderColors(), true);
+    assert.deepEqual(f.draft().colors, []);
+
+    if (change === 'replace commander') f.context.deckCommanderName.value = 'Unknown commander';
+    else {
+      f.count.value = '2';
+      f.context.deckCommanderNameTwo.value = 'Unknown partner';
+    }
+    f.context.deckCommanderColors = [];
+    await f.context.createDeck();
+    assert.equal(f.context.requests.length, 1);
+    assert.equal(Object.hasOwn(f.context.requests[0].body, 'colors'), false, change);
+  }
+
+  const manual = fixture({ lookupFails: true });
+  manual.colorInputs.forEach(input => { input.checked = false; });
+  manual.context.recordManualDeckColors();
+  await manual.context.createDeck();
+  assert.deepEqual(manual.context.requests[0].body.colors, []);
 });
 
 for (const outcome of ['success', 'failure']) {

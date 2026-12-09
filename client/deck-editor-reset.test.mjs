@@ -14,6 +14,8 @@ const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError
 function installPersonalGate(context) {
   const sessionKey = Object.freeze({}); let access = 'authorized';
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
+    privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} },
+    privateChallengeOptions: {}, createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, accountSignInIntent: null, profileSignInUI: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
@@ -63,7 +65,7 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
   const lookupEntered = deferred(), writeEntered = deferred(), preferencesEntered = deferred();
   const signOutResponse = deferred(), deleteResponse = deferred(), deleteEntered = deferred(), tokenResponse = deferred();
   const element = value => ({ value: value ?? '', checked: false, disabled: false, hidden: false,
-    textContent: '', innerHTML: '', setAttribute() {}, removeAttribute() {}, focus() {}, reset() {} });
+    textContent: '', innerHTML: '', setAttribute() {}, removeAttribute() {}, remove() {}, focus() {}, reset() {} });
   const radio = ['1', '2'].map(element), colors = ['W', 'U', 'B', 'R', 'G'].map(element);
   radio[1].checked = true;
   colors.forEach(input => { input.checked = ['R', 'G'].includes(input.value); });
@@ -166,7 +168,7 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     },
     appearanceCatchUp: { reset() {} }, unlockedAchievementsByGame: new Map(),
     savedGameKey: null, savingGameKey: null, savedGameMoment: null,
-    clearAccountAppearance() {}, applyAccountPreferences() {}, competitionHub: { authChanged() {} },
+    clearAccountAppearance() {}, retireAccountExport() {}, applyAccountPreferences() {}, competitionHub: { authChanged() {} },
     removedStorage: [], sessionStorage: { removeItem(key) { context.removedStorage.push(key); } },
     window: { confirm: () => confirmDelete },
     async loadSetupDecks() { context.setupDecks = token === 'token_A' ? [copy(privateDeck)] : []; },

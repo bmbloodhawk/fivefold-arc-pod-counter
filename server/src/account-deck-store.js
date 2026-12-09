@@ -88,6 +88,7 @@ function metadata(value, target, legacy = false) {
   return value;
 }
 const encodedRows = decks => Object.fromEntries(Object.entries(decks).map(([key, item]) => [key, JSON.stringify(item)]));
+const decodedFlatColors = value => value === '' ? [] : value;
 function bounds(current) {
   // Reserve permanent marker capacity for EVERY admitted live ID. A closing body + marker is one ID.
   const union = [...new Set([...Object.keys(current.decks), ...Object.keys(current.closedDecks)])];
@@ -100,7 +101,12 @@ function decode(raw, accountId) {
     const value = raw === null ? null : detached(raw);
     if (value === null || plain(value) && !Object.hasOwn(value, 'schemaVersion')) {
       const decks = value ?? {};
-      for (const [key, item] of Object.entries(decks)) metadata(item, id(key), true);
+      for (const [key, item] of Object.entries(decks)) {
+        // RTDB prunes empty arrays. Only raw flat storage uses this encoding;
+        // ordinary deck DTOs and versioned JSON envelopes retain the array.
+        if (plain(item) && Object.hasOwn(item, 'colors')) item.colors = decodedFlatColors(item.colors);
+        metadata(item, id(key), true);
+      }
       return { format: 'legacy', schemaVersion: null, accountId, revision: null, closed: false, decks, closedDecks: {} };
     }
     fields(value, ['schemaVersion', 'accountId', 'revision', 'closed'], ['decks', 'closedDecks']);
@@ -132,6 +138,11 @@ export function classifyAccountDeckRoot(raw, accountId) {
   accountDeckPath(accountId);
   return visible(decode(raw, accountId));
 }
+export function encodeLegacyDeckRows(decks) {
+  if (decks === null) return null;
+  return Object.fromEntries(Object.entries(decks).map(([key, deck]) => [key,
+    Array.isArray(deck.colors) && deck.colors.length === 0 ? { ...deck, colors: '' } : deck]));
+}
 // Pure v2 codec. Row tags choose validation only; they confer no origin/admission authority.
 // The default reader and writer retain their v1 contract.
 const stringifyDeckCodecRow = value => JSON.stringify(value, (_key, item) => Object.is(item, -0) ? JSON.rawJSON('-0') : item);
@@ -142,6 +153,42 @@ function encodeDeckCodecRow(target, value, rowType) {
 }
 export const encodeNormalizedDeckRow = (target, value) => encodeDeckCodecRow(target, value, 'normalized');
 export const encodeCompatibleDeckRow = (target, value) => encodeDeckCodecRow(target, value, 'compatible');
+
+function parseV2DeckRow(json) {
+  const wrapper = JSON.parse(json);
+  fields(wrapper, ['rowType', 'metadata']);
+  if (!['normalized', 'compatible'].includes(wrapper.rowType)) throw corrupt();
+  return wrapper;
+}
+
+// The Deck field note picker only needs evidence for independently selectable
+// facts. It shares the storage formats with the full deck codec while avoiding
+// a dependency on private fields or on an optional fact passing validation.
+export function decodeDeckNoteEvidence(raw, target, schemaVersion) {
+  id(target);
+  try {
+    if (schemaVersion !== null && (![1, 2].includes(schemaVersion) || typeof raw !== 'string' || Buffer.byteLength(raw, 'utf8') > ACCOUNT_DECK_LIMITS.bytes)) return null;
+    const value = schemaVersion === 2 ? parseV2DeckRow(raw).metadata
+      : schemaVersion === 1 ? JSON.parse(raw) : raw;
+    if (!plain(value) || !Object.hasOwn(value, 'deckId')) return null;
+    const read = key => {
+      const own = Object.getOwnPropertyDescriptor(value, key);
+      if (!own?.enumerable || !Object.hasOwn(own, 'value')) throw invalid();
+      return detached(own.value);
+    };
+    if (read('deckId') !== target) return null;
+    const archived = Object.hasOwn(value, 'archived') ? read('archived') : false;
+    if (typeof archived !== 'boolean') return null;
+    const evidence = { deckId: target, archived };
+    for (const field of ['name', 'commanderName', 'commanderNames', 'colors', 'updatedAt']) {
+      if (!Object.hasOwn(value, field)) continue;
+      let saved;
+      try { saved = read(field); } catch { saved = null; }
+      evidence[field] = field === 'colors' && schemaVersion === null ? decodedFlatColors(saved) : saved;
+    }
+    return evidence;
+  } catch { return null; }
+}
 
 // Full private decode retains tagged closing bodies. Ordinary views must never drive serialization/ACKs.
 function decodeDeckCodec(raw, accountId) {
@@ -159,10 +206,8 @@ function decodeDeckCodec(raw, accountId) {
     // Own descriptors above precede all measurement. Count actual wire whitespace BEFORE parsing.
     if (Buffer.byteLength(JSON.stringify(stored), 'utf8') > ACCOUNT_DECK_LIMITS.bytes) throw corrupt();
     const decks = Object.fromEntries(entries.map(([key, json]) => {
-      const wrapper = detached(JSON.parse(json));
-      fields(wrapper, ['rowType', 'metadata']);
-      if (!['normalized', 'compatible'].includes(wrapper.rowType)) throw corrupt();
-      metadata(wrapper.metadata, key, wrapper.rowType === 'compatible');
+      const wrapper = parseV2DeckRow(json);
+      wrapper.metadata = metadata(detached(wrapper.metadata), key, wrapper.rowType === 'compatible');
       return [key, wrapper];
     }));
     const current = { format: 'envelope', schemaVersion: 2, accountId, revision: value.revision, closed: value.closed, decks, closedDecks };

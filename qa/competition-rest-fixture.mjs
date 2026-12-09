@@ -2,6 +2,7 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { databaseKeyCompare } from '../server/src/database-key-page.js';
+import { childCompare } from '../server/src/database-child-query.js';
 
 export function firebaseShape(value) {
   if (value == null) return null;
@@ -62,20 +63,45 @@ export async function startCompetitionRestFixture({ delayMs = 0, beforeCondition
       if (url.search) {
         try {
           const query = url.searchParams;
-          if (query.get('orderBy') !== '"$key"') throw new Error('Fixture supports key queries only.');
-          const first = query.get('limitToFirst'), last = query.get('limitToLast');
-          const limit = Number(first ?? last);
-          if ((first === null) === (last === null) || !Number.isInteger(limit) || limit < 1 || limit > 102) throw new Error('Invalid bounded query.');
-          const start = query.has('startAt') ? JSON.parse(query.get('startAt')) : null;
-          const end = query.has('endAt') ? JSON.parse(query.get('endAt')) : null;
-          if ((start !== null && typeof start !== 'string') || (end !== null && typeof end !== 'string')) throw new Error('Invalid key boundary.');
-          const entries = Object.entries(current || {}).filter(([key, value]) => value != null
-            && (start === null || databaseKeyCompare(key, start) >= 0)
-            && (end === null || databaseKeyCompare(key, end) <= 0))
-            .sort(([left], [right]) => databaseKeyCompare(left, right));
-          const selected = first !== null ? entries.slice(0, limit) : entries.slice(-limit);
-          // REST does not promise order. Reverse selected rows to exercise callers.
-          current = selected.length ? Object.fromEntries(selected.reverse()) : null;
+          if (query.get('shallow') === 'true' && [...query.keys()].length === 1) {
+            if (current && typeof current === 'object') current = Array.isArray(current) ? current.map(() => true) : Object.fromEntries(Object.keys(current).map(key => [key, true]));
+          } else if (['"completedAt"', '"gameId"'].includes(query.get('orderBy'))) {
+            const orderBy = JSON.parse(query.get('orderBy')), limit = Number(query.get('limitToLast') ?? query.get('limitToFirst'));
+            if (!Number.isInteger(limit) || limit < 1 || limit > 21) throw new Error('Invalid child query limit.');
+            let entries = Object.entries(current ?? {}).filter(([, row]) => row !== null);
+            if (orderBy === 'gameId') {
+              if (!query.has('equalTo') || query.get('limitToFirst') !== '2') throw new Error('Invalid exact child query.');
+              const id = JSON.parse(query.get('equalTo')); entries = entries.filter(([, row]) => row?.gameId === id).sort(([a], [b]) => databaseKeyCompare(a, b)).slice(0, limit);
+            } else {
+              if (!query.has('limitToLast') || query.has('endBefore') === query.has('endAt')) throw new Error('Invalid child range.');
+              const exclusive = query.has('endBefore'), bound = JSON.parse('[' + query.get(exclusive ? 'endBefore' : 'endAt') + ']');
+              if (bound.length < 1 || bound.length > 2) throw new Error('Invalid composite child boundary.');
+              const point = ([key, row]) => ({ key, value: row?.completedAt ?? null });
+              // Malformed strings/objects sort after all numbers in RTDB.
+              entries = entries.filter(([, row]) => row?.completedAt == null || ['boolean', 'number'].includes(typeof row.completedAt));
+              entries.sort((a, b) => childCompare(point(a), point(b)));
+              entries = entries.filter(entry => {
+                const row = point(entry), comparison = childCompare(row, { value: bound[0], key: bound.length === 2 ? bound[1] : row.key });
+                return exclusive ? comparison < 0 : comparison <= 0;
+              }).slice(-limit);
+            }
+            current = entries.length ? Object.fromEntries(entries.reverse()) : null;
+          } else {
+            if (query.get('orderBy') !== '"$key"') throw new Error('Unsupported fixture query.');
+            const first = query.get('limitToFirst'), last = query.get('limitToLast');
+            const limit = Number(first ?? last);
+            if ((first === null) === (last === null) || !Number.isInteger(limit) || limit < 1 || limit > 102) throw new Error('Invalid bounded query.');
+            const start = query.has('startAt') ? JSON.parse(query.get('startAt')) : null;
+            const end = query.has('endAt') ? JSON.parse(query.get('endAt')) : null;
+            if ((start !== null && typeof start !== 'string') || (end !== null && typeof end !== 'string')) throw new Error('Invalid key boundary.');
+            const entries = Object.entries(current || {}).filter(([key, value]) => value != null
+              && (start === null || databaseKeyCompare(key, start) >= 0)
+              && (end === null || databaseKeyCompare(key, end) <= 0))
+              .sort(([left], [right]) => databaseKeyCompare(left, right));
+            const selected = first !== null ? entries.slice(0, limit) : entries.slice(-limit);
+            // REST does not promise order. Reverse selected rows to exercise callers.
+            current = selected.length ? Object.fromEntries(selected.reverse()) : null;
+          }
         } catch { res.writeHead(400); res.end('{}'); return; }
       }
       const body = JSON.stringify(current);

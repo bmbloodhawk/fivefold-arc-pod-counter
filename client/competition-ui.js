@@ -3,6 +3,7 @@ import { createTournamentRefresh } from './tournament-refresh.mjs?v=2';
 import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTableHtml, spectatorTableClockText } from './tournament-spectator.mjs?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
+import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=1';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;
@@ -11,6 +12,7 @@ const readLocal = (key, storage = localStorage) => { try { return JSON.parse(sto
 const writeLocal = (key, value, storage = localStorage) => { try { if (value) storage.setItem(key, JSON.stringify(value)); else storage.removeItem(key); } catch { /* The interface still works without browser storage. */ } };
 const dateLabel = timestamp => new Date(timestamp).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' });
 const statusLabel = status => ({ left: 'Left early', removed: 'Removed', deleted: 'Deleted member', pending: 'Awaiting host approval', active: '', declined: 'Not entering' })[status] || status;
+const reportStateLabel = state => ({ open: 'Needs review', removing: 'Removal pending', dismissed: 'Dismissed', removed: 'Source removed' })[state];
 
 export function createCompetitionHub(adapter) {
   const dialog = document.querySelector('#competitionDialog'), content = document.querySelector('#competitionContent');
@@ -26,7 +28,8 @@ export function createCompetitionHub(adapter) {
   const beginEntry = id => { const generation = (entryGenerations.get(id) || 0) + 1; entryGenerations.set(id, generation); return generation; };
   let guests = readLocal(guestsKey) || {}, pending = readLocal(pendingKey, sessionStorage);
   let pendingRevision = 0;
-  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podChallengesEnabled = false, podFeedEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podChallengesEnabled = false, podFriendlyChallengesEnabled = false, podFeedEnabled = false, communityUpdatesEnabled = false, podGameStoriesEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let podPlayerToPodHandoffEnabled = false, podToPodHandoffEnabled = false;
   let inviteScanner = null, inviteScanVideo = null, inviteScanEpoch = 0;
   const stopInviteScanner = () => {
     inviteScanEpoch++; inviteScanner?.stop(inviteScanVideo); inviteScanVideo = null;
@@ -39,6 +42,8 @@ export function createCompetitionHub(adapter) {
   let refreshDrawing = false, viewClock = null, viewClockTick = null, viewer = null, viewStamp = 0, hostViewerLink = null;
   let viewerRequestController = null;
   let conversation = null;
+  let ownedPodNames = new Map(), ownedPodNamesLease = null;
+  let podReportsEnabled = false, reportScreen = false;
   const stopConversation = () => {
     const current = conversation; conversation = null;
     try { current?.close(); } catch { /* Retire this owner even if its cleanup fails. */ }
@@ -48,7 +53,7 @@ export function createCompetitionHub(adapter) {
     const current = stopConversation();
     if (current?.isScreenCurrent()) {
       back = current.back; backButton.hidden = false;
-      message('Conversation closed. Use Back to open it again.');
+      message(`${current.label || 'Conversation'} closed. Use Back to open it again.`);
     }
   };
   const refresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden });
@@ -62,12 +67,14 @@ export function createCompetitionHub(adapter) {
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
+    if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
     afterClose = typeof next === 'function' ? next : null;
     dialog.close();
   };
   const draw = (title, html, previous = null) => {
     stopInviteScanner();
+    reportScreen = false;
     if (!refreshDrawing) { stopView(); viewer = null; viewStamp++; }
     const focused = refreshDrawing && content.contains(document.activeElement) ? document.activeElement : null;
     const focusKey = focused && { id: focused.id, dataset: { ...focused.dataset }, tagName: focused.tagName, text: focused.textContent };
@@ -215,18 +222,62 @@ export function createCompetitionHub(adapter) {
 
   async function home(kind = 'pod') {
     const navigation = navigationEpoch;
-    const signedIn = Boolean(await token());
+    const lease = accountAccess(), signedIn = Boolean(await token(lease));
+    checkAccountAccess(lease);
     if (navigation !== navigationEpoch) return;
     const mine = signedIn ? await request('mine') : { pods: [], tournaments: [] };
+    checkAccountAccess(lease);
+    if (navigation !== navigationEpoch) return;
+    ownedPodNamesLease = signedIn ? lease : null; ownedPodNames = new Map(mine.pods.map(pod => [pod.id, pod.name]));
     const entries = kind === 'pod' ? mine.pods : [...mine.tournaments,
       ...Object.values(guests).filter(row => !mine.tournaments.some(event => event.id === row.id))];
     draw(kind === 'pod' ? 'My Pods' : 'Tournaments', `
       <p>${kind === 'pod' ? 'Your recurring groups. Each Pod has its own rating.' : 'Standalone events. Results never change Pod ratings.'}</p>
-      <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}</div>
+      <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}</div>
       ${!signedIn && kind === 'pod' ? `<p>Sign in to create or join a private Pod.</p>${button('hubAccount', 'Sign in')}` : ''}
       <div class="competition-list">${entries.map(row => `<button class="competition-row" data-open="${escape(row.id)}" type="button"><strong>${escape(row.name)}</strong><span>${escape(row.status || 'Guest access on this phone')} <b aria-hidden="true">›</b></span></button>`).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>`);
     bind('#hubCreate', () => createForm(kind)); bind('#hubJoin', () => inviteForm(kind)); bind('#hubAccount', () => signInThen(() => home(kind)));
+    bind('#hubUpdates', updatesScreen);
     content.querySelectorAll('[data-open]').forEach(node => node.addEventListener('click', () => void run(() => scopeScreen(kind, node.dataset.open), node)));
+  }
+  function updatesScreen() {
+    if (!communityUpdatesEnabled || typeof adapter.mountCommunityUpdates !== 'function') return;
+    const returnHome = () => home('pod');
+    draw('Updates', '<div id="communityUpdatesSurface"></div>', returnHome);
+    const root = content.querySelector('#communityUpdatesSurface'), navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, mounted;
+    const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
+    const owner = { label: 'Updates', back: returnHome, isScreenCurrent, close() {
+      if (retired) return; retired = true; try { mounted?.close(); } finally { root.innerHTML = ''; }
+    }, handleBack() { return current() && mounted?.back?.() === true; } };
+    const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden;
+    conversation = owner;
+    try {
+      mounted = adapter.mountCommunityUpdates({ root, isForeground: current,
+        podNames: ownedPodNamesLease && adapter.isAccountAccessCurrent?.(ownedPodNamesLease) === true ? new Map(ownedPodNames) : new Map(),
+        onUnavailable: () => { if (current()) retireConversation(); } });
+      if (typeof mounted?.close !== 'function') throw new TypeError();
+    } catch { if (conversation === owner) conversation = null; owner.close(); throw new Error('Updates could not open. Use Back and try again.'); }
+    if (!current()) owner.close();
+  }
+  function privateChallengesScreen() {
+    if (typeof adapter.mountPrivateChallenges !== 'function') return;
+    const returnHome = () => { dialog.close(); document.querySelector('#privateChallengesButton')?.focus(); };
+    draw('Private challenges', '<div id="privateChallengesSurface"></div>', returnHome);
+    const root = content.querySelector('#privateChallengesSurface'), navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, mounted;
+    const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
+    const owner = { label: 'Private challenges', surface: 'private-challenges', back: returnHome, isScreenCurrent,
+      close() { if (retired) return; retired = true; try { mounted?.close(); } finally { root.replaceChildren(); } },
+      handleBack: () => current() && mounted?.back?.() === true };
+    const current = () => !retired && conversation === owner && isScreenCurrent();
+    conversation = owner;
+    try {
+      mounted = adapter.mountPrivateChallenges({ root, isForeground: current, onBack: returnHome,
+        onUnavailable: () => { if (current()) retireConversation(); } });
+      if (typeof mounted?.close !== 'function') throw new TypeError();
+    } catch { if (conversation === owner) conversation = null; owner.close(); message('Private challenges are unavailable. Use Back to return.'); }
+    if (!current()) owner.close();
   }
   async function createForm(kind) {
     if (!await needAccount(() => createForm(kind), kind)) return;
@@ -382,8 +433,9 @@ export function createCompetitionHub(adapter) {
       }
     };
     const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected,
+      hasPrivateChallenge: () => mounted?.hasPrivateChallenge?.() === true,
       handleBack: () => current() && mounted?.blocksBack?.() === true };
-    const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden
+    const current = () => !retired && conversation === owner && isScreenCurrent() && (!document.hidden || owner.hasPrivateChallenge())
       && content.querySelector('#podConversationSurface') === root;
     const onBack = () => { if (current()) void run(returnToPod); };
     const onUnavailable = () => {
@@ -400,11 +452,15 @@ export function createCompetitionHub(adapter) {
       });
     }
     try {
-      const options = { root, podId: pod.id, showBack: false, isForeground: current, onBack, onUnavailable };
-      if (selected === 'discussions') options.podName = pod.name;
-      if (selected !== 'feed' && podChallengesEnabled) {
-        options.challengeContext = { viewerMemberId: pod.me,
-          members: pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name })) };
+      const options = { root, podId: pod.id, podName: pod.name, gameStoriesEnabled: podGameStoriesEnabled, showBack: false, isForeground: current, onBack, onUnavailable };
+      const otherMembers = pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name }));
+      if (selected !== 'feed' && podChallengesEnabled) options.challengeContext = { viewerMemberId: pod.me, members: otherMembers };
+      if (selected === 'discussions') {
+        options.attendanceMembers = otherMembers;
+        options.reportsEnabled = podReportsEnabled;
+        if (podFriendlyChallengesEnabled) options.friendlyChallengeMembers = otherMembers;
+        if (podFriendlyChallengesEnabled && podPlayerToPodHandoffEnabled) options.playerToPodContext = { podId: pod.id, canApprove: pod.ownerId === pod.me };
+        if (podFriendlyChallengesEnabled && podToPodHandoffEnabled && pod.ownerId === pod.me) options.podToPodContext = { podId: pod.id, podName: pod.name };
       }
       mounted = selected === 'discussions' ? adapter.mountPodDiscussions(options) : selected === 'feed' ? adapter.mountPodFeed(options) : adapter.mountPodConversation(options);
       if (typeof mounted?.close !== 'function') throw new TypeError();
@@ -467,6 +523,10 @@ export function createCompetitionHub(adapter) {
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
     if (pod.role === 'admin') {
       content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podRename', 'Rename Pod'));
+      if (podReportsEnabled) {
+        content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podReviewReports', 'Review reports'));
+        bind('#podReviewReports', () => podReportQueue(pod));
+      }
       bind('#podRename', () => {
         draw('Rename Pod', `<form id="renamePodForm">${field('name', 'Pod name', `required maxlength="80" value="${escape(pod.name)}"`)}<button type="submit" class="primary-action">Save name</button></form>`, () => podMenu(pod));
         submit('#renamePodForm', async form => { await request(route('pod', pod.id, 'members'), { body: { action: 'rename', name: form.get('name') } }); await podScreen(pod.id); });
@@ -500,6 +560,92 @@ export function createCompetitionHub(adapter) {
       await request(route('pod', pod.id, 'members'), { body: { action: 'remove', targetId: node.dataset.remove } }); await refreshMembers(`${memberName(node.dataset.remove)} was removed. Recorded results are kept.`);
     }, () => podMenu(pod)), node)));
   }
+  function retireReportScreen() {
+    if (!reportScreen) return;
+    navigationEpoch++;
+    content.replaceChildren();
+    content.removeAttribute('aria-busy');
+    reportScreen = false;
+    message('Report review closed. Use Back to open the Pod again.');
+  }
+
+  async function podReportRequest(pod, operation, reportId, details = {}) {
+    const lease = accountAccess();
+    if (lease?.status !== 'authorized') throw recoveryBlocked();
+    const base = 'pods/' + pod.id + '/discussions/reports/';
+    const path = base + (operation === 'reportQueue' ? 'review' : reportId + (operation === 'reportOpen' ? '/open' : '/decision'));
+    const current = () => reportScreen && dialog.open && !document.hidden && adapter.isAccountAccessCurrent?.(lease) === true;
+    reportScreen = true;
+    try {
+      if (!current()) throw recoveryBlocked();
+      const response = await request(path, { body: { targetAccountId: lease.targetAccountId, ...details }, isCurrent: current });
+      if (!current()) throw recoveryBlocked();
+      return validatePodReportResult(response, { podId: pod.id, accountId: lease.targetAccountId, operation, reportId, cursor: details.cursor }).data;
+    } catch (error) {
+      if (reportScreen && (!current() || error.status === 401 || error.status === 403
+        || ['ACCOUNT_TARGET_CHANGED', 'POD_DELETED', 'COMPETITION_NOT_FOUND'].includes(error.code))) retireReportScreen();
+      throw error;
+    }
+  }
+
+  async function podReportQueue(pod, cursor = null) {
+    const result = await podReportRequest(pod, 'reportQueue', null, { cursor });
+    draw('Review reports', `<div class="competition-list">${result.reports.map(report => `
+      <article class="competition-member"><strong>Reported ${podReportKinds[report.kind]}</strong>
+        <small>${escape(podReportReasons[report.reason])} · ${escape(reportStateLabel(report.state))} · ${escape(dateLabel(report.createdAt))}</small>
+        ${button(report.id, 'Open report')}</article>`).join('') || '<p>No reports on this page.</p>'}</div>
+      <div class="competition-actions">${cursor ? button('podReportsFirst', 'First page') : ''}
+        ${result.nextCursor ? button('podReportsNext', 'More reports') : ''}</div>`, () => podMenu(pod));
+    reportScreen = true;
+    for (const report of result.reports) bind('#' + report.id, () => podReportDetail(pod, cursor, report.id));
+    bind('#podReportsFirst', () => podReportQueue(pod));
+    bind('#podReportsNext', () => podReportQueue(pod, result.nextCursor));
+  }
+
+  async function podReportDetail(pod, cursor, id) {
+    const { report } = await podReportRequest(pod, 'reportOpen', id);
+    drawPodReportDetail(pod, cursor, report);
+  }
+
+  function drawPodReportDetail(pod, cursor, report) {
+    const kind = podReportKinds[report.kind], { source } = report;
+    const dismiss = report.state === 'open';
+    const remove = (dismiss || report.state === 'removing') && source.state !== 'removed';
+    draw('Reported ' + kind, `<p>${escape(podReportReasons[report.reason])} · ${escape(reportStateLabel(report.state))}</p>
+      ${source.state === 'changed' ? '<p>The source changed since this report.</p>' : ''}
+      ${source.state === 'removed' ? '<p>The source is no longer available.</p>'
+        : `<p class="pod-group-text pod-report-source">${escape(source.text)}</p>`}
+      <div class="competition-actions">${dismiss ? button('dismissPodReport', 'Dismiss report') : ''}
+        ${remove ? button('removePodReportSource', 'Remove source') : ''}
+        ${report.state === 'removing' && source.state === 'removed' ? button('finishPodReport', 'Finish removal') : ''}
+        ${button('refreshPodReport', 'Refresh report')}</div>`, () => podReportQueue(pod, cursor));
+    reportScreen = true;
+    bind('#refreshPodReport', () => podReportDetail(pod, cursor, report.id));
+    bind('#dismissPodReport', async () => {
+      const result = await podReportRequest(pod, 'reportDecision', report.id, { decision: 'dismiss' });
+      drawPodReportDetail(pod, cursor, result.report);
+    });
+    bind('#removePodReportSource', () => {
+      draw('Remove source?', `<p>Remove this ${kind} from Pod Discussions?</p>
+        <button type="button" id="confirmPodReportRemoval" class="danger-action">Confirm removal</button>`,
+      () => podReportDetail(pod, cursor, report.id));
+      reportScreen = true;
+      bind('#confirmPodReportRemoval', () => confirmPodReportRemoval(pod, cursor, report.id, source.revision));
+    });
+    bind('#finishPodReport', () => confirmPodReportRemoval(pod, cursor, report.id, report.pendingRevision));
+  }
+
+  async function confirmPodReportRemoval(pod, cursor, id, expectedRevision) {
+    try {
+      const { report } = await podReportRequest(pod, 'reportDecision', id, { decision: 'remove', expectedRevision });
+      drawPodReportDetail(pod, cursor, report);
+    } catch (error) {
+      if (error.code !== 'GROUP_CONTENT_CONFLICT' || !reportScreen) throw error;
+      await podReportDetail(pod, cursor, id);
+      message('The source changed. Review it again before removing it.');
+    }
+  }
+
   function deletePodForm(pod) {
     draw('Delete Pod?', `<p>Permanently delete <strong>${escape(pod.name)}</strong> for everyone?</p>
       <p>This removes its memberships, invites, shared game history and ratings. Personal game history stays. This cannot be undone.</p>
@@ -1066,7 +1212,7 @@ export function createCompetitionHub(adapter) {
   }
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
-  dialog.addEventListener('cancel', () => { stopInviteScanner(); stopView(); viewer = null; navigationEpoch++; });
+  dialog.addEventListener('cancel', () => { retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++; });
   dialog.addEventListener('close', () => {
     stopInviteScanner(); stopView(); viewer = null; const next = afterClose; afterClose = null;
     if (next) next(); else adapter.onClose();
@@ -1075,11 +1221,13 @@ export function createCompetitionHub(adapter) {
     refresh.visibilityChanged(); tableRefresh.visibilityChanged(); clearInterval(viewClock); viewClock = null;
     if (!document.hidden && viewClockTick && dialog.open) { viewClockTick(); if (viewClockTick) viewClock = setInterval(viewClockTick, 1000); }
     if(!document.hidden)return;
-    retireConversation();
+    retireReportScreen();
+    // Brief app switches keep private code inputs, drafts and the same pending attempt.
+    if (conversation?.surface !== 'private-challenges' && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
-  window.addEventListener('pagehide', () => { retireConversation(); stopInviteScanner(); stopView(); viewer = null; });
+  window.addEventListener('pagehide', () => { retireReportScreen(); retireConversation(); stopInviteScanner(); stopView(); viewer = null; });
   document.querySelector('#myPodsButton').addEventListener('click', () => void run(() => home('pod')));
   document.querySelector('#tournamentsButton').addEventListener('click', () => void run(() => home('tournament')));
   contextButton.addEventListener('click', () => { adapter.closeTableMenu(); void run(tableScreen); });
@@ -1093,7 +1241,12 @@ export function createCompetitionHub(adapter) {
     if (fragment?.viewerToken) draw('Private event board', '<p>Opening this private read-only view…</p>');
     try {
       const config = await request('config', { noAccount: true, viewAware: false });
-      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true;
+      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true; communityUpdatesEnabled = config.communityUpdatesEnabled === true;
+      podReportsEnabled = config.podReportsEnabled === true;
+      podFriendlyChallengesEnabled = config.podFriendlyChallengesEnabled === true;
+      podPlayerToPodHandoffEnabled = config.podPlayerToPodHandoffEnabled === true;
+      podToPodHandoffEnabled = config.podToPodHandoffEnabled === true;
+      podGameStoriesEnabled = config.podGameStoriesEnabled === true;
       document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
       if (navigation !== navigationEpoch) return;
       if (!enabled) { if (fragment) draw('Invites unavailable', '<p>Pods and tournaments are not enabled on this server.</p>'); return; }
@@ -1123,8 +1276,11 @@ export function createCompetitionHub(adapter) {
   });
   return {
     init, isOpen: () => dialog.open, openSpectator,
+    openPrivateChallenges: () => { void run(privateChallengesScreen); },
+    retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },
+    retirePodReports: retireReportScreen,
     async returnToTournament() { if (context?.linked && context.canAccess && context.kind === 'tournament') await run(() => eventScreen(context.id)); },
     async openTournamentClock() { if (context?.linked && context.canAccess && context.kind === 'tournament' && context.assignmentId) await run(() => clockScreen(context.id, context.assignmentId)); },
     observeTable(snapshot) {
@@ -1182,7 +1338,8 @@ export function createCompetitionHub(adapter) {
     },
     clearPending() { setPending(null); },
     authChanged(signedIn, { restored = false } = {}) {
-      retireConversation(); stopInviteScanner();
+      ownedPodNames = new Map(); ownedPodNamesLease = null;
+      retireReportScreen(); retireConversation(); stopInviteScanner();
       if (!restored) authEpoch++;
       if (!restored) hostViewerLink = null;
       observation = null; contextAttempt = null; context = null; clearTimeout(retrySetup);

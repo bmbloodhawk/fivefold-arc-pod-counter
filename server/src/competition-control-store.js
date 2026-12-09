@@ -1,4 +1,5 @@
 import { competitionError, digest } from './competition-values.js';
+import { isDeepStrictEqual } from 'node:util';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
 import { databaseKeyCompare } from './database-key-page.js';
 import { controlActor, controlReference, controlReferenceDigest, sameControlReference } from './competition-control-authorization.js';
@@ -108,6 +109,21 @@ function storedOperation(head) {
     }
     return { ...result, requestHash: value.requestHash, applied: value.applied, ...(value.authorization ? { authorization: value.authorization } : {}) };
   } catch { throw conflict(); }
+}
+function observedHead(value, kind, id) {
+  const head = storedHead(value, kind, id);
+  if (!head) throw competitionError('That competition control is unavailable.', 404, 'COMPETITION_NOT_FOUND');
+  if (Object.hasOwn(head, 'pending')) storedOperation(head);
+  if (Object.hasOwn(head, 'settling')) {
+    try {
+      const reference = controlReference(head.settling);
+      if (reference.kind !== kind || reference.id !== id || reference.version !== head.version) throw conflict();
+    } catch { throw conflict(); }
+  }
+  if (head.pending && head.settling || Object.hasOwn(head, 'unavailable') && typeof head.unavailable !== 'boolean') throw conflict();
+  if (!head.version || head.pending || head.settling || head.unavailable)
+    throw competitionError('That competition control is unavailable.', 404, 'COMPETITION_NOT_FOUND');
+  return head;
 }
 
 // Trusted control storage only. Domain authorization and account erasure fencing
@@ -319,6 +335,33 @@ export class CompetitionControlStore {
       const { settling: finished, ...rest } = current;
       return rest;
     });
+  }
+
+  async observe(kind, id) {
+    const path = paths(kind, id);
+    const read = async target => { try { return await this.store.read(target); } catch { throw conflict(); } };
+    const before = structuredClone(observedHead(await read(path.head), kind, id));
+    const selected = ['metadata', 'members'], rows = { metadata: {}, members: {} };
+    const requested = selected.flatMap(section => Object.entries(before.keys?.[section] || {})
+      .filter(([, live]) => live === true).map(([key]) => ({ section, key })));
+    let cursor = 0, failed = false;
+    await Promise.all(Array.from({ length: Math.min(8, requested.length) }, async () => {
+      while (cursor < requested.length) {
+        const row = requested[cursor++];
+        try {
+          const value = await read(path.row(row.section, row.key));
+          if (!value || !validVersion(value.version) || value.version < 1 || value.version > before.version || typeof value.json !== 'string') throw conflict();
+          const parsed = JSON.parse(value.json);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw conflict();
+          jsonValue(parsed, row.section); rows[row.section][row.key] = parsed;
+        } catch { failed = true; }
+      }
+    }));
+    const after = observedHead(await read(path.head), kind, id);
+    if (before.version !== after.version || !isDeepStrictEqual(before.keys, after.keys))
+      throw competitionError('That competition control is unavailable.', 404, 'COMPETITION_NOT_FOUND');
+    if (failed) throw conflict();
+    return { kind, id, version: before.version, rows };
   }
 
   async read(kind, id, { sections: selected = sections, auditLimit = 0 } = {}) {

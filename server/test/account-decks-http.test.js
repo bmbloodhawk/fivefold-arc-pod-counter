@@ -137,9 +137,12 @@ test('account identity controls lists and foreign update/delete attempts leave b
   const f = await fixture(t);
   const owner = (await f.request(PATH, { method: 'POST', body: paired })).data.deck;
   const other = (await f.request(PATH, { method: 'POST', token: 'bob', body: { commanderName: 'Krenko', notes: 'Bob private note' } })).data.deck;
+  const { colors: defaultColors, ...savedOther } = other;
+  assert.deepEqual(defaultColors, []);
   const before = snapshot(f.store);
   const listed = await f.request(PATH + '?archived=all&accountId=' + f.alice, { token: 'bob' });
-  assert.deepEqual(listed.data, { decks: [other] });
+  assert.deepEqual(listed.data, { decks: [savedOther] });
+  assert.equal(Object.hasOwn(listed.data.decks[0], 'colors'), false, 'omitted input stays absent on later reads');
   assert.equal(listed.text.includes('Private opening plan'), false);
   const changed = await f.request(PATH + '/' + owner.deckId, { method: 'PATCH', token: 'bob', body: { notes: 'Overwrite attempted', favorite: false } });
   assert.equal(changed.status, 500, 'Existing domain TypeErrors are masked by the outer HTTP handler.');
@@ -269,9 +272,12 @@ test('adapter HTTP POST/PATCH responses, subsequent GET and owned export preserv
     commanderColors: [[], ['R']], name: null, colors: [], notes: 'Café notes', favorite: false, createdAt: NOW, updatedAt: NOW });
   const item = PATH + '/' + deck.deckId;
   const changed = await f.request(item, { method: 'PATCH', body: { notes: null, favorite: null, archived: null } });
-  const literal = { ...deck, notes: null, favorite: null, archived: null };
+  const { colors: defaultColors, ...savedDeck } = deck;
+  assert.deepEqual(defaultColors, []);
+  const literal = { ...savedDeck, notes: null, favorite: null, archived: null };
   assert.equal(changed.status, 200);
   assert.deepEqual(changed.data, { deck: literal });
+  assert.equal(Object.hasOwn(changed.data.deck, 'colors'), false, 'PATCH does not persist the POST-only default');
   const stored = await f.store.read(path);
   assert.equal(stored.schemaVersion, 2);
   assert.equal(stored.revision, 8);

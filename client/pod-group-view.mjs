@@ -1,5 +1,12 @@
 import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
-import { createPodReplies } from './pod-replies-view.mjs?v=1';
+import { createPodReplies } from './pod-replies-view.mjs?v=3';
+import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
+import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=4';
+import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=1';
+import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=2';
+import { attendanceSlots } from './pod-attendance-values.mjs?v=1';
+
+import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=5';
 
 const mounted = new WeakMap();
 let composerSequence = 0;
@@ -60,17 +67,24 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, discussions = false, podName = '' } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
-  let invitation = null;
+  let invitation = null, seating = null, friendlyView, friendlyTrigger, podChallengeTrigger;
+  let reportForm;
+  const canReport = reportsEnabled && discussions && typeof handle.report === 'function';
   let selectedReplies = null;
+  let storyComposer;
   const replies = new Map(), order = new Map();
   const repliesReading = () => [...replies.values()].some(value => value.reading);
   const incoming = new Map(), removedIds = new Set(), articles = new Map();
+  const representedPreflights = new Map();
+  const privatePreflights = new Map();
+  let privateProbe, privateCapability, privateChild, privatePreflightsRunning = 0;
+  let preflightsRunning = 0;
   function node(tag, value, className) {
     const el = doc.createElement(tag);
     if (value !== undefined) el.textContent = value;
@@ -105,14 +119,18 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function close() {
     if (closed) return;
-    closed = true; uiEpoch++; postVisit++; postOpen = false; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear();
+    closed = true; selectedReply = selectedInvitation = undefined; uiEpoch++; postVisit++; postOpen = false; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear(); representedPreflights.clear();
     for (const thread of replies.values()) thread.close(); replies.clear(); order.clear(); selectedReplies = null;
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
-    for (const form of forms) for (const el of Object.values(form.inputs)) el.value = '';
+    for (const form of forms) { form.close?.(); for (const el of Object.values(form.inputs)) el.value = ''; }
     forms.clear(); entries = []; recent = []; trail = []; physicalPages = []; edit = action = uncertain = null; rowControls.length = 0;
     invitation?.panel.replaceChildren(); invitation = null;
+    closeSeating();
+    closeReport();
+    friendlyView?.close();
+    privateChild?.view?.close(); privateChild = undefined; privateProbe?.close(); privatePreflights.clear();
     delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
     section.replaceChildren(); section.remove();
@@ -130,7 +148,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (closed) return false;
     try {
       if (mounted.get(root) === owner && section.parentNode === root && root.isConnected !== false
-        && !doc.hidden && doc.visibilityState !== 'hidden' && !root.closest?.('[hidden]')
+        && (privateChild || !doc.hidden && doc.visibilityState !== 'hidden') && !root.closest?.('[hidden]')
         && isForeground() === true && handle.isCurrent() === true && !closed && mounted.get(root) === owner) return true;
     } catch { /* A failed foreground or lease observation retires the private view. */ }
     unavailable(); return false;
@@ -232,6 +250,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       for (const el of invitation.panel.querySelectorAll('button,select')) disable(el, busy || Boolean(uncertain) && el !== invitation.retry);
       invitation.retry.hidden = !uncertain || uncertain.invitation !== invitation;
     }
+    if (seating) {
+      for (const el of seating.panel.querySelectorAll('button,input')) disable(el,
+        busy || seating.reading || Boolean(uncertain) && seating.retry !== el);
+      seating.retry.hidden = uncertain?.seating !== seating;
+    }
     const focused = doc.activeElement, historyBusy = busy || Boolean(physicalRead);
     disable(refresh, historyBusy); disable(older, historyBusy || Boolean(uncertain) || !nextCursor);
     disable(continuation, historyBusy || Boolean(uncertain) || !nextCursor); disable(newer, historyBusy || Boolean(uncertain) || trail.length === 1);
@@ -243,9 +266,18 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (focused === older && older.hidden) (continuation.hidden ? historyEnd : continuation).focus({ preventScroll: true });
     else if (focused === continuation && continuation.hidden) (older.hidden ? historyEnd : older).focus({ preventScroll: true });
     else if (focused === newer && newer.hidden) refresh.focus({ preventScroll: true });
-    retry.hidden = !uncertain || Boolean(uncertain.invitation); disable(retry, busy);
+    if (reportForm) {
+      const retrying = uncertain?.report === reportForm;
+      disable(reportForm.reason, busy || retrying);
+      disable(reportForm.send, busy);
+      disable(reportForm.cancel, Boolean(action));
+      reportForm.send.textContent = retrying ? 'Retry same request' : 'Send report';
+    }
+    retry.hidden = !uncertain || Boolean(uncertain.invitation || uncertain.seating === seating && seating || uncertain.report === reportForm && reportForm); disable(retry, busy);
+    if (friendlyTrigger) disable(friendlyTrigger, busy || Boolean(uncertain));
+    if (podChallengeTrigger) disable(podChallengeTrigger, busy || Boolean(uncertain));
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
-    for (const form of forms) disable(form.submit, busy || Boolean(uncertain));
+    for (const form of forms) { disable(form.submit, busy || Boolean(uncertain)); form.controls?.(busy || Boolean(uncertain)); }
     if (postTrigger) disable(postTrigger, Boolean(action && action.composer !== messageComposer || uncertain && uncertain.composer !== messageComposer));
     for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain) || Boolean(physicalRead));
     stopOlder?.check?.();
@@ -389,7 +421,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const choices = row.isMine
         ? (data.state === 'available' ? [['invite', 'Send invitation']] : [])
         : ({
-          none: [['allow', 'Allow invitation']], declined: [['allow', 'Allow invitation']], withdrawn: [['allow', 'Allow invitation']],
+          none: [['allow', 'Allow invitation']], declined: selectedInvitation ? [] : [['allow', 'Allow invitation']],
+          withdrawn: selectedInvitation ? [] : [['allow', 'Allow invitation']],
           available: [['withdraw', 'Withdraw permission']], invited: [['interested', 'Interested'], ['decline', 'Decline'], ['withdraw', 'Withdraw']],
           interested: [['withdraw', 'Withdraw']],
         }[data.state] ?? []);
@@ -428,16 +461,195 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       });
       label.append(picker); panel.append(label);
     }
-    panel.append(output, notice, selected.retry, node('p', 'Interest does not reserve a place or a table seat.'), button('Check invitation', check),
-      button('Close invitation', () => {
-        if (here() && !reading && !action && !uncertain) {
-          invitation = null; panel.remove();
-          rowControls.find(el => el.dataset.entryId === row.id && el.textContent === trigger.textContent)?.focus();
-        }
-      }));
+    panel.append(output, notice, selected.retry, node('p', 'Interest does not reserve a place or a table seat.'), button('Check invitation', check));
+    if (!row.isMine && typeof handle.blockMeetupInvitations === 'function') {
+      selected.blockNotice = node('p', '', 'sr-only');
+      selected.blockNotice.setAttribute('role', 'status');
+      selected.blockNotice.tabIndex = -1;
+      selected.blockButton = button('Block new meetup invitations', () => {
+        if (!here() || selected.blockButton.hidden) return;
+        run({ operation: 'blockMeetupInvitations', invitation: selected,
+          send: () => handle.blockMeetupInvitations(row.id, { planRevision: row.revision }) });
+      });
+      panel.append(selected.blockButton, selected.blockNotice);
+    }
+    if (!selectedInvitation) panel.append(button('Close invitation', () => {
+      if (here() && !reading && !action && !uncertain) {
+        invitation = null; panel.remove();
+        rowControls.find(el => el.dataset.entryId === row.id && el.textContent === trigger.textContent)?.focus();
+      }
+    }));
     trigger.closest('article').append(panel);
     if (row.isMine) panel.querySelector('select').focus();
-    else { panel.tabIndex = -1; panel.focus(); void check(); }
+    else {
+      panel.tabIndex = -1; panel.focus();
+      if (selectedInvitation) { trigger.hidden = true; show(selectedInvitation.participation); }
+      else void check();
+    }
+  }
+
+  function closeSeating() {
+    if (!seating) return;
+    seating.cancelDetailCheck();
+    for (const input of seating.panel.querySelectorAll('input')) input.value = '';
+    seating.panel.replaceChildren(); seating.panel.remove(); seating = null;
+  }
+
+  function closeReport(restore = false) {
+    if (!reportForm) return;
+    const { dialog, trigger, row } = reportForm;
+    reportForm = null;
+    if (dialog.open) dialog.close();
+    dialog.remove();
+    if (restore && live()) {
+      const replacement = rowControls.find(el => el.dataset.entryId === row.id && el.textContent === 'Report');
+      (trigger.isConnected ? trigger : replacement ?? list).focus({ preventScroll: true });
+      controls();
+    }
+  }
+
+  function openReport(row, trigger) {
+    if (reportForm || !canReport || !Object.hasOwn(podReportKinds, row.kind)) return;
+    const dialog = node('dialog', undefined, 'pod-report-dialog'), title = node('h3', 'Report ' + podReportKinds[row.kind]);
+    title.id = 'pod-report-title-' + ++composerSequence;
+    dialog.setAttribute('aria-labelledby', title.id);
+    const form = node('form'), reason = node('select');
+    reason.id = title.id + '-reason';
+    reason.required = true;
+    const placeholder = node('option', 'Choose a reason'); placeholder.value = '';
+    reason.append(placeholder);
+    for (const [value, name] of Object.entries(podReportReasons)) {
+      const option = node('option', name); option.value = value; reason.append(option);
+    }
+    const notice = node('p'); notice.setAttribute('role', 'status');
+    const send = node('button', 'Send report'); send.type = 'submit';
+    const cancel = button('Cancel', () => { if (!action) closeReport(true); });
+    const actions = node('div', undefined, 'pod-group-actions'); actions.append(cancel, send);
+    form.append(title, node('p', 'Pod admins can review your report.'));
+    field('Reason', reason, form, 'reason'); reason.parentNode.htmlFor = reason.id;
+    form.append(actions, notice); dialog.append(form); section.append(dialog);
+    const selected = { dialog, reason, send, cancel, notice, trigger, row };
+    reportForm = selected;
+    dialog.addEventListener('cancel', event => {
+      event.preventDefault(); event.stopPropagation();
+      if (!action) closeReport(true);
+    });
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (!live() || reportForm !== selected || !ready || reading || action || repliesReading()) return;
+      if (uncertain?.report === selected) { void run(uncertain, true); return; }
+      if (uncertain || !Object.hasOwn(podReportReasons, reason.value)) return;
+      const input = { requestId: createId(), reason: reason.value, observedRevision: row.revision,
+        ...(row.kind === 'comment' ? { parentId: row.parentId } : {}) };
+      send.focus();
+      void run({ operation: 'report', report: selected, send: () => handle.report(row.id, input) });
+    });
+    dialog.showModal(); reason.focus();
+  }
+
+  function openSeating(row, trigger) {
+    if (seating?.row === row) { seating.panel.focus(); return; }
+    if (seating?.reading) return;
+    closeSeating();
+    const panel = node('section', undefined, 'pod-group-editor');
+    panel.tabIndex = -1; panel.setAttribute('aria-label', 'Planned-game seats');
+    const notice = node('p'); notice.setAttribute('role', 'status');
+    const output = node('div');
+    const panelRetry = button('Retry same request', () => { if (uncertain?.seating === selected) run(uncertain, true); });
+    let detailTimer, privateDetail;
+    const cancelDetailCheck = () => {
+      if (detailTimer !== undefined) win?.clearTimeout?.(detailTimer);
+      detailTimer = undefined;
+    };
+    const selected = { panel, row, retry: panelRetry, notice, output, reading: false, cancelDetailCheck };
+    const here = () => live() && seating === selected;
+    const readyToAct = () => here() && !selected.reading && !reading && !action && !uncertain;
+    function send(operation, data, expectedVersion, extra = {}) {
+      if (!readyToAct()) return;
+      cancelDetailCheck(); privateDetail?.remove(); privateDetail = null;
+      const input = { operation, termsRevision: data.termsRevision, expectedVersion, requestId: createId(), ...extra };
+      run({ operation: 'changeAttendance', seatOperation: operation, seating: selected, send: () => handle.changeAttendance(row.id, input), received: show });
+    }
+    function show(data) {
+      if (!here()) return;
+      cancelDetailCheck(); privateDetail = null;
+      const focused = output.contains(doc.activeElement);
+      output.replaceChildren();
+      if (data.planRevision !== row.revision) {
+        output.append(node('p', 'Refresh Discussions to see the current time and place.'));
+      } else if (data.status === 'closed') {
+        output.append(node('p', 'Attendance is closed for this meetup.'));
+      } else {
+        if (data.status === 'open') output.append(node('p', data.occupied + ' of ' + data.capacity + ' seats reserved'));
+        if (data.isHost) {
+          const form = node('form'), capacity = node('input'), logistics = node('input');
+          form.setAttribute('aria-label', 'Seat settings');
+          capacity.name = 'capacity'; capacity.type = 'number'; capacity.min = '1'; capacity.max = String(attendanceSlots);
+          capacity.step = '1'; capacity.required = true; capacity.value = data.capacity === null ? '' : String(data.capacity);
+          logistics.name = 'logistics'; logistics.type = 'text'; logistics.maxLength = 320; logistics.value = data.logistics ?? '';
+          const capacityLabel = node('label', 'Player capacity'), logisticsLabel = node('label', 'Private meeting details');
+          capacityLabel.append(capacity); logisticsLabel.append(logistics);
+          const save = node('button', 'Save seat settings'); save.type = 'submit';
+          form.append(capacityLabel, node('p', 'Seats available for players to request.'), logisticsLabel,
+            node('p', 'Optional address or remote access details. Visible to you and confirmed players.'), save);
+          form.addEventListener('submit', event => {
+            event.preventDefault();
+            if (form.reportValidity?.() === false) return;
+            send('configure', data, data.configVersion, { capacity: Number(capacity.value), logistics: logistics.value });
+          });
+          output.append(form);
+          for (const request of data.requests) {
+            const name = (attendanceMembers.length ? attendanceMembers : challengeContext?.members ?? []).find(member => member.id === request.memberId)?.name ?? 'Pod member';
+            const item = node('div', undefined, 'pod-group-actions');
+            const confirm = button('Confirm seat', () => send('confirm', data, request.version, { memberId: request.memberId }));
+            confirm.setAttribute('aria-label', 'Confirm seat for ' + name);
+            item.append(node('span', name), confirm); output.append(item);
+          }
+        } else if (data.status === 'unconfigured') {
+          output.append(node('p', 'The host hasn’t opened seat requests.'));
+        } else if (data.mySeat) {
+          const { state, version } = data.mySeat;
+          const labels = { requested: 'Waiting for the host to confirm your seat.', confirmed: 'Your seat is confirmed.',
+            held: 'The time or place changed. Your seat is held until you decide.', stale: 'The time or place changed. Request a seat for the updated plan.' };
+          if (labels[state]) output.append(node('p', labels[state]));
+          if (data.logistics) {
+            privateDetail = node('p', 'Private meeting details · ' + data.logistics, 'pod-group-text');
+            output.append(privateDetail);
+            detailTimer = win?.setTimeout?.(() => {
+              if (!here()) return;
+              privateDetail?.remove(); privateDetail = null;
+              if (readyToAct()) void check(true);
+            }, 20000);
+          }
+          if (['none', 'stale', 'withdrawn', 'departed'].includes(state)) output.append(button('Request a seat', () => send('request', data, version)));
+          if (state === 'held') output.append(button('Reconfirm seat', () => send('reconfirm', data, version)));
+          if (['requested', 'stale', 'confirmed', 'held'].includes(state)) output.append(button('Withdraw seat', () => send('withdraw', data, version)));
+        }
+      }
+      if (focused) panel.focus({ preventScroll: true });
+    }
+    async function check(quiet = false) {
+      if (!readyToAct()) return;
+      cancelDetailCheck();
+      const focused = output.contains(doc.activeElement);
+      if (!quiet) { output.replaceChildren(); if (focused) panel.focus({ preventScroll: true }); }
+      selected.reading = true; if (!quiet) notice.textContent = 'Checking seats…'; controls();
+      try {
+        const { data } = await handle.attendanceState(row.id);
+        if (here()) { notice.textContent = ''; show(data); }
+      } catch {
+        if (here()) notice.textContent = 'Could not check seats. Try again.';
+      } finally {
+        if (here()) { selected.reading = false; controls(); }
+      }
+    }
+    panel.append(node('h4', 'Planned-game seats'), notice, output, panelRetry, button('Check seats', check),
+      button('Close seats', () => {
+        if (!readyToAct()) return;
+        closeSeating(); (rowControls.find(el => el.dataset.entryId === row.id && el.textContent === trigger.textContent) ?? list).focus();
+      }));
+    panelRetry.hidden = true;
+    seating = selected; trigger.closest('article').append(panel); panel.focus(); void check();
   }
 
   function visibleRows() {
@@ -451,10 +663,138 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     return [...result, ...incoming];
   }
+
+  // This read-only snapshot only controls a UI entry point. Request, approval
+  // and Send each repeat authority checks on the server.
+  function currentPreflight(record) {
+    return live() && representedPreflights.get(record.row.id) === record && record.epoch === uiEpoch
+      && visibleRows().includes(record.row) && record.row.content?.status === 'scheduled' && !record.row.removed;
+  }
+  function queuePreflights(rows) {
+    if (!podToPodContext || !friendlyView || typeof handle.podToPod?.preflight !== 'function') return;
+    for (const [id, record] of representedPreflights) {
+      if (!rows.includes(record.row) || record.epoch !== uiEpoch || record.row.removed || record.row.content?.status !== 'scheduled') {
+        record.trigger?.remove(); representedPreflights.delete(id);
+        const article = articles.get(id);
+        if (article) article.controls = article.controls.filter(control => control !== record.trigger);
+        const index = rowControls.indexOf(record.trigger); if (index >= 0) rowControls.splice(index, 1);
+      }
+    }
+    for (const row of rows) {
+      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      let record = representedPreflights.get(row.id);
+      if (!record) { record = { row, epoch: uiEpoch, state: 'waiting' }; representedPreflights.set(row.id, record); }
+      const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
+      if (!actions || record.trigger?.parentNode === actions) continue;
+      const trigger = button('Request a Pod-to-Pod challenge', () => {
+        if (record.state === 'eligible' && currentPreflight(record) && !reading && !repliesReading() && !action && !uncertain) friendlyView.requestAsPod(row, trigger);
+      });
+      trigger.dataset.entryId = row.id; trigger.dataset.privateRepresentedChallengePlan = row.id;
+      trigger.hidden = record.state !== 'eligible';
+      record.trigger = trigger; actions.append(trigger); article.controls.push(trigger); rowControls.push(trigger);
+    }
+    drainPreflights();
+  }
+  function currentPrivatePreflight(record) {
+    return !privateChild && live() && privatePreflights.get(record.row.id) === record && record.epoch === uiEpoch
+      && visibleRows().includes(record.row) && record.row.content?.status === 'scheduled' && !record.row.removed;
+  }
+  function returnFromPrivateChallenge(message) {
+    if (!privateChild) return;
+    const child = privateChild; privateChild = undefined; child.view.close(); section.hidden = false;
+    const scroller = root.closest?.('.competition-content') ?? root;
+    scroller.scrollTop = child.scrollTop;
+    const replacement = section.querySelector('[data-private-account-challenge-plan="' + child.row.id + '"]');
+    const focus = child.trigger?.isConnected && !child.trigger.hidden ? child.trigger : replacement;
+    focus?.focus({ preventScroll: true });
+    if (message) status.textContent = message;
+    if (live()) { startStream(); queuePrivatePreflights(visibleRows()); drainPreflights(); }
+  }
+  function openPrivateChallenge(record) {
+    if (!currentPrivatePreflight(record) || reading || repliesReading() || action || uncertain || postOpen || friendlyView?.active()) return;
+    const scroller = root.closest?.('.competition-content') ?? root;
+    const child = { row: record.row, trigger: record.trigger, scrollTop: scroller.scrollTop }; privateChild = child;
+    stopStream(); section.hidden = true;
+    try {
+      child.view = privateChallenges.mount({ root, source: { sourcePodId: privateChallenges.sourcePodId, planId: record.row.id, planRevision: record.row.revision },
+        createId, isForeground: () => privateChild === child && live(), onBack: () => returnFromPrivateChallenge(),
+        onUnavailable: reason => {
+          if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(reason)) unavailable();
+          else returnFromPrivateChallenge('Private challenges are unavailable.');
+        } });
+    } catch { section.hidden = false; privateChild = undefined; if (live()) startStream(); status.textContent = 'Private challenges are unavailable.'; }
+  }
+  function queuePrivatePreflights(rows) {
+    if (privateCapability?.newInvitesEnabled !== true || !privateProbe?.isCurrent() || privateChild) return;
+    for (const [id, record] of privatePreflights) {
+      if (!rows.includes(record.row) || record.epoch !== uiEpoch || record.row.removed || record.row.content?.status !== 'scheduled') {
+        record.trigger?.remove(); privatePreflights.delete(id);
+        const article = articles.get(id); if (article) article.controls = article.controls.filter(control => control !== record.trigger);
+        const index = rowControls.indexOf(record.trigger); if (index >= 0) rowControls.splice(index, 1);
+      }
+    }
+    for (const row of rows) {
+      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      let record = privatePreflights.get(row.id);
+      if (!record) { record = { row, epoch: uiEpoch, state: 'waiting' }; privatePreflights.set(row.id, record); }
+      const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
+      if (!actions || record.trigger?.parentNode === actions) continue;
+      const trigger = button('Challenge a player as this Pod', () => { if (record.state === 'eligible') openPrivateChallenge(record); });
+      trigger.dataset.entryId = row.id; trigger.dataset.privateAccountChallengePlan = row.id; trigger.hidden = record.state !== 'eligible';
+      record.trigger = trigger; actions.append(trigger); article.controls.push(trigger); rowControls.push(trigger);
+    }
+    drainPrivatePreflights();
+  }
+  function drainPrivatePreflights() {
+    if (!live() || privateChild) return;
+    for (const record of privatePreflights.values()) {
+      if (privatePreflightsRunning >= 1) break;
+      if (record.state !== 'waiting' || !currentPrivatePreflight(record)) continue;
+      record.state = 'reading'; privatePreflightsRunning++;
+      void (async () => {
+        try {
+          await privateProbe.preflight({ sourcePodId: privateChallenges.sourcePodId, planId: record.row.id, planRevision: record.row.revision });
+          if (!currentPrivatePreflight(record)) return;
+          record.state = 'eligible';
+          const scroller = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
+          const anchor = root.contains(focused) ? focused : undefined, before = anchor?.getBoundingClientRect?.().top;
+          record.trigger.hidden = false;
+          if (before !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - before;
+        } catch (error) {
+          if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(error?.code)) unavailable();
+          else if (currentPrivatePreflight(record)) record.state = 'denied';
+        }
+        finally { if (record.state === 'reading') record.state = 'waiting'; privatePreflightsRunning--; if (!closed) drainPrivatePreflights(); }
+      })();
+    }
+  }
+  function drainPreflights() {
+    if (!live() || privateChild) return;
+    for (const record of representedPreflights.values()) {
+      if (preflightsRunning >= 2) break;
+      if (record.state !== 'waiting' || !currentPreflight(record)) continue;
+      record.state = 'reading'; preflightsRunning++;
+      void (async () => {
+        try {
+          const { data } = await handle.podToPod.preflight({ planId: record.row.id, planRevision: record.row.revision });
+          if (!currentPreflight(record)) return;
+          if (data.podId !== podToPodContext.podId || data.planId !== record.row.id || data.planRevision !== record.row.revision || data.eligible !== true) return;
+          record.state = 'eligible';
+          const scroller = root.closest?.('.competition-content') ?? root, focused = doc.activeElement;
+          const anchor = root.contains(focused) ? focused : undefined, before = anchor?.getBoundingClientRect?.().top;
+          record.trigger.hidden = false;
+          if (before !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - before;
+        } catch { if (currentPreflight(record)) record.state = 'denied'; }
+        finally { preflightsRunning--; if (!closed) drainPreflights(); }
+      })();
+    }
+  }
   function replyController(row) {
     let thread = replies.get(row.id);
     if (!thread) {
       thread = createPodReplies({ row, handle, node, button, live, createId, run,
+        report: canReport ? openReport : undefined,
+        initialSelection: selectedReply?.parentId === row.id ? selectedReply : undefined,
         canRead: () => live() && ready && !physicalRead && !reading && !action && !uncertain && !repliesReading(),
         canMutate: () => live() && ready && !reading && !action && !uncertain && !repliesReading(),
         changed: detail => {
@@ -481,7 +821,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const visible = [...list.children].find(el => el.dataset.entryId && intersectsHost(el));
     const anchorId = visible?.dataset.entryId, anchorTop = visible?.getBoundingClientRect?.().top;
     const draft = intersectsHost(focused) && ([...forms].some(model => model.form.contains(focused))
-      || discussions && [...replies.values()].some(thread => thread.panel.contains(focused))) ? focused : null;
+      || seating?.panel.contains(focused) || discussions && [...replies.values()].some(thread => thread.panel.contains(focused))) ? focused : null;
     const draftTop = draft?.getBoundingClientRect?.().top;
     const controlTop = intersectsHost(focused) && (focused === older || focused === continuation || invitation?.panel.contains(focused)) ? focused.getBoundingClientRect?.().top : undefined;
     const restore = rowControls.includes(focused) ? { id: focused.dataset.entryId, action: focused.textContent } : null;
@@ -489,6 +829,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (historyNotice !== undefined) historyStatus.textContent = historyNotice;
     rowControls.length = 0;
     const rows = visibleRows();
+    if (seating && !rows.some(row => row.id === seating.row.id && row.revision === seating.row.revision && row.content?.status === 'scheduled')) closeSeating();
     if (invitation && !rows.some(row => row.id === invitation.row.id && row.revision === invitation.row.revision && row.content.status === 'scheduled')) {
       if (uncertain?.invitation === invitation || action?.invitation === invitation) { unavailable(); return; }
       invitation.panel.remove(); invitation = null;
@@ -511,17 +852,27 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         item.append(node('h3', body.title), when, node('p', body.status === 'cancelled' ? 'Cancelled' : 'Scheduled'),
           node('p', places[body.place.kind] + ' · ' + body.place.label, 'pod-group-place'));
       }
+      if (!row.removed && row.story) item.append(renderGameStory(doc, row.story));
       const actions = node('div', undefined, 'pod-group-actions');
       function addAction(label, operation) {
         const el = button(label, () => {
           if (!reading && !repliesReading() && !action && !uncertain && (entries.includes(row) || recent.includes(row)) && list.contains(el)) operation(el);
         });
-        el.dataset.entryId = row.id; actions.append(el); rowControls.push(el);
+        el.dataset.entryId = row.id; actions.append(el); rowControls.push(el); return el;
       }
       if (!row.removed && challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
         addAction(row.isMine ? 'Invite a player' : 'Private invitation', trigger => openInvitation(row, trigger));
       }
+      if (!row.removed && row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && friendlyView) {
+        addAction('Start a challenge', trigger => friendlyView.start(row, trigger)).dataset.privateChallengePlan = row.id;
+        if (playerToPodContext && handle.playerToPod) addAction('Request a Pod challenge', trigger => friendlyView.requestFromMeetup(row, trigger)).dataset.privatePodChallengePlan = row.id;
+      }
+      if (!row.removed && discussions && !selectedReply && !selectedInvitation && row.kind === 'meetup' && row.content.status === 'scheduled'
+        && typeof handle.attendanceState === 'function' && typeof handle.changeAttendance === 'function') {
+        addAction(row.isMine ? 'Manage seats' : 'Planned-game seats', trigger => openSeating(row, trigger));
+      }
       if (!row.removed && row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
+      if (!row.removed && canReport && Object.hasOwn(podReportKinds, row.kind)) addAction('Report', trigger => openReport(row, trigger));
       if (row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && row.actions.cancel) addAction('Cancel meetup', () => run({ operation: 'cancel',
         send: () => handle.cancel(row.id, { requestId: createId(), expectedRevision: row.revision }) }));
       if (!row.removed && row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
@@ -529,7 +880,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       if (discussions) {
         const thread = replyController(row); actions.append(thread.toggle);
         if (cached?.item.parentNode === list) {
-          const protectedNodes = new Set([thread.panel, invitation?.row.id === row.id ? invitation.panel : null]);
+          const protectedNodes = new Set([thread.panel, invitation?.row.id === row.id ? invitation.panel : null,
+            seating?.row.id === row.id ? seating.panel : null]);
           for (const child of [...cached.item.children]) if (!protectedNodes.has(child)) child.remove();
           const before = [...cached.item.children].find(child => protectedNodes.has(child)) ?? null;
           for (const child of [...item.children]) cached.item.insertBefore(child, before);
@@ -556,6 +908,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     const shown = new Set(rows.map(row => row.id));
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
+    queuePreflights(rows);
+    queuePrivatePreflights(rows);
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
     if (live() && !postOpen) {
       list.scrollTop = scroll;
@@ -586,7 +940,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   const rollingPause = 'Older loading paused to preserve visible or protected messages. Scroll farther, finish the edit or close the invitation, or use Continue to older messages.';
   function protectedRow(id) {
-    return postOpen && postPosition?.anchor?.id === id || edit?.row.id === id || invitation?.row.id === id || replies.get(id)?.protected || articles.get(id)?.item.contains(doc.activeElement);
+    return postOpen && postPosition?.anchor?.id === id || edit?.row.id === id || invitation?.row.id === id || seating?.row.id === id
+      || replies.get(id)?.protected || articles.get(id)?.item.contains(doc.activeElement);
   }
   function canTrimNewerPage(additional = []) {
     if (physicalPages.length < HISTORY_WINDOW_PAGES) return true;
@@ -604,7 +959,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   async function load(mode) {
     if (!live() || physicalRead || reading || repliesReading() || action || mode !== 'latest' && uncertain) return false;
-    if ((mode === 'continue' || mode === 'newer') && (edit || invitation || [...replies.values()].some(thread => thread.protected))) {
+    if ((mode === 'continue' || mode === 'newer') && (edit || invitation || seating || [...replies.values()].some(thread => thread.protected))) {
       status.textContent = 'Finish or discard your edit and close the invitation before changing history windows.'; return false;
     }
     const position = mode === 'latest' ? [null] : mode === 'newer' ? trail.slice(0, -1) : mode === 'continue' ? [...trail, nextCursor].slice(-20) : trail;
@@ -663,7 +1018,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
     uiEpoch++; action = job; controls();
-    if (job.invitation) job.invitation.notice.textContent = again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
+    if (job.invitation) job.invitation.notice.textContent = job.operation === 'blockMeetupInvitations' ? 'Blocking new meetup invitations…'
+      : again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
+    if (job.seating) job.seating.notice.textContent = again ? 'Retrying seat update…' : 'Updating seats…';
+    if (job.report === reportForm && reportForm) reportForm.notice.textContent = 'Sending report…';
     let revealId;
     if (job.operation === 'create') {
       status.textContent = again ? 'Retrying the same request…' : 'Sending…';
@@ -674,10 +1032,25 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const result = await (again ? handle.retry() : job.send());
       if (!live() || action !== job) return;
       uncertain = null;
+      if (job.report) {
+        closeReport(true);
+        status.textContent = ({ dismissed: 'Pod admins have reviewed your report.', removed: 'The reported source was removed.' })[result.data.report.state]
+          ?? 'Report sent to Pod admins.';
+        return;
+      }
       if (job.reply) { job.received(result.data); if (live()) status.textContent = 'Reply saved.'; return; }
+      if (job.seating) {
+        if (job.seating === seating) { job.received(result.data); seating.notice.textContent = 'Seats updated.'; }
+        return;
+      }
       if (job.operation === 'changeChallenge') {
         if (job.invitation === invitation) job.received(result.data);
         if (live() && invitation === job.invitation) job.invitation.notice.textContent = 'Private invitation updated.';
+        return;
+      }
+      if (job.operation === 'blockMeetupInvitations') {
+        if (invitation === job.invitation) invitation.notice.textContent =
+          'New meetup invitations from this organizer are blocked. You can unblock them in My profile → Settings.';
         return;
       }
       if (job.operation === 'remove') {
@@ -710,17 +1083,44 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     } catch (error) {
       if (!live() || action !== job) return;
       delivery.textContent = ''; delivery.hidden = true;
+      if (job.operation === 'blockMeetupInvitations' && error?.code === 'POD_GROUP_UNKNOWN') {
+        const { notice, blockNotice, blockButton } = job.invitation;
+        notice.textContent = '';
+        blockNotice.className = '';
+        blockNotice.textContent = 'Could not confirm the block. Check My profile → Settings → Blocked meetup invitations. Open this invitation again to start a new block.';
+        if (doc.activeElement === blockButton) blockNotice.focus({ preventScroll: true });
+        blockButton.hidden = true;
+        return;
+      }
       if (error?.code === 'POD_GROUP_UNKNOWN' || (again && (error?.code === 'POD_GROUP_UNAVAILABLE'
         || error?.code === 'GROUP_ROUTE_UNAVAILABLE' || error?.code?.startsWith('GROUP_HTTP_')))) {
         uncertain = job;
         if (job.invitation) job.invitation.notice.textContent = 'The update may have applied. You can retry the same invitation update.';
+        else if (job.seating === seating && seating) seating.notice.textContent = 'The update may have applied. You can retry the same seat update.';
+        else if (job.report === reportForm && reportForm) reportForm.notice.textContent = 'Could not confirm delivery. Retry the same request.';
         else status.textContent = 'The change may have applied. Refresh to check, or retry the same request.';
       } else {
         uncertain = null;
+        if (job.report === reportForm && reportForm) {
+          reportForm.notice.textContent = error?.code === 'GROUP_CONTENT_UNAVAILABLE' ? 'This source is no longer available.'
+            : 'Could not send the report. Try again.';
+          return;
+        }
         if (job.invitation && invitation === job.invitation) {
           invitation.output.replaceChildren(); invitation.notice.textContent = 'Choose Check invitation for the current response.'; return;
         }
-        status.textContent = error?.code === 'POD_GROUP_INPUT' ? 'Check the fields and try again.'
+        if (job.seating && job.seating === seating) {
+          seating.notice.textContent = error?.code === 'GROUP_CONTENT_ATTENDANCE_FULL'
+            ? job.seatOperation === 'confirm' ? 'All seats are reserved. Check seats for the current count.'
+              : 'That capacity cannot fit the reserved seats. Check seats for the current count.'
+            : error?.code === 'GROUP_CONTENT_LIMIT' ? 'This meetup reached its private participation limit.'
+              : 'Choose Check seats before trying again.';
+          if (error?.code !== 'GROUP_CONTENT_ATTENDANCE_FULL') seating.output.replaceChildren();
+          return;
+        }
+        if (job.failed?.(error)) { status.textContent = ''; return; }
+        status.textContent = error?.code === 'GROUP_CONTENT_ABORTED' ? 'That reply wasn’t saved. Send it again.'
+          : error?.code === 'POD_GROUP_INPUT' ? 'Check the fields and try again.'
           : 'Check the current conversation before making another change.';
       }
     } finally {
@@ -735,17 +1135,39 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
       if (!live()) return;
       ready = true;
-      startStream();
+      if (selectedReply) replies.get(selectedReply.parentId)?.revealSelection();
+      if (!selectedInvitation) startStream();
     } catch { readError(); }
     finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
+    if (selectedInvitation && live() && ready) rowControls.find(el => el.dataset.entryId === selectedInvitation.planId)?.click();
   }
   owner = { close };
   const previous = mounted.get(root);
   mounted.set(root, owner); previous?.close();
-  if (mounted.get(root) === owner) root.append(section);
+  if (mounted.get(root) === owner) {
+    root.append(section);
+    if (discussions && !selectedReply && !selectedInvitation && typeof privateChallenges?.probe === 'function' && typeof privateChallenges?.mount === 'function') {
+      try {
+        privateProbe = privateChallenges.probe();
+        void privateProbe.opened.then(capability => { if (live() && privateProbe.isCurrent()) { privateCapability = capability; queuePrivatePreflights(visibleRows()); } }, error => {
+          if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(error?.code)) unavailable();
+        });
+      } catch { /* Missing capability leaves no source entry. */ }
+    }
+    if (discussions && Array.isArray(friendlyChallengeMembers) && handle.friendly && !selectedReply && !selectedInvitation) {
+      friendlyView = createPodFriendlyChallengesView({ root, discussions: section, api: handle.friendly, members: friendlyChallengeMembers, live, createId,
+        playerToPod: playerToPodContext && handle.playerToPod ? { ...playerToPodContext, api: handle.playerToPod } : undefined,
+        podToPod: podToPodContext && handle.podToPod ? { ...podToPodContext, api: handle.podToPod } : undefined });
+    }
+  }
   // The request handle already started its open. Observe its settlement even
   // if the screen was retired before it could display the first page.
   if (!live()) return { close, ready: Promise.resolve(handle.opened).then(() => {}, () => {}) };
+  if (selectedInvitation) {
+    section.append(status, list);
+    doc.addEventListener('visibilitychange', visibility); win?.addEventListener('pagehide', unavailable);
+    return { close, ready: start() };
+  }
   pagination.append(newer, refresh);
   const messageComposer = makeForm(discussions ? 'post' : 'message'), meetupComposer = makeForm('meetup');
   const composeShortcuts = node('div', undefined, 'pod-group-actions');
@@ -804,7 +1226,62 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   postTrigger = composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message');
   composeShortcuts.append(postTrigger,
     composerShortcut(meetupComposer, discussions ? 'Announce a meetup' : 'Announce meetup'));
-  if (showBack) listPanel.append(button('Back', () => { close(); onBack?.(); }));
+  if (friendlyView) {
+    friendlyTrigger = button('Private challenges', () => {
+      if (ready && !reading && !repliesReading() && !action && !uncertain) friendlyView.pending(friendlyTrigger);
+    });
+    friendlyTrigger.dataset.privateChallenges = '';
+    composeShortcuts.append(friendlyTrigger);
+    if (playerToPodContext && handle.playerToPod) {
+      podChallengeTrigger = button('Pod challenges', () => {
+        if (ready && !reading && !repliesReading() && !action && !uncertain) friendlyView.podChallenges(podChallengeTrigger);
+      });
+      podChallengeTrigger.dataset.privatePodChallenges = '';
+      composeShortcuts.append(podChallengeTrigger);
+    }
+    if (podToPodContext && handle.podToPod) {
+      const representedTrigger = button('Pod-to-Pod challenges', () => {
+        if (ready && !reading && !repliesReading() && !action && !uncertain) friendlyView.representedChallenges(representedTrigger);
+      });
+      representedTrigger.dataset.privateRepresentedChallenges = '';
+      composeShortcuts.append(representedTrigger);
+    }
+  }
+  if (discussions && gameStoriesEnabled === true && typeof handle.gameStorySources === 'function') {
+    storyComposer = createGameStoryComposer({ doc, handle, podName, live, canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
+    forms.add(storyComposer); storyComposer.form.id = 'pod-game-story-composer-' + ++composerSequence;
+    const trigger = button('Game story', () => {
+      if (!ready || reading || action || uncertain) return; const expanded = storyComposer.form.hidden;
+      storyComposer.form.hidden = !expanded; trigger.setAttribute('aria-expanded', String(expanded)); if (expanded) storyComposer.reveal(); else trigger.focus();
+    }); trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', storyComposer.form.id); composeShortcuts.append(trigger);
+  }
+  if (discussions && gameStoriesEnabled === true && typeof handle.personalMomentSources === 'function') {
+    const model = createPersonalMomentComposer({ doc, handle, podName, live, canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
+    forms.add(model); model.form.id = 'pod-moment-composer-' + ++composerSequence;
+    const trigger = button('My moment', () => { if (!ready || reading || action || uncertain) return; const expanded = model.form.hidden;
+      model.form.hidden = !expanded; trigger.setAttribute('aria-expanded', String(expanded)); if (expanded) model.reveal(); else trigger.focus(); });
+    trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', model.form.id); composeShortcuts.append(trigger);
+  }
+  let deckNoteComposer;
+  const deckNotePosting = () => Boolean(deckNoteComposer && action?.composer === deckNoteComposer);
+  if (discussions && gameStoriesEnabled === true && typeof handle.deckFieldNoteSources === 'function') {
+    deckNoteComposer = createDeckFieldNoteComposer({ doc, handle, podName, live,
+      canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
+    forms.add(deckNoteComposer);
+    deckNoteComposer.form.id = 'pod-deck-note-composer-' + ++composerSequence;
+    const trigger = button('Deck field note', () => {
+      if (!ready || reading || action || uncertain) return;
+      const expanded = deckNoteComposer.form.hidden;
+      deckNoteComposer.form.hidden = !expanded;
+      trigger.setAttribute('aria-expanded', String(expanded));
+      if (expanded) deckNoteComposer.reveal();
+      else trigger.focus();
+    });
+    trigger.setAttribute('aria-expanded', 'false');
+    trigger.setAttribute('aria-controls', deckNoteComposer.form.id);
+    composeShortcuts.append(trigger);
+  }
+  if (showBack) listPanel.append(button('Back', () => { if (!deckNotePosting()) { close(); onBack?.(); } }));
   const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
   if (discussions) {
     const header = node('header', undefined, 'pod-post-compose-header'), back = button('Back', () => leavePostComposer());
@@ -819,12 +1296,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     messageComposer.form.replaceChildren(header, context, ...fields, postFeedback);
     postPanel.append(messageComposer.form);
     feedbackHome.append(status, streamNotice, delivery, retry);
-    listPanel.append(heading, feedbackHome, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor, meetupComposer.form);
+    listPanel.append(heading, feedbackHome, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor, ...[...forms].filter(model => model !== messageComposer).map(model => model.form));
     section.append(listPanel, postPanel);
   } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
-    messageComposer.form, meetupComposer.form);
+    ...[...forms].map(model => model.form));
   stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
-    canLoad: () => live() && ready && !postOpen && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
+    canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !privateChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older') });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);
@@ -834,8 +1311,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   try { unsubscribe = onAuthChange?.(visibility); } catch { unavailable(); }
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
-  return { close, ready: start(), blocksBack() {
-    if (!postOpen || !live()) return false;
-    leavePostComposer(); return true;
-  } };
+  const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value);
+  return { close, ready: start(), hasPrivateChallenge: () => Boolean(privateChild), blocksBack() {
+    if (privateChild) return privateChild.view.back() === true;
+    if (postOpen && live()) { leavePostComposer(); return true; }
+    return friendlyView?.back() === true || deckNotePosting();
+  }, hasDrafts: () => privateChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts),
+    focusDraft() { if (privateChild?.view.hasDrafts()) { privateChild.view.focusDraft(); return; } const model = [...forms].find(hasRootDraft); if (model?.focusDraft) model.focusDraft();
+      else if (model) (model.inputs.text || model.inputs.title)?.focus();
+      else [...replies.values()].find(thread => thread.hasDrafts)?.focusDraft(); } };
 }

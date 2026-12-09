@@ -8,15 +8,23 @@ import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=1';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=5';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=18';
-import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=6';
-import { mountPodGroupView } from './pod-group-view.mjs?v=29';
+import { createCompetitionHub } from './competition-ui.js?v=28';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
+import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
+import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=19';
+import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
+import { mountPodGroupView } from './pod-group-view.mjs?v=32';
+import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
+import { capturePodStoryExportEntries } from './pod-game-story.mjs?v=4';
+import { captureOwnedPodReport } from './pod-report-values.mjs?v=2';
 import { parseCompetitionFragment } from './competition-model.mjs?v=2';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -90,20 +98,39 @@ const podDiscussionsRequests = createPodDiscussionsRequest({
   getAccountToken: personalAccountToken,
   fetchImpl: (path, init) => fetch(path, init),
 });
+const communityUpdatesRequests = createCommunityInboxRequest({
+  getAccountAccess: currentPersonalAccess, isAccountAccessCurrent: isPersonalLeaseCurrent,
+  getAccountToken: personalAccountToken, fetchImpl: (path, init) => fetch(path, init),
+});
+const privateChallengeOptions = {
+  getAccountAccess: currentPersonalAccess, isAccountAccessCurrent: isPersonalLeaseCurrent,
+  getAccountToken: personalAccountToken, fetchImpl: (path, init) => fetch(path, init),
+};
+const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
+let privateChallengeProbeEpoch = 0;
+let privateChallengeHomeProbe;
 const competitionHub = createCompetitionHub({
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
+  mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
+  mountCommunityUpdates: options => mountCommunityUpdatesFlow({ ...options, inboxRequests: communityUpdatesRequests, discussionsRequests: podDiscussionsRequests, invitationRequests: podConversationRequests }),
   mountPodConversation: ({ root, podId, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
     root, handle: podConversationRequests.open(podId, { latest: true, limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext,
   }),
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
-    root, handle: podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext, discussions: true, podName,
+  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext }) => mountPodGroupView({
+    root, handle: podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack,
+    challengeContext, attendanceMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext,
+    privateChallenges: {
+      sourcePodId: podId,
+      probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),
+      mount: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
+    },
   }),
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),
@@ -350,10 +377,16 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
   if (view && accountDeleteView !== view) return;
   if (!keepProfile) {
     accountViewGeneration++;
+    privateChallengeProbeEpoch++;
+    privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined;
+    privateChallengeRequests.close();
+    $('#privateChallengesButton').hidden = true;
+    competitionHub.retirePrivateChallenges?.();
     competitionHub.retirePodConversation?.();
     competitionHub.retirePodFeed?.();
-    const podExport = $('#exportPodContentButton');
-    if (podExport) { podExport.hidden = true; podExport.disabled = false; podExport.onclick = null; }
+    competitionHub.retirePodReports?.();
+    retireAccountExport();
+    $('#accountMeetupInvitationBlocks')?.remove();
   }
   accountDeleteView = null; accountDeleteTask = null; accountRecovery.retireView();
 }
@@ -1278,7 +1311,21 @@ async function restoreSavedAccountSession() {
   } catch (error) { if (profileEpoch === awardProfileEpoch && error.code !== 'ACCOUNT_RECOVERY_STALE') { if (personalSession && isAccountSessionCurrent(personalSession)) renderHomeAccount(true); renderAccountRecovery(); } }
 }
 let profileLoadAttempt = 0;
+let accountExportSession = null;
+function retireAccountExport() {
+  const previous = accountExportSession; accountExportSession = null;
+  previous?.controller.abort();
+  exportAccountButton.disabled = false;
+  const panel = $('#accountExportSections'); if (panel) panel.hidden = true;
+  for (const kind of ['PodContent', 'CommunityInbox']) {
+    const button = $('#export' + kind + 'Button');
+    if (button) { button.hidden = true; button.disabled = false; button.onclick = null; }
+    const status = $('#export' + kind + 'Status'); if (status) status.textContent = '';
+  }
+}
 function prepareProfileLoading() {
+  retireAccountExport();
+  $('#accountMeetupInvitationBlocks')?.remove();
   myGamesDialog.querySelector('#myGamesTitle').textContent = 'My profile';
   myGamesStatus.textContent = 'Loading your profile…';
   myGamesContent.hidden = true; accountSkinRewards.hidden = true;
@@ -1289,7 +1336,7 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); } });
+myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); } });
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;
@@ -1319,7 +1366,24 @@ async function showMyGames() {
     mountExplorationCommission(missionPanel, history.explorationCommission, {getToken:personalAccountToken, isCurrent:() => currentProfile() && isPersonalLeaseCurrent(accountLease)});
     myGamesDialog.querySelector('#myGamesTitle').textContent = 'My profile';
     const profileSections = [...myGamesContent.querySelectorAll(':scope > section')];
-    const profileSettings = [accountPreferredNameField, accountDefaultPlayerCountField, accountDefaultRoundLimitField, accountInterfaceStyleField, accountPersonalSkinField, accountUsePersonalSkinField, saveAccountPreferencesButton, exportAccountButton, deleteAccountButton, signOutButton];
+    const meetupBlocks = document.createElement('details');
+    meetupBlocks.id = 'accountMeetupInvitationBlocks';
+    meetupBlocks.className = 'setup-options';
+    myGamesContent.append(meetupBlocks);
+    mountMeetupInvitationSettings(meetupBlocks, {
+      targetAccountId: accountLease.targetAccountId,
+      isCurrent: () => currentProfile() && isPersonalLeaseCurrent(accountLease),
+      request: async id => {
+        const token = await personalAccountToken(accountLease);
+        const response = await personalFetch(accountLease, '/api/account/meetup-invitation-blocks' + (id ? '/' + id : ''), {
+          method: id ? 'DELETE' : 'GET',
+          headers: { authorization: 'Bearer ' + token, 'x-account-target': accountLease.targetAccountId },
+        });
+        if (!response.ok) throw new Error('Meetup invitation settings are unavailable.');
+        return response.json();
+      },
+    });
+    const profileSettings = [meetupBlocks, accountPreferredNameField, accountDefaultPlayerCountField, accountDefaultRoundLimitField, accountInterfaceStyleField, accountPersonalSkinField, accountUsePersonalSkinField, saveAccountPreferencesButton, exportAccountButton, deleteAccountButton, signOutButton];
     const overviewProfileFields = [];
     profileSettings.forEach(item => { item.hidden = true; }); accountSkinRewards.hidden = true; overviewProfileFields.forEach(item => { item.hidden = false; });
     profileSections.forEach((section, index) => { section.dataset.profilePanel = String(index); section.hidden = index !== 0; });
@@ -1328,7 +1392,20 @@ async function showMyGames() {
     const profileTabs = [{ label: 'Overview', panel: 0 }, { label: 'Achievements', panel: 1 }, ...(deckStatsIndex >= 0 ? [{ label: 'Deck stats', panel: deckStatsIndex }] : []), ...(gameHistoryIndex >= 0 ? [{ label: 'Games', panel: gameHistoryIndex }] : []), { label: 'Settings', panel: 'settings' }];
     myGamesContent.insertAdjacentHTML('afterbegin', `<nav class="profile-tabs" aria-label="Profile sections">${profileTabs.map((tab, index) => `<button type="button" data-profile-tab="${tab.panel}"${index ? '' : ' aria-current="page"'}>${tab.label}</button>`).join('')}</nav>`);
     profileSections[1]?.querySelector('h3')?.replaceChildren('Achievements');
-    myGamesContent.querySelectorAll('[data-profile-tab]').forEach(button => button.addEventListener('click', () => { const active = button.dataset.profileTab; profileSections.forEach((section, index) => { section.hidden = String(index) !== active; }); overviewProfileFields.forEach(item => { item.hidden = active !== '0'; }); profileSettings.forEach(item => { item.hidden = active !== 'settings'; }); accountSkinRewards.hidden = active !== 'settings' || !accountSkinChoices.length; myGamesContent.querySelectorAll('[data-profile-tab]').forEach(tab => { if (tab === button) tab.setAttribute('aria-current', 'page'); else tab.removeAttribute('aria-current'); }); }));
+    myGamesContent.querySelectorAll('[data-profile-tab]').forEach(button => button.addEventListener('click', () => {
+      const active = button.dataset.profileTab, showingSettings = active === 'settings';
+      profileSections.forEach((section, index) => { section.hidden = String(index) !== active; });
+      overviewProfileFields.forEach(item => { item.hidden = active !== '0'; });
+      profileSettings.forEach(item => { item.hidden = !showingSettings; });
+      if (!showingSettings) meetupBlocks.open = false;
+      const exportSections = $('#accountExportSections');
+      if (exportSections) exportSections.hidden = !showingSettings || !accountExportSession?.ready;
+      accountSkinRewards.hidden = !showingSettings || !accountSkinChoices.length;
+      myGamesContent.querySelectorAll('[data-profile-tab]').forEach(tab => {
+        if (tab === button) tab.setAttribute('aria-current', 'page');
+        else tab.removeAttribute('aria-current');
+      });
+    }));
     myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(button => button.addEventListener('click', async () => { const rarity = button.dataset.achievementRarityTab; myGamesContent.querySelectorAll('[data-achievement-rarity-panel]').forEach(panel => { panel.hidden = panel.dataset.achievementRarityPanel !== rarity; }); myGamesContent.querySelectorAll('[data-achievement-rarity-tab]').forEach(tab => tab.setAttribute('aria-selected', String(tab === button))); myGamesContent.querySelector('.achievement-folder-prompt')?.setAttribute('hidden', ''); const marker = button.querySelector('.achievement-new-mark'); if (!marker) return; marker.remove(); try { const accountLease = await personalAccountLease(); const token = accountLease?.session.token; if (!token) return; const response = await personalFetch(accountLease, '/api/account/achievements/viewed', { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ rarity }) }); if (!response.ok) throw new Error('Achievement view could not be saved.'); } catch { button.insertAdjacentHTML('beforeend', '<b class="achievement-new-mark" aria-label="New achievements">New</b>'); } }));
     myGamesContent.hidden = false;
     if (currentProfile()) void appearanceCatchUp.check();
@@ -1414,7 +1491,14 @@ async function showMyDecks(signIn = false, currentRequest = () => true) {
     if (!deckEditorOpen) { myDecksSignInButton.hidden = false; createDeckButton.disabled = true; }
   } finally { if (profileEpoch === awardProfileEpoch && request === deckLibraryRequest) deckSearch.disabled = false; }
 }
-function setDeckColors(colors) { const confirmed = normaliseIdentity(colors); $$('input[name="deckColors"]').forEach(input => { input.checked = confirmed.includes(input.value); }); }
+const deckColorKey = names => JSON.stringify(names.map(name => name.trim()));
+function setDeckColors(colors, commanderNames = null) {
+  const confirmed = normaliseIdentity(colors);
+  $$('input[name="deckColors"]').forEach(input => { input.checked = confirmed.includes(input.value); });
+  deckColorEvidence = commanderNames ? deckColorKey(commanderNames) : null;
+}
+let deckColorEvidence = null;
+function recordManualDeckColors() { deckColorEvidence = 'manual'; }
 function clearDeckCommanderMatches() {
   deckCommanderMatches.forEach(panel => { panel.replaceChildren(); panel.hidden = true; });
 }
@@ -1478,7 +1562,7 @@ async function confirmDeckCommanderColors() {
     cards.forEach((card, index) => { inputs[index].value = card.name; });
     deckCommanderColors = cards.map(card => normaliseIdentity(card.colors));
     const colors = normaliseIdentity(deckCommanderColors.flat());
-    setDeckColors(colors);
+    setDeckColors(colors, cards.map(card => card.name));
     deckCommanderStatus.textContent = `✓ Confirmed: ${colors.join('') || 'Colorless'}`;
     return true;
   } catch (error) {
@@ -1488,7 +1572,7 @@ async function confirmDeckCommanderColors() {
   } finally { if (currentLookup()) findDeckColorsButton.disabled = false; }
 }
 function savedDeckCommanderColors(deck, count) { if (Array.isArray(deck?.commanderColors) && deck.commanderColors.length === count) return deck.commanderColors.map(normaliseIdentity); return count === 1 ? [normaliseIdentity(deck?.colors || [])] : []; }
-function beginDeckEdit(deckId) { const deck = savedDecks.find(item => item.deckId === deckId); if (!deck) return; resetDeckEditorDraft(); editingDeckId = deckId; const names = deck.commanderNames || [deck.commanderName]; deckCommanderColors = savedDeckCommanderColors(deck, names.length); $(`input[name="deckCommanderCount"][value="${names.length}"]`).checked = true; deckCommanderName.value = names[0] || ''; deckCommanderNameTwo.value = names[1] || ''; deckCommanderNameTwoField.hidden = names.length !== 2; deckName.value = deck.name || ''; deckNotes.value = deck.notes || ''; deckFavorite.checked = deck.favorite === true; setDeckColors(deck.colors || []); deckCommanderStatus.textContent = 'Check the commander colors after editing a commander name.'; createDeckButton.textContent = 'Update deck'; myDecksStatus.textContent = `Editing ${deck.commanderName}. Make your correction, then choose Update deck.`; openDeckEditor(); }
+function beginDeckEdit(deckId) { const deck = savedDecks.find(item => item.deckId === deckId); if (!deck) return; resetDeckEditorDraft(); editingDeckId = deckId; const names = deck.commanderNames || [deck.commanderName]; deckCommanderColors = savedDeckCommanderColors(deck, names.length); $(`input[name="deckCommanderCount"][value="${names.length}"]`).checked = true; deckCommanderName.value = names[0] || ''; deckCommanderNameTwo.value = names[1] || ''; deckCommanderNameTwoField.hidden = names.length !== 2; deckName.value = deck.name || ''; deckNotes.value = deck.notes || ''; deckFavorite.checked = deck.favorite === true; setDeckColors(deck.colors || [], Array.isArray(deck.colors) ? names : null); deckCommanderStatus.textContent = 'Check the commander colors after editing a commander name.'; createDeckButton.textContent = 'Update deck'; myDecksStatus.textContent = `Editing ${deck.commanderName}. Make your correction, then choose Update deck.`; openDeckEditor(); }
 let deckSaveAttempt = 0;
 function clearPrivateDeckState({ signedIn = false } = {}) {
   deckSaveAttempt++; invalidateDeckCommanderMatches(); deckLibraryRequest++;
@@ -1513,10 +1597,12 @@ function clearPrivateDeckState({ signedIn = false } = {}) {
   try { sessionStorage.removeItem('fivefold-arc:confirmed-commander-deck'); } catch { /* Browser storage is optional. */ }
 }
 function captureDeckSaveDraft() {
-  return { deckId: editingDeckId, count: Number($('input[name="deckCommanderCount"]:checked')?.value || 1),
-    names: [deckCommanderName.value, deckCommanderNameTwo.value],
+  const count = Number($('input[name="deckCommanderCount"]:checked')?.value || 1);
+  const names = [deckCommanderName.value, deckCommanderNameTwo.value];
+  const colorsRecorded = deckColorEvidence === 'manual' || deckColorEvidence === deckColorKey(names.slice(0, count));
+  return { deckId: editingDeckId, count, names,
     commanderColors: deckCommanderColors.map(colors => [...colors]),
-    colors: $$('input[name="deckColors"]:checked').map(input => input.value),
+    colors: $$('input[name="deckColors"]:checked').map(input => input.value), colorsRecorded,
     name: deckName.value, notes: deckNotes.value, favorite: deckFavorite.checked };
 }
 async function createDeck() {
@@ -1525,6 +1611,12 @@ async function createDeck() {
   const profileEpoch = awardProfileEpoch, draft = captureDeckSaveDraft();
   const commanderNames = draft.names.map(name => name.trim()).filter(Boolean);
   if (!commanderNames.length || commanderNames.length !== draft.count) return;
+  const original = savedDecks.find(deck => deck.deckId === draft.deckId);
+  const originalNames = original?.commanderNames ?? [original?.commanderName];
+  // A private edit on an old deck must not fill an absent color choice merely
+  // because Save also performs a background commander lookup.
+  const keepColorsUnknown = original && !Array.isArray(original.colors) && !draft.colorsRecorded && !draft.colors.length
+    && originalNames.length === commanderNames.length && originalNames.every((name, index) => name === commanderNames[index]);
   const attempt = ++deckSaveAttempt, signature = JSON.stringify(draft);
   const currentSave = () => profileEpoch === awardProfileEpoch && attempt === deckSaveAttempt;
   let confirmedSignature = signature;
@@ -1537,7 +1629,7 @@ async function createDeck() {
   try {
     const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     if (!currentSave() || !token) return;
-    let names = commanderNames, colors = draft.colors;
+    let names = commanderNames, colors = draft.colors, colorsRecorded = draft.colorsRecorded || colors.length > 0;
     let commanderColors = draft.commanderColors.length === names.length ? draft.commanderColors
       : names.length === 1 ? [colors] : names.map(() => []);
     // Resolve only the submitted names. A save must never read or normalize a later editor draft.
@@ -1556,11 +1648,13 @@ async function createDeck() {
       names = cards.map(card => card.name);
       commanderColors = cards.map(card => normaliseIdentity(card.colors));
       colors = normaliseIdentity(commanderColors.flat());
+      colorsRecorded = true;
       // A separate blur lookup may have normalized this same submitted draft.
-      confirmedSignature = JSON.stringify({ ...draft, names: [...names, ''].slice(0, 2), commanderColors, colors });
+      confirmedSignature = JSON.stringify({ ...draft, names: [...names, ''].slice(0, 2), commanderColors, colors, colorsRecorded });
     }
     if (!currentSave()) return;
-    const body = { commanderNames: names, commanderColors, name: draft.name, colors, notes: draft.notes, favorite: draft.favorite };
+    const body = { commanderNames: names, commanderColors, name: draft.name,
+      ...(!keepColorsUnknown && colorsRecorded ? { colors } : {}), notes: draft.notes, favorite: draft.favorite };
     const response = await personalFetch(accountLease, draft.deckId ? `/api/account/decks/${encodeURIComponent(draft.deckId)}` : '/api/account/decks', {
       method: draft.deckId ? 'PATCH' : 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body),
     });
@@ -1634,26 +1728,47 @@ async function exportDeckSummary(deckId) {
   }
 }
 async function exportAccountData() {
-  const profileEpoch = awardProfileEpoch, opening = profileLoadAttempt;
-  const currentExport = () => myGamesDialog.open && profileEpoch === awardProfileEpoch && opening === profileLoadAttempt;
+  retireAccountExport();
+  const session = { profileEpoch: awardProfileEpoch, opening: profileLoadAttempt, lease: null,
+    controller: new AbortController(), ready: false, sections: {} };
+  accountExportSession = session;
+  const currentExport = () => isAccountExportCurrent(session);
+  exportAccountButton.disabled = true;
   try {
+    requireAccountExportControls();
     const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
+    session.lease = accountLease;
     if (!currentExport() || !token) return;
     const response = await personalFetch(accountLease, '/api/account/export', { headers: {
-      authorization: `Bearer ${token}`, 'x-account-target': accountLease.targetAccountId,
-    } });
+      authorization: `Bearer ${token}`, 'x-account-target': accountLease.targetAccountId, accept: ACCOUNT_EXPORT_ACCEPT,
+      'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    }, signal: session.controller.signal });
     if (!currentExport()) return;
-    if (!response.ok) throw new Error('Your data export is not available yet.');
+    if (!response.ok || response.headers.get('content-type')?.trim().toLowerCase() !== ACCOUNT_EXPORT_ACCEPT) throw new Error('Your data export is not available yet.');
     const data = await response.json();
-    if (!currentExport() || !isPersonalLeaseCurrent(accountLease)) return;
-    downloadAccountJson(data.export, 'fivefold-arc-my-data.json');
-    if (data.sections?.podContent === true && currentExport() && isPersonalLeaseCurrent(accountLease)) {
-      offerPodContentExport(accountLease, opening);
-    }
+    if (!currentExport()) return;
+    const manifest = captureAccountExportManifest(data, accountLease.targetAccountId);
+    if (!currentExport()) return;
+    requireAccountExportControls();
+    downloadAccountJson(manifest.export, 'fivefold-arc-my-data.json');
+    if (!currentExport()) return;
+    session.ready = true;
+    for (const kind of ['podContent', 'communityInbox']) offerAccountExportSection(session, kind);
+    $('#accountExportSections').hidden = myGamesContent.querySelector('[data-profile-tab][aria-current="page"]')?.dataset.profileTab !== 'settings';
+    myGamesStatus.textContent = 'Data download requested. Export Pod content and Updates in Settings.';
   } catch (error) {
     if (!currentExport()) return;
     throw error;
-  }
+  } finally { if (currentExport()) exportAccountButton.disabled = false; }
+}
+function requireAccountExportControls() {
+  if (!['accountExportSections', 'exportPodContentButton', 'exportPodContentStatus', 'exportCommunityInboxButton', 'exportCommunityInboxStatus']
+    .every(id => $('#'+id))) throw new Error('Refresh this page to export all your data.');
+}
+function isAccountExportCurrent(session) {
+  return accountExportSession === session && myGamesDialog.open && !session.controller.signal.aborted
+    && session.profileEpoch === awardProfileEpoch && session.opening === profileLoadAttempt
+    && (!session.lease || isPersonalLeaseCurrent(session.lease));
 }
 
 function downloadAccountJson(data, filename) {
@@ -1663,43 +1778,64 @@ function downloadAccountJson(data, filename) {
   } finally { URL.revokeObjectURL(url); }
 }
 
-function offerPodContentExport(lease, opening) {
-  const button = $('#exportPodContentButton');
-  let cursor = null, page = 1;
-  const current = () => button.onclick === downloadPage && myGamesDialog.open && opening === profileLoadAttempt
-    && isPersonalLeaseCurrent(lease);
+function offerAccountExportSection(session, kind) {
+  const inbox = kind === 'communityInbox', name = inbox ? 'Updates' : 'Pod content';
+  const id = inbox ? 'CommunityInbox' : 'PodContent', button = $('#export' + id + 'Button'), status = $('#export' + id + 'Status');
+  const section = session.sections[kind] = { cursor: null, part: 1, busy: false, finalRequested: false, stage: inbox ? 'state' : 'items' };
+  const current = () => isAccountExportCurrent(session);
+  const assertCurrent = () => { if (!current()) throw accountRecoveryError('ACCOUNT_RECOVERY_STALE'); };
   async function downloadPage() {
-    if (button.disabled || !current()) return;
-    button.disabled = true;
+    if (!current() || section.busy || section.finalRequested) return;
+    section.busy = true; button.disabled = true;
+    const statePage = inbox && section.stage === 'state', pageName = statePage ? 'Updates settings/activity' : name;
     try {
+      const lease = session.lease;
       const token = await personalAccountToken(lease);
       if (!current() || !token) return;
-      const response = await personalFetch(lease, '/api/account/export/pod-content', { method: 'POST',
-        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-        body: JSON.stringify({ targetAccountId: lease.targetAccountId, cursor }),
+      const response = await personalFetch(lease, '/api/account/export/' + (inbox ? 'community-inbox' : 'pod-content'), { method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
+          'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+          ...(!inbox ? { 'x-pod-story-representation': '3', 'x-pod-report-representation': '1' } : {}) },
+        body: JSON.stringify({ targetAccountId: lease.targetAccountId, ...(inbox ? { limit: 20 } : {}), ...(statePage ? { section: 'state' } : {}), cursor: section.cursor }),
+        signal: session.controller.signal,
       });
       if (!current()) return;
       if (!response.ok) throw new Error();
       const receipt = await response.json();
       if (!current()) return;
-      const { entries, nextCursor } = receipt?.data ?? {};
-      if (receipt?.targetAccountId !== lease.targetAccountId || !Array.isArray(entries) || entries.length > 20
-        || nextCursor !== null && (typeof nextCursor !== 'string' || !nextCursor || nextCursor === cursor)) throw new Error();
-      downloadAccountJson({ entries, hasMore: nextCursor !== null }, `fivefold-arc-pod-content-${page}.json`);
-      if (!current()) return;
-      cursor = nextCursor; page++;
-      if (cursor !== null) {
-        button.textContent = 'Export next Pod content page';
+      let file, nextCursor;
+      if (inbox) {
+        const saved = await (statePage ? validateCommunityInboxStatePage : validateCommunityInboxExportPage)(receipt,
+          { targetAccountId: lease.targetAccountId, limit: 20, cursor: section.cursor }, { assertCurrent, includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true });
+        if (!current()) return;
+        nextCursor = saved.data.nextCursor;
+        file = { schemaVersion: 1, exportedAt: Date.now(), part: section.part,
+          ...(statePage ? { preferences: saved.data.preferences, deliveryOperations: saved.data.deliveryOperations } : { items: saved.data.items }), hasMore: nextCursor !== null };
       } else {
-        button.hidden = true; button.onclick = null;
+        const { entries, nextCursor: next } = receipt?.data ?? {};
+        if (receipt?.targetAccountId !== lease.targetAccountId || !Array.isArray(entries) || entries.length > 20
+          || next !== null && (typeof next !== 'string' || !next || next === section.cursor)) throw new Error();
+        const content = capturePodStoryExportEntries(entries).map(entry => entry.kind === 'pod-report' ? captureOwnedPodReport(entry) : entry);
+        nextCursor = next; file = { schemaVersion: 2, entries: content, hasMore: nextCursor !== null };
       }
-      myGamesStatus.textContent = cursor === null ? 'Final Pod content download requested.' : 'Download requested. More Pod content is available.';
+      if (!current()) return;
+      downloadAccountJson(file, statePage ? `fivefold-arc-inbox-settings-activity-part-${section.part}.json`
+        : inbox ? `fivefold-arc-inbox-part-${section.part}.json` : `fivefold-arc-pod-content-${section.part}.json`);
+      if (!current()) return;
+      section.cursor = nextCursor; section.part++; section.finalRequested = nextCursor === null && !statePage;
+      if (statePage && nextCursor === null) { section.stage = 'items'; section.part = 1; }
+      button.textContent = section.finalRequested ? `${name} section requested` : statePage && nextCursor !== null ? 'Export next Updates settings/activity page'
+        : statePage ? 'Export Updates page' : `Export next ${name} page`;
+      status.textContent = section.finalRequested ? `Final ${name} section download requested.` : statePage && nextCursor === null
+        ? 'Settings/activity download requested. Updates pages are still required.' : `Download requested. More ${pageName} is available.`;
+      myGamesStatus.textContent = Object.values(session.sections).every(item => item.finalRequested)
+        ? 'All required section downloads requested.' : 'Download requested. Export the remaining sections below.';
     } catch {
-      if (current()) myGamesStatus.textContent = 'Could not export this Pod content page. Try again.';
-    } finally { if (current()) button.disabled = false; }
+      if (current()) { status.textContent = `Could not export this ${pageName} page. Try again.`; myGamesStatus.textContent = status.textContent; }
+    } finally { if (current()) { section.busy = false; button.disabled = section.finalRequested; } }
   }
-  button.textContent = 'Export Pod content'; button.disabled = false; button.hidden = false; button.onclick = downloadPage;
-  myGamesStatus.textContent = 'Data download requested. Export your Pod content separately below.';
+  button.textContent = inbox ? 'Export Updates settings/activity' : `Export ${name}`; button.disabled = false; button.hidden = false; button.onclick = downloadPage;
+  status.textContent = inbox ? 'Settings/activity and Updates pages have not been requested yet.' : `${name} has not been requested yet.`;
 }
 
 async function deleteAccountData() {
@@ -1842,6 +1978,16 @@ async function signOut() {
     }
   }
 }
+function refreshPrivateChallengeEntry(signedIn) {
+  const privateButton = $('#privateChallengesButton'), epoch = ++privateChallengeProbeEpoch;
+  privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined; privateButton.hidden = true;
+  if (signedIn && currentPersonalAccess().status === 'authorized') {
+    const probe = createPrivateChallengeRequest(privateChallengeOptions).open(); privateChallengeHomeProbe = probe;
+    void probe.opened.then(capability => {
+      if (epoch === privateChallengeProbeEpoch && probe.isCurrent()) privateButton.hidden = !capability?.enabled;
+    }, () => {}).finally(() => { probe.close(); if (privateChallengeHomeProbe === probe) privateChallengeHomeProbe = undefined; });
+  }
+}
 function renderHomeAccount(signedIn) {
   homeAccountSignedIn = signedIn;
   accountSignedInStatus.textContent = signedIn ? 'Signed in' : 'Signed out';
@@ -1851,6 +1997,7 @@ function renderHomeAccount(signedIn) {
   myGamesButton.disabled = !signedIn;
   myDecksButton.disabled = !signedIn;
   signInButton.hidden = signedIn;
+  refreshPrivateChallengeEntry(signedIn);
 }
 function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
 async function signInWithEmailPassword() {
@@ -1953,6 +2100,7 @@ function latestRecoverableHostTable() {
 }
 function resetAwardProfile() {
   awardProfileEpoch += 1;
+  retireAccountExport();
   findDeckColorsButton.disabled = false;
   appearanceCatchUp.reset();
   savedGameKey = null;
@@ -4007,6 +4155,7 @@ createAccountButton.addEventListener('click', () => {
   showView(registrationView); registration.open(accountEmail.value);
 });
 myDecksButton.addEventListener('click', openMyDecks);
+$('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);
@@ -4049,6 +4198,7 @@ dom.tableSkinMenu.addEventListener('change', async () => {
 });
 dom.deviceAppearanceChoice.addEventListener('change', () => { setDeviceAppearanceChoice(dom.deviceAppearanceChoice.value); activeGameSkinId = ''; void applySelectedAppearance(); });
 deckEditor.addEventListener('submit', event => { event.preventDefault(); void createDeck(); }); findDeckColorsButton.addEventListener('click', () => void confirmDeckCommanderColors());
+$$('input[name="deckColors"]').forEach(input => input.addEventListener('change', recordManualDeckColors));
 [deckCommanderName, deckCommanderNameTwo].forEach(input => {
   input.addEventListener('input', () => { invalidateDeckCommanderMatches(); deckCommanderColors = []; });
   input.addEventListener('change', () => { deckCommanderColors = []; void confirmDeckCommanderColors(); });

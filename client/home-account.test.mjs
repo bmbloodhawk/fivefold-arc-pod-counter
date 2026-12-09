@@ -18,7 +18,7 @@ function sourceFunction(name) {
   assert.fail(`complete function ${name}`);
 }
 const element = () => ({ hidden: false, disabled: false, textContent: '', value: '', checked: false,
-  replaceChildren() {}, append() {}, addEventListener() {}, classList: { replace() {} } });
+  replaceChildren() {}, append() {}, remove() {}, addEventListener() {}, classList: { replace() {} } });
 
 function accountFixture(t, providerSignOut = async () => {}) {
   const auth = { currentUser: { uid: 'home-owner', getIdToken: async () => 'home-token' } };
@@ -34,14 +34,17 @@ function accountFixture(t, providerSignOut = async () => {}) {
     myGamesStatus: element(), myGamesContent: element(), exportAccountButton: element(), deleteAccountButton: element(),
     myGamesDialog: { open: false }, myDecksDialog: { open: false },
     homeAccountSignedIn: false, signOutInFlight: false, signOutAttempt: null, awardProfileEpoch: 0,
+    profileLoadAttempt: 0,
     accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null, accountDeleteTask: null,
+    privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
+    createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     accountDiscovery: null, accountAdmission: null, personalSession: null, profileSignInUI: null, discoveredTarget: 'acct_home_owner',
     pendingSeatAssociation: null, registration: { hasCapturedSession: () => false, retire() {} }, discoveryReads: 0,
     currentAccountSession: () => reader.currentSession(), restoredAccountSession: () => reader.restoredSession(),
     isAccountSessionCurrent: value => reader.isCurrent(value),
     $: selector => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); },
     selectedDeckId: 'saved-deck', setupDecks: ['saved-deck'], savedDecks: ['saved-deck'],
-    resetAwardProfile() { context.awardProfileEpoch++; }, clearAccountAppearance() {},
+    resetAwardProfile() { context.awardProfileEpoch++; }, clearAccountAppearance() {}, retireAccountExport() {},
     clearPrivateDeckState() { context.selectedDeckId = ''; context.setupDecks = []; context.savedDecks = []; }, competitionHub: { authChanged() {} },
     async signOutAccount() { await providerSignOut(); auth.currentUser = null; emit(null); },
   });
@@ -74,6 +77,27 @@ test('Home initially shows signed-out status and a visible disabled sign-out but
   assert.match(status, />Signed out<\/p>/);
   assert.doesNotMatch(button, /\bhidden\b/);
   assert.match(button, /\bdisabled\b/);
+});
+test('closing My profile reacquires Private challenges capability under the new current lease', async t => {
+  const f = accountFixture(t); await f.ready(); const context = f.context, generations = [], listeners = {};
+  context.createPrivateChallengeRequest = () => ({ open() {
+    const lease = context.currentPersonalAccess(); generations.push(lease.viewGeneration); let active = true;
+    return { opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => active && context.isPersonalLeaseCurrent(lease), close() { active = false; } };
+  } });
+  context.myGamesDialog.addEventListener = (type, callback) => { listeners[type] = callback; };
+  runInContext(app.slice(app.indexOf("myGamesDialog.addEventListener('close'"), app.indexOf('async function showMyGames()')), context);
+  f.render(true); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.$('#privateChallengesButton').hidden, false);
+  context.myGamesDialog.open = false; listeners.close(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.$('#privateChallengesButton').hidden, false);
+  assert.equal(generations.length, 2); assert.ok(generations[1] > generations[0]);
+});
+test('a retired Home capability response cannot reshow Private challenges after sign-out', async t => {
+  const f = accountFixture(t); await f.ready(); const context = f.context; let finish, active = true;
+  context.createPrivateChallengeRequest = () => ({ open: () => ({ opened: new Promise(resolve => { finish = resolve; }),
+    isCurrent: () => active, close() { active = false; } }) });
+  f.render(true); f.render(false); finish({ enabled: true, newInvitesEnabled: true }); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(context.$('#privateChallengesButton').hidden, true); assert.equal(active, false);
 });
 
 test('guest and signed-in Home keep account status and sign out visible', t => {

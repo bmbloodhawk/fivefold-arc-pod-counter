@@ -59,7 +59,7 @@ function browserFixture({ accountToken = async () => 'test-profile' } = {}) {
     googleAccountToken: async () => 'test-profile',
     savedGameKey: null, savingGameKey: null, savedGameMoment: null, awardProfileEpoch: 0,
     accountSkinChoices: [], refreshAccountSkinChoices() { context.skinRefreshes++; }, skinRefreshes: 0,
-    findDeckColorsButton: { disabled: false },
+    findDeckColorsButton: { disabled: false }, retireAccountExport() {},
     unlockedAchievementsByGame: unlocked, dismissedVictoryKeys: new Set(),
     appearanceCatchUp: { reset() { context.catchUpReset = true; } },
     async fetch(path, options) {

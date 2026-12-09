@@ -88,6 +88,13 @@ export class CompetitionScopeStore {
       work: state.rows.work, audit: Object.entries(state.rows.audit || {}).sort(([a], [b]) => a.localeCompare(b)).map(([, value]) => value),
       games: {}, standings: {} };
   }
+  async observe(kind, id) {
+    const state = await this.control.observe(kind, id), metadata = state.rows.metadata.group;
+    if (metadata?.id !== id || metadata.kind !== kind) throw invariant();
+    for (const [key, member] of Object.entries(state.rows.members)) if (member.id !== key) throw invariant();
+    return { ...metadata, schemaVersion: 2, storageFormat: 'partitioned-control-v1', version: state.version,
+      members: state.rows.members, invites: {}, tables: {}, rounds: [], joinRequests: {}, work: {}, audit: [], games: {}, standings: {} };
+  }
 
   change(kind, id, change, options = {}) {
     const previous = this.#lanes.get(id) || Promise.resolve();

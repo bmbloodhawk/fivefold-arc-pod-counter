@@ -1,0 +1,120 @@
+import { COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=5';
+import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge } from './pod-group-request.mjs?v=23';
+
+const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
+  UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',
+  UPDATES_UNAVAILABLE: 'Updates are unavailable. Try again.' };
+class UpdatesError extends Error { constructor(code) { super(messages[code]); this.code = code; } }
+const invalid = () => new UpdatesError('UPDATES_INPUT');
+const targetId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+function pageInput(input) {
+  if (input === null || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw invalid();
+  const saved = {};
+  for (const key of Reflect.ownKeys(input)) {
+    const field = Object.getOwnPropertyDescriptor(input, key);
+    if (!['limit', 'cursor'].includes(key) || !field?.enumerable || !Object.hasOwn(field, 'value')) throw invalid();
+    saved[key] = field.value;
+  }
+  const limit = Object.hasOwn(saved, 'limit') ? saved.limit : 20, cursor = Object.hasOwn(saved, 'cursor') ? saved.cursor : null;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 20 || cursor !== null && (typeof cursor !== 'string' || cursor.length > 512 || !/^ci1\.[A-Za-z0-9_-]+$/.test(cursor))) throw invalid();
+  return Object.freeze({ limit, cursor });
+}
+
+// A view pins the host's existing account lease. Continuations never recapture B.
+export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl } = {}) {
+  if ([getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl].some(fn => typeof fn !== 'function')) throw new UpdatesError('UPDATES_UNAVAILABLE');
+  let active;
+  function retire(state) { if (!state) return; if (active === state) active = undefined; state.controller.abort(); state.lease = null; state.notices.clear(); }
+  function current(state) {
+    const lease = state.lease;
+    try { return active === state && lease?.status === 'authorized' && isAccountAccessCurrent(lease) === true
+      && lease.uid === state.uid && lease.targetAccountId === state.target && lease.sessionKey === state.sessionKey
+      && lease.hostEpoch === state.hostEpoch && lease.profileEpoch === state.profileEpoch && lease.viewGeneration === state.viewGeneration; }
+    catch { return false; }
+  }
+  function check(state) { if (!current(state)) { retire(state); throw new UpdatesError('UPDATES_STALE'); } }
+  async function send(state, operation, input) {
+    try {
+      check(state); const token = await getAccountToken(state.lease); check(state);
+      if (typeof token !== 'string' || !token.trim()) { retire(state); throw new UpdatesError('UPDATES_AUTH'); }
+      const response = await fetchImpl('/api/community/updates/' + operation, { method: 'POST', cache: 'no-store', credentials: 'omit',
+        mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-pod-story-representation': '3',
+          'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION },
+        body: JSON.stringify({ targetAccountId: state.target, ...input }) });
+      check(state); const raw = await response.text(); check(state);
+      if (typeof raw !== 'string' || raw.length > 256 * 1024) throw invalid();
+      if (!response.ok) {
+        let code; try { code = JSON.parse(raw)?.error?.code; } catch { /* Public fallback only. */ }
+        if (response.status === 401) { retire(state); throw new UpdatesError('UPDATES_AUTH'); }
+        if (['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'INBOX_CLOSED'].includes(code)) { retire(state); throw new UpdatesError('UPDATES_STALE'); }
+        if (operation === 'preferences/set' && code === 'INBOX_LIMIT') throw new UpdatesError('UPDATES_SETTING_LIMIT');
+        if (operation === 'open' && [403, 404].includes(response.status)) throw new UpdatesError('UPDATES_TARGET_UNAVAILABLE');
+        throw new UpdatesError('UPDATES_UNAVAILABLE');
+      }
+      if (operation === 'read' || operation === 'read-all' || operation === 'preferences/set') {
+        if (response.status !== 204 || raw !== '') throw invalid();
+        return undefined;
+      }
+      if (response.status !== 200) throw invalid();
+      const receipt = JSON.parse(raw); check(state);
+      if (operation === 'preferences') {
+        const available = receipt?.data?.privateInvitationsAvailable === true;
+        const announcementsAvailable = receipt?.data?.meetupAnnouncementsAvailable === true;
+        const challengesAvailable = receipt?.data?.friendlyChallengesAvailable === true;
+        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2
+          || Object.keys(receipt.data ?? {}).length !== 1 + Number(available) + Number(announcementsAvailable) + Number(challengesAvailable) || !Object.hasOwn(receipt.data, 'preferences')) throw invalid();
+        const preferences = captureCommunityInboxPreferences(receipt.data.preferences, available, announcementsAvailable, challengesAvailable); check(state);
+        return { targetAccountId: state.target, data: { preferences, ...(available ? { privateInvitationsAvailable: true } : {}),
+          ...(announcementsAvailable ? { meetupAnnouncementsAvailable: true } : {}),
+          ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}) } };
+      }
+      if (operation === 'open') {
+        const notice = state.notices.get(input.noticeId);
+        const invitation = notice?.kind === 'pod-invitation';
+        const announcement = notice?.kind === 'pod-meetup-announcement', challenge = notice?.kind === 'pod-friendly-challenge';
+        const validate = invitation ? validateSelectedInvitation : announcement ? validateSelectedMeetupAnnouncement
+          : challenge ? validateSelectedFriendlyChallenge : validateSelectedReplyWindow;
+        const value = validate(receipt, state.target);
+        if (!notice || value.data.podId !== notice.podId || (challenge ? value.data.challengeId !== notice.challengeId : invitation || announcement
+          ? value.data.planId !== notice.planId || invitation && (value.data.planRevision !== notice.planRevision || value.data.invitationId !== notice.invitationId)
+          : value.data.parentId !== notice.postId || value.data.selectedReplyId !== notice.replyId)) throw invalid();
+        check(state); return value;
+      }
+      const page = await validateCommunityInboxExportPage(receipt, { targetAccountId: state.target, ...input }, { assertCurrent: () => check(state), includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true });
+      check(state); state.notices = new Map(page.data.items.map(item => [item.id, item])); return page;
+    } catch (cause) {
+      if (cause instanceof UpdatesError && ['UPDATES_AUTH', 'UPDATES_STALE', 'UPDATES_TARGET_UNAVAILABLE', 'UPDATES_SETTING_LIMIT'].includes(cause.code)) throw cause;
+      check(state); throw new UpdatesError('UPDATES_UNAVAILABLE');
+    }
+  }
+  return {
+    open(input = {}) {
+      retire(active); const state = { controller: new AbortController(), lease: null, notices: new Map() }; active = state;
+      const opened = (async () => {
+        try {
+          const page = pageInput(input), lease = getAccountAccess();
+          if (lease?.status !== 'authorized' || !targetId(lease.targetAccountId) || typeof lease.uid !== 'string' || !lease.uid
+            || !lease.sessionKey || typeof lease.sessionKey !== 'object'
+            || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(Number.isSafeInteger)) throw new UpdatesError('UPDATES_AUTH');
+          Object.assign(state, { lease, target: lease.targetAccountId, uid: lease.uid, sessionKey: lease.sessionKey,
+            hostEpoch: lease.hostEpoch, profileEpoch: lease.profileEpoch, viewGeneration: lease.viewGeneration });
+          return await send(state, 'list', page);
+        } catch (cause) { if (cause instanceof UpdatesError) throw cause; retire(state); throw new UpdatesError('UPDATES_UNAVAILABLE'); }
+      })();
+      return { opened, isCurrent: () => current(state), close: () => retire(state),
+        pinnedLease() { check(state); return state.lease; },
+        async preferences() { check(state); return send(state, 'preferences', {}); },
+        async markAllRead() { check(state); return send(state, 'read-all', {}); },
+        async setPreferences(input) { const change = captureCommunityInboxPreferenceChange(input); check(state); return send(state, 'preferences/set', { change }); },
+        async openNotice(id) {
+          check(state); if (!state.notices.has(id)) throw invalid(); return send(state, 'open', { noticeId: id });
+        },
+        async history(input = {}) { const page = pageInput(input); check(state); return send(state, 'list', page); },
+        async markRead(id) {
+          if (typeof id !== 'string' || !/^notice_[a-f0-9]{64}$/.test(id)) throw invalid();
+          check(state); return send(state, 'read', { noticeId: id });
+        } };
+    },
+  };
+}

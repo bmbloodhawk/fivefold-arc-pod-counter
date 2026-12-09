@@ -58,7 +58,7 @@ function element() {
     dispatch(type) { return listeners.get(type)?.({ preventDefault() {}, currentTarget: this }); },
     close() { this.open = false; listeners.get('close')?.(); }, showModal() { this.open = true; },
     querySelector() { return element(); }, querySelectorAll() { return []; }, replaceChildren() {}, append() {},
-    setAttribute() {}, removeAttribute() {}, focus() {}, prepend() {}, scrollIntoView() {}, reportValidity: () => true,
+    setAttribute() {}, removeAttribute() {}, remove() {}, focus() {}, prepend() {}, scrollIntoView() {}, reportValidity: () => true,
     classList: { replace() {} },
   };
 }
@@ -96,16 +96,18 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     myGamesDialog: element(), myGamesContent: element(), myGamesStatus: element(), myDecksDialog: element(),
     exportAccountButton: element(), deleteAccountButton: element(), signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     awardProfileEpoch: 0, profileLoadAttempt: 0, pendingSignInReturn: null, signOutInFlight: false, signOutAttempt: null, homeAccountSignedIn: true,
+    privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
+    createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     registration: { hasCapturedSession: () => false, retire() {} },
     document: { createElement: () => element() },
     clears: 0, resetAwardProfile() { context.awardProfileEpoch++; }, clearPrivateDeckState() { context.clears++; }, clearAccountAppearance() {},
     renderHomeAccount(value) { context.homeAccountSignedIn = value; }, applyAccountPreferences() {}, loadSetupDecks: async () => {},
-    competitionHub: { authChanged() {} }, showView() {}, showJoinStep() {},
+    competitionHub: { authChanged() {} }, showView() {}, showJoinStep() {}, retireAccountExport() {},
     window: { confirm() { order.push('confirm'); return confirm; } },
   });
   const start = appSource.indexOf('// Account recovery host.');
   if (start >= 0) runInContext(appSource.slice(start, appSource.indexOf('// End account recovery host.', start)), context);
-  runInContext(appStatement('let decksDialogOpening =') + '\n' + ['finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
+  runInContext(appStatement('let decksDialogOpening =') + '\n' + ['refreshPrivateChallengeEntry', 'finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
   runInContext(appStatement("myGamesDialog.addEventListener('close'") + '\n' + appStatement("myGamesDialog.addEventListener('cancel'"), context);
   t.after(async () => { controller.dispose(); reader.dispose(); backend.server.closeAllConnections(); await new Promise(resolve => backend.server.close(resolve)); });
   return { context, history, store, storage, requests, order, reader, auth, owner, nodes, backend, origin,

@@ -2,7 +2,7 @@ let nextId = 0;
 
 // A retained card controller; the enclosing Discussions view owns the lease,
 // mutation/retry, live subscription, scroll window and all teardown.
-export function createPodReplies({ row, handle, node, button, live, canRead, canMutate, run, createId, changed, select } = {}) {
+export function createPodReplies({ row, handle, node, button, live, canRead, canMutate, run, createId, changed, select, initialSelection, report } = {}) {
   let closed = false, expanded = false, reading = false, selected = false, missed = false, generation = 0, parent = row, entries = [], trail = [null], nextCursor = null, edit = null;
   const doc = node('div').ownerDocument, forms = new Set(), rowButtons = new Set(), cards = new Map(), incoming = new Map();
   const panel = node('section', undefined, 'pod-replies'), notice = node('p'), list = node('ol', undefined, 'pod-feed-list'), editor = node('div');
@@ -70,10 +70,18 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
       const cached = cards.get(saved.id);
       if (cached?.row === saved) { for (const el of cached.buttons) rowButtons.add(el); return cached.item; }
       const item = node('li'), article = node('article', undefined, 'pod-feed-comment'); article.dataset.replyId = saved.id;
+      if (saved.id === initialSelection?.selectedReplyId) {
+        article.dataset.selectedReply = 'true'; article.tabIndex = -1; article.setAttribute('aria-current', 'true'); article.append(node('p', 'Selected reply', 'pod-selected-reply-label'));
+      }
       const meta = node('div', undefined, 'pod-feed-meta'), stamp = node('time', new Date(saved.createdAt).toLocaleString(undefined,
         { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })); stamp.dateTime = new Date(saved.createdAt).toISOString();
       meta.append(node('strong', saved.author.label), stamp); article.append(meta, node('p', saved.content.text, 'pod-feed-text'));
       const actions = node('div', undefined, 'pod-feed-actions');
+      if (report) {
+        const trigger = control('Report', () => { if (canMutate()) report(saved, trigger); });
+        trigger.setAttribute('aria-label', 'Report reply by ' + saved.author.label);
+        actions.append(trigger); rowButtons.add(trigger);
+      }
       if (saved.isMine && saved.actions.edit) {
         const editButton = control('Edit reply', () => { if (!canMutate()) return; clearEdit(); edit = form(saved); editor.append(edit.form); edit.input.focus(); controls(); });
         editButton.setAttribute('aria-label', 'Edit reply by ' + saved.author.label); actions.append(editButton); rowButtons.add(editButton);
@@ -137,12 +145,19 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     controls();
   }
   function close() {
-    if (closed) return; closed = true; generation++; entries = [];
+    if (closed) return; closed = true; initialSelection = undefined; generation++; entries = [];
     for (const model of forms) model.input.value = ''; forms.clear(); rowButtons.clear(); cards.clear(); incoming.clear(); panel.replaceChildren(); panel.remove();
   }
   panel.append(nav, notice, list, editor, composer.form);
   const owner = { panel, toggle, close, controls, receive, update, get parentId() { return parent.id; }, get reading() { return reading; },
+    get hasDrafts() { return [...forms].some(model => model.composing || model.input.value); },
+    focusDraft() { [...forms].find(model => model.composing || model.input.value)?.input.focus(); },
+    revealSelection() { const article = cards.get(initialSelection?.selectedReplyId)?.item.querySelector('article'); article?.focus({ preventScroll: true }); article?.scrollIntoView({ block: 'nearest' }); },
     get expanded() { return expanded; }, get protected() { return expanded || [...forms].some(model => model.input.value || model.composing || model.form.contains(doc.activeElement)); },
     selected(value) { selected = value; if (expanded && !value) notice.textContent = 'Live replies follow the last opened thread. Refresh replies to check this thread.'; } };
+  if (initialSelection) {
+    entries = initialSelection.entries; nextCursor = initialSelection.nextCursor; expanded = true; selected = true;
+    panel.hidden = false; toggle.setAttribute('aria-expanded', 'true'); draw(); select(owner);
+  }
   return owner;
 }

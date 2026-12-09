@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountPodGroupView, resolveMeetupTime } from './pod-group-view.mjs';
+import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs';
 import { createPodGroupRequest } from './pod-group-request.mjs';
 import { HISTORY_BATCH_SIZE } from './pod-history-loading.mjs';
+import { mountPrivateChallengeView } from './private-challenge-view.mjs';
 
 const deferredView = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 const settleView = async () => { for (let count = 0; count < 10; count++) await Promise.resolve(); };
@@ -111,6 +113,149 @@ function viewFixture(entries = [], { nextCursor = null, root: suppliedRoot, open
   return { document, root, handle, calls, behavior, timer, mount, setCurrent: value => { current = value; }, get backs() { return backs; } };
 }
 
+test('Pod handoff is separately gated and a host reviews the destination before explicit send', async () => {
+  const own = viewEntry('a', 'Private date', { kind: 'meetup' }), peer = viewEntry('b', 'Peer date', { kind: 'meetup', isMine: false });
+  const f = viewFixture([own, peer]), calls = [], approvalCode = 'pa1.pod_receiver.' + 'b'.repeat(64);
+  f.handle.friendly = {};
+  f.handle.playerToPod = {
+    async request(input) { calls.push(['request', input]); return { data: { requestCode: 'pc1.' + 'c'.repeat(64) + '.' + 'd'.repeat(32) } }; },
+    async reviewApproval(input) { calls.push(['review', input]); return { data: { destination: { id: 'pod_receiver', name: 'Receiving Pod' } } }; },
+    async send(input) { calls.push(['send', input]); return { data: { id: 'challenge_' + 'e'.repeat(64) } }; },
+    async open() { return { data: { role: 'sender', plan: { content: own.content }, replies: [] } }; },
+  };
+  const disabled = f.mount({ discussions: true, friendlyChallengeMembers: [] }); await disabled.ready;
+  assert.equal(viewButton(f.root, 'Request a Pod challenge'), undefined); assert.equal(viewButton(f.root, 'Pod challenges'), undefined); disabled.close(); f.setCurrent(true);
+  const enabled = f.mount({ discussions: true, friendlyChallengeMembers: [], playerToPodContext: { podId: 'pod_view', canApprove: false } }); await enabled.ready;
+  const requests = descendants(f.root).filter(node => node.tagName === 'BUTTON' && node.textContent === 'Request a Pod challenge');
+  assert.equal(requests.length, 1); assert.ok(viewButton(f.root, 'Pod challenges'));
+  const draft = viewField(f.root, 'Post'); draft.value = 'Unsent discussion'; draft.dispatchEvent({ type: 'input' });
+  requests[0].click(); await settleView(); assert.equal(calls.length, 1);
+  const field = viewField(f.root, 'Approval code'); field.value = approvalCode; field.form.requestSubmit(); await settleView();
+  assert.match(f.root.textContent, /Receiving Pod/); assert.equal(calls.length, 2);
+  viewButton(f.root, 'Send challenge').click(); await settleView(); assert.equal(calls.length, 3);
+  assert.deepEqual(calls[2][1], { planId: own.id, planRevision: own.revision, approvalCode, requestId: 'view_request_1' });
+  viewButton(f.root, 'Back to Discussions').click(); assert.equal(draft.value, 'Unsent discussion'); assert.equal(f.document.activeElement, requests[0]); enabled.close();
+});
+
+test('represented handoff waits for exact preflight and previews both Pods before an explicit send', async () => {
+  const own = viewEntry('a', 'Represented date', { kind: 'meetup' }), f = viewFixture([own]), gate = deferredView(), calls = [];
+  const representation = { direction: 'pod-to-pod', actingSourcePodId: 'pod_view', source: { id: 'pod_view', name: 'Source Pod' }, destination: { id: 'pod_receiver', name: 'Receiving Pod' } };
+  const approvalCode = 'ga1.pod_receiver.' + 'b'.repeat(64);
+  f.handle.friendly = {};
+  f.handle.podToPod = {
+    preflight(input) { calls.push(['preflight', input]); return gate.promise; },
+    async request(input) { calls.push(['request', input]); return { data: { requestCode: 'gc1.' + 'c'.repeat(64) + '.' + 'd'.repeat(32), representation: { ...representation, destination: undefined } } }; },
+    async reviewApproval(input) { calls.push(['review', input]); return { data: { destination: representation.destination, representation } }; },
+    async send(input) { calls.push(['send', input]); return { data: { id: 'challenge_' + 'e'.repeat(64) } }; },
+    async open() { return { data: { role: 'sender', plan: { content: own.content }, representation, replies: [] } }; },
+  };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } });
+  await mounted.ready; await settleView();
+  assert.equal(viewButton(f.root, 'Request a Pod-to-Pod challenge')?.hidden, true);
+  assert.deepEqual(calls, [['preflight', { planId: own.id, planRevision: 1 }]]);
+  gate.resolve({ data: { podId: 'pod_view', planId: own.id, planRevision: 1, eligible: true } }); await settleView();
+  const trigger = viewButton(f.root, 'Request a Pod-to-Pod challenge'); assert.ok(trigger);
+  const draft = viewField(f.root, 'Post'); draft.value = 'Preserved discussion draft'; draft.focus(); draft.setSelectionRange(2, 8);
+  trigger.click(); await settleView();
+  assert.match(f.root.querySelector('.pod-private-challenges').textContent, /Representing Source Pod/);
+  const field = viewField(f.root, 'Pod approval code'); field.value = approvalCode; field.form.requestSubmit(); await settleView();
+  const panel = f.root.querySelector('.pod-private-challenges'); assert.match(panel.textContent, /Source Pod/); assert.match(panel.textContent, /Receiving Pod/);
+  assert.equal(calls.filter(([operation]) => operation === 'send').length, 0);
+  viewButton(f.root, 'Send Pod-to-Pod challenge').click(); await settleView();
+  assert.deepEqual(calls.at(-1), ['send', { planId: own.id, planRevision: 1, approvalCode, requestId: 'view_request_1' }]);
+  assert.match(panel.textContent, /Source Pod.*Receiving Pod/);
+  viewButton(f.root, 'Back to Discussions').click(); assert.equal(draft.value, 'Preserved discussion draft'); assert.equal(draft.selectionStart, 2); assert.equal(f.document.activeElement, trigger);
+  mounted.close();
+});
+
+test('represented preflight stays bounded and cannot reveal a late retired row or account result', async () => {
+  const rows = 'abcdef'.split('').map(letter => viewEntry(letter, letter, { kind: 'meetup' })), f = viewFixture(rows), calls = [];
+  f.handle.friendly = {}; f.handle.podToPod = { preflight(input) { const gate = deferredView(); calls.push({ input, gate }); return gate.promise; } };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } });
+  await mounted.ready; await settleView(); assert.equal(calls.length, 2);
+  mounted.close();
+  for (const { input, gate } of calls) gate.resolve({ data: { podId: 'pod_view', ...input, eligible: true } });
+  await settleView(); assert.equal(calls.length, 2); assert.equal(viewButton(f.root, 'Request a Pod-to-Pod challenge'), undefined);
+});
+
+test('receiving owner explicitly approves and revokes after seeing both represented Pods and safe meetup', async () => {
+  const f = viewFixture(), calls = [], requestCode = 'gc1.' + 'a'.repeat(64) + '.' + 'b'.repeat(32);
+  const representation = { direction: 'pod-to-pod', actingSourcePodId: 'pod_source', source: { id: 'pod_source', name: 'Visiting Pod' }, destination: { id: 'pod_view', name: 'Home Pod' } };
+  f.handle.friendly = {}; f.handle.podToPod = {
+    async pending() { return { data: { items: [], nextCursor: null } }; },
+    async reviewRequest(code) { calls.push(['review', code]); return { data: { plan: { content: viewMeeting('Safe meetup') }, enabled: false, revision: 'r1', representation } }; },
+    async approve(code, revision) { calls.push(['approve', code, revision]); return { data: { enabled: true, revision: 'r2', approvalCode: 'ga1.pod_view.' + 'c'.repeat(64), representation } }; },
+    async revoke(code, revision) { calls.push(['revoke', code, revision]); return { data: { enabled: false, revision: 'r3' } }; },
+  };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Home Pod' } }); await mounted.ready;
+  viewButton(f.root, 'Pod-to-Pod challenges').click(); await settleView();
+  const field = viewField(f.root, 'Pod request code'); field.value = requestCode; field.form.requestSubmit(); await settleView();
+  const panel = f.root.querySelector('.pod-private-challenges'); assert.match(panel.textContent, /Visiting Pod/); assert.match(panel.textContent, /Home Pod/); assert.match(panel.textContent, /Safe meetup/); assert.match(panel.textContent, /America\/Los_Angeles/);
+  assert.deepEqual(calls, [['review', requestCode]]);
+  viewButton(f.root, 'Approve Pod-to-Pod request').click(); await settleView(); assert.deepEqual(calls.at(-1), ['approve', requestCode, 'r1']);
+  assert.ok(viewField(f.root, 'Pod approval code'));
+  viewButton(f.root, 'Revoke Pod approval').click(); await settleView(); assert.deepEqual(calls.at(-1), ['revoke', requestCode, 'r2']);
+  assert.equal(viewField(f.root, 'Pod approval code') == null, true); mounted.close();
+});
+
+for (const change of ['revision', 'cancelled', 'removed', 'replaced page', 'account']) test(`represented preflight retires its exact row on ${change}`, async () => {
+  const row = viewEntry('a', 'Original', { kind: 'meetup' }), f = viewFixture([row]), reads = [], requests = [];
+  f.handle.friendly = {}; f.handle.podToPod = {
+    preflight(input) { const gate = deferredView(); reads.push({ input, gate }); return gate.promise; },
+    async request(input) { requests.push(input); throw new Error('Must not request from retired result'); },
+  };
+  let hooks; f.handle.subscribe = (_scope, callbacks) => { hooks = callbacks; return { close() {} }; };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } }); await mounted.ready;
+  assert.equal(reads.length, 1);
+  const oldTrigger = viewButton(f.root, 'Request a Pod-to-Pod challenge');
+  if (change === 'revision') hooks.onEntry({ ...row, revision: 2, content: { ...row.content, title: 'Revised' } });
+  if (change === 'cancelled') hooks.onEntry({ ...row, revision: 2, content: { ...row.content, status: 'cancelled' } });
+  if (change === 'removed') hooks.onEntry({ id: row.id, kind: row.kind, removed: true });
+  if (change === 'replaced page') { f.behavior.history = async () => viewDTO([viewEntry('b', 'Replacement', { kind: 'meetup' })]); viewButton(f.root, 'Refresh').click(); await settleView(); }
+  if (change === 'account') f.setCurrent(false);
+  reads[0].gate.resolve({ data: { podId: 'pod_view', ...reads[0].input, eligible: true } }); await settleView();
+  oldTrigger.click(); await settleView(); assert.equal(requests.length, 0);
+  assert.equal(descendants(f.root).filter(node => node.dataset.privateRepresentedChallengePlan === row.id && !node.hidden).length, 0);
+  mounted.close(); for (const read of reads.slice(1)) read.gate.reject(new Error('retired test request')); await settleView();
+});
+
+test('represented preflight checks only loaded own scheduled meetups and refills its two read slots', async () => {
+  const own = 'abc'.split('').map(letter => viewEntry(letter, letter, { kind: 'meetup' }));
+  const peer = viewEntry('d', 'Peer', { kind: 'meetup', isMine: false }), cancelled = viewEntry('e', 'Cancelled', { kind: 'meetup' }); cancelled.content.status = 'cancelled';
+  const f = viewFixture([...own, peer, cancelled, viewEntry('f', 'Post')]), reads = [];
+  f.handle.friendly = {}; f.handle.podToPod = { preflight(input) { const gate = deferredView(); reads.push({ input, gate }); return gate.promise; } };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } }); await mounted.ready;
+  assert.equal(reads.length, 2); reads[0].gate.reject(new Error('Not original host')); await settleView(); assert.equal(reads.length, 3);
+  assert.deepEqual(new Set(reads.map(read => read.input.planId)), new Set(own.map(row => row.id)));
+  for (const read of reads.slice(1)) read.gate.resolve({ data: { podId: 'pod_view', ...read.input, eligible: true } }); await settleView();
+  assert.equal(descendants(f.root).filter(node => node.dataset.privateRepresentedChallengePlan && !node.hidden).length, 2); mounted.close();
+});
+
+test('a new view mutation epoch replaces its preflight control without leaving stale duplicate actions', async () => {
+  const row = viewEntry('a', 'Meetup', { kind: 'meetup' }), f = viewFixture([row]);
+  f.handle.friendly = {}; f.handle.podToPod = { async preflight(input) { return { data: { podId: 'pod_view', ...input, eligible: true } }; } };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } }); await mounted.ready; await settleView();
+  const post = viewField(f.root, 'Post'); post.value = 'New post'; post.form.requestSubmit(); await settleView();
+  assert.equal(descendants(f.root).filter(node => node.dataset.privateRepresentedChallengePlan === row.id).length, 1); mounted.close();
+});
+
+test('represented Back restores scroll and visible menu focus while revised meetup eligibility is pending', async () => {
+  const row = viewEntry('a', 'Meetup', { kind: 'meetup' }), f = viewFixture([row]), held = deferredView(); let hooks, reads = 0;
+  f.handle.subscribe = (_scope, callbacks) => { hooks = callbacks; return { close() {} }; };
+  f.handle.friendly = {}; f.handle.podToPod = {
+    preflight(input) { return ++reads === 1 ? Promise.resolve({ data: { podId: 'pod_view', ...input, eligible: true } }) : held.promise; },
+    async request() { return { data: { requestCode: 'gc1.' + 'c'.repeat(64) + '.' + 'd'.repeat(32), representation: { source: { name: 'Source Pod' } } } }; },
+  };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } }); await mounted.ready; await settleView();
+  f.root.scrollTop = 79; viewButton(f.root, 'Request a Pod-to-Pod challenge').click(); await settleView();
+  hooks.onEntry({ ...row, revision: 2 }); await settleView();
+  const hidden = viewButton(f.root, 'Request a Pod-to-Pod challenge'); assert.equal(hidden.hidden, true);
+  hidden.focus = () => { if (!hidden.hidden) f.document.activeElement = hidden; };
+  f.root.scrollTop = 0; viewButton(f.root, 'Back to Discussions').click();
+  assert.equal(f.document.activeElement === viewButton(f.root, 'Pod-to-Pod challenges'), true); assert.equal(f.root.scrollTop, 79);
+  mounted.close(); held.reject(new Error('retired')); await settleView();
+});
+
 test('Discussions composers start hidden and their named buttons reveal only the matching form', async () => {
   const f = viewFixture(), mounted = f.mount({ discussions: true });
   const post = f.root.querySelector('.pod-group-composer'), meetup = f.root.querySelector('.pod-group-meetup');
@@ -127,6 +272,63 @@ test('Discussions composers start hidden and their named buttons reveal only the
   share.click(); announce.click(); assert.equal(post.hidden, true); assert.equal(meetup.hidden, false);
   assert.equal(announce.getAttribute('aria-expanded'), 'true'); assert.equal(f.document.activeElement, viewField(meetup, 'Meetup title'));
   assert.equal(f.calls.create.length, 0); assert.equal(f.calls.history.length, 0); mounted.close();
+});
+
+test('Game story composer requires own game/commentary and previews only checked facts for the named Pod', async () => {
+  const f = viewFixture(), story = { kind: 'game-story', attachment: { kind: 'saved-game', schemaVersion: 1, facts: { result: 'tied' } } };
+  f.handle.gameStorySources = async () => ({ targetAccountId: 'acct_viewer', data: { schemaVersion: 2, podId: 'pod_view', items: [{ gameId: 'game_owned', completedAt: 1000, facts: { commanderName: 'Literal <Commander>', result: 'tied', durationMs: 0 }, position: { branch: 'native', value: 1000, key: 'owned' } }], nextCursor: null } });
+  f.behavior.create = input => ({ ...viewDTO([]), data: { podId: 'pod_view', entry: { ...viewEntry('d', input.content.text), id: 'post_' + 'd'.repeat(64), kind: 'post', content: input.content, story } } });
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' }); await mounted.ready;
+  viewButton(f.root, 'Game story').click(); await settleView(); const form = f.root.querySelectorAll('form').find(form => form.getAttribute('aria-label') === 'Share a Game story');
+  const picker = viewField(form, 'Choose a saved game'), commentary = viewField(form, 'Commentary'); picker.value = 'game_owned'; picker.dispatchEvent({ type: 'change' });
+  assert.ok(form.querySelectorAll('input[type="checkbox"]').every(input => input.checked === false));
+  commentary.value = 'My own commentary'; commentary.dispatchEvent({ type: 'input' }); form.requestSubmit(); await settleView();
+  const preview = form.querySelectorAll('section').find(section => section.getAttribute('aria-label') === 'Game story preview'); assert.match(preview.textContent, /Posting to Friday Pod/); assert.doesNotMatch(preview.textContent, /Commander|From my saved game|game_owned/);
+  const result = form.querySelector('input[name="storyFact_result"]'); result.checked = true; result.dispatchEvent({ type: 'change' }); form.requestSubmit(); await settleView();
+  assert.match(preview.textContent, /Draw/); assert.doesNotMatch(preview.textContent, /Literal <Commander>/);
+  form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 1);
+  assert.deepEqual(f.calls.create[0][0].story, { gameId: 'game_owned', fields: ['result'] }); assert.equal(commentary.value, '');
+  assert.match(f.root.textContent, /Game story · From my saved game/); mounted.close();
+});
+
+test('My moment starts with a blank caption and unchecked whole card, then reviews the named Pod without sending', async () => {
+  const f = viewFixture(), card = { schemaVersion: 1, id: 'arc-complete', category: 'Arc Complete', title: 'Arc Complete', variant: 0,
+    line: 'You finished this game at the table.', fact: 'Game finished', art: 'arc-complete' }; let reads = 0;
+  f.handle.personalMomentSources = async () => { reads++; return { targetAccountId: 'acct_viewer', data: { schemaVersion: 2, podId: 'pod_view', items: [{ gameId: 'game_owned', completedAt: 1000, moment: card, position: { branch: 'native', value: 1000, key: 'owned' } }], nextCursor: null } }; };
+  f.behavior.create = input => ({ ...viewDTO([]), data: { podId: 'pod_view', entry: { ...viewEntry('e', input.content.text), id: 'post_' + 'e'.repeat(64), kind: 'post', content: input.content,
+    story: { kind: 'personal-moment', ...(input.story.selection ? { attachment: card } : {}) } } } });
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' }); await mounted.ready;
+  viewButton(f.root, 'My moment').click(); const form = f.root.querySelectorAll('form').find(form => form.getAttribute('aria-label') === 'Share My moment');
+  const caption = viewField(form, 'Caption (required)'), attach = form.querySelector('input[name="momentAttach"]'); assert.equal(caption.value, ''); assert.equal(attach.checked, false); assert.equal(reads, 0);
+  caption.value = 'My own moment'; caption.dispatchEvent({ type: 'input' }); form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 0); assert.equal(reads, 0);
+  const preview = form.querySelectorAll('section').find(section => section.getAttribute('aria-label') === 'My moment preview'); assert.match(preview.textContent, /Posting to Friday Pod/); assert.equal(f.document.activeElement, preview);
+  form.requestSubmit(); await settleView(); assert.deepEqual(f.calls.create[0][0].story, { kind: 'personal-moment' }); assert.equal(caption.value, '');
+  attach.checked = true; attach.dispatchEvent({ type: 'change' }); await settleView(); const picker = viewField(form, 'Choose a preserved moment'); picker.value = 'game_owned'; picker.dispatchEvent({ type: 'change' });
+  caption.value = 'Another own caption'; caption.dispatchEvent({ type: 'input' }); form.requestSubmit(); await settleView(); assert.match(preview.textContent, /Game finished/); assert.doesNotMatch(preview.textContent, /game_owned|selection/);
+  form.requestSubmit(); await settleView(); assert.deepEqual(f.calls.create.at(-1)[0].story, { kind: 'personal-moment', selection: { gameId: 'game_owned' } }); assert.equal(reads, 1); mounted.close();
+});
+
+test('My moment IME blocks preview submission and a held save keeps the newer caption draft', async () => {
+  const f = viewFixture(); f.handle.personalMomentSources = () => assert.fail('Caption-only read a game'); let release;
+  f.behavior.create = input => new Promise(done => { release = () => done({ ...viewDTO([]), data: { podId: 'pod_view', entry: { ...viewEntry('f', input.content.text), id: 'post_' + 'f'.repeat(64), kind: 'post', content: input.content, story: { kind: 'personal-moment' } } } }); });
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' }); await mounted.ready; viewButton(f.root, 'My moment').click();
+  const form = f.root.querySelectorAll('form').find(form => form.getAttribute('aria-label') === 'Share My moment'), caption = viewField(form, 'Caption (required)');
+  caption.value = 'First caption'; caption.dispatchEvent({ type: 'input' }); caption.dispatchEvent({ type: 'compositionstart' }); form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 0);
+  caption.dispatchEvent({ type: 'compositionend' }); form.requestSubmit(); await settleView(); form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 1);
+  caption.value = 'Newer caption'; caption.dispatchEvent({ type: 'input' }); release(); await settleView(); assert.equal(caption.value, 'Newer caption'); assert.equal(mounted.hasDrafts(), true); mounted.close(); assert.equal(caption.value, '');
+});
+
+test('Discussions selected reply mounts the validated initial window once and protects its draft', async () => {
+  const parent = { ...viewEntry('a', 'Canonical parent'), id: 'post_' + 'a'.repeat(64), kind: 'post' };
+  const reply = { ...viewEntry('b', 'Exact selected reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId: parent.id };
+  const f = viewFixture([parent]); f.handle.comments = () => assert.fail('Selected window refetched its initial reply page');
+  const mounted = f.mount({ discussions: true, selectedReply: { parentId: parent.id, selectedReplyId: reply.id, entries: [reply], nextCursor: null, parentRemoved: false } });
+  await mounted.ready;
+  const panel = f.root.querySelector('.pod-replies'); assert.equal(panel.hidden, false);
+  assert.match(panel.textContent, /Selected reply/); assert.match(panel.textContent, /Exact selected reply/);
+  assert.equal(f.document.activeElement.dataset.replyId, reply.id); assert.equal(mounted.hasDrafts(), false);
+  const input = viewField(panel, 'Reply'); input.value = 'Unsent reply'; assert.equal(mounted.hasDrafts(), true);
+  mounted.focusDraft(); assert.equal(f.document.activeElement, input); assert.equal(input.value, 'Unsent reply'); mounted.close();
 });
 
 test('Discussions toggling and switching composers retains the same nodes and independent unsent drafts', async () => {
@@ -243,6 +445,17 @@ test('Discussions live root removal redacts the root while retaining the indepen
   assert.equal(f.root.querySelector('.pod-replies'), panel); assert.equal(panel.hidden, false);
   assert.equal(f.root.textContent.includes('PRIVATE_REMOVED_ROOT'), false); assert.ok(f.root.textContent.includes('Independent public reply'));
   assert.equal(viewField(f.root, 'Reply').disabled, true); mounted.close();
+});
+
+test('Discussions expired unpublished reply keeps its text and a new explicit submit uses a new ID', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), calls = [];
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });
+  f.handle.createComment = async (parentId, input) => { calls.push(input); throw Object.assign(new Error('PRIVATE'), { code: 'GROUP_CONTENT_ABORTED' }); };
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Kept reply'; input.dispatchEvent({ type: 'input' }); input.form.requestSubmit(); await settleView();
+  assert.equal(input.value, 'Kept reply'); assert.match(f.root.textContent, /That reply wasn’t saved. Send it again./);
+  input.form.requestSubmit(); await settleView(); assert.equal(calls.length, 2); assert.notEqual(calls[0].createRequestId, calls[1].createRequestId);
+  assert.equal(input.value, 'Kept reply'); mounted.close();
 });
 
 test('Discussions local root removal keeps the public reply thread and reply mutations use the shared owner', async () => {
@@ -762,6 +975,52 @@ test('A private ambiguous reply offers the same attempt in its own panel and cle
   mounted.close();
 });
 
+test('An ambiguous meetup invitation block sends the owner to settings and cannot be replayed', async () => {
+  const row = viewEntry('a', 'Friday plan', { kind: 'meetup', isMine: false }), f = viewFixture();
+  const lease = { status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const envelope = data => Response.json({ targetAccountId: lease.targetAccountId,
+    data: { podId: 'pod_view', planId: row.id, planRevision: row.revision, ...data } });
+  const invitation = { memberId: 'member_b', state: 'invited', version: 2 };
+  let blocks = 0, blocked = false;
+  const handle = createPodGroupRequest({
+    getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'fixture',
+    async fetchImpl(path) {
+      if (path.endsWith('/open')) return Response.json(viewDTO([row]));
+      if (path.endsWith('/challenge/state')) return envelope(invitation);
+      if (path.endsWith('/challenge/change')) return envelope({ ...invitation, state: 'interested', version: 3 });
+      assert.ok(path.endsWith('/challenge/block'));
+      blocked = true;
+      if (++blocks === 1) throw new Error('Fixture dropped the reply after saving the block');
+      return envelope({ blocked: true });
+    },
+  }).open('pod_view');
+  const mounted = f.mount({ handle: { ...handle, subscribe: undefined }, challengeContext: { viewerMemberId: 'member_b', members: [] } });
+  await mounted.ready;
+  viewButton(f.root, 'Private invitation').click(); await settleView();
+  const block = viewButton(f.root, 'Block new meetup invitations');
+  block.focus(); block.click(); await settleView();
+  assert.equal(blocked, true);
+  const panel = f.root.querySelector('fieldset');
+  assert.match(panel.textContent, /My profile → Settings → Blocked meetup invitations/);
+  assert.match(f.document.activeElement.textContent, /Could not confirm/);
+  assert.equal(viewButton(panel, 'Retry same invitation update').hidden, true);
+  assert.equal(block.hidden, true);
+  blocked = false;
+  await assert.rejects(handle.retry(), { code: 'POD_GROUP_BUSY' });
+  block.click(); await settleView();
+  assert.equal(blocked, false);
+  assert.equal(blocks, 1);
+  viewButton(panel, 'Interested').click(); await settleView();
+  assert.match(panel.textContent, /You marked yourself interested/);
+  viewButton(panel, 'Close invitation').click();
+  viewButton(f.root, 'Private invitation').click(); await settleView();
+  viewButton(f.root, 'Block new meetup invitations').click(); await settleView();
+  assert.equal(blocks, 2);
+  assert.equal(blocked, true);
+  assert.match(f.root.textContent, /New meetup invitations from this organizer are blocked/);
+  mounted.close();
+});
+
 function bufferedMessagesFixture(entries, { rowHeight = 180, ...options } = {}) {
   const f = viewFixture(entries, options), frames = new Map(); let sequence = 0;
   f.root.className = 'competition-content'; f.root.getBoundingClientRect = () => ({ top: 0, bottom: 600 });
@@ -1154,6 +1413,102 @@ for (const holdWrite of [false, true]) {
   });
 }
 
+test('Updates opens the selected meetup with its existing actions and returns to the same invitation row', async () => {
+  const { mountCommunityUpdatesFlow } = await import('./community-updates-flow.mjs');
+  const f = viewFixture(), entry = viewEntry('e', 'Canonical meetup', { kind: 'meetup', isMine: false });
+  const participation = { memberId: 'member_viewer', state: 'invited', version: 2 };
+  const lease = { status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const selection = { targetAccountId: lease.targetAccountId, data: { kind: 'pod-invitation', podId: 'pod_view', planId: entry.id, planRevision: 1,
+    invitationId: 'inv_' + 'a'.repeat(64), entry, participation } };
+  const notice = { id: 'notice_' + 'a'.repeat(64), kind: 'pod-invitation', podId: 'pod_view', createdAt: 1000, read: false };
+  const page = { targetAccountId: lease.targetAccountId, data: { items: [notice], nextCursor: null } };
+  const payloads = [], podRequests = createPodGroupRequest({ getAccountAccess() { throw Error('Unexpected account recapture'); },
+    isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'fixture',
+    async fetchImpl(url, options) {
+      payloads.push([url, JSON.parse(options.body)]);
+      return new Response(JSON.stringify({ targetAccountId: lease.targetAccountId, data: { ...participation, state: 'interested', version: 3,
+        planId: entry.id, planRevision: entry.revision, podId: 'pod_view' } }), { status: 200 });
+    } });
+  let current = true, stale = false, opens = 0, updatesEnabled = false;
+  const owner = mountCommunityUpdatesFlow({ root: f.root, podNames: new Map([['pod_view', 'Friday Pod']]), invitationRequests: podRequests,
+    inboxRequests: { open: () => ({ opened: Promise.resolve(page), isCurrent: () => current, pinnedLease: () => lease,
+      close() { current = false; }, history: async () => page, markRead: async () => {},
+      preferences: async () => ({ data: { preferences: { mode: 'quiet', ownPostReplies: true, pods: { pod_view: { privateInvitations: updatesEnabled } } },
+        privateInvitationsAvailable: true } }),
+      async setPreferences(change) { assert.deepEqual(change, { podId: 'pod_view', privateInvitations: true }); updatesEnabled = true; },
+      async openNotice(id) {
+        opens++; assert.equal(id, notice.id);
+        if (stale) throw Object.assign(new Error('Unavailable'), { code: 'UPDATES_TARGET_UNAVAILABLE' });
+        return selection;
+      },
+    }) } });
+  await owner.ready;
+  viewButton(f.root, 'Load update settings').click(); await settleView();
+  let checkbox = viewField(f.root, 'Private invitation updates from Friday Pod');
+  assert.equal(checkbox.checked, false); checkbox.checked = true; checkbox.dispatchEvent({ type: 'change' }); await settleView();
+  checkbox = viewField(f.root, 'Private invitation updates from Friday Pod'); assert.equal(checkbox.checked, true);
+  f.root.scrollTop = 63;
+  viewButton(f.root, 'Open invitation').click(); await settleView();
+  assert.match(f.root.textContent, /Canonical meetup/);
+  assert.ok(viewButton(f.root, 'Back to Updates'));
+  assert.equal(f.root.querySelector('form'), null);
+  viewButton(f.root, 'Interested').click(); await new Promise(done => setImmediate(done));
+  assert.equal(payloads.length, 1);
+  assert.equal(payloads[0][1].expectedVersion, 2);
+  assert.equal(payloads[0][1].targetAccountId, lease.targetAccountId);
+  assert.match(f.root.textContent, /You marked yourself interested/);
+  stale = true; viewButton(f.root, 'Check invitation').click(); await settleView();
+  assert.equal(opens, 2);
+  assert.ok(viewButton(f.root, 'Open invitation'));
+  assert.equal(f.document.activeElement.tagName, 'LI'); assert.equal(f.root.scrollTop, 63);
+  assert.doesNotMatch(f.root.textContent, /Canonical meetup/);
+  owner.close();
+});
+
+test('private live refresh preserves the reply composer and reconnects a queued manual refresh', async () => {
+  const { root, document } = viewFixture();
+  const discussions = document.createElement('section'), trigger = document.createElement('button');
+  discussions.append(trigger); root.append(discussions);
+  const id = 'challenge_' + 'a'.repeat(64), content = viewMeeting('Private Friday plan');
+  const streamHooks = [], held = deferredView();
+  const remote = { id: 'challenge_reply_' + 'b'.repeat(64), text: 'A new private reply', createdAt: 10, isMine: false };
+  const thread = replies => ({ data: { id, role: 'recipient', plan: { id: viewId('meetup', 'f'), revision: 1, content }, replies } });
+  let reads = 0, writes = 0;
+  const api = {
+    pending: async () => ({ data: { items: [{ id, role: 'recipient', title: content.title, memberId: 'member_sender', startsAt: content.startsAt }] } }),
+    open: () => (++reads === 2 ? held.promise : Promise.resolve(thread(reads > 2 ? [remote] : []))),
+    reply: async () => { writes++; },
+    subscribe(_id, hooks) { streamHooks.push(hooks); return { close() {} }; },
+  };
+  const view = createPodFriendlyChallengesView({ root, discussions, api, members: [], live: () => true, createId: () => 'live_reply_local' });
+  view.pending(trigger); await settleView();
+  viewButton(root, content.title).click(); await settleView();
+  const input = viewField(root, 'Reply');
+  input.value = 'Keep this draft'; input.focus(); input.setSelectionRange(4, 8);
+  input.dispatchEvent({ type: 'compositionstart' });
+  input.dispatchEvent({ type: 'input' });
+  streamHooks[0].onRefresh();
+  await settleView();
+  streamHooks[0].onUnavailable();
+  viewButton(root, 'Refresh thread').click(); await settleView();
+  held.resolve(thread([remote]));
+  await settleView();
+  assert.equal(streamHooks.length, 2);
+  assert.equal(viewField(root, 'Reply'), input);
+  assert.equal(document.activeElement, input);
+  assert.equal(input.value, 'Keep this draft');
+  assert.equal(input.selectionStart, 4);
+  assert.equal(input.selectionEnd, 8);
+  assert.ok(root.textContent.includes(remote.text));
+  input.form.requestSubmit(); await settleView();
+  assert.equal(writes, 0);
+  streamHooks[1].onClosed();
+  assert.ok(root.textContent.includes('This challenge is unavailable.'));
+  assert.ok(!root.textContent.includes(remote.text));
+  assert.equal(input.isConnected, false);
+  view.close();
+});
+
 function postScreen(f) { return f.root.querySelector('.pod-post-compose'); }
 function screenBack(f) { return viewButton(postScreen(f), 'Back'); }
 function confirmedPost(text, letter = 'c') { return { targetAccountId: 'acct_viewer', data: { podId: 'pod_view', entry: {
@@ -1174,15 +1529,6 @@ test('compose screen Back preserves the field draft selection reader and live mo
   viewButton(f.root, 'Share a post').click();
   assert.equal(viewField(f.root, 'Post'), field); assert.deepEqual([field.selectionStart, field.selectionEnd], [3, 8]);
   mounted.close();
-});
-
-test('compose screen consumes the enclosing Back before allowing the Pod to close', async () => {
-  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
-  assert.equal(mounted.blocksBack(), false);
-  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Keep enclosing Back draft';
-  assert.equal(mounted.blocksBack(), true); assert.equal(postScreen(f).hidden, true);
-  assert.equal(field.value, 'Keep enclosing Back draft'); assert.equal(f.calls.close, 0);
-  assert.equal(mounted.blocksBack(), false); mounted.close();
 });
 
 test('compose screen confirmed Post reveals its canonical row without a history reload even after touch blur', async () => {
@@ -1291,4 +1637,259 @@ test('compose screen privacy retirement wipes both panels and ignores late ackno
   held.resolve(confirmedPost('PRIVATE_COMPOSE_BODY')); await settleView();
   assert.equal(f.root.children.length, 0); assert.equal(f.root.textContent.includes('PRIVATE_COMPOSE_BODY'), false);
   assert.equal(f.calls.create.length, 1); mounted.close();
+});
+
+
+test('compose screen consumes the enclosing Back before allowing the Pod to close', async () => {
+  const f = viewFixture(), mounted = f.mount({ discussions: true }); await mounted.ready;
+  assert.equal(mounted.blocksBack(), false);
+  viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Keep enclosing Back draft';
+  assert.equal(mounted.blocksBack(), true); assert.equal(postScreen(f).hidden, true);
+  assert.equal(field.value, 'Keep enclosing Back draft'); assert.equal(f.calls.close, 0);
+  assert.equal(mounted.blocksBack(), false); mounted.close();
+});
+
+const privatePreview = { source: { name: 'Friday Pod' }, meetup: { title: 'Friday game', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' } };
+const privatePointer = { sourcePodId: 'pod_private', id: 'challenge_' + 'a'.repeat(64) };
+function privateViewFixture({ source, paused = false, root: suppliedRoot, isForeground, onUnavailable } = {}) {
+  const doc = suppliedRoot?.ownerDocument ?? new ViewDocument(), root = suppliedRoot ?? doc.createElement('div'); if (!root.isConnected) doc.body.append(root);
+  const calls = []; let active = true;
+  const handle = { opened: Promise.resolve({ enabled: true, newInvitesEnabled: !paused }), isCurrent: () => active, close() { active = false; }, hasUncertain: () => false };
+  const answer = (method, data) => { handle[method] = async input => { calls.push([method, structuredClone(input)]); return { data: structuredClone(data) }; }; };
+  answer('pending', { items: [], nextCursor: null }); answer('preflight', { preview: privatePreview });
+  answer('prepareRequest', { preview: privatePreview, preparedAction: 'request_opaque' });
+  answer('commitRequest', { preview: privatePreview, requestCode: 'tc1.fixture' });
+  answer('reviewRequest', { preview: privatePreview });
+  answer('prepareApproval', { preview: privatePreview, preparedAction: 'approval_opaque', ownReference: { sourcePodId: 'pod_private', contactId: 'b'.repeat(64) } });
+  answer('commitApproval', { preview: privatePreview, approvalCode: 'ta1.fixture', ownReference: { sourcePodId: 'pod_private', contactId: 'b'.repeat(64) } });
+  answer('reviewApproval', { preview: privatePreview, privateLabel: 'A friend' });
+  answer('prepareSend', { preview: privatePreview, privateLabel: 'A friend', preparedAction: 'send_opaque' });
+  answer('commitSend', privatePointer);
+  answer('openThread', { ...privatePointer, role: 'recipient', preview: privatePreview, replies: [] });
+  let serial = 0, backs = 0;
+  const view = mountPrivateChallengeView({ root, handle, source, isForeground, onUnavailable, createId: () => 'private_view_' + ++serial, onBack: () => backs++ });
+  return { doc, root, handle, view, calls, answer, backs: () => backs };
+}
+test('private source review requires explicit Send after chosen-label preview', async () => {
+  const f = privateViewFixture({ source: { sourcePodId: 'pod_private', planId: 'plan_' + 'c'.repeat(64), planRevision: 1 } }); await f.view.ready;
+  viewField(f.root, 'Approval code').value = 'ta1.fixture'; viewButton(f.root, 'Review approval').click(); await settleView();
+  assert.match(f.root.textContent, /A friend/); assert.equal(f.calls.some(([method]) => method === 'commitSend'), false);
+  viewButton(f.root, 'Send challenge').click(); await settleView();
+  assert.equal(f.calls.filter(([method]) => method === 'commitSend').length, 1);
+});
+test('private recipient can review and deliberately approve without any Pod context', async () => {
+  const f = privateViewFixture(); await f.view.ready;
+  viewField(f.root, 'Request code').value = 'tc1.fixture'; viewButton(f.root, 'Review request').click(); await settleView();
+  const label = viewField(f.root, 'Name this Pod will see'); label.value = 'A friend';
+  viewButton(f.root, 'Review permission').click(); await settleView();
+  assert.equal(f.calls.some(([method]) => method === 'commitApproval'), false);
+  assert.match(f.root.textContent, /does not join|doesn’t join|does not reserve/);
+  viewButton(f.root, 'Allow this Pod').click(); await settleView();
+  assert.equal(f.calls.filter(([method]) => method === 'commitApproval').length, 1);
+  assert.equal(viewField(f.root, 'Approval code').value, 'ta1.fixture');
+});
+test('private reply draft survives Back and refresh without replacing its focused textarea or submitting IME', async () => {
+  const f = privateViewFixture(); f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const field = viewField(f.root, 'Reply'); field.value = 'Keep this draft'; field.dispatchEvent({ type: 'input' }); field.focus(); field.setSelectionRange(4, 4);
+  viewButton(f.root, 'Refresh replies').click(); await settleView();
+  assert.equal(viewField(f.root, 'Reply'), field); assert.equal(f.doc.activeElement, field); assert.equal(field.selectionStart, 4);
+  field.dispatchEvent({ type: 'compositionstart' }); field.form.requestSubmit(); await settleView();
+  assert.equal(f.calls.some(([method]) => method === 'reply'), false); field.dispatchEvent({ type: 'compositionend' });
+  f.view.back(); await settleView(); viewButton(f.root, 'Open challenge').click(); await settleView();
+  assert.equal(viewField(f.root, 'Reply').value, 'Keep this draft'); f.view.close(); assert.equal(f.root.textContent, '');
+});
+test('private paused mode leaves pending available and hides new approval controls', async () => {
+  const f = privateViewFixture({ paused: true }); await f.view.ready;
+  assert.equal(viewField(f.root, 'Request code'), undefined); assert.ok(viewButton(f.root, 'Refresh challenges'));
+  assert.match(f.root.textContent, /paused/); assert.equal(f.calls.some(([method]) => method === 'prepareApproval'), false);
+});
+test('observed private thread denial removes cached peer content and permits own draft discard', async () => {
+  const f = privateViewFixture(); f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  f.answer('openThread', { ...privatePointer, role: 'recipient', preview: privatePreview, replies: [{ id: 'reply', text: 'PRIVATE PEER TEXT', isMine: false }] });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'My unsent draft'; input.dispatchEvent({ type: 'input' });
+  f.handle.openThread = async () => { throw { code: 'PRIVATE_CHALLENGE_NOT_FOUND' }; };
+  viewButton(f.root, 'Refresh replies').click(); await settleView();
+  assert.doesNotMatch(f.root.textContent, /PRIVATE PEER TEXT|Friday Pod|Friday game/);
+  assert.equal(viewField(f.root, 'Reply'), undefined); assert.equal(f.view.hasDrafts(), true);
+  viewButton(f.root, 'Discard draft and leave').click(); assert.equal(f.backs(), 1); assert.equal(f.view.hasDrafts(), false);
+});
+test('uncertain reply denial clears peers and a later ACK cannot restore them', async () => {
+  const f = privateViewFixture(); f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  f.answer('openThread', { ...privatePointer, role: 'recipient', preview: privatePreview, replies: [{ id: 'reply', text: 'PRIVATE PEER TEXT', isMine: false }] });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Own reply\n'; input.dispatchEvent({ type: 'input' });
+  f.handle.reply = async () => { throw { code: 'PRIVATE_CHALLENGE_UNKNOWN', observedUnavailable: true }; };
+  f.handle.retry = async () => ({ data: { ...privatePointer, reply: { id: 'new_reply', text: 'Own reply\n', isMine: true } } });
+  viewButton(f.root, 'Post reply').click(); await settleView();
+  assert.doesNotMatch(f.root.textContent, /PRIVATE PEER TEXT|Friday Pod/);
+  viewButton(f.root, 'Retry same request').click(); await settleView();
+  assert.doesNotMatch(f.root.textContent, /PRIVATE PEER TEXT|Friday Pod/); assert.equal(f.view.hasDrafts(), false);
+});
+test('private full denial after observed unavailable settles retry without restoring peers', async () => {
+  const f = privateViewFixture(); let pending = false;
+  f.handle.hasUncertain = () => pending;
+  f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  f.answer('openThread', { ...privatePointer, role: 'recipient', preview: privatePreview,
+    replies: [{ id: 'reply', text: 'PRIVATE PEER TEXT', isMine: false }] });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'My unsent draft'; input.dispatchEvent({ type: 'input' });
+  f.handle.reply = async () => { pending = true; throw { code: 'PRIVATE_CHALLENGE_UNKNOWN', observedUnavailable: true }; };
+  f.handle.retry = async () => { pending = false; throw { code: 'PRIVATE_CHALLENGE_FULL' }; };
+  viewButton(f.root, 'Post reply').click(); await settleView();
+  assert.equal(f.root.textContent.includes('PRIVATE PEER TEXT'), false);
+  assert.equal(viewButton(f.root, 'Retry same request').hidden, false);
+  viewButton(f.root, 'Retry same request').click(); await settleView();
+  assert.equal(f.handle.hasUncertain(), false);
+  assert.equal(viewButton(f.root, 'Retry same request').hidden, true);
+  assert.equal(f.root.textContent.includes('PRIVATE PEER TEXT'), false);
+  assert.equal(f.root.textContent.includes('Friday Pod'), false);
+  assert.equal(viewField(f.root, 'Your unsent draft').value, 'My unsent draft');
+  f.view.back(); await settleView();
+  assert.equal(f.root.textContent.includes('Finish or retry'), false);
+});
+test('private home permits draft discard after a challenge disappears from pending', async () => {
+  const f = privateViewFixture(); f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Own draft'; input.dispatchEvent({ type: 'input' });
+  f.answer('pending', { items: [], nextCursor: null }); f.view.back(); await settleView();
+  viewButton(f.root, 'Discard reply drafts and leave').click(); assert.equal(f.backs(), 1);
+});
+test('account private source entry waits for preflight and restores the mounted Discussions draft and anchor', async () => {
+  const row = viewEntry('a', 'Source meetup', { kind: 'meetup' }), f = viewFixture([row]), gate = deferredView(), calls = [];
+  let probeClosed = 0, childClosed = 0;
+  const privateChallenges = { sourcePodId: 'pod_view', probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }),
+    isCurrent: () => true, close: () => probeClosed++, preflight: input => { calls.push(input); return gate.promise; } }),
+    mount(options) {
+      assert.deepEqual(options.source, { sourcePodId: 'pod_view', planId: row.id, planRevision: row.revision });
+      const child = f.document.createElement('section'); child.textContent = 'Private source'; f.root.append(child);
+      return { close() { childClosed++; child.remove(); }, back() { options.onBack(); return true; }, hasDrafts: () => false };
+    } };
+  const mounted = f.mount({ discussions: true, privateChallenges }); await mounted.ready; await settleView();
+  const trigger = viewButton(f.root, 'Challenge a player as this Pod'); assert.equal(trigger.hidden, true);
+  assert.deepEqual(calls, [{ sourcePodId: 'pod_view', planId: row.id, planRevision: row.revision }]);
+  gate.resolve({ data: { preview: privatePreview } }); await settleView(); assert.equal(trigger.hidden, false);
+  const draft = viewField(f.root, 'Post'); draft.value = 'Keep parent draft'; draft.dispatchEvent({ type: 'input' });
+  f.root.scrollTop = 700; trigger.focus(); trigger.click(); assert.equal(f.calls.close, 0);
+  assert.equal(mounted.blocksBack(), true); assert.equal(draft.value, 'Keep parent draft'); assert.equal(f.root.scrollTop, 700);
+  assert.equal(f.document.activeElement, trigger); assert.equal(childClosed, 1); mounted.close(); assert.equal(probeClosed, 1);
+});
+for (const outcome of ['success', 'unknown']) test(`private source draft and held ${outcome} survive a visibility change in the same parent`, async () => {
+  const row = viewEntry('a', 'Private source', { kind: 'meetup' }), f = viewFixture([row]), gate = deferredView(); let child;
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {}, preflight: async () => ({}) }),
+    mount(options) { child = privateViewFixture(options); return child.view; } } });
+  await mounted.ready; await settleView(); viewButton(f.root, 'Challenge a player as this Pod').click(); await settleView();
+  const input = viewField(f.root, 'Approval code'); input.value = 'Own approval draft'; input.dispatchEvent({ type: 'input' });
+  f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(f.calls.close, 0); assert.equal(mounted.hasPrivateChallenge(), true);
+  assert.equal(viewField(f.root, 'Approval code'), input); assert.equal(input.value, 'Own approval draft');
+  f.document.hidden = false; f.document.visibilityState = 'visible'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  viewButton(f.root, 'Prepare request code').click(); await settleView();
+  child.handle.commitRequest = () => gate.promise;
+  viewButton(f.root, 'Create request code').click(); await settleView();
+  f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  if (outcome === 'success') gate.resolve({ data: { preview: privatePreview, requestCode: 'tc1.saved' } });
+  else gate.reject({ code: 'PRIVATE_CHALLENGE_UNKNOWN' });
+  await settleView();
+  assert.equal(f.calls.close, 0); assert.equal(child.handle.isCurrent(), true);
+  if (outcome === 'success') assert.equal(viewField(f.root, 'Request code').value, 'tc1.saved');
+  else { const panel = f.root.querySelector('.pod-private-challenges'); assert.equal(viewButton(panel, 'Retry same request').hidden, false); assert.match(panel.textContent, /may have worked/); }
+  f.document.hidden = false; f.document.visibilityState = 'visible'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(f.calls.close, 0); mounted.close(); assert.equal(child.handle.isCurrent(), false);
+});
+
+test('private child pauses new parent preflights until Back while held results can settle', async () => {
+  const own = 'abc'.split('').map(letter => viewEntry(letter, letter, { kind: 'meetup' })), f = viewFixture(own), reads = [];
+  f.handle.friendly = {}; f.handle.podToPod = { preflight(input) { const gate = deferredView(); reads.push({ input, gate }); return gate.promise; } };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' },
+    privateChallenges: { sourcePodId: 'pod_view',
+      probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {}, preflight: async () => ({}) }),
+      mount: options => ({ close() {}, hasDrafts: () => false, back() { options.onBack(); return true; } }) } });
+  await mounted.ready; await settleView(); assert.equal(reads.length, 2);
+  viewButton(f.root, 'Challenge a player as this Pod').click();
+  f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  for (const read of reads.slice()) read.gate.resolve({ data: { podId: 'pod_view', ...read.input, eligible: true } });
+  await settleView(); assert.equal(reads.length, 2); assert.equal(f.calls.close, 0);
+  f.document.hidden = false; f.document.visibilityState = 'visible'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(mounted.blocksBack(), true); await settleView(); assert.equal(reads.length, 3);
+  reads[2].gate.resolve({ data: { podId: 'pod_view', ...reads[2].input, eligible: true } }); await settleView();
+  assert.equal(descendants(f.root).filter(node => node.dataset.privateRepresentedChallengePlan && !node.hidden).length, 3); mounted.close();
+});
+
+for (const retired of [false, true]) test(`held parent history leaves the hidden private child ${retired ? 'retired' : 'and its draft intact'}`, async () => {
+  const row = viewEntry('a', 'Private source', { kind: 'meetup' }), f = viewFixture([row], { nextCursor: 'older' }), gate = deferredView(); let child;
+  f.behavior.history = () => gate.promise;
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {}, preflight: async () => ({}) }),
+    mount(options) { child = privateViewFixture(options); return child.view; } } });
+  await mounted.ready; await settleView(); viewButton(f.root, 'Load older').click(); await settleView();
+  assert.equal(f.calls.history.length, 1); viewButton(f.root, 'Challenge a player as this Pod').click(); await settleView();
+  const input = viewField(f.root, 'Approval code'); input.value = 'Own child draft'; input.dispatchEvent({ type: 'input' });
+  f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  if (retired) { f.setCurrent(false); f.document.dispatchEvent({ type: 'visibilitychange' }); }
+  gate.resolve(viewDTO([viewEntry('b', 'Late parent history')])); await settleView();
+  if (retired) { assert.equal(f.root.textContent, ''); assert.equal(child.handle.isCurrent(), false); }
+  else { assert.equal(f.calls.close, 0); assert.equal(viewField(f.root, 'Approval code'), input); assert.equal(input.value, 'Own child draft');
+    assert.ok(f.root.textContent.includes('Late parent history')); assert.equal(mounted.hasPrivateChallenge(), true); }
+  mounted.close();
+});
+
+for (const retirement of ['account', 'pagehide']) test(`hidden private child clears on ${retirement} and rejects a late result`, async () => {
+  const row = viewEntry('a', 'Old private source', { kind: 'meetup' }), f = viewFixture([row]), gate = deferredView(); let child;
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {}, preflight: async () => ({}) }),
+    mount(options) { child = privateViewFixture(options); return child.view; } } });
+  await mounted.ready; await settleView(); viewButton(f.root, 'Challenge a player as this Pod').click(); await settleView();
+  child.handle.prepareRequest = () => gate.promise; viewButton(f.root, 'Prepare request code').click(); await settleView();
+  f.document.hidden = true; f.document.visibilityState = 'hidden'; f.document.dispatchEvent({ type: 'visibilitychange' });
+  assert.equal(f.calls.close, 0);
+  if (retirement === 'account') { f.setCurrent(false); f.document.dispatchEvent({ type: 'visibilitychange' }); }
+  else f.document.defaultView.dispatchEvent({ type: 'pagehide' });
+  assert.equal(f.calls.close, 1); assert.equal(child.handle.isCurrent(), false); assert.equal(f.root.textContent, '');
+  gate.resolve({ data: { preview: privatePreview, preparedAction: 'late_private' } }); await settleView();
+  assert.equal(f.root.textContent, '');
+});
+
+test('private child observed account replacement retires the retained Discussions parent', async () => {
+  const row = viewEntry('a', 'Private old account', { kind: 'meetup' }), f = viewFixture([row]); let child;
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {}, preflight: async () => ({}) }),
+    mount(options) { child = options; return { close() {}, back: () => true, hasDrafts: () => false }; } } });
+  await mounted.ready; await settleView(); viewButton(f.root, 'Challenge a player as this Pod').click();
+  child.onUnavailable('PRIVATE_CHALLENGE_STALE'); assert.equal(f.calls.close, 1); assert.equal(f.root.textContent, '');
+});
+test('private source probe observed account replacement retires the Discussions parent', async () => {
+  const f = viewFixture([viewEntry('a', 'Private old account', { kind: 'meetup' })]);
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true, close() {},
+      preflight: async () => { throw { code: 'PRIVATE_CHALLENGE_STALE' }; } }), mount() { assert.fail('Stale actor entered private child'); } } });
+  await mounted.ready; await settleView(); assert.equal(f.calls.close, 1); assert.equal(f.root.textContent, '');
+});
+for (const code of ['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE']) test('private initial capability ' + code + ' retires the Discussions parent', async () => {
+  const f = viewFixture([viewEntry('a', 'Private old account', { kind: 'meetup' })]);
+  const mounted = f.mount({ discussions: true, privateChallenges: { sourcePodId: 'pod_view',
+    probe: () => ({ opened: Promise.reject({ code }), isCurrent: () => false, close() {} }), mount() { assert.fail('Retired actor entered private child'); } } });
+  await mounted.ready; await settleView(); assert.equal(f.calls.close, 1); assert.equal(f.root.textContent, '');
+});
+test('full private thread keeps retained replies and refresh without a new reply composer', async () => {
+  const f = privateViewFixture(), replies = Array.from({ length: 40 }, (_, i) => ({ id: 'full_reply_' + i, text: 'Retained reply ' + i, isMine: i % 2 === 0 }));
+  f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  f.answer('openThread', { ...privatePointer, role: 'recipient', preview: privatePreview, replies });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  assert.equal(Boolean(viewField(f.root, 'Reply')), false); assert.equal(Boolean(viewButton(f.root, 'Post reply')), false);
+  assert.ok(viewButton(f.root, 'Refresh replies')); assert.match(f.root.textContent, /40.reply limit/);
+  assert.equal(f.root.querySelectorAll('article').length, 40);
+});
+test('a raced full private thread preserves its own unsent draft with an explicit discard path', async () => {
+  const f = privateViewFixture(); f.answer('pending', { items: [{ ...privatePointer, role: 'recipient', preview: privatePreview }], nextCursor: null });
+  await f.view.ready; viewButton(f.root, 'Open challenge').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Own unsent draft\n'; input.dispatchEvent({ type: 'input' }); input.focus();
+  f.handle.reply = async () => { throw { code: 'PRIVATE_CHALLENGE_FULL' }; };
+  viewButton(f.root, 'Post reply').click(); await settleView();
+  assert.equal(Boolean(viewButton(f.root, 'Post reply')), false); assert.equal(viewField(f.root, 'Your unsent draft').value, 'Own unsent draft\n');
+  assert.equal(f.root.contains(f.doc.activeElement), true);
+  assert.match(f.doc.activeElement.textContent, /40-reply limit/);
+  assert.equal(f.view.hasDrafts(), true); viewButton(f.root, 'Discard reply draft').click(); assert.equal(f.view.hasDrafts(), false);
 });

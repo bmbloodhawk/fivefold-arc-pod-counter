@@ -11,6 +11,7 @@ import { TrackerSetupLifecycle } from '../src/tracker-owned-service.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { createAccountDeletionWithCleanup } from '../src/account-cleanup-participants.js';
+import { CommunityInboxStore } from '../src/community-inbox-store.js';
 
 const subject = 'cleanup-fixture-subject', otherSubject = 'other-cleanup-fixture-subject';
 const journalPath = () => `account-history/deletions/${createHash('sha256').update(subject).digest('hex')}.json`;
@@ -37,11 +38,12 @@ async function fixture(t) {
   await setups.select(a, decks[1].deckId, 2);
   await setups.save(other, otherDeck.deckId, { revision: 0, definition: definition('KEEP other owner') });
   const registry = new PodGroupRegistry({ store, now: () => 1000 }), point = new PodGroupStore({ store, now: () => 1000 });
+  const inbox = new CommunityInboxStore({ store, now: () => 1000 });
   const competition = new Competitions({ store, now: () => 1000 });
   const intent = { deletionId: randomUUID(), targetAccountId: a };
-  const open = (overrides = {}) => createAccountDeletionWithCleanup({ accountHistory: history, competitionEraser: competition, registry, setups, now: () => 1000, ...overrides });
+  const open = (overrides = {}) => createAccountDeletionWithCleanup({ accountHistory: history, competitionEraser: competition, registry, setups, inbox, now: () => 1000, ...overrides });
   const publish = async (target, text) => { await registry.stage(target, { text }); await registry.publish(target, 1); };
-  return { rest, store, history, a, other, decks, setups, registry, point, competition, intent, open, publish };
+  return { rest, store, history, a, other, decks, setups, registry, point, competition, inbox, intent, open, publish };
 }
 
 test('cleanup backfills an actual completed v1 deletion and keeps the original timestamp and another owner', async t => {
@@ -62,7 +64,7 @@ test('cleanup backfills an actual completed v1 deletion and keeps the original t
   assert.deepEqual(await service.delete(subject, f.intent), complete);
   const { participants, ...retained } = (await f.store.read(journalPath())).operations[f.intent.deletionId];
   assert.deepEqual(retained, original);
-  for (const name of ['authorContent', 'trackerAccount']) {
+  for (const name of ['authorContent', 'trackerAccount', 'communityInbox']) {
     assert.deepEqual(participants[name], { participant: name, ...f.intent, erased: true });
   }
   const erased = await f.store.read(trackerSetupPath(f.a));
@@ -150,6 +152,7 @@ test('cleanup erases old A content after an actual Pod leave while retaining oth
 function freshService(f) {
   const history = new AccountHistory({ store: f.store }); history.existingAccount = () => assert.fail('Durable cleanup recaptured current mapping');
   return createAccountDeletionWithCleanup({ accountHistory: history, competitionEraser: new Competitions({ store: f.store }),
+    inbox: new CommunityInboxStore({ store: f.store }),
     registry: new PodGroupRegistry({ store: f.store }), setups: new TrackerSetupStore({ store: f.store,
       authorize: () => assert.fail('Terminal cleanup used ordinary source authority'),
     }), now: () => 1000 });
@@ -206,4 +209,96 @@ test('cleanup rejects actual tracker lifecycle wrong-kind wrong-ID or wrong-acco
       assert.equal(row.step, 1); assert.equal((await f.store.read(historyPath('accounts', f.a))).accountId, f.a);
     } finally { TrackerSetupLifecycle.prototype.erase = erase; }
   }
+});
+
+const inboxEvent = n => ({ kind: 'pod-reply', podId: 'pod_current', postId: 'post_' + 'a'.repeat(64),
+  replyId: 'comment_' + n.toString(16).padStart(64, '0'), attention: 'quiet' });
+
+test('inbox cleanup factory requires a real inbox on the exact privacy store', async t => {
+  const f = await fixture(t);
+  assert.throws(() => f.open({ inbox: undefined }), TypeError);
+  assert.throws(() => f.open({ inbox: { eraseAccount: async () => ({ erased: true }) } }), TypeError);
+  const otherStore = { read: async () => null, update: async () => null, page: async () => ({ items: [], nextCursor: null }) };
+  assert.throws(() => f.open({ inbox: new CommunityInboxStore({ store: otherStore }) }), TypeError);
+});
+
+test('inbox cleanup runs one real bounded batch and retains A mapping until fresh-service completion', { timeout: 15000 }, async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.store, now: () => 1000 });
+  for (let n = 1; n <= 23; n++) await inbox.append(f.a, inboxEvent(n));
+  const other = await inbox.append(f.other, inboxEvent(1)), erase = inbox.eraseAccount.bind(inbox); let calls = 0;
+  inbox.eraseAccount = async account => { calls++; assert.equal(account, f.a); return erase(account); };
+  await assert.rejects(f.open({ inbox }).delete(subject, f.intent), unavailable);
+  assert.equal(calls, 1);
+  const row = (await f.store.read(journalPath())).operations[f.intent.deletionId];
+  assert.equal(row.step, 1); assert.equal(row.participants.trackerAccount.erased, true);
+  assert.equal(Object.hasOwn(row.participants, 'communityInbox'), false);
+  assert.equal(await f.history.existingAccount(subject), f.a);
+  assert.equal((await f.store.read(historyPath('accounts', f.a))).accountId, f.a);
+  await assert.rejects(inbox.list(f.a), { code: 'INBOX_CLOSED' });
+  assert.deepEqual(await freshService(f).delete(subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  assert.equal(await f.history.existingAccount(subject), null);
+  assert.equal((await inbox.get(f.other, other.id)).read, false);
+});
+
+test('inbox cleanup rejects incomplete and extra acknowledgements before purge or mapping detach', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.store });
+  for (const result of [undefined, null, false, {}, { erased: false }, { erased: true, extra: true }]) {
+    inbox.eraseAccount = async () => result;
+    await assert.rejects(f.open({ inbox }).delete(subject, f.intent), unavailable);
+    const row = (await f.store.read(journalPath())).operations[f.intent.deletionId];
+    assert.equal(row.step, 1); assert.equal(row.participants.trackerAccount.erased, true);
+    assert.equal(Object.hasOwn(row.participants, 'communityInbox'), false);
+    assert.equal(await f.history.existingAccount(subject), f.a);
+    assert.equal((await f.store.read(historyPath('accounts', f.a))).accountId, f.a);
+  }
+});
+
+test('inbox cleanup resumes a completed v2 fixed-A journal beside a fresh B without repeating old owners', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.store }), notice = await inbox.append(f.a, inboxEvent(1));
+  const legacy = new AccountDeletion({ accountHistory: f.history, competitionEraser: f.competition, now: () => 900 });
+  await legacy.delete(subject, f.intent);
+  assert.deepEqual(await f.registry.eraseAuthor(f.a), { erased: true });
+  await f.setups.eraseAccount(f.a);
+  const original = (await f.store.read(journalPath())).operations[f.intent.deletionId];
+  const prior = Object.fromEntries(['authorContent', 'trackerAccount'].map(participant => [participant, { participant, ...f.intent, erased: true }]));
+  await f.store.update(journalPath(), current => ({ ...current, schemaVersion: 2, operations: {
+    ...current.operations, [f.intent.deletionId]: { ...original, participants: prior },
+  } }));
+  const b = await f.history.ensureAccount(subject), bNotice = await inbox.append(b, inboxEvent(1));
+  const profileB = await f.store.read(historyPath('accounts', b));
+  f.registry.eraseAuthor = f.setups.eraseAccount = () => assert.fail('Acknowledged old cleanup repeated');
+  assert.deepEqual(await f.open({ inbox }).delete(subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  const saved = await f.store.read(journalPath()); assert.equal(saved.schemaVersion, 3);
+  assert.deepEqual(saved.operations[f.intent.deletionId], { ...original, participants: { ...prior, communityInbox: { participant: 'communityInbox', ...f.intent, erased: true } } });
+  await assert.rejects(inbox.get(f.a, notice.id), { code: 'INBOX_CLOSED' });
+  assert.equal((await inbox.get(b, bNotice.id)).read, false);
+  assert.equal(await f.history.existingAccount(subject), b);
+  assert.deepEqual(await f.store.read(historyPath('accounts', b)), profileB);
+});
+
+for (const phase of ['erase', 'receipt']) test(`inbox cleanup recovers a real lost ${phase} ACK before personal purge`, async t => {
+  const f = await fixture(t), notice = await f.inbox.append(f.a, inboxEvent(1));
+  const erase = f.inbox.eraseAccount.bind(f.inbox), update = f.store.update.bind(f.store); let lost = false;
+  if (phase === 'erase') f.inbox.eraseAccount = async account => {
+    const result = await erase(account);
+    if (!lost) { lost = true; throw new Error('Lost inbox erase ACK'); }
+    return result;
+  };
+  else f.store.update = async (path, change) => {
+    const result = await update(path, change);
+    if (!lost && path === journalPath() && result.operations[f.intent.deletionId].participants?.communityInbox) {
+      lost = true; throw new Error('Lost inbox participant ACK');
+    }
+    return result;
+  };
+  await assert.rejects(f.open().delete(subject, f.intent), unavailable);
+  assert.equal(lost, true);
+  const row = (await f.store.read(journalPath())).operations[f.intent.deletionId];
+  assert.equal(row.step, 1); assert.equal(Boolean(row.participants.communityInbox), phase === 'receipt');
+  assert.equal(await f.history.existingAccount(subject), f.a);
+  assert.equal((await f.store.read(historyPath('accounts', f.a))).accountId, f.a);
+  await assert.rejects(f.inbox.get(f.a, notice.id), { code: 'INBOX_CLOSED' });
+  f.store.update = update;
+  assert.deepEqual(await freshService(f).delete(subject, f.intent), { ...f.intent, step: 5, status: 'complete' });
+  assert.equal(await f.history.existingAccount(subject), null);
 });

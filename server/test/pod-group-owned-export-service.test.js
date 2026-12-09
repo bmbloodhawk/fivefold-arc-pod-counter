@@ -272,6 +272,41 @@ test('retained placement observer reads only its original locator and detects ex
   assert.equal(await f.point.isRetained(scope, { id: entry.id, key: key(entry) }), false);
 });
 
+for (const [retention, closure, podFailure = false] of [['retained', null], ['retained', 'author'], ['retained', 'reference'],
+  ['erased', null], ['missing', null], ['malformed', null], ['erased', 'reference'], ['failure', null], ['failure', 'author'], ['failure', 'author', true]])
+test(`published resolution checks terminal references after ${retention}, ${closure ?? 'healthy'}${podFailure ? ', final Pod I/O failure' : ''}`, { timeout: 5000 }, async t => {
+  const f = await fixture(), value = f.scope(), entry = await f.publish(value), path = locator(value);
+  const original = structuredClone(f.store.values.get(path));
+  const held = holdOnce(t, PodGroupStore.prototype, 'isRetained', input => input.podId === value.podId && input.createRequestId === value.createRequestId, false);
+  f.store.write = f.store.update = () => assert.fail('Published resolution wrote data.');
+  const running = f.registry.resolvePublished(value.podId, entry.id).then(result => ({ result }), error => ({ error }));
+  await held.entered;
+  const namespace = `author_${digest(value.ownerId)}`, podHead = `pod-group-registry-v1/${value.podId}/head.json`;
+  if (retention === 'erased') f.store.values.set(path, { schemaVersion: 1, state: 'erased', key: original.key });
+  else if (retention === 'missing') f.store.values.delete(path);
+  else if (retention === 'malformed') f.store.values.set(path, { ...original, extra: 'PRIVATE' });
+  if (closure === 'author') f.store.values.set(`pod-group-registry-v1/${namespace}/head.json`, { schemaVersion: 1, state: 'closed' });
+  else if (closure === 'reference') {
+    const id = ref(value), peer = value.podId;
+    const row = f.store.values.get(`pod-group-registry-v1/${namespace}/buckets/${bucket(value)}.json`);
+    assert.ok(row?.refs[id]); row.refs[id] = { state: 'erased', peer, binding: digest({ namespace, id, peer }) };
+    assert.equal(f.store.values.get(`pod-group-registry-v1/${namespace}/head.json`).state, 'active');
+  }
+  const read = f.store.read.bind(f.store); let retentionFailed = false, podFailed = false;
+  if (retention === 'failure' || podFailure) f.store.read = async target => {
+    if (target === path) { retentionFailed = true; throw new Error('PRIVATE retention I/O failure'); }
+    if (podFailure && retentionFailed && target === podHead) { podFailed = true; throw new Error('PRIVATE final Pod I/O failure'); }
+    return read(target);
+  };
+  held.release(); const observed = await running;
+  if (podFailure) { assert.equal(observed.error?.code, 'GROUP_REGISTRY_STORAGE'); assert.equal(podFailed, true); }
+  else if (closure) assert.equal(observed.error?.code, 'GROUP_REGISTRY_CLOSED');
+  else if (retention === 'retained') { assert.equal(observed.error, undefined); assert.equal(observed.result.entry.id, entry.id); assert.deepEqual(observed.result.scope, value); }
+  else if (retention === 'erased') { assert.equal(observed.error, undefined); assert.equal(observed.result, null); }
+  else assert.equal(observed.error?.code, 'GROUP_REGISTRY_STORAGE');
+  if (retention === 'failure') assert.equal(retentionFailed, true);
+  if (observed.error) assert.equal(safe(podFailure || !closure ? 503 : 409)(observed.error), true);
+});
 test('malformed or unrelated original placement cannot authorize a locator read', async () => {
   const f = await fixture(), scope = f.scope(), entry = await f.publish(scope); f.store.reads = [];
   for (const observed of [{ id: entry.id, key: 'bad' }, { id: 'message_' + '0'.repeat(64), key: key(entry) },

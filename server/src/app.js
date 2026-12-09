@@ -8,6 +8,16 @@ import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
 import { podGroupRoute } from './pod-group-http.js';
+import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
+import { COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
+import { CommunityFriendlyChallengeDelivery } from './community-friendly-challenge-delivery.js';
+import { PodFriendlyChallenges } from './pod-friendly-challenge-service.js';
+import { PodPlayerToPodChallenges } from './pod-player-to-pod-challenge-service.js';
+import { PodToPlayerChallenges } from './pod-to-player-challenge-service.js';
+import { PodToPlayerActionEnvelope } from './pod-to-player-action-envelope.js';
+import { podToPlayerRoute } from './pod-to-player-http.js';
+import { PodScopedChallengeAccess } from './pod-scoped-challenge-access.js';
+import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
 import { createPodGroupLive } from './pod-group-live.js';
 import { podGroupExportRoute } from './pod-group-export-http.js';
 import { PodGroupOwnedExportService } from './pod-group-owned-export-service.js';
@@ -16,7 +26,19 @@ import { PodGroupService } from './pod-group-service.js';
 import { accountDeckRoute } from './account-decks-http.js';
 import { AccountDeletion } from './account-deletion.js';
 import { createAccountDeletionWithCleanup } from './account-cleanup-participants.js';
+import { CommunityInboxStore } from './community-inbox-store.js';
+import { CommunityInboxOwnedExportService } from './community-inbox-owned-export-service.js';
+import { communityInboxExportRoute } from './community-inbox-export-http.js';
+import { CommunityInboxService } from './community-inbox-service.js';
+import { CommunityReplyDelivery } from './community-reply-delivery.js';
+import { CommunityInvitationDelivery } from './community-invitation-delivery.js';
+import { CommunityMeetupAnnouncementDelivery } from './community-meetup-announcement-delivery.js';
+import { PodGameStorySources } from './pod-game-story.js';
+import { DeckFieldNoteSources } from './deck-field-note-sources.js';
+import { communityInboxRoute } from './community-inbox-http.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { meetupInvitationBlocksRoute } from './meetup-invitation-blocks-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2187,7 +2209,10 @@ function createPodConversationAdmission(now = Date.now) {
     if (minute !== current) { minute = current; total = 0; bySubject.clear(); }
     if (total >= 1200) return false;
     const budget = bySubject.get(subject) ?? { read: 0, write: 0 };
-    const category = ['open', 'history', 'subscribe', 'challengeState'].includes(operation) ? 'read' : 'write';
+    const category = ['open', 'history', 'subscribe', 'challengeState', 'attendanceState', 'reportQueue', 'reportOpen', 'openFriendlyChallenge',
+      'listFriendlyChallenges', 'openPlayerToPodChallenge', 'listPlayerToPodChallenges', 'reviewPlayerToPodRequest', 'reviewPlayerToPodApproval',
+      'privateChallengeCapability', 'privateChallengePreflight', 'privateChallengeRequestReview', 'privateChallengeApprovalReview',
+      'privateChallengePending', 'privateChallengeOpen'].includes(operation) ? 'read' : 'write';
     const limit = category === 'read' ? 60 : 20;
     if (budget[category] >= limit) return false;
     budget[category]++;
@@ -2195,6 +2220,24 @@ function createPodConversationAdmission(now = Date.now) {
     bySubject.set(subject, budget);
     return true;
   };
+}
+
+export function podFriendlyChallengesFromEnvironment(env) {
+  return env.APP_ENV === 'staging' && env.POD_CONVERSATION_MODE === 'on' && env.POD_FEED_MODE === 'on'
+    && env.POD_FRIENDLY_CHALLENGE_MODE === 'on';
+}
+export function podPlayerToPodHandoffFromEnvironment(env) {
+  return podFriendlyChallengesFromEnvironment(env) && env.POD_PLAYER_TO_POD_HANDOFF_MODE === 'on';
+}
+export function podToPodHandoffFromEnvironment(env) {
+  return podFriendlyChallengesFromEnvironment(env) && env.POD_POD_TO_POD_HANDOFF_MODE === 'on';
+}
+export function podToPlayerConfigurationFromEnvironment(env) {
+  const podToPlayerMode = env.APP_ENV === 'staging' && ['on', 'read'].includes(env.POD_POD_TO_PLAYER_MODE) ? env.POD_POD_TO_PLAYER_MODE : 'off';
+  if (podToPlayerMode === 'off') return { podToPlayerMode };
+  const value = env.POD_POD_TO_PLAYER_ACTION_KEY;
+  return { podToPlayerMode, podToPlayerActionKey: typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? Buffer.from(value, 'hex') : undefined,
+    podToPlayerActionKeyId: env.POD_POD_TO_PLAYER_ACTION_KEY_ID };
 }
 
 export function createRealtimeServer(options = {}) {
@@ -2207,7 +2250,8 @@ export function createRealtimeServer(options = {}) {
     environment: appEnv,
     now: options.now,
   });
-  const podPrivacyRequired = options.podContentPrivacy !== undefined;
+  const nominalPodToPlayerMode = ['on', 'read'].includes(options.podToPlayerMode) ? options.podToPlayerMode : 'off';
+  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off';
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
   const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
@@ -2278,14 +2322,71 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
-  const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && Boolean(competitionEraser && accountHistory && accountVerifier);
+  // Retention cleanup stays mounted independently of posting/inbox exposure.
+  const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
+  const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
+    && Boolean(competitionEraser && accountHistory && accountVerifier);
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
+  const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
+  const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);
+  const communityUpdatesDeliveryEnabled = communityUpdatesEnabled && options.communityUpdatesDeliveryEnabled !== false;
+  const communityUpdatesDeliveryPaused = communityUpdatesEnabled && !communityUpdatesDeliveryEnabled;
+  const admitCommunityUpdates = createPodConversationAdmission(options.now);
   const personalExportAuthority = podContentExport ? new ExistingAccountAuthority({ accountHistory }) : null;
   const conversationEnabled = options.podConversationEnabled === true && podPrivacyReady && Boolean(competitions);
   const challengeEnabled = conversationEnabled && options.podChallengesEnabled === true;
+  const scopedChallengeAccess = conversationEnabled && options.podScopedChallengeAccessEnabled === true
+    && competitions.podOwnershipEnabled && competitions.store === coordinateCompetitionWrites(registry.store)
+    ? new PodScopedChallengeAccess({ accountHistory, competitions, registry }) : null;
+  const invitationBlocks = podPrivacyReady ? new MeetupInvitationBlocks(accountHistory.store) : undefined;
+  const privateChallengeReady = nominalPodToPlayerMode !== 'off' && ['staging', 'test'].includes(appEnv) && podPrivacyReady
+    && competitions instanceof Competitions && competitions.store === coordinateCompetitionWrites(registry.store)
+    && competitionEraser.store === competitions.store
+    && typeof accountVerifier?.verify === 'function' && typeof accountHistory?.existingAccount === 'function'
+    && typeof accountHistory?.isAccountAvailable === 'function' && typeof accountHistory?.store?.read === 'function'
+    && typeof accountHistory?.store?.update === 'function';
+  const privateChallengeEnvelope = privateChallengeReady ? new PodToPlayerActionEnvelope({ enabled: true,
+    key: options.podToPlayerActionKey, keyId: options.podToPlayerActionKeyId }) : new PodToPlayerActionEnvelope();
+  const privateChallenges = privateChallengeEnvelope.enabled
+    ? new PodToPlayerChallenges({ accountHistory, competitions, registry, invitationBlocks }) : null;
+  const privateChallengeMode = privateChallenges ? nominalPodToPlayerMode : 'off';
   const feedEnabled = options.podFeedEnabled === true && podPrivacyReady && Boolean(competitions);
-  const podConversation = conversationEnabled || feedEnabled ? new PodGroupService({ accountHistory, competitions, registry }) : null;
+  const friendlyEnabled = scopedChallengeAccess && feedEnabled && options.podFriendlyChallengesEnabled === true;
+  const challengeDelivery = friendlyEnabled && communityUpdatesEnabled
+    ? new CommunityFriendlyChallengeDelivery({ registry, inbox: communityInbox, access: scopedChallengeAccess,
+      invitationBlocks, acceptNew: communityUpdatesDeliveryEnabled }) : undefined;
+  const friendlyChallenges = friendlyEnabled
+    ? new PodFriendlyChallenges({ access: scopedChallengeAccess, registry, invitationBlocks, challengeDelivery }) : null;
+  const playerToPodHandoffEnabled = Boolean(friendlyEnabled && options.podPlayerToPodHandoffEnabled === true);
+  const playerToPodFactoryEnabled = Boolean(friendlyEnabled && options.podPlayerToPodChallengesEnabled === true);
+  const playerToPodChallenges = playerToPodHandoffEnabled || playerToPodFactoryEnabled
+    ? new PodPlayerToPodChallenges({ accountHistory, competitions, registry, invitationBlocks, scopedChallengeAccess, handoffEnabled: playerToPodHandoffEnabled }) : null;
+  const podToPodHandoffEnabled = Boolean(friendlyEnabled && options.podToPodHandoffEnabled === true);
+  // The raw synthetic factory never advertises the browser handoff capability.
+  const podToPodChallenges = podToPodHandoffEnabled || friendlyEnabled && options.podToPodChallengesEnabled === true
+    ? new PodPlayerToPodChallenges({ accountHistory, competitions, registry, invitationBlocks, scopedChallengeAccess,
+      handoffEnabled: true, direction: 'pod-to-pod' }) : null;
+  const gameStoriesEnabled = feedEnabled && options.podGameStoriesEnabled === true;
+  const gameStories = gameStoriesEnabled ? new PodGameStorySources({ accountHistory }) : undefined;
+  const deckNotes = gameStoriesEnabled ? new DeckFieldNoteSources({ accountHistory }) : undefined;
+  // A delivery pause retains the exact opener and recovers existing jobs even
+  // when their original posting surfaces are hidden.
+  const replyDelivery = communityUpdatesEnabled && (feedEnabled || communityUpdatesDeliveryPaused)
+    ? new CommunityReplyDelivery({ registry, inbox: communityInbox, accountHistory, competitions, now: options.now,
+      acceptNew: communityUpdatesDeliveryEnabled }) : undefined;
+  const invitationDelivery = communityUpdatesEnabled && (challengeEnabled || communityUpdatesDeliveryPaused)
+    ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
+  const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
+    ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+  const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
+    replyDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
+    meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
+    invitationBlocks, gameStories, deckNotes, publishRemoval: event => podLive.publish(event) }) : null;
+  const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
+    groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
+  const admitMeetupBlocks = createPodConversationAdmission(options.now);
+  const admitPrivateChallenges = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2293,6 +2394,8 @@ export function createRealtimeServer(options = {}) {
     return accountVerifier.verify(token);
   };
   const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
+  const friendlyLive = createFriendlyChallengeLive({ service: friendlyChallenges, verifySubject: verifyPodSubject,
+    readJson, admit: admitPodConversation });
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation, enabled: surface => surface === 'discussions' ? feedEnabled && conversationEnabled
       : surface === 'feed' ? feedEnabled : conversationEnabled });
@@ -2415,15 +2518,36 @@ export function createRealtimeServer(options = {}) {
           authorize: () => feedbackKeyMatches(req.headers['x-feedback-portal-key']), readBody: limit => readJson(req,limit)});
         return json(res,response.status,response.data);
       }
+      if (url.pathname.startsWith('/api/community/private-challenges') || req.url.startsWith('/api/community/private-challenges')) {
+        const privateResponse = await podToPlayerRoute({ req, url, mode: privateChallengeMode, service: privateChallenges,
+          envelope: privateChallengeEnvelope, verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitPrivateChallenges });
+        if (privateResponse) return json(res, privateResponse.status, privateResponse.data, privateResponse.headers);
+      }
+      if (url.pathname.startsWith('/api/community/updates') || req.url.startsWith('/api/community/updates')) {
+        const updates = await communityInboxRoute({ req, url, enabled: communityUpdatesEnabled, service: communityUpdates,
+          verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitCommunityUpdates });
+        if (updates) {
+          if (updates.status === 204) { res.writeHead(204, updates.headers); return res.end(); }
+          return json(res, updates.status, updates.data, updates.headers);
+        }
+      }
       if (url.pathname.startsWith('/api/competitions/')) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
-          if (await podLive.route(req, res, url)) return;
-          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled,
+          if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
+          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
+            friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
           if (conversation) {
             json(res, conversation.status, conversation.data, conversation.headers);
+            if ([200, 201].includes(conversation.status)) {
+              const { podId, id, reply, declined, entry, removed, blocked } = conversation.data.data;
+              if (reply || declined === true) friendlyLive.challengeChanged(podId, id, declined === true);
+              if (entry?.kind === 'meetup' && (req.method === 'PATCH' || entry.content.status === 'cancelled')
+                || removed === true && id?.startsWith('plan_')) friendlyLive.meetupChanged(podId, entry?.id ?? id);
+              if (conversation.friendlyScopeChanged || blocked === true) friendlyLive.podChanged(podId);
+            }
             if ([200, 201].includes(conversation.status) && conversation.data.data.entry) {
               const { podId, entry } = conversation.data.data;
               podLive.publish({ podId, kind: entry.kind, id: entry.id, ...(entry.parentId ? { parentId: entry.parentId } : {}) });
@@ -2436,8 +2560,10 @@ export function createRealtimeServer(options = {}) {
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled });
+          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
         }
+        const changedPod = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})(?:\/members)?$/.exec(url.pathname);
+        if (changedPod && response.status === 200 && req.method !== 'GET') friendlyLive.podChanged(changedPod[1]);
         return await roomJson(res, response.status, response.data);
       }
       if (req.method === "GET" && url.pathname === "/health") return json(res, 200, {
@@ -2496,23 +2622,91 @@ export function createRealtimeServer(options = {}) {
         }
         return json(res, 200, { preferences: await accountHistory.savePreferences(accountId, input) });
       }
+      if (url.pathname.startsWith('/api/account/meetup-invitation-blocks')) {
+        const settings = await meetupInvitationBlocksRoute({ req, url, authority: personalExportAuthority, blocks: invitationBlocks,
+          verifySubject: verifyPodSubject, admit: admitMeetupBlocks });
+        if (settings) return json(res, settings.status, settings.data, settings.headers);
+      }
       if (url.pathname === '/api/account/export/pod-content') {
         const page = await podGroupExportRoute({ req, url, service: podContentExport,
           verifySubject: async request => (await accountIdentity(request)).providerSubject,
           readBody: limit => readJson(req, limit) });
         return json(res, page.status, page.data, page.headers);
       }
+      if (url.pathname === '/api/account/export/community-inbox') {
+        const page = await communityInboxExportRoute({ req, url, service: communityInboxExport,
+          verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit) });
+        return json(res, page.status, page.data, page.headers);
+      }
       if (req.method === 'GET' && url.pathname === '/api/account/export') {
-        if (personalExportAuthority) {
-          const { providerSubject } = await accountIdentity(req);
-          const { data } = await personalExportAuthority.run(providerSubject, req.headers['x-account-target'], {}, async id => {
-            try { return await accountHistory.export(id); }
-            catch { throw Object.assign(new Error('Your data export is unavailable.'), { status: 503, code: 'ACCOUNT_EXPORT_UNAVAILABLE' }); }
+        const mediaType = 'application/vnd.fivefoldarc.account-export-v2+json';
+        const target = req.headers['x-account-target']; // Freeze before provider/account awaits.
+        const respond = (status, body, versioned = false) => json(res, status, body,
+          { vary: 'Accept', ...(versioned ? { 'content-type': mediaType } : {}) });
+        const deny = (status, code, message) => respond(status, { error: { code, message } });
+        const unavailable = () => deny(503, 'ACCOUNT_EXPORT_UNAVAILABLE', 'Your data export is unavailable. Try again later.');
+        const unsupported = () => deny(406, 'ACCOUNT_EXPORT_CLIENT_UPDATE_REQUIRED', 'This export requires an updated client.');
+        const field = (cause, key) => { try { return cause?.[key]; } catch { return undefined; } };
+        const sourceUnavailable = () => Object.assign(new Error('Your data export is unavailable.'), { code: 'ACCOUNT_EXPORT_UNAVAILABLE' });
+        if (url.search || req.url !== '/api/account/export') return deny(400, 'ACCOUNT_EXPORT_INPUT', 'Invalid account export request.');
+        const ready = Boolean(podPrivacyReady && personalExportAuthority && podContentExport && communityInboxExport
+          && typeof accountVerifier?.verify === 'function');
+        const accountOnly = !podPrivacyRequired && !['podConversationEnabled', 'podFeedEnabled', 'podChallengesEnabled', 'podScopedChallengeAccessEnabled', 'podFriendlyChallengesEnabled'].some(key => options[key] === true)
+          && !['competitionStore', 'competitions', 'competitionEraser'].some(key => Object.hasOwn(options, key))
+          && Boolean(accountHistory && typeof accountVerifier?.verify === 'function');
+        // Supplied but incomplete privacy must not downgrade to account()/ensure.
+        if (!ready && !accountOnly) return unavailable();
+        let acceptCount = 0;
+        for (let index = 0; index < req.rawHeaders.length; index += 2) if (req.rawHeaders[index].toLowerCase() === 'accept') acceptCount++;
+        const rawAccept = req.headers.accept;
+        const accept = typeof rawAccept === 'string' ? rawAccept.replace(/^[ \t]+|[ \t]+$/g, '').toLowerCase() : null;
+        const version2 = acceptCount === 1 && accept === mediaType;
+        if (ready && !version2 || acceptCount > 1) return unsupported();
+        if (!ready && version2) return unavailable();
+        if (!ready && rawAccept !== undefined && !['*/*', 'application/json'].includes(accept)) return unsupported();
+        try {
+          if (!ready) {
+            const accountId = await account(req);
+            try { return respond(200, { export: await accountHistory.export(accountId) }); }
+            catch { throw sourceUnavailable(); }
+          }
+          let providerSubject;
+          try {
+            providerSubject = (await accountIdentity(req))?.providerSubject;
+            if (typeof providerSubject !== 'string' || !providerSubject.trim()) {
+              return deny(401, 'ACCOUNT_EXPORT_AUTH_REQUIRED', 'Sign in to export your data.');
+            }
+          } catch (cause) {
+            return field(cause, 'status') === 401
+              ? deny(401, 'ACCOUNT_EXPORT_AUTH_REQUIRED', 'Sign in to export your data.') : unavailable();
+          }
+          if (req.headers['x-community-updates-representation'] !== COMMUNITY_UPDATES_REPRESENTATION) {
+            await communityInboxExport.requireCurrentRepresentation(providerSubject, target);
+          }
+          const completed = await personalExportAuthority.run(providerSubject, target, { capture: false }, async id => {
+            try {
+              const personal = await accountHistory.export(id);
+              if (!personal || typeof personal !== 'object' || personal.schemaVersion !== 1) throw sourceUnavailable();
+              const blockedMeetupInvitations = await invitationBlocks.list(id);
+              if (blockedMeetupInvitations.length) return { ...personal, preferences: { ...personal.preferences, blockedMeetupInvitations } };
+              return personal;
+            } catch { throw sourceUnavailable(); }
           });
-          return json(res, 200, { export: data, sections: { podContent: true } });
+          return respond(200, { exportVersion: 2, targetAccountId: completed.accountId, export: completed.data,
+            sections: { podContent: true, communityInbox: true, communityInboxState: true } }, true);
+        } catch (cause) {
+          const code = field(cause, 'code');
+          if (code === 'ACCOUNT_EXPORT_CLIENT_UPDATE_REQUIRED') return unsupported();
+          const statuses = { ACCOUNT_INPUT: 400, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409,
+            ACCOUNT_UNAVAILABLE: 503, ACCOUNT_EXPORT_UNAVAILABLE: 503 };
+          if (typeof code === 'string' && Object.hasOwn(statuses, code)) {
+            const status = statuses[code];
+            return deny(status, code, status === 400 ? 'Invalid account export request.'
+              : status === 409 ? 'Your account changed. Reopen the export.' : 'Your data export is unavailable. Try again later.');
+          }
+          return field(cause, 'status') === 401
+            ? deny(401, 'ACCOUNT_EXPORT_AUTH_REQUIRED', 'Sign in to export your data.') : unavailable();
         }
-        const accountId = await account(req);
-        return json(res, 200, { export: await accountHistory.export(accountId) });
       }
       if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
         || (req.method === 'DELETE' && url.pathname === '/api/account')) {
@@ -2567,7 +2761,7 @@ export function createRealtimeServer(options = {}) {
             } catch { throw invalid(); }
           }
           accountDeletion ??= podPrivacyReady
-            ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, now: options.now })
+            ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now })
             : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }
@@ -2900,6 +3094,14 @@ export function createRealtimeServer(options = {}) {
       return json(res, status, errorBody(error.code ?? "INTERNAL_ERROR", error.status ? error.message : "Internal server error", error.snapshot), headers);
     }
   });
-  server.once("close", () => service.clearEliminationTimers());
-  return { server, service, competitions, competitionTables, tournaments };
+  let deliveryTimer;
+  server.once('listening', () => {
+    const deliveries = [replyDelivery, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery].filter(Boolean);
+    if (deliveries.length) {
+      const recover = () => Promise.allSettled(deliveries.map(delivery => delivery.sweep()));
+      void recover(); deliveryTimer = setInterval(recover, 10000); deliveryTimer.unref();
+    }
+  });
+  server.once("close", () => { clearInterval(deliveryTimer); service.clearEliminationTimers(); });
+  return { server, service, competitions, competitionTables, tournaments, closePrivateChallengeLive: () => friendlyLive.close() };
 }

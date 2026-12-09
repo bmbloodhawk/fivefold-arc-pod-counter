@@ -1,11 +1,17 @@
-import { VersionedAccountDeckStore, accountDeckPath, classifyAccountDeckRoot, detachAccountDeckData } from './account-deck-store.js';
+import { VersionedAccountDeckStore, accountDeckPath, classifyAccountDeckRoot, detachAccountDeckData, encodeLegacyDeckRows } from './account-deck-store.js';
 import { recordedAward, studioRewardStatus } from './studio-reward-evidence.js';
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from 'node:util';
 import { chooseMatchMoment, RECENT_ACCOLADE_LIMIT } from "./match-moments.js";
+import { preservePersonalMoment } from './personal-moment-values.js';
 import { APPEARANCE_ACHIEVEMENTS, DEEP_NIGHT_ACHIEVEMENT, NIGHT_SHIFT_ID, NIGHT_WATCH_REWARD, NIGHT_WATCH_SKIN_ID, nextAppearanceAchievement, PRISMATIC_CONFLUENCE_SKIN_ID, PRISMATIC_PATH_ACHIEVEMENT, PRISMATIC_PREREQUISITES } from "./appearance-milestones.js";
 import { appearanceCommanderGames, legacyAppearanceGames } from './appearance-history-recovery.js';
+import { childQueryRequest, childQueryResult, childCompare } from './database-child-query.js';
+import { ownedGame, ownedGamePage } from './owned-game-history.js';
+import { ownedDeck, ownedDeckPage } from './owned-deck-history.js';
+import { databaseKeyCompare, keyPageRequest, keyPageResult } from './database-key-page.js';
 import { EXPLORATION_COMMISSION, beginExplorationCommission, advanceExplorationCommission, explorationCommissionProgress } from './exploration-commission.js';
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
@@ -310,8 +316,9 @@ function initialProgress(games, decks, now) {
 }
 
 function gameForProfile(game) {
-  if (!Object.hasOwn(game, 'prismaticRuleVersion')) return game;
+  if (!Object.hasOwn(game, 'prismaticRuleVersion') && !Object.hasOwn(game, 'personalMoment')) return game;
   const { prismaticRuleVersion, ...fields } = game;
+  if (game.personalMoment) fields.personalMoment = { ...game.personalMoment };
   return fields;
 }
 
@@ -368,8 +375,48 @@ function longTermIds(account, progress) {
 
 export class MemoryAccountHistoryStore {
   constructor() { this.values = new Map(); }
-  async read(path) { return this.values.get(path) ?? null; }
-  async write(path, value) { this.values.set(path, value); }
+  async read(path) {
+    if (this.values.has(path)) return this.values.get(path) ?? null;
+    const parts = path.replace(/\.json$/, '').split('/');
+    for (let count = parts.length - 1; count > 0; count--) {
+      const parent = parts.slice(0, count).join('/') + '.json';
+      if (this.values.has(parent)) return parts.slice(count).reduce((value, key) => value?.[key], this.values.get(parent)) ?? null;
+    }
+    return null;
+  }
+  async write(path, value) {
+    const parts = path.replace(/\.json$/, '').split('/');
+    for (let count = parts.length - 1; count > 0; count--) {
+      const parentPath = parts.slice(0, count).join('/') + '.json'; if (!this.values.has(parentPath)) continue;
+      const parent = structuredClone(this.values.get(parentPath) ?? {}); let cursor = parent;
+      for (const key of parts.slice(count, -1)) cursor = cursor[key] ??= {};
+      if (value === null) delete cursor[parts.at(-1)]; else cursor[parts.at(-1)] = value;
+      this.values.set(parentPath, parent); return;
+    }
+    this.values.set(path, value);
+  }
+  async page(path, options) {
+    const request = keyPageRequest(path, options), sign = request.direction === 'asc' ? 1 : -1;
+    const rows = Object.entries(await this.read(path) ?? {})
+      .filter(([key]) => request.cursor === null || sign * databaseKeyCompare(key, request.cursor) >= 0)
+      .sort(([left], [right]) => sign * databaseKeyCompare(left, right)).slice(0, request.maximumEntries);
+    return keyPageResult(Object.fromEntries(rows), request);
+  }
+  async readShallow(path) {
+    const value = await this.read(path);
+    return value && typeof value === 'object' ? Array.isArray(value) ? value.map(() => true) : Object.fromEntries(Object.keys(value).map(key => [key, true])) : value;
+  }
+  async queryChildren(path, options) {
+    const request = childQueryRequest(path, options); let rows = Object.entries(await this.read(path) ?? {});
+    if (request.orderBy === 'gameId') rows = rows.filter(([, row]) => row?.gameId === request.equalTo).slice(0, request.limit);
+    else {
+      const point = ([key, row]) => ({ key, value: row?.completedAt ?? null });
+      rows = rows.filter(([, row]) => row && (row.completedAt == null || ['number', 'boolean'].includes(typeof row.completedAt)) && !(row.completedAt > 8_640_000_000_000_000))
+        .filter(row => request.boundary === null || (request.boundary.inclusive ? childCompare(point(row), request.boundary) <= 0 : childCompare(point(row), request.boundary) < 0))
+        .sort((left, right) => -childCompare(point(left), point(right))).slice(0, request.limit);
+    }
+    return childQueryResult(Object.fromEntries(rows), request);
+  }
   async update(path, change) {
     const current = this.values.get(path) ?? null;
     const next = change(current);
@@ -385,6 +432,9 @@ export function accountHistoryStoreForEnvironment(store, appEnv) {
   // Staging can use the existing Firebase connection without sharing profile data.
   return {
     read: path => store.read("staging/" + path),
+    readShallow: path => store.readShallow("staging/" + path),
+    queryChildren: (path, options) => store.queryChildren("staging/" + path, options),
+    page: (path, options) => store.page("staging/" + path, options),
     write: (path, value) => store.write("staging/" + path, value),
     update: (path, change) => store.update("staging/" + path, change),
   };
@@ -423,7 +473,7 @@ export class AccountHistory {
       if (current.format !== 'legacy') throw Object.assign(new Error('Envelope deck mutations are not enabled.'),
         { code: 'DECK_ENVELOPE_WRITE_UNAVAILABLE', status: 503 });
       const next = change(current.decks);
-      const candidate = next === false ? raw : next;
+      const candidate = next === false ? raw : encodeLegacyDeckRows(next);
       // Validate/detach the exact candidate before storage or ACK comparison can touch it.
       expected = candidate === null ? null : classifyAccountDeckRoot(candidate, accountId);
       computed = true;
@@ -455,18 +505,26 @@ export class AccountHistory {
     return (await this.store.read(`account-history/subjects/${subjectKey(providerSubject)}.json`))?.accountId || null;
   }
 
-  // Read-only availability: a new profile may have no progression yet. Reading
-  // this whole record must not initialize awards, migrate data or create a user.
+  // Read-only availability: native storage reads only top-level shape and the
+  // closure leaf. Legacy in-process adapters keep their existing read contract.
   async isAccountAvailable(accountId) {
     if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)) return false;
+    const shallow = typeof this.store.readShallow === 'function';
     const [account, progress] = await Promise.all([
-      this.store.read(accountPath(accountId)), this.store.read(progressPath(accountId)),
+      this.store.read(accountPath(accountId)), shallow ? this.store.readShallow(progressPath(accountId)) : this.store.read(progressPath(accountId)),
     ]);
     const plain = value => value && typeof value === 'object' && !Array.isArray(value)
       && [Object.prototype, null].includes(Object.getPrototypeOf(value));
-    return Boolean(plain(account) && account.accountId === accountId
-      && (progress == null || plain(progress) && (!Object.hasOwn(progress, 'closed') || progress.closed === false)));
+    if (!plain(account) || account.accountId !== accountId || progress != null && !plain(progress)) return false;
+    if (progress == null || !Object.hasOwn(progress, 'closed')) return true;
+    return (shallow ? await this.store.read(progressPath(accountId).replace(/\.json$/, '/closed.json')) : progress.closed) === false;
   }
+
+  // Internal owned evidence: bounded indexed collections plus checked leaves.
+  async ownedVerifiedGamePage(accountId, input) { return ownedGamePage(this.store, accountId, input); }
+  async ownedVerifiedGame(accountId, gameId) { return ownedGame(this.store, accountId, gameId); }
+  async ownedDeckNotePage(accountId, input) { return ownedDeckPage(this.store, accountId, input); }
+  async ownedDeckNote(accountId, deckId) { return ownedDeck(this.store, accountId, deckId); }
 
   async skinAccess(accountId) {
     const account = (await this.store.read(accountPath(accountId))) || { accountId };
@@ -705,6 +763,7 @@ export class AccountHistory {
         return true;
       });
       const moment = chooseMatchMoment(moments, recentAccolades(beforeGames));
+      const personalMoment = preservePersonalMoment(moment, completion.game);
       const game = {
         ...completion.game,
         tableRef,
@@ -714,6 +773,7 @@ export class AccountHistory {
         completedAt: completion.completedAt,
         deckId: decks.some(deck => deck.deckId === deckId) ? deckId : null,
         accoladeId: moment?.id ?? null,
+        ...(personalMoment ? { personalMoment } : {}),
         completionVerified: true,
       };
       const afterGames = [...beforeGames, game];
@@ -779,7 +839,7 @@ export class AccountHistory {
           if (finalStep) studioUnlocks.push({achievementId: finalStep.id, skinName: release.skin.name});
         }
       }
-      result = { game, moment, unlockedAchievements, ...(studioUnlocks.length ? {studioUnlocks} : {}), ...(alreadyOwnedSkinAward ? { alreadyOwnedSkinAward } : {}), ...(nightWatchAwardId ? { nightWatchAwardId } : {}) };
+      result = { game: gameForProfile(game), moment, unlockedAchievements, ...(studioUnlocks.length ? {studioUnlocks} : {}), ...(alreadyOwnedSkinAward ? { alreadyOwnedSkinAward } : {}), ...(nightWatchAwardId ? { nightWatchAwardId } : {}) };
       return { ...progress, awards, ...(explorationCommission ? {explorationCommission} : {}), ...(studioSkinGrants ? {studioSkinGrants} : {}), games: { ...progress.games, [key]: game }, seats: { ...progress.seats, [key]: seatKey } };
     });
     if (savedForAnotherSeat) {
@@ -854,16 +914,18 @@ export class AccountHistory {
     if (input.favorite != null && typeof input.favorite !== "boolean") throw new TypeError("Favorite is invalid");
     const deckId = `deck_${this.createId()}`;
     const deck = { deckId, commanderName, commanderNames, commanderColors, name: text(input.name, 120), colors, notes: text(input.notes, 500), favorite: input.favorite === true, createdAt: this.now(), updatedAt: this.now() };
+    const savedDeck = { ...deck };
+    if (!Array.isArray(input.colors)) delete savedDeck.colors;
     if (this.#versionedDecks) {
       const captured = await this.#versionedDecks.capture(accountId, deckId);
       if (captured.format === 'envelope') {
-        await this.#versionedDecks.createFromHistory(accountId, deckId, captured, deck);
+        await this.#versionedDecks.createFromHistory(accountId, deckId, captured, savedDeck);
         return deck;
       }
     }
     await this.#legacyDeckChange(accountId, decks => {
       if (Object.hasOwn(decks, deckId)) throw Object.assign(new Error('Deck already exists.'), { code: 'DECK_REVISION_CONFLICT', status: 409 });
-      return { ...decks, [deckId]: deck };
+      return { ...decks, [deckId]: savedDeck };
     });
     return deck;
   }
@@ -903,8 +965,8 @@ export class AccountHistory {
       const slots = input.commanderColors === undefined ? deck.commanderColors : input.commanderColors;
       updated.commanderColors = normalizeDeckCommanderColors(slots, updated.commanderNames?.length ?? 1);
     }
-    if (!this.#versionedDecks || input.colors !== undefined) {
-      const colors = input.colors === undefined ? deck.colors : [...new Set(input.colors)];
+    if (input.colors !== undefined) {
+      const colors = [...new Set(input.colors)];
       if (!Array.isArray(colors) || colors.some(color => !["W", "U", "B", "R", "G"].includes(color))) throw new TypeError("Deck colors are invalid");
       updated.colors = colors;
     }
@@ -1007,7 +1069,7 @@ export class AccountHistory {
     ]);
     const account = record || { accountId };
     const legacyGames = Object.values(legacyRecords || {});
-    const allGames = [...legacyGames.map(gameForProfile), ...Object.values(progress?.games || {})];
+    const allGames = [...legacyGames, ...Object.values(progress?.games || {})].map(gameForProfile);
     const games = [...allGames].sort((a, b) => b.savedAt - a.savedAt);
     const wins = games.filter(game => game.won).length;
     const ties = games.filter(game => game.tied).length;
@@ -1051,6 +1113,7 @@ export class AccountHistory {
       const result = await this.store.update(path, () => ({ closed: true }));
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
     }
+    await new MeetupInvitationBlocks(this.store).erase(accountId);
     return { targetAccountId: accountId, closed: true };
   }
 
@@ -1085,6 +1148,7 @@ export class AccountHistory {
     // Close the progression record first so an in-flight save cannot recreate it.
     await this.store.update(progressPath(accountId), () => ({ closed: true }));
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
+    await new MeetupInvitationBlocks(this.store).erase(accountId);
     await this.#legacyDeckChange(accountId, () => null);
     await Promise.all([
       this.store.write(gamesPath(accountId), null),

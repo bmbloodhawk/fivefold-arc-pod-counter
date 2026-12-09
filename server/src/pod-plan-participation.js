@@ -1,4 +1,6 @@
 // Private meetup metadata only. Public content and its digest never include it.
+export const closedInvitationUpdate = Symbol('closed invitation Update');
+
 export function createPlanParticipation({ hash, invalid, conflict, erased, corrupt, full }) {
   const plain = value => value && typeof value === 'object' && [Object.prototype, null].includes(Object.getPrototypeOf(value));
   const exact = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -7,6 +9,7 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
   const revision = value => Number.isInteger(value) && value >= 1 && value <= 128;
   const request = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
   const states = ['available', 'invited', 'interested', 'declined', 'withdrawn'];
+  const openInvitationStates = ['invited', 'interested', 'declined'];
   const ownStates = ['available', 'interested', 'declined', 'withdrawn'];
   const key = memberId => 'p_' + hash(memberId);
   const binding = value => {
@@ -28,9 +31,14 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
     return { kind: input.kind, podId: input.podId, planId: input.planId, memberId: input.memberId, ownerId: input.ownerId };
   }
   const ownerBinding = input => ({ actorKey: 'author_' + hash(input.ownerId), referenceId: 'ref_' + hash(owned(input)) });
+  function update(value) {
+    if (!exact(value, ['id', 'sentVersion', 'createdAt']) || typeof value.id !== 'string' || !/^inv_[a-f0-9]{64}$/.test(value.id)
+      || !number(value.sentVersion) || value.sentVersion < 1 || !number(value.createdAt) || value.createdAt > 8_640_000_000_000_000) throw corrupt();
+    return { id: value.id, sentVersion: value.sentVersion, createdAt: value.createdAt };
+  }
   function slot(raw, expectedKey) {
     if (exact(raw, ['state', 'version']) && raw.state === 'erased' && number(raw.version)) return { state: 'erased', version: raw.version };
-    if (!exact(raw, ['memberId', 'version', 'planRevision', 'hostEpoch', 'memberEpoch', 'state', 'binding', 'last', 'self', ...(Object.hasOwn(raw ?? {}, 'invitation') ? ['invitation'] : [])])
+    if (!exact(raw, ['memberId', 'version', 'planRevision', 'hostEpoch', 'memberEpoch', 'state', 'binding', 'last', 'self', ...(Object.hasOwn(raw ?? {}, 'invitation') ? ['invitation'] : []), ...(Object.hasOwn(raw ?? {}, 'inviteUpdate') ? ['inviteUpdate'] : [])])
       || !member(raw.memberId) || key(raw.memberId) !== expectedKey || !number(raw.version) || raw.version < 1 || !revision(raw.planRevision)
       || !number(raw.hostEpoch) || !number(raw.memberEpoch) || !states.includes(raw.state)
       || !exact(raw.last, ['requestId', 'fingerprint', 'state', 'version']) || !request(raw.last.requestId) || !/^[a-f0-9]{64}$/.test(raw.last.fingerprint)
@@ -41,9 +49,12 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
       || raw.invitation && raw.invitation.planRevision > raw.planRevision
       || raw.state === 'invited' && (raw.self.state !== 'available' || raw.self.version !== raw.version - 1 || raw.self.planRevision !== raw.planRevision)
       || raw.state !== 'invited' && (raw.self.state !== raw.state || raw.self.version !== raw.version || raw.self.planRevision !== raw.planRevision)) throw corrupt();
+    const inviteUpdate = raw.inviteUpdate === undefined ? undefined : update(raw.inviteUpdate);
+    if (inviteUpdate && (!openInvitationStates.includes(raw.state) || !raw.invitation || inviteUpdate.sentVersion > raw.version
+      || raw.state === 'invited' && inviteUpdate.sentVersion !== raw.version)) throw corrupt();
     let token; try { token = binding(raw.binding); } catch { throw corrupt(); }
     return { memberId: raw.memberId, version: raw.version, planRevision: raw.planRevision, hostEpoch: raw.hostEpoch, memberEpoch: raw.memberEpoch,
-      state: raw.state, binding: token, last: { ...raw.last }, self: { ...raw.self }, ...(raw.invitation ? { invitation: { ...raw.invitation } } : {}) };
+      state: raw.state, binding: token, last: { ...raw.last }, self: { ...raw.self }, ...(raw.invitation ? { invitation: { ...raw.invitation } } : {}), ...(inviteUpdate ? { inviteUpdate } : {}) };
   }
   function map(raw) {
     if (!plain(raw) || Object.keys(raw).length > 32 || Object.keys(raw).some(id => !/^p_[a-f0-9]{64}$/.test(id))) throw corrupt();
@@ -53,7 +64,7 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
   function observe(value, input) {
     return { state: !value || value.state === 'erased' || !generation(value, input) ? 'none' : value.state, version: value?.version ?? 0 };
   }
-  function change(slots, input, token) {
+  function change(slots, input, token, inviteUpdate) {
     const id = key(input.memberId), current = slots[id];
     if (current?.state === 'erased') throw erased();
     if (!current && Object.keys(slots).length >= 32) throw full();
@@ -70,9 +81,15 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
     const state = observe(current, input).state;
     if (!['allow', 'withdraw'].includes(input.operation) && (!generation(current, input)
       || !(input.operation === 'invite' ? ['available'] : ['invited', 'interested', 'declined']).includes(state))) throw conflict();
+    // An acknowledged prior send already returned above. A retired delivery
+    // attempt cannot start a fresh send at the same still-available slot.
+    if (inviteUpdate === closedInvitationUpdate) throw conflict();
     const nextState = ({ allow: 'available', withdraw: 'withdrawn', invite: 'invited', interested: 'interested', decline: 'declined' })[input.operation];
     const version = input.expectedVersion + 1;
-    const next = { memberId: input.memberId, version, planRevision: input.planRevision, hostEpoch: input.hostEpoch, memberEpoch: input.memberEpoch,
+    const marker = input.operation === 'invite' ? inviteUpdate && update(inviteUpdate)
+      : openInvitationStates.includes(nextState) ? current?.inviteUpdate : undefined;
+    if (marker && input.operation === 'invite' && marker.sentVersion !== version) throw corrupt();
+    const next = { ...(marker ? { inviteUpdate: marker } : {}), memberId: input.memberId, version, planRevision: input.planRevision, hostEpoch: input.hostEpoch, memberEpoch: input.memberEpoch,
       state: nextState, binding: fixed, last: { requestId: input.requestId, fingerprint, state: nextState, version },
       self: input.operation === 'invite' ? current.self : { state: nextState, version, planRevision: input.planRevision },
       ...(current?.invitation ? { invitation: current.invitation } : {}),

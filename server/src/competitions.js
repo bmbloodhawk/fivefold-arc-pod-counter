@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
-import { cleanText, competitionError, competitionId as requiredId, digest } from './competition-values.js';
+import { cleanText, competitionError, competitionId as requiredId, digest, podRepresentationRevision } from './competition-values.js';
 import { CompetitionDirectoryView } from './competition-directory-view.js';
 import { CompetitionTableClaims } from './competition-table-claims.js';
 import { podOwnership, applyPodOwnership, requirePodOwner } from './pod-ownership.js';
@@ -178,6 +178,18 @@ export class Competitions {
     if (!scope) throw competitionError('That private group or event is unavailable.', 404, 'COMPETITION_NOT_FOUND');
     return normalizeScope(scope);
   }
+  async observeScope(kind, id) {
+    if (!['pod', 'tournament'].includes(kind)) throw competitionError('Unknown competition kind.');
+    const scope = await this.store.read(scopePath(kind, requiredId(id)));
+    if (kind === 'pod' && scope?.deleted) throw competitionError('That Pod was deleted.', 404, 'POD_DELETED');
+    const value = scope === null && this.scopeStore ? await this.scopeStore.observe(kind, id) : scope;
+    if (value === null) throw competitionError('That private group or event is unavailable.', 404, 'COMPETITION_NOT_FOUND');
+    if (!value || value.id !== id || value.kind !== kind || !Number.isSafeInteger(value.version) || value.version < 1
+      || !value.members || typeof value.members !== 'object' || Array.isArray(value.members))
+      throw competitionError('Stored competition control is inconsistent.', 503, 'COMPETITION_STORAGE_CONFLICT');
+    if (kind === 'pod' && value.deleted) throw competitionError('That Pod was deleted.', 404, 'POD_DELETED');
+    return normalizeScope(value);
+  }
   async changeScope(kind, id, change, options = {}) {
     const path = scopePath(kind, requiredId(id));
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -204,6 +216,17 @@ export class Competitions {
       }
     }
     throw competitionError('The group roster is changing. Review it and try again.', 409, 'ROSTER_CHANGED');
+  }
+  async changePodChallengeAccess(id, change) {
+    // The same CAS arbitrates membership, roles and challenge authority.
+    // Keep ordinary Pod and gameplay revision numbers independent.
+    return this.store.update(scopePath('pod', requiredId(id)), current => {
+      if (!current || current.deleted) throw competitionError('That Pod or group content is unavailable.', 404, 'GROUP_CONTENT_UNAVAILABLE');
+      const next = structuredClone(current);
+      change(next);
+      next.scopedChallengeVersion = (current.scopedChallengeVersion ?? 0) + 1;
+      return next;
+    });
   }
   async createScope(kind, id, create, options = {}) {
     const path = scopePath(kind, requiredId(id));
@@ -287,7 +310,7 @@ export class Competitions {
       if (current && receipt && current.creationId === receipt.creationId) return current;
       if (current) throw competitionError('Please try creating that Pod again.', 409);
       return {
-        schemaVersion: 1, id, kind: 'pod', name: title, createdAt: receipt?.createdAt ?? this.now(), version: 1,
+        schemaVersion: 1, id, kind: 'pod', name: title, representationRevision: 0, createdAt: receipt?.createdAt ?? this.now(), version: 1,
         ...(receipt ? { creationId: receipt.creationId } : {}),
         ...(this.podOwnershipEnabled ? { ownerId:memberId } : {}),
         members: { [memberId]: { id: memberId, identityId, kind: 'member', role: 'admin', status: 'active', joinedAt: receipt?.createdAt ?? this.now(),
@@ -502,7 +525,12 @@ export class Competitions {
       }
       this.member(scope, identityId, { admin: true });
       if (action === 'rename') {
-        scope.name = cleanText(name, 'Pod name'); this.audit(scope, 'pod_renamed', me.id); return;
+        const title = cleanText(name, 'Pod name'), revision = podRepresentationRevision(scope);
+        if (title !== scope.name) {
+          if (revision === Number.MAX_SAFE_INTEGER) throw competitionError('The Pod representation could not be confirmed.', 503, 'POD_REPRESENTATION_UNAVAILABLE');
+          scope.representationRevision = revision + 1;
+        }
+        scope.name = title; this.audit(scope, 'pod_renamed', me.id); return;
       }
       const target = scope.members[requiredId(targetId)];
       if (!active(target)) throw competitionError('Choose an active member.');

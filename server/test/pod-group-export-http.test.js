@@ -21,6 +21,8 @@ const pageCursor = (change = {}) => 'oe1.' + Buffer.from(JSON.stringify({
 })).toString('base64url');
 const receipt = (entries = [entry], nextCursor = null) => ({ targetAccountId: target, data: { entries, nextCursor } });
 const noCall = () => assert.fail('Unexpected downstream call');
+const ownPrivateHandoff = { kind: 'pod-to-player-handoff', id: 'ref_' + '1'.repeat(64), podId: 'pod_test', planId: 'plan_' + '2'.repeat(64), planRevision: 1 };
+const ownPrivateConsent = { kind: 'pod-to-player-contact', id: 'ref_' + '3'.repeat(64), sourcePodId: 'pod_test', planId: 'plan_' + '2'.repeat(64), planRevision: 1, enabled: true, privateLabel: 'A friend' };
 
 function route({ rawUrl = path, method = 'POST', headers = { 'content-type': 'application/json' },
   verifySubject = async () => 'alice', readBody = async () => ({ targetAccountId: target }),
@@ -37,6 +39,19 @@ function safeError(result, status, code) {
   if (code) assert.equal(result.data.error.code, code);
   assert.doesNotMatch(JSON.stringify(result.data), /PRIVATE/);
 }
+test('owned HTTP exports exact private request and consent metadata without widening their schemas', async () => {
+  for (const entry of [ownPrivateHandoff, ownPrivateConsent, { ...ownPrivateConsent, enabled: false }]) {
+    const result = await route({ service: { exportPage: async () => receipt([entry]) } });
+    assert.equal(result.status, 200); assert.deepEqual(result.data, receipt([entry]));
+  }
+  for (const entry of [{ ...ownPrivateHandoff, planRevision: 0 }, { ...ownPrivateHandoff, planRevision: 129 },
+    { ...ownPrivateHandoff, secret: 'PRIVATE_NONCE' }, { ...ownPrivateHandoff, id: 'ref_bad' },
+    { ...ownPrivateConsent, sourcePodId: 'invalid' }, { ...ownPrivateConsent, enabled: 'true' },
+    { ...ownPrivateConsent, privateLabel: 'x'.repeat(25) }, { ...ownPrivateConsent, privateLabel: ' A friend ' },
+    { ...ownPrivateConsent, recipientAccountId: 'PRIVATE_ACCOUNT' }, { ...ownPrivateConsent, authority: 'PRIVATE_AUTHORITY' }]) {
+    safeError(await route({ service: { exportPage: async () => receipt([entry]) } }), 503, 'GROUP_EXPORT_UNAVAILABLE');
+  }
+});
 
 test('owned HTTP is an exact POST path with authenticated JSON and a mandatory target', async () => {
   assert.equal(await route({ rawUrl: '/api/account/export', verifySubject: noCall }), null);

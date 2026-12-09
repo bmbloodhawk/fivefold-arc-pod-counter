@@ -1,17 +1,23 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { once } from 'node:events';
-import { createRealtimeServer } from '../src/app.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { request as httpRequest } from 'node:http';
+import { createRealtimeServer, podFriendlyChallengesFromEnvironment, podPlayerToPodHandoffFromEnvironment, podToPodHandoffFromEnvironment } from '../src/app.js';
 import { AccountHistory, accountHistoryStoreForEnvironment } from '../src/account-history.js';
 import { Competitions, competitionStoreForEnvironment } from '../src/competitions.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { groupIdForScope } from '../src/pod-group-store.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { CommunityInboxStore } from '../src/community-inbox-store.js';
+import { AccountDeletion } from '../src/account-deletion.js';
 import { createPodGroupRequest } from '../../client/pod-group-request.mjs';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 
 const config = '/api/competitions/config';
+const WHOLE_EXPORT_V2 = 'application/vnd.fivefoldarc.account-export-v2+json';
 const conversation = (id, action) => `/api/competitions/pods/${id}/conversation/${action}`;
 const message = (targetAccountId, text) => ({ targetAccountId, kind: 'message', createRequestId: randomUUID(), content: { text } });
 
@@ -44,7 +50,8 @@ async function fixture(t) {
     });
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    t.after(() => new Promise(resolve => server.close(resolve)));
+    const close = () => new Promise(resolve => server.close(resolve));
+    t.after(close);
     const origin = `http://127.0.0.1:${server.address().port}`;
     const request = async (path, { method = 'GET', token = 'alice', input, headers } = {}) => {
       const response = await fetch(origin + path, { method, headers: {
@@ -54,9 +61,9 @@ async function fixture(t) {
       const body = await response.text();
       return { status: response.status, cache: response.headers.get('cache-control'), data: body ? JSON.parse(body) : null };
     };
-    return Object.assign(request, { origin });
+    return Object.assign(request, { origin, close, server });
   }
-  return { open, ledger, accountHistory, competitionStore, registry, alice, bob, pod: pod.id, databaseCalls: database.calls,
+  return { open, ledger, accountHistory, competitionStore, registry, setups, competitionEraser, alice, bob, pod: pod.id, databaseCalls: database.calls,
     joinMember: (account, displayName) => competitionEraser.joinPod(account, invite.token, { displayName }) };
 }
 
@@ -79,6 +86,661 @@ test('App mounts the actual conversation only with working privacy and checks th
   assert.equal(history.status, 200);
   assert.deepEqual(history.data.data.entries.map(row => row.content.text), ['See you Friday']);
   assert.equal((await request(conversation(f.pod, 'history'), { method: 'POST', token: 'bob', input: { targetAccountId: f.alice } })).status, 409);
+});
+
+const inboxReply = n => ({ kind: 'pod-reply', podId: 'pod_fixture', postId: 'post_' + 'a'.repeat(64),
+  replyId: 'comment_' + n.toString(16).padStart(64, '0'), attention: 'quiet' });
+const accountDigest = value => createHash('sha256').update(value).digest('hex');
+const inboxRoot = account => 'community-inbox-v1/recipient_' + accountDigest(account);
+const deletionJournal = subject => 'account-history/deletions/' + accountDigest(subject) + '.json';
+
+test('quiet meetup announcement survives a lost inbox write acknowledgement and preserves old Updates clients', { timeout: 45000 }, async t => {
+  const f = await fixture(t);
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(f.carol, 'Carol');
+  f.outsider = await f.accountHistory.ensureAccount('outsider');
+  await f.joinMember(f.outsider, 'Fourth player');
+  const options = { communityUpdatesEnabled: true, podFeedEnabled: true };
+  const writer = await f.open(options);
+  const update = (request, action, token, body = {}, era = '3') => request('/api/community/updates/' + action, {
+    method: 'POST', token, input: { targetAccountId: f[token], ...body },
+    ...(era ? { headers: { 'x-community-updates-representation': era } } : {}),
+  });
+  const opt = (request, token) => update(request, 'preferences/set', token, { change: { podId: f.pod, meetupAnnouncements: true } });
+  assert.equal((await opt(writer, 'alice')).status, 204);
+  assert.equal((await opt(writer, 'bob')).status, 204);
+  assert.equal((await update(writer, 'preferences/set', 'carol', { change: { podId: f.pod, meetupAnnouncements: true } }, '2')).status, 400);
+  const retiredAnnouncementPods = Object.fromEntries(Array.from({ length: 256 }, (_, index) => [accountDigest('old-pod-' + index), true]));
+  await f.competitionStore.update(inboxRoot(f.outsider) + '/head.json', () => ({
+    schemaVersion: 2, state: 'active', preferences: { mode: 'quiet', globalEpoch: 0, ownPostReplies: true, replyEpoch: 0, pods: {} },
+    retiredAnnouncementPods,
+  }));
+  const limit = await opt(writer, 'outsider');
+  assert.equal(limit.status, 409);
+  assert.deepEqual(limit.data.error, { code: 'INBOX_LIMIT', message: 'You have reached the limit for this Update setting.' });
+  const fetchBefore = f.ledger.fetch;
+  let lostAcknowledgement = false;
+  f.ledger.fetch = async (url, input) => {
+    const response = await fetchBefore(url, input);
+    if (!lostAcknowledgement && input?.method === 'PUT' && response.ok && new URL(url).pathname.includes('/community-inbox-v1/recipient_' + accountDigest(f.bob) + '/rows/')) {
+      lostAcknowledgement = true;
+      throw new Error('Fixture lost an acknowledged inbox row write');
+    }
+    return response;
+  };
+  t.after(() => { f.ledger.fetch = fetchBefore; });
+  const createInput = { targetAccountId: f.alice, kind: 'meetup', createRequestId: randomUUID(),
+    content: { title: 'Synthetic exact source', startsAt: 1_900_000_000_000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Local area' }, status: 'scheduled' } };
+  const create = (request, input = createInput) => request(conversation(f.pod, 'entries'), { method: 'POST', input });
+  const posted = await create(writer);
+  assert.equal(posted.status, 201);
+  async function until(observe) {
+    const deadline = Date.now() + 14000;
+    let result;
+    do {
+      result = await observe();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 125));
+    } while (Date.now() < deadline);
+    assert.fail('The synthetic delivery did not finish in the fixture window');
+  }
+  await until(() => lostAcknowledgement);
+  await writer.close();
+  f.ledger.fetch = fetchBefore;
+  const replay = await f.open({ ...options, communityUpdatesDeliveryEnabled: false });
+  assert.equal((await opt(replay, 'carol')).status, 204);
+  const items = async (request, token, era) => {
+    const response = await update(request, 'list', token, {}, era);
+    assert.equal(response.status, 200);
+    return response.data.data.items;
+  };
+  const notices = await until(async () => {
+    const found = await items(replay, 'bob');
+    return found.length && found;
+  });
+  assert.equal((await create(replay)).status, 201);
+  const planId = posted.data.data.entry.id;
+  assert.deepEqual(notices, [{ kind: 'pod-meetup-announcement', id: notices[0]?.id, podId: f.pod, planId,
+    createdAt: notices[0]?.createdAt, attention: 'quiet', read: false }]);
+  assert.deepEqual(await items(replay, 'alice'), []);
+  assert.deepEqual(await items(replay, 'carol'), []);
+  assert.deepEqual(await items(replay, 'bob', '2'), []);
+  assert.deepEqual(await items(replay, 'bob', null), []);
+  assert.equal((await update(replay, 'read-all', 'bob', {}, '2')).status, 204);
+  assert.equal((await update(replay, 'read', 'bob', { noticeId: notices[0].id }, '2')).status, 204);
+  assert.equal((await items(replay, 'bob'))[0].read, false);
+  assert.equal((await update(replay, 'open', 'bob', { noticeId: notices[0].id }, '2')).status, 404);
+  const opened = await update(replay, 'open', 'bob', { noticeId: notices[0].id });
+  assert.equal(opened.status, 200);
+  assert.deepEqual(Object.keys(opened.data.data).sort(), ['entry', 'kind', 'planId', 'podId']);
+  assert.equal(opened.data.data.entry.id, planId);
+  assert.equal(opened.data.data.entry.content.title, 'Synthetic exact source');
+  const ownExport = await replay('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    headers: { 'x-community-updates-representation': '3' }, input: { targetAccountId: f.bob } });
+  assert.deepEqual(ownExport.data.data.items, [{ ...notices[0], read: true }]);
+  const ownState = await replay('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    headers: { 'x-community-updates-representation': '3' }, input: { targetAccountId: f.bob, section: 'state' } });
+  assert.deepEqual(ownState.data.data.preferences.pods[f.pod], { muted: false, epoch: 0, meetupAnnouncements: true });
+
+  const paused = { ...createInput, createRequestId: randomUUID() };
+  assert.equal((await create(replay, paused)).status, 201);
+  await replay.close();
+  const resumed = await f.open(options);
+  assert.equal((await create(resumed, paused)).status, 201);
+  assert.deepEqual(await items(resumed, 'carol'), []);
+  const later = await create(resumed, { ...createInput, createRequestId: randomUUID() });
+  assert.equal(later.status, 201);
+  await until(async () => (await items(resumed, 'carol')).find(item => item.planId === later.data.data.entry.id));
+
+  const heldInput = { ...createInput, createRequestId: randomUUID() };
+  const heldPlan = groupIdForScope({ kind: 'meetup', podId: f.pod, ownerId: f.alice, createRequestId: heldInput.createRequestId });
+  const heldNotice = 'notice_' + accountDigest(JSON.stringify({ recipientKey: accountDigest(f.bob), kind: 'pod-meetup-announcement', podId: f.pod, planId: heldPlan }));
+  const source = f.registry.readMeetupAnnouncement.bind(f.registry), releaseSource = Promise.withResolvers();
+  let rowMaterialized = false, sourceHeld = false;
+  f.ledger.fetch = async (url, input) => {
+    const result = await fetchBefore(url, input);
+    if (input?.method === 'PUT' && result.ok && new URL(url).pathname.endsWith('_' + heldNotice + '.json')) rowMaterialized = true;
+    return result;
+  };
+  f.registry.readMeetupAnnouncement = async (podId, planId) => {
+    const saved = await source(podId, planId);
+    if (planId === heldPlan && rowMaterialized && !sourceHeld) {
+      sourceHeld = true;
+      await releaseSource.promise;
+    }
+    return saved;
+  };
+  try {
+    assert.equal((await create(resumed, heldInput)).status, 201);
+    await until(() => sourceHeld);
+    await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+  } finally { releaseSource.resolve(); }
+  await until(async () => (await source(f.pod, heldPlan))?.work.complete);
+  assert.equal((await items(resumed, 'bob')).some(item => item.id === heldNotice), false);
+  assert.equal((await items(resumed, 'carol')).some(item => item.planId === heldPlan), true);
+  f.ledger.fetch = fetchBefore;
+  f.registry.readMeetupAnnouncement = source;
+
+  const privacy = await f.open({ podConversationEnabled: false });
+  const deletion = { method: 'DELETE', token: 'carol', input: { targetAccountId: f.carol, deletionId: randomUUID() } };
+  assert.equal((await privacy('/api/account', deletion)).status, 204);
+  assert.deepEqual(await f.competitionStore.read(inboxRoot(f.carol) + '/head.json'), { schemaVersion: 1, state: 'closed' });
+  const index = 'community-meetup-announcement-v1/recipients/' + f.pod + '/';
+  assert.deepEqual(await f.competitionStore.read(index + accountDigest(f.carol) + '.json'), { state: 'closed' });
+
+  const inbox = new CommunityInboxStore({ store: f.competitionStore });
+  const heldExport = await inbox.prepareExportState(f.bob);
+  assert.equal((await inbox.preferences(f.bob)).pods[f.pod].announcements.enabled, true);
+  let erasedPod;
+  for (let retry = 0; retry < 12; retry++) {
+    erasedPod = await privacy('/api/competitions/pod/' + f.pod,
+      { method: 'DELETE', input: { confirmationName: 'Friday Pod' } });
+    if (erasedPod.status !== 409) break;
+    assert.equal(erasedPod.data.error.code, 'POD_DELETION_PENDING');
+  }
+  assert.equal(erasedPod.status, 200);
+  assert.equal((await inbox.finalizeExportState(f.bob, heldExport)).preferences.pods[f.pod], undefined);
+  assert.deepEqual(await items(resumed, 'bob'), []);
+  assert.deepEqual(await f.competitionStore.read(index + accountDigest(f.bob) + '.json'), { state: 'closed' });
+  assert.equal((await update(resumed, 'open', 'bob', { noticeId: notices[0].id })).status, 404);
+});
+
+test('mounted private report routes gate access, minimize receipts, and review the canonical source', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const base = `/api/competitions/pods/${f.pod}/discussions/reports`;
+  const post = (path, token, input) => request(path, { method: 'POST', token, input });
+  assert.equal((await request(config)).data.podReportsEnabled, true);
+  const source = (await post(conversation(f.pod, 'entries'), 'bob', message(f.bob, 'Synthetic private source'))).data.data.entry;
+  const submit = { targetAccountId: f.bob, id: source.id, observedRevision: 1, requestId: randomUUID(), reason: 'privacy' };
+  const disabled = await f.open({ podFeedEnabled: false });
+  assert.equal((await disabled(config)).data.podReportsEnabled, false);
+  assert.equal((await disabled(base, { method: 'POST', token: null, input: submit })).status, 404);
+  assert.equal((await post(base, 'bob', { ...submit, content: 'Must never copy' })).status, 400);
+  const accepted = await post(base, 'bob', submit);
+  assert.equal(accepted.status, 200); assert.equal(accepted.cache, 'no-store');
+  const { id } = accepted.data.data.report;
+  assert.deepEqual(accepted.data.data.report, { id, state: 'open' });
+  assert.deepEqual((await post(base, 'bob', submit)).data, accepted.data);
+  assert.equal((await post(base + '/review', 'bob', { targetAccountId: f.bob })).status, 403);
+  assert.equal((await post(base + '/' + id + '/open', 'bob', { targetAccountId: f.bob })).status, 403);
+  const queue = await post(base + '/review', 'alice', { targetAccountId: f.alice });
+  assert.equal(queue.cache, 'no-store');
+  assert.equal(queue.data.data.reports[0].id, id);
+  assert.equal(JSON.stringify(queue.data).includes(f.bob), false);
+  assert.equal(JSON.stringify(queue.data).includes('Synthetic private source'), false);
+  const detail = await post(base + '/' + id + '/open', 'alice', { targetAccountId: f.alice });
+  assert.deepEqual(detail.data.data.report.source, { state: 'current', text: 'Synthetic private source', revision: 1 });
+  const done = await post(base + '/' + id + '/decision', 'alice', { targetAccountId: f.alice, decision: 'remove', expectedRevision: 1 });
+  assert.equal(done.data.data.report.state, 'removed');
+  assert.deepEqual(done.data.data.report.source, { state: 'removed' });
+  const history = await post(conversation(f.pod, 'history'), 'bob', { targetAccountId: f.bob });
+  assert.deepEqual(history.data.data.entries, []);
+});
+
+test('negotiated owned Pod export pages include only the frozen account’s own safe report rows', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const base = `/api/competitions/pods/${f.pod}/discussions/reports`;
+
+  const created = await request(conversation(f.pod, 'entries'), { method: 'POST', token: 'alice', input: message(f.alice, 'Original private source') });
+  const sourceId = created.data.data.entry.id;
+  const reportBy = async (token, targetAccountId, reason) => {
+    const result = await request(base, { method: 'POST', token, input: { targetAccountId, id: sourceId,
+      observedRevision: 1, requestId: randomUUID(), reason } });
+    assert.equal(result.status, 200);
+    return result.data.data.report.id;
+  };
+  const own = await reportBy('bob', f.bob, 'privacy'), other = await reportBy('alice', f.alice, 'spam');
+  const reviewed = await request(base + '/' + own + '/decision', { method: 'POST', input: { targetAccountId: f.alice, decision: 'dismiss' } });
+  assert.equal(reviewed.status, 200);
+
+  const exportAll = async includeReports => {
+    const entries = [];
+    let cursor = null;
+    do {
+      const page = await request('/api/account/export/pod-content', { method: 'POST', token: 'bob',
+        input: { targetAccountId: f.bob, limit: 1, cursor }, headers: includeReports ? { 'x-pod-report-representation': '1' } : {} });
+      assert.equal(page.status, 200);
+      entries.push(...page.data.data.entries);
+      cursor = page.data.data.nextCursor;
+    } while (cursor);
+    return entries;
+  };
+  assert.deepEqual(await exportAll(false), []);
+  const rows = await exportAll(true);
+  assert.equal(rows.length, 1);
+  const { createdAt, updatedAt } = rows[0];
+  assert.ok(Number.isSafeInteger(createdAt) && updatedAt >= createdAt);
+  assert.deepEqual(rows[0], { kind: 'pod-report', id: own, podId: f.pod, sourceId, observedRevision: 1,
+    reason: 'privacy', state: 'dismissed', createdAt, updatedAt });
+  assert.equal(JSON.stringify(rows).includes(other), false);
+});
+
+test('Natural quiet Updates: actual reply publishes once and creates one owned exact-target item', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true, communityUpdatesEnabled: true });
+  const base = `/api/competitions/pods/${f.pod}/feed`, updates = '/api/community/updates';
+  const list = account => request(updates + '/list', { method: 'POST', token: account === f.alice ? 'alice' : 'bob', input: { targetAccountId: account } });
+  assert.deepEqual((await list(f.alice)).data.data.items, []);
+  const posted = await request(base + '/posts', { method: 'POST', input: { targetAccountId: f.alice, createRequestId: 'natural_post_0001', content: { text: 'A real parent' } } });
+  assert.equal(posted.status, 201); const parentId = posted.data.data.entry.id;
+  const input = { targetAccountId: f.bob, createRequestId: 'natural_reply_001', content: { text: 'A real reply' } };
+  const replied = await request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input });
+  assert.equal(replied.status, 201); const replyId = replied.data.data.entry.id;
+  const page = await list(f.alice); assert.equal(page.status, 200); assert.equal(page.data.data.items.length, 1);
+  assert.deepEqual(page.data.data.items.map(item => [item.podId, item.postId, item.replyId, item.attention, item.read]), [[f.pod, parentId, replyId, 'quiet', false]]);
+  const id = page.data.data.items[0].id;
+  const opened = await request(updates + '/open', { method: 'POST', input: { targetAccountId: f.alice, noticeId: id } });
+  assert.equal(opened.status, 200); assert.equal(opened.data.data.selectedReplyId, replyId);
+  assert.equal((await request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input })).status, 201);
+  const replayed = (await list(f.alice)).data.data.items; assert.equal(replayed.length, 1); assert.equal(replayed[0].id, id); assert.equal(replayed[0].read, true);
+  assert.deepEqual((await list(f.bob)).data.data.items, []);
+  const set = change => request(updates + '/preferences/set', { method: 'POST', input: { targetAccountId: f.alice, change } });
+  assert.equal((await set({ mode: 'off' })).status, 204);
+  assert.equal((await request(updates + '/preferences', { method: 'POST', input: { targetAccountId: f.alice } })).data.data.preferences.mode, 'off');
+  const suppressed = { ...input, createRequestId: 'natural_off_reply' };
+  assert.equal((await request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input: suppressed })).status, 201);
+  assert.equal((await set({ mode: 'quiet' })).status, 204);
+  assert.equal((await request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input: suppressed })).status, 201);
+  assert.deepEqual((await list(f.alice)).data.data.items.map(item => [item.id, item.read]), [[id, true]]);
+});
+
+test('Community Updates member HTTP: off-first gate and enabled canonical list/read share privacy storage', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore, now: () => 1000 });
+  const saved = await inbox.append(f.alice, inboxReply(1)), path = '/api/community/updates';
+  let auth = 0;
+  const disabled = await f.open({ accountVerifier: { verify: async () => { auth++; throw new Error('Unexpected auth'); } } });
+  assert.equal((await disabled(config, { token: null })).data.communityUpdatesEnabled, false);
+  const start = f.databaseCalls.length;
+  for (const action of ['list', 'read']) assert.equal((await disabled(path + '/' + action, { method: 'POST', input: {} })).status, 404);
+  assert.equal(auth, 0); assert.equal(f.databaseCalls.length, start);
+  const request = await f.open({ communityUpdatesEnabled: true });
+  assert.equal((await request(config, { token: null })).data.communityUpdatesEnabled, true);
+  assert.equal((await request(path + '/list', { method: 'POST', input: { targetAccountId: f.alice }, token: null })).status, 401);
+  assert.equal((await request(path + '/list', { method: 'POST', input: { targetAccountId: f.bob } })).status, 409);
+  const listed = await request(path + '/list', { method: 'POST', input: { targetAccountId: f.alice } });
+  assert.equal(listed.status, 200); assert.equal(listed.data.data.items[0].id, saved.id);
+  const marked = await request(path + '/read', { method: 'POST', input: { targetAccountId: f.alice, noticeId: saved.id } });
+  assert.equal(marked.status, 204); assert.equal(marked.data, null); assert.equal(marked.cache, 'no-store');
+  assert.equal((await inbox.get(f.alice, saved.id)).read, true);
+  const exported = await request('/api/account/export/community-inbox', { method: 'POST', input: { targetAccountId: f.alice } });
+  assert.equal(exported.data.data.items[0].read, true);
+});
+
+test('Community Updates activation HTTP: only owned notice derives exact canonical reply and read state', async t => {
+  const f = await fixture(t), request = await f.open({ communityUpdatesEnabled: true, podFeedEnabled: true });
+  const feed = `/api/competitions/pods/${f.pod}/feed`;
+  const post = await request(feed + '/posts', { method: 'POST', input: { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text: 'Real canonical parent' } } });
+  assert.equal(post.status, 201);
+  const parentId = post.data.data.entry.id;
+  const reply = await request(feed + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId: randomUUID(), content: { text: 'Real canonical reply' } } });
+  assert.equal(reply.status, 201);
+  const inbox = new CommunityInboxStore({ store: f.competitionStore });
+  const notice = await inbox.append(f.alice, { kind: 'pod-reply', podId: f.pod, postId: parentId, replyId: reply.data.data.entry.id, attention: 'quiet' });
+  const path = '/api/community/updates/open';
+  assert.equal((await request(path, { method: 'POST', input: { targetAccountId: f.bob, noticeId: notice.id } })).status, 409);
+  assert.equal((await request(path, { method: 'POST', input: { targetAccountId: f.alice, noticeId: notice.id, podId: f.pod } })).status, 400);
+  const opened = await request(path, { method: 'POST', input: { targetAccountId: f.alice, noticeId: notice.id } });
+  assert.equal(opened.status, 200); assert.equal(opened.data.data.root.id, parentId);
+  assert.equal(opened.data.data.entries[0].id, reply.data.data.entry.id); assert.equal(opened.data.data.entries[0].content.text, 'Real canonical reply');
+  assert.equal((await inbox.get(f.alice, notice.id)).read, true);
+});
+
+test('Community Updates settings privacy: feature-off export and erasure include a preferences-only recipient', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore }); await inbox.setPreferences(f.alice, { mode: 'off' });
+  const request = await f.open({ communityUpdatesEnabled: false, podFeedEnabled: false, podConversationEnabled: false }), start = f.databaseCalls.length;
+  const exported = await request('/api/account/export/community-inbox', { method: 'POST', input: { targetAccountId: f.alice, section: 'state' } });
+  assert.equal(exported.status, 200); assert.equal(exported.data.data.preferences.mode, 'off'); assert.deepEqual(exported.data.data.deliveryOperations, []);
+  assert.ok(f.databaseCalls.slice(start).every(call => call.method === 'GET'));
+  const erased = await request('/api/account', { method: 'DELETE', input: { targetAccountId: f.alice, deletionId: randomUUID() } });
+  assert.equal(erased.status, 204); await assert.rejects(inbox.preferences(f.alice), { code: 'INBOX_CLOSED' });
+});
+
+test('Updates Pod settings require current canonical membership without revealing a missing Pod', async t => {
+  const f = await fixture(t), request = await f.open({ communityUpdatesEnabled: true }), inbox = new CommunityInboxStore({ store: f.competitionStore });
+  const set = change => request('/api/community/updates/preferences/set', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, change } });
+  assert.equal((await set({ podId: f.pod, muted: true })).status, 204);
+  await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' }); const before = await inbox.preferences(f.bob);
+  const left = await set({ podId: f.pod, muted: false }), missing = await set({ podId: 'pod_nonexistent', muted: true });
+  assert.equal(left.status, 403); assert.equal(missing.status, 403); assert.deepEqual(left.data, missing.data);
+  assert.deepEqual(await inbox.preferences(f.bob), before); assert.equal((await set({ mode: 'off' })).status, 204);
+});
+
+test('Owned Game story HTTP uses canonical post copies and gated entry preserves reader/export/removal recovery', async t => {
+  const f = await fixture(t), game = { gameId: 'game_storyown', completionVerified: true, completedAt: 1000, commanderName: 'Own Commander', tableSize: 4, won: false, tied: true, place: 1,
+    achievementFacts: { durationMs: 0, PRIVATE_OPPONENT: 'PRIVATE' }, sourceGameId: 'PRIVATE_ROOM' };
+  await f.accountHistory.store.update(`account-history/verified-progress/${f.alice}.json`, () => ({ games: { owned: game } }));
+  await f.accountHistory.store.update(`account-history/verified-progress/${f.bob}.json`, () => ({ games: { foreign: { ...game, gameId: 'game_foreign' } } }));
+  const raw = await f.open({ podFeedEnabled: true, podGameStoriesEnabled: true, communityUpdatesEnabled: true }), feed = `/api/competitions/pods/${f.pod}/feed`;
+  const request = (path, options = {}) => raw(path, { ...options, headers: { 'x-pod-story-representation': '1', ...options.headers } });
+  const sources = await request(feed + '/game-story-sources', { method: 'POST', input: { targetAccountId: f.alice } });
+  assert.equal(sources.status, 200); assert.deepEqual(sources.data.data.items.map(row => row.gameId), [game.gameId]); assert.doesNotMatch(JSON.stringify(sources.data), /PRIVATE/);
+  const input = { targetAccountId: f.alice, createRequestId: 'http_story_create', content: { text: 'My account of this game' }, story: { gameId: game.gameId, fields: ['durationMs', 'result'] } };
+  const posted = await request(feed + '/posts', { method: 'POST', input }); assert.equal(posted.status, 201);
+  assert.deepEqual(posted.data.data.entry.story, { kind: 'game-story', attachment: { kind: 'saved-game', schemaVersion: 1, facts: { result: 'tied', durationMs: 0 } } });
+  assert.doesNotMatch(JSON.stringify(posted.data), /game_storyown|selection|PRIVATE/);
+  await f.accountHistory.removeGame(f.alice, game.gameId);
+  assert.equal((await request(feed + '/posts', { method: 'POST', input })).status, 201);
+  const foreign = await request(feed + '/posts', { method: 'POST', input: { ...input, createRequestId: 'foreign_story_create', story: { gameId: 'game_foreign', fields: [] } } }); assert.equal(foreign.status, 404);
+  const old = await f.open({ podFeedEnabled: true, podGameStoriesEnabled: false }), gated = (path, options = {}) => old(path, { ...options, headers: { 'x-pod-story-representation': '1', ...options.headers } }), start = f.databaseCalls.length;
+  assert.equal((await gated(feed + '/game-story-sources', { method: 'POST', input: { targetAccountId: f.alice } })).status, 404); assert.equal(f.databaseCalls.length, start);
+  const read = await gated(feed + '/open', { method: 'POST', token: 'bob', input: {} }); assert.equal(read.status, 200); assert.deepEqual(read.data.data.entries[0].story, posted.data.data.entry.story);
+  const legacy = await old(feed + '/open', { method: 'POST', token: 'bob', input: {} }); assert.equal(legacy.status, 200); assert.equal(legacy.data.data.entries[0].story, undefined); assert.equal(legacy.data.data.entries[0].content.text, input.content.text);
+  const exported = []; let cursor = null;
+  do { const page = await gated('/api/account/export/pod-content', { method: 'POST', input: { targetAccountId: f.alice, cursor } }); assert.equal(page.status, 200);
+    exported.push(...page.data.data.entries); cursor = page.data.data.nextCursor; } while (cursor);
+  assert.deepEqual(exported.find(entry => entry.id === posted.data.data.entry.id).story, posted.data.data.entry.story); assert.doesNotMatch(JSON.stringify(exported), /game_storyown|selection|PRIVATE/);
+  const reply = await request(feed + '/posts/' + posted.data.data.entry.id + '/comments', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId: 'story_plain_reply', content: { text: 'Independent reply' } } }); assert.equal(reply.status, 201);
+  const notices = await request('/api/community/updates/list', { method: 'POST', input: { targetAccountId: f.alice } }), noticeId = notices.data.data.items[0].id;
+  const legacyOpen = await raw('/api/community/updates/open', { method: 'POST', input: { targetAccountId: f.alice, noticeId } }); assert.equal(legacyOpen.status, 200); assert.equal(legacyOpen.data.data.root.story, undefined);
+  const currentOpen = await request('/api/community/updates/open', { method: 'POST', input: { targetAccountId: f.alice, noticeId } }); assert.deepEqual(currentOpen.data.data.root.story, posted.data.data.entry.story);
+  assert.equal((await gated(feed + '/posts/' + posted.data.data.entry.id, { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+  const replies = await gated(feed + '/posts/' + posted.data.data.entry.id + '/comments/history', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob } });
+  assert.equal(replies.data.data.parentRemoved, true); assert.equal(replies.data.data.entries[0].content.text, 'Independent reply'); assert.equal(replies.data.data.entries[0].story, undefined);
+});
+
+test('My moment HTTP negotiates typed cards, preserves legacy complete export and retains disabled copy recovery', async t => {
+  const f = await fixture(t), card = { schemaVersion: 1, id: 'commander-magnet', category: 'Commander Magnet', title: 'Marked by Legends', variant: 1,
+    line: 'One commander kept finding you.', fact: '12 commander damage from one commander', art: 'commander-magnet' };
+  await f.accountHistory.store.write(`account-history/verified-progress/${f.alice}.json`, { games: {
+    source: { gameId: 'game_moment', completionVerified: true, completedAt: 1000, tableSize: 4, accoladeId: card.id, personalMoment: card },
+    old: { gameId: 'game_old', completionVerified: true, completedAt: 999, tableSize: 4, accoladeId: card.id },
+  } });
+  const raw = await f.open({ podFeedEnabled: true, podGameStoriesEnabled: true }), base = `/api/competitions/pods/${f.pod}/feed`;
+  const request = (path, input, version = '2') => raw(path, { method: 'POST', input, headers: version ? { 'x-pod-story-representation': version } : {} });
+  const page = await request(base + '/personal-moment-sources', { targetAccountId: f.alice }); assert.equal(page.status, 200); assert.deepEqual(page.data.data.items.map(row => row.gameId), ['game_moment']);
+  const intent = { targetAccountId: f.alice, createRequestId: 'moment_typed_post', content: { text: 'My own caption' }, story: { kind: 'personal-moment', selection: { gameId: 'game_moment' } } };
+  const first = await request(base + '/posts', intent); assert.equal(first.status, 201); assert.deepEqual(first.data.data.entry.story, { kind: 'personal-moment', attachment: card });
+  assert.doesNotMatch(JSON.stringify(first.data), /game_moment|selection/);
+  await f.accountHistory.removeGame(f.alice, 'game_moment'); assert.deepEqual((await request(base + '/posts', intent)).data, first.data);
+  const narrative = await request(base + '/posts', { ...intent, createRequestId: 'moment_narrative', story: { kind: 'personal-moment' } }); assert.equal(narrative.status, 201); assert.deepEqual(narrative.data.data.entry.story, { kind: 'personal-moment' });
+  for (const version of [null, '1']) { const legacy = await request(base + '/open', {}, version); assert.equal(legacy.status, 200); assert.ok(legacy.data.data.entries.every(entry => entry.story === undefined)); }
+  async function exportedRows(version) { const entries = []; let cursor = null;
+    do { const page = await request('/api/account/export/pod-content', { targetAccountId: f.alice, cursor }, version); assert.equal(page.status, 200);
+      entries.push(...page.data.data.entries); cursor = page.data.data.nextCursor; } while (cursor); return entries;
+  }
+  const exported = await exportedRows('1'), row = exported.find(entry => entry.id === first.data.data.entry.id); assert.equal(row.story, undefined); assert.deepEqual(row.personalMomentStory, first.data.data.entry.story);
+  const typed = await exportedRows('2'); assert.deepEqual(typed.find(entry => entry.id === row.id).story, first.data.data.entry.story);
+  assert.doesNotMatch(JSON.stringify([exported, typed]), /game_moment|selection/);
+  const off = await f.open({ podFeedEnabled: true, podGameStoriesEnabled: false });
+  assert.equal((await off(base + '/personal-moment-sources', { method: 'POST', input: { targetAccountId: f.alice } })).status, 404);
+  const retained = await off(base + '/open', { method: 'POST', input: {}, headers: { 'x-pod-story-representation': '2' } }); assert.equal(retained.status, 200); assert.deepEqual(retained.data.data.entries.find(entry => entry.id === row.id).story, first.data.data.entry.story);
+  assert.equal((await off(base + '/posts/' + row.id, { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+});
+
+test('Community inbox cleanup HTTP: feature-off DELETE closes the real recipient and preserves another account', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore, now: () => 1000 });
+  const own = await inbox.append(f.alice, inboxReply(1)), other = await inbox.append(f.bob, inboxReply(1));
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  assert.equal((await request(config, { token: null })).data.podConversationEnabled, false);
+  assert.equal((await request(conversation(f.pod, 'open'), { method: 'POST', input: {} })).status, 404);
+  assert.equal((await request(`/api/competitions/pods/${f.pod}/feed/open`, { method: 'POST', input: {} })).status, 404);
+  // There is no member inbox route or invented inbox option in this checkpoint.
+  assert.equal((await request('/api/competitions/inbox/open', { method: 'POST', input: {} })).status, 404);
+  const intent = { deletionId: randomUUID(), targetAccountId: f.alice };
+  const response = await request('/api/account', { method: 'DELETE', input: intent });
+  assert.equal(response.status, 204); assert.equal(response.cache, 'no-store');
+  const journal = await f.accountHistory.store.read(deletionJournal('alice'));
+  assert.equal(journal.schemaVersion, 3);
+  assert.deepEqual(journal.operations[intent.deletionId].participants.communityInbox, { participant: 'communityInbox', ...intent, erased: true });
+  assert.deepEqual(await f.competitionStore.read(inboxRoot(f.alice) + '/head.json'), { schemaVersion: 1, state: 'closed' });
+  await assert.rejects(inbox.get(f.alice, own.id), { code: 'INBOX_CLOSED' });
+  await assert.rejects(inbox.append(f.alice, inboxReply(2)), { code: 'INBOX_CLOSED' });
+  assert.deepEqual(await inbox.get(f.bob, other.id), other);
+  assert.equal(await f.accountHistory.existingAccount('bob'), f.bob);
+});
+
+test('Community inbox cleanup HTTP: unknown new erase ACK retains step1 and A mapping until same-A resume', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore });
+  const own = await inbox.append(f.alice, inboxReply(1)), other = await inbox.append(f.bob, inboxReply(1));
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  const intent = { deletionId: randomUUID(), targetAccountId: f.alice }, send = f.ledger.fetch.bind(f.ledger); let lost = false;
+  f.ledger.fetch = async (url, options) => {
+    const response = await send(url, options);
+    if (!lost && options?.method === 'PUT' && response.ok
+      && new URL(url).pathname.startsWith('/staging/' + inboxRoot(f.alice) + '/rows/') && JSON.parse(options.body).state === 'closed') {
+      lost = true; await response.arrayBuffer(); throw new Error('Private fixture inbox erase ACK lost');
+    }
+    return response;
+  };
+  try {
+    const response = await request('/api/account', { method: 'DELETE', input: intent });
+    assert.equal(response.status, 503); assert.equal(response.data.error.code, 'ACCOUNT_DELETION_UNAVAILABLE');
+    assert.doesNotMatch(JSON.stringify(response.data), /Private fixture|recipient_|rows\//);
+    assert.equal(lost, true);
+    const row = (await f.accountHistory.store.read(deletionJournal('alice'))).operations[intent.deletionId];
+    assert.equal(row.step, 1); assert.equal(row.participants.trackerAccount.erased, true);
+    assert.equal(Object.hasOwn(row.participants, 'communityInbox'), false);
+    assert.equal(await f.accountHistory.existingAccount('alice'), f.alice);
+    assert.equal((await f.accountHistory.store.read(`account-history/accounts/${f.alice}.json`)).accountId, f.alice);
+    await assert.rejects(inbox.get(f.alice, own.id), { code: 'INBOX_CLOSED' });
+    const context = (await request('/api/account/deletion-context')).data.context;
+    assert.equal(context.targetAccountId, f.alice); assert.equal(context.available, false);
+    assert.deepEqual(context.pendingDeletions, [{ ...intent, step: 1, status: 'pending' }]);
+  } finally { f.ledger.fetch = send; }
+  const fresh = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  assert.equal((await fresh('/api/account', { method: 'DELETE', input: intent })).status, 204);
+  assert.equal(await f.accountHistory.existingAccount('alice'), null);
+  assert.deepEqual(await f.competitionStore.read(inboxRoot(f.alice) + '/head.json'), { schemaVersion: 1, state: 'closed' });
+  assert.deepEqual(await inbox.get(f.bob, other.id), other);
+});
+
+test('Community inbox cleanup HTTP: completed legacy v2 resumes fixed A beside same-provider replacement B', async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore });
+  const own = await inbox.append(f.alice, inboxReply(1)), intent = { deletionId: randomUUID(), targetAccountId: f.alice };
+  const legacy = new AccountDeletion({ accountHistory: f.accountHistory, competitionEraser: f.competitionEraser, now: () => 900 });
+  await legacy.delete('alice', intent);
+  assert.deepEqual(await f.registry.eraseAuthor(f.alice), { erased: true });
+  assert.equal((await f.setups.eraseAccount(f.alice)).erased, true);
+  const original = (await f.accountHistory.store.read(deletionJournal('alice'))).operations[intent.deletionId];
+  const prior = Object.fromEntries(['authorContent', 'trackerAccount'].map(participant => [participant, { participant, ...intent, erased: true }]));
+  // Represent the old v2 checkpoint only after its two real owners completed.
+  await f.accountHistory.store.update(deletionJournal('alice'), current => ({ ...current, schemaVersion: 2, operations: {
+    ...current.operations, [intent.deletionId]: { ...original, participants: prior },
+  } }));
+  const replacement = await f.accountHistory.ensureAccount('alice'); assert.notEqual(replacement, f.alice);
+  await f.accountHistory.createDeck(replacement, { commanderName: 'Replacement B', colors: ['G'] });
+  const kept = await inbox.append(replacement, inboxReply(2));
+  const paths = ['accounts', 'decks', 'games'].map(kind => `account-history/${kind}/${replacement}.json`);
+  const before = await Promise.all(paths.map(path => f.accountHistory.store.read(path)));
+  f.registry.eraseAuthor = f.setups.eraseAccount = () => assert.fail('Acknowledged legacy cleanup repeated');
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  const context = (await request('/api/account/deletion-context')).data.context;
+  assert.equal(context.targetAccountId, replacement); assert.equal(context.available, true);
+  assert.deepEqual(context.pendingDeletions, [{ ...intent, step: 4, status: 'pending' }]);
+  assert.equal((await request('/api/account', { method: 'DELETE', input: intent })).status, 204);
+  const saved = await f.accountHistory.store.read(deletionJournal('alice')); assert.equal(saved.schemaVersion, 3);
+  assert.deepEqual(saved.operations[intent.deletionId], { ...original, participants: {
+    ...prior, communityInbox: { participant: 'communityInbox', ...intent, erased: true },
+  } });
+  assert.equal(await f.accountHistory.existingAccount('alice'), replacement);
+  assert.deepEqual(await Promise.all(paths.map(path => f.accountHistory.store.read(path))), before);
+  assert.deepEqual(await inbox.get(replacement, kept.id), kept);
+  await assert.rejects(inbox.get(f.alice, own.id), { code: 'INBOX_CLOSED' });
+});
+
+test('Community inbox export HTTP: feature-off bounded owned pages are read-only and share the cleanup fence', { timeout: 15000 }, async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore, now: () => 1000 }), ids = [];
+  for (let n = 1; n <= 23; n++) ids.push((await inbox.append(f.alice, inboxReply(n))).id);
+  const readId = ids[0]; await inbox.markRead(f.alice, readId); const kept = await inbox.append(f.bob, inboxReply(1));
+  let allocations = 0; f.accountHistory.ensureAccount = () => { allocations++; assert.fail('Privacy export allocated a profile'); };
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  assert.equal((await request(config, { token: null })).data.podConversationEnabled, false);
+  const path = '/api/account/export/community-inbox', start = f.databaseCalls.length;
+  const first = await request(path, { method: 'POST', input: { targetAccountId: f.alice } });
+  const second = await request(path, { method: 'POST', input: { targetAccountId: f.alice, cursor: first.data.data.nextCursor } });
+  const trace = f.databaseCalls.slice(start);
+  assert.equal(first.status, 200); assert.equal(second.status, 200);
+  assert.equal(first.cache, 'no-store'); assert.equal(second.cache, 'no-store');
+  assert.equal(first.data.targetAccountId, f.alice); assert.equal(second.data.targetAccountId, f.alice);
+  assert.equal(first.data.data.items.length, 20); assert.equal(second.data.data.items.length, 3); assert.equal(second.data.data.nextCursor, null);
+  const items = [...first.data.data.items, ...second.data.data.items];
+  assert.deepEqual(items.map(row => row.id), ids.sort().reverse()); assert.equal(items.filter(row => row.read).length, 1);
+  assert.equal(items.find(row => row.id === readId).read, true);
+  for (const row of items) assert.deepEqual(Object.keys(row).sort(), ['attention', 'createdAt', 'id', 'kind', 'podId', 'postId', 'read', 'replyId']);
+  assert.doesNotMatch(JSON.stringify(first.data.data), /schemaVersion|state|recipient_|proof|head|acct_/);
+  assert.ok(trace.every(call => call.method === 'GET'));
+  const queries = trace.filter(call => call.path === '/staging/' + inboxRoot(f.alice) + '/rows.json' && call.query);
+  assert.equal(queries.length, 2); assert.ok(queries[0].returnedEntries <= 21); assert.ok(queries[1].returnedEntries <= 22);
+  assert.ok(trace.every(call => call.path !== '/staging/' + inboxRoot(f.alice) + '.json'));
+  for (const [token, input, status] of [[null, { targetAccountId: f.alice }, 401], ['alice', {}, 400],
+    ['alice', { targetAccountId: f.bob }, 409], ['outsider', { targetAccountId: f.alice }, 409],
+    ['bob', { targetAccountId: f.bob, cursor: first.data.data.nextCursor }, 400]]) {
+    const denied = await request(path, { method: 'POST', token, input });
+    assert.equal(denied.status, status); assert.equal(denied.cache, 'no-store');
+    assert.equal(Object.hasOwn(denied.data, 'data'), false); assert.doesNotMatch(JSON.stringify(denied.data), new RegExp(kept.id));
+  }
+  assert.equal(await f.accountHistory.existingAccount('outsider'), null);
+  const incomplete = await f.open({ podConversationEnabled: false, podFeedEnabled: false, podContentPrivacy: { registry: f.registry } });
+  assert.equal((await incomplete(path, { method: 'POST', input: { targetAccountId: f.alice } })).status, 503);
+  assert.equal(allocations, 0);
+  const deletion = { deletionId: randomUUID(), targetAccountId: f.alice };
+  const pendingCleanup = await request('/api/account', { method: 'DELETE', input: deletion });
+  assert.equal(pendingCleanup.status, 503); assert.equal(pendingCleanup.data.error.code, 'ACCOUNT_DELETION_UNAVAILABLE');
+  const pendingRow = (await f.accountHistory.store.read(deletionJournal('alice'))).operations[deletion.deletionId];
+  assert.equal(pendingRow.step, 1); assert.equal(Object.hasOwn(pendingRow.participants, 'communityInbox'), false);
+  assert.equal(await f.accountHistory.existingAccount('alice'), f.alice);
+  assert.equal((await request('/api/account', { method: 'DELETE', input: deletion })).status, 204);
+  assert.deepEqual(await f.competitionStore.read(inboxRoot(f.alice) + '/head.json'), { schemaVersion: 1, state: 'closed' });
+  assert.equal((await request(path, { method: 'POST', input: { targetAccountId: f.alice } })).status, 409);
+  assert.equal(await f.accountHistory.existingAccount('alice'), null); assert.equal(allocations, 0);
+  assert.deepEqual(await inbox.get(f.bob, kept.id), kept);
+  t.diagnostic(JSON.stringify({ exportGets: trace.length, physicalQueryRows: queries.map(call => call.returnedEntries),
+    responseBytes: trace.reduce((sum, call) => sum + (call.responseBytes ?? 0), 0), exportWrites: 0, allocations }));
+});
+
+test('Community inbox export HTTP: final account wait rechecks real recipient closure before returning metadata', { timeout: 10000 }, async t => {
+  const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore });
+  await inbox.append(f.alice, inboxReply(1));
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), available = f.accountHistory.isAccountAvailable.bind(f.accountHistory);
+  let count = 0, held = false;
+  t.after(() => { release.resolve(); f.accountHistory.isAccountAvailable = available; });
+  f.accountHistory.isAccountAvailable = async account => {
+    const snapshot = await available(account);
+    if (account === f.alice && ++count === 2 && !held) { held = true; entered.resolve(); await release.promise; }
+    return snapshot;
+  };
+  const start = f.databaseCalls.length;
+  const pending = request('/api/account/export/community-inbox', { method: 'POST', input: { targetAccountId: f.alice } })
+    .then(value => ({ value }), error => ({ error }));
+  try {
+    assert.equal(await Promise.race([entered.promise.then(() => true), pending.then(() => false)]), true);
+    await f.accountHistory.closeDeletionTarget(f.alice); assert.deepEqual(await inbox.eraseAccount(f.alice), { erased: true });
+    assert.equal(await f.accountHistory.existingAccount('alice'), f.alice); assert.equal(await available(f.alice), false);
+  } finally { release.resolve(); }
+  const result = await pending; assert.ifError(result.error);
+  assert.equal(result.value.status, 409); assert.equal(result.value.cache, 'no-store'); assert.equal(result.value.data.error.code, 'INBOX_CLOSED');
+  assert.equal(Object.hasOwn(result.value.data, 'data'), false);
+  const queries = f.databaseCalls.slice(start).filter(call => call.query && call.path.endsWith('/rows.json'));
+  assert.equal(queries.length, 1, 'Finalization must not query the payload again after account checks');
+});
+
+function rawWhole(request, headers, path = '/api/account/export') {
+  return new Promise((resolve, reject) => {
+    const pending = httpRequest(request.origin, { method: 'GET', path, headers }, response => {
+      const chunks = []; response.on('data', chunk => chunks.push(chunk));
+      response.on('end', () => { const text = Buffer.concat(chunks).toString('utf8'); resolve({ status: response.statusCode, headers: response.headers, data: text ? JSON.parse(text) : null }); });
+    });
+    pending.on('error', reject); pending.setTimeout(5000, () => pending.destroy(new Error('Local whole export timed out'))); pending.end();
+  });
+}
+const wholeHeaders = (target, accept = WHOLE_EXPORT_V2, token = 'alice') => ({
+  ...(token === null ? {} : { authorization: 'Bearer ' + token }), ...(target === undefined ? {} : { 'x-account-target': target }),
+  ...(accept === null ? {} : { accept }), 'x-community-updates-representation': '4',
+});
+function wholeDenied(value, status, code) {
+  assert.equal(value.status, status); assert.equal(value.headers['cache-control'], 'no-store');
+  assert.ok(value.headers.vary?.toLowerCase().split(/\s*,\s*/).includes('accept'));
+  assert.match(value.headers['content-type'], /^application\/json/);
+  if (code) assert.equal(value.data.error.code, code);
+  assert.equal(Object.hasOwn(value.data, 'export'), false); assert.equal(Object.hasOwn(value.data, 'sections'), false);
+  assert.doesNotMatch(JSON.stringify(value.data), /PRIVATE|snapshot/);
+}
+
+test('Whole export v2: negotiation rejects legacy and ambiguous headers before any private operation', { timeout: 10000 }, async t => {
+  const f = await fixture(t); let verified = 0;
+  const request = await f.open({ podConversationEnabled: false, podFeedEnabled: false,
+    accountVerifier: { verify: async () => { verified++; return { providerSubject: 'alice' }; } } });
+  const names = ['ensureAccount', 'existingAccount', 'isAccountAvailable', 'export'], saved = Object.fromEntries(names.map(name => [name, f.accountHistory[name].bind(f.accountHistory)]));
+  let privateCalls = 0;
+  for (const name of names) f.accountHistory[name] = () => { privateCalls++; throw new Error('PRIVATE_SHOULD_NOT_RUN'); };
+  const start = f.databaseCalls.length;
+  for (const accept of [null, '', '*/*', 'application/json', 'application/vnd.fivefoldarc.account-export-v1+json',
+    WHOLE_EXPORT_V2 + ';q=0', WHOLE_EXPORT_V2 + ', application/json']) {
+    wholeDenied(await rawWhole(request, wholeHeaders(f.alice, accept)), 406, 'ACCOUNT_EXPORT_CLIENT_UPDATE_REQUIRED');
+  }
+  wholeDenied(await rawWhole(request, ['Host', new URL(request.origin).host, 'Authorization', 'Bearer alice', 'X-Account-Target', f.alice,
+    'Accept', WHOLE_EXPORT_V2, 'accept', WHOLE_EXPORT_V2]), 406);
+  wholeDenied(await rawWhole(request, wholeHeaders(f.alice), '/api/account/export?ignored=1'), 400, 'ACCOUNT_EXPORT_INPUT');
+  wholeDenied(await rawWhole(request, wholeHeaders(f.alice), '/api/account/../account/export'), 400);
+  assert.equal(verified, 0); assert.equal(privateCalls, 0); assert.equal(f.databaseCalls.length, start);
+  for (const name of names) f.accountHistory[name] = saved[name];
+  f.accountHistory.ensureAccount = () => assert.fail('V2 initialized an account');
+  const personal = await f.accountHistory.export(f.alice); f.accountHistory.export = async account => { assert.equal(account, f.alice); return personal; };
+  const before = f.databaseCalls.length;
+  const accepted = await rawWhole(request, wholeHeaders(f.alice, ' \t' + WHOLE_EXPORT_V2.toUpperCase() + ' \t'));
+  assert.equal(accepted.status, 200); assert.equal(accepted.headers['content-type'], WHOLE_EXPORT_V2);
+  assert.equal(accepted.headers['cache-control'], 'no-store'); assert.match(accepted.headers.vary, /Accept/i);
+  assert.deepEqual(accepted.data, { exportVersion: 2, targetAccountId: f.alice, export: personal, sections: { podContent: true, communityInbox: true, communityInboxState: true } });
+  assert.ok(f.databaseCalls.slice(before).every(call => !/community-inbox|pod-group/.test(call.path)));
+  await new CommunityInboxStore({ store: f.competitionStore }).append(f.alice, inboxReply(1));
+  const seededStart = f.databaseCalls.length, seeded = await rawWhole(request, wholeHeaders(f.alice));
+  assert.deepEqual(seeded.data, accepted.data);
+  assert.ok(f.databaseCalls.slice(seededStart).every(call => call.method === 'GET' && !/community-inbox|pod-group/.test(call.path)));
+});
+
+test('Whole export v2: intended but incomplete privacy never falls back to account initialization', async t => {
+  const f = await fixture(t); let calls = 0;
+  for (const name of ['ensureAccount', 'existingAccount', 'isAccountAvailable', 'export']) f.accountHistory[name] = () => { calls++; throw new Error('PRIVATE_UNREADY'); };
+  for (const options of [{ podContentPrivacy: null }, { podContentPrivacy: {} }, { podContentPrivacy: { registry: f.registry } },
+    { podContentPrivacy: { registry: null, setups: f.setups } }, { competitionEraser: {} }, { accountVerifier: null },
+    { podContentPrivacy: undefined, podConversationEnabled: true }, { podContentPrivacy: undefined, podConversationEnabled: false, podFeedEnabled: false }]) {
+    const request = await f.open(options), start = f.databaseCalls.length;
+    wholeDenied(await rawWhole(request, wholeHeaders(f.alice)), 503, 'ACCOUNT_EXPORT_UNAVAILABLE');
+    wholeDenied(await rawWhole(request, wholeHeaders(f.alice, null)), 503, 'ACCOUNT_EXPORT_UNAVAILABLE');
+    assert.equal(f.databaseCalls.length, start);
+  }
+  const { server } = createRealtimeServer({ appEnv: 'local', autoRecoverRooms: false, accountHistory: f.accountHistory,
+    accountVerifier: { verify: async () => { calls++; return { providerSubject: 'alice' }; } } });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
+  const accountOnly = { origin: `http://127.0.0.1:${server.address().port}` };
+  wholeDenied(await rawWhole(accountOnly, wholeHeaders(f.alice)), 503, 'ACCOUNT_EXPORT_UNAVAILABLE');
+  wholeDenied(await rawWhole(accountOnly, wholeHeaders(f.alice, 'application/vnd.fivefoldarc.account-export-v1+json')), 406);
+  assert.equal(calls, 0);
+});
+
+test('Whole export v2: auth target and source failures never expose private status or payload', async t => {
+  const f = await fixture(t), request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  f.accountHistory.ensureAccount = () => assert.fail('V2 initialized an account');
+  wholeDenied(await rawWhole(request, wholeHeaders(f.alice, WHOLE_EXPORT_V2, null)), 401, 'ACCOUNT_EXPORT_AUTH_REQUIRED');
+  wholeDenied(await rawWhole(request, wholeHeaders(undefined)), 409, 'ACCOUNT_TARGET_REQUIRED');
+  wholeDenied(await rawWhole(request, wholeHeaders('bad-target')), 400, 'ACCOUNT_INPUT');
+  wholeDenied(await rawWhole(request, wholeHeaders(f.bob)), 409, 'ACCOUNT_TARGET_CHANGED');
+  wholeDenied(await rawWhole(request, wholeHeaders(f.alice, WHOLE_EXPORT_V2, 'outsider')), 409, 'ACCOUNT_TARGET_CHANGED');
+  for (const failure of [false, undefined, Object.assign(new Error('PRIVATE_SOURCE'), { status: 418, snapshot: 'PRIVATE' })]) {
+    f.accountHistory.export = async () => { throw failure; };
+    wholeDenied(await rawWhole(request, wholeHeaders(f.alice)), 503, 'ACCOUNT_EXPORT_UNAVAILABLE');
+  }
+  f.accountHistory.export = async () => false;
+  wholeDenied(await rawWhole(request, wholeHeaders(f.alice)), 503, 'ACCOUNT_EXPORT_UNAVAILABLE');
+  for (const [verify, status] of [[async () => { throw false; }, 503], [async () => { throw new Error('PRIVATE_VERIFY'); }, 503], [async () => undefined, 401]]) {
+    const other = await f.open({ podConversationEnabled: false, podFeedEnabled: false, accountVerifier: { verify } });
+    wholeDenied(await rawWhole(other, wholeHeaders(f.alice)), status);
+  }
+});
+
+for (const sourceFailed of [false, true]) test(`Whole export v2: current account replacement overrides source failed=${sourceFailed}`, { timeout: 10000 }, async t => {
+  const f = await fixture(t), request = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  if (sourceFailed) f.accountHistory.export = async () => { throw false; };
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), available = f.accountHistory.isAccountAvailable.bind(f.accountHistory); let calls = 0;
+  t.after(() => { release.resolve(); f.accountHistory.isAccountAvailable = available; });
+  f.accountHistory.isAccountAvailable = async id => { const snapshot = await available(id); if (id === f.alice && ++calls === 2) { entered.resolve(); await release.promise; } return snapshot; };
+  const pending = rawWhole(request, wholeHeaders(f.alice));
+  try {
+    await entered.promise; await f.accountHistory.detachDeletionTarget('alice', f.alice);
+    const replacement = await f.accountHistory.ensureAccount('alice'); assert.notEqual(replacement, f.alice);
+  } finally { release.resolve(); }
+  wholeDenied(await pending, 409, 'ACCOUNT_TARGET_CHANGED');
 });
 
 test('actual app mutations publish freshly authorized Discussions edits and anonymous removed roots', { timeout: 20000 }, async t => {
@@ -125,10 +787,12 @@ test('Disabling Conversation leaves canonical account and Pod cleanup active', a
   const disabled = await f.open({ podConversationEnabled: false });
   assert.equal((await disabled(config, { token: null })).data.podConversationEnabled, false);
   assert.equal((await disabled(conversation(f.pod, 'open'), { method: 'POST', input: {} })).status, 404);
-  const wholeExport = await disabled('/api/account/export', { headers: { 'x-account-target': f.bob }, token: 'bob' });
+  const wholeExport = await disabled('/api/account/export', { headers: { accept: WHOLE_EXPORT_V2, 'x-account-target': f.bob }, token: 'bob' });
   assert.equal(wholeExport.status, 200);
-  assert.deepEqual(wholeExport.data.sections, { podContent: true });
-  assert.equal((await disabled('/api/account/export', { token: 'bob', headers: { 'x-account-target': f.alice } })).status, 409);
+  assert.deepEqual(Object.keys(wholeExport.data).sort(), ['export', 'exportVersion', 'sections', 'targetAccountId']);
+  assert.equal(wholeExport.data.exportVersion, 2); assert.equal(wholeExport.data.targetAccountId, f.bob); assert.equal(wholeExport.data.export.schemaVersion, 1);
+  assert.deepEqual(wholeExport.data.sections, { podContent: true, communityInbox: true, communityInboxState: true });
+  assert.equal((await disabled('/api/account/export', { token: 'bob', headers: { accept: WHOLE_EXPORT_V2, 'x-account-target': f.alice } })).status, 409);
   const sectionPath = '/api/account/export/pod-content';
   const ownedPage = await disabled(sectionPath, { method: 'POST', token: 'bob', input: { targetAccountId: f.bob } });
   assert.equal(ownedPage.status, 200);
@@ -387,4 +1051,1218 @@ test('Mounted private invitations stay on one meetup and recipient erasure leave
   const survivor = (await organizer.history()).data.entries[0];
   assert.deepEqual(survivor, entry);
   recipient.close(); organizer.close();
+});
+
+test('Mounted meetup invitation blocks are private, stop new sends and Updates, and survive removal of their meetup', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const request = await f.open({ podChallengesEnabled: true, communityUpdatesEnabled: true });
+  const requestContext = new AsyncLocalStorage(), requestCalls = [], emit = request.server.emit;
+  request.server.emit = function (event, ...args) {
+    if (event !== 'request') return emit.call(this, event, ...args);
+    return requestContext.run(args[0].headers['x-test-invitation-observation'] ?? null, () => emit.call(this, event, ...args));
+  };
+  t.after(() => { request.server.emit = emit; requestContext.disable(); });
+  const create = async title => {
+    const saved = await request(conversation(f.pod, 'entries'), { method: 'POST', input: {
+      targetAccountId: f.alice, kind: 'meetup', createRequestId: randomUUID(),
+      content: { title, startsAt: 1_900_000_000_000, timeZone: 'UTC', place: { kind: 'remote', label: 'Remote meetup' }, status: 'scheduled' },
+    } });
+    assert.equal(saved.status, 201);
+    return saved.data.data.entry.id;
+  };
+  const challenge = (plan, action, token, change, headers) => request(conversation(f.pod, 'plans/' + plan + '/challenge/' + action),
+    { method: 'POST', token, headers, input: { targetAccountId: f[token], planRevision: 1, ...change } });
+  const change = (plan, token, operation, expectedVersion, memberId, requestId = randomUUID(), headers) => challenge(plan, 'change', token,
+    { operation, expectedVersion, requestId, ...(memberId ? { memberId } : {}) }, headers);
+  const updates = (operation, input = {}) => request('/api/community/updates/' + operation,
+    { method: 'POST', token: 'bob', headers: { 'x-community-updates-representation': '2' }, input: { targetAccountId: f.bob, ...input } });
+  const settings = '/api/account/meetup-invitation-blocks';
+  const owner = { token: 'bob', headers: { 'x-account-target': f.bob } };
+  const original = await create('Original meetup'), later = await create('Later meetup');
+  assert.equal((await updates('preferences/set', { change: { podId: f.pod, privateInvitations: true } })).status, 204);
+  const allowed = await change(original, 'bob', 'allow', 0), member = allowed.data.data.memberId;
+  assert.equal((await change(original, 'alice', 'invite', 1, member)).status, 200);
+  const oldNotice = (await updates('list')).data.data.items[0];
+  assert.equal(oldNotice.planId, original);
+  assert.equal((await change(later, 'bob', 'allow', 0)).status, 200);
+  const ordinary = await change(later, 'alice', 'invite', 0, member);
+  assert.equal(ordinary.data.error.code, 'GROUP_CONTENT_CONFLICT');
+  assert.equal((await challenge(original, 'block', 'alice')).status, 403, 'organizer cannot block themselves');
+  assert.equal((await challenge(original, 'block', 'bob', { memberId: member })).status, 400, 'client cannot choose a block target');
+
+  const fetchBefore = f.ledger.fetch;
+  const prepared = Promise.withResolvers(), releaseSend = Promise.withResolvers();
+  t.after(() => { f.ledger.fetch = fetchBefore; releaseSend.resolve(); });
+  let preparedPath;
+  f.ledger.fetch = async (url, options) => {
+    const observation = requestContext.getStore();
+    if (observation) requestCalls.push({ observation, method: options?.method ?? 'GET', path: new URL(url).pathname });
+    const result = await fetchBefore(url, options);
+    if (!preparedPath && result.ok && options?.method === 'PUT' && url.includes('/community-invitation-work-v1/jobs/')) {
+      preparedPath = new URL(url).pathname;
+      prepared.resolve();
+      await releaseSend.promise;
+    }
+    return result;
+  };
+  const droppedAttempt = randomUUID();
+  const pending = change(later, 'alice', 'invite', 1, member, droppedAttempt);
+  await Promise.race([prepared.promise, pending.then(() => assert.fail('send finished before the prepared work gate'))]);
+  try { assert.equal((await challenge(original, 'block', 'bob')).status, 200); }
+  finally { releaseSend.resolve(); }
+  const denied = await pending;
+  assert.equal(denied.status, ordinary.status);
+  assert.deepEqual(denied.data, ordinary.data);
+  assert.deepEqual(await f.ledger.read(preparedPath.slice(1)), { state: 'closed' });
+  const snapshot = () => Promise.all([f.ledger.read('staging/' + inboxRoot(f.bob) + '/head.json'),
+    f.ledger.read('staging/community-invitation-work-v1/jobs.json')]);
+  const before = await snapshot(), observation = randomUUID();
+  assert.deepEqual((await change(later, 'alice', 'invite', 1, member, randomUUID(), { 'x-test-invitation-observation': observation })).data, ordinary.data);
+  const observed = requestCalls.filter(call => call.observation === observation);
+  assert.ok(observed.some(call => call.method === 'GET' && call.path.includes('/account-history/meetup-invitation-blocks/')),
+    'the blocked HTTP request storage observation must capture its actual retained-block read');
+  // An older sweep can replay same-byte cleanup concurrently. Attribute writes
+  // to this actual request, and independently retain the full durable-state check.
+  const writes = observed.filter(call => call.method !== 'GET');
+  assert.deepEqual(writes, [], 'a blocked send writes neither an invitation nor an Update');
+  assert.deepEqual(await snapshot(), before, 'a blocked send and concurrent cleanup change neither inbox head nor invitation work');
+  assert.equal((await challenge(later, 'state', 'bob')).data.data.state, 'available');
+  assert.deepEqual((await updates('list')).data.data.items, [oldNotice]);
+  assert.equal((await updates('open', { noticeId: oldNotice.id })).status, 200, 'older invitations still open');
+
+  const listed = await request(settings, owner), [block] = listed.data.data.blocks;
+  assert.equal(listed.cache, 'no-store');
+  assert.deepEqual(Object.keys(block).sort(), ['id', 'label']);
+  assert.equal(block.label, 'Alice');
+  assert.equal((await request(settings, { token: 'alice', headers: owner.headers })).status, 409);
+  assert.deepEqual((await request(settings, { token: 'alice', headers: { 'x-account-target': f.alice } })).data.data.blocks, []);
+  const recovery = await f.open({ podConversationEnabled: false, podFeedEnabled: false });
+  const exported = await recovery('/api/account/export', { ...owner, headers: { ...owner.headers, accept: WHOLE_EXPORT_V2 } });
+  assert.deepEqual(exported.data.export.preferences.blockedMeetupInvitations, [block]);
+  assert.equal((await request(conversation(f.pod, 'entries/' + original), { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+  const removed = await recovery(settings + '/' + block.id, { ...owner, method: 'DELETE' });
+  assert.deepEqual(removed.data.data.blocks, []);
+  assert.deepEqual((await change(later, 'alice', 'invite', 1, member, droppedAttempt)).data, ordinary.data,
+    'a retired preparation cannot send without its Update after unblock');
+  assert.equal((await challenge(later, 'state', 'bob')).data.data.state, 'available');
+  const freshAttempt = randomUUID();
+  const sent = await change(later, 'alice', 'invite', 1, member, freshAttempt);
+  assert.equal(sent.status, 200, 'existing consent admits future sends after unblock');
+  assert.deepEqual((await change(later, 'alice', 'invite', 1, member, freshAttempt)).data, sent.data,
+    'an exact replay still receives the committed invitation');
+  assert.ok((await updates('list')).data.data.items.some(item => item.planId === later));
+  assert.equal((await challenge(later, 'block', 'bob')).status, 200);
+  const deletion = { token: 'bob', method: 'DELETE', input: { targetAccountId: f.bob, deletionId: randomUUID() } };
+  const erased = await recovery('/api/account', deletion);
+  assert.deepEqual(await f.accountHistory.store.read('account-history/meetup-invitation-blocks/' + f.bob + '.json'), { state: 'closed' });
+  if (erased.status !== 204) {
+    assert.equal(erased.data.error.code, 'ACCOUNT_DELETION_UNAVAILABLE');
+    // The existing coordinator processes one author bucket per request.
+    const context = await recovery('/api/account/deletion-context', owner);
+    assert.deepEqual(context.data.context.pendingDeletions, [{ ...deletion.input, status: 'pending', step: 1 }]);
+    assert.equal((await recovery('/api/account', deletion)).status, 204);
+  }
+  assert.equal((await recovery(settings, owner)).status, 409);
+});
+
+test('Community Updates pause preserves both exact openers and suppresses new work through replay', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  const options = { podFeedEnabled: true, podChallengesEnabled: true, communityUpdatesEnabled: true };
+  const fetchBefore = f.ledger.fetch;
+  let blockRows = false, interruptedWrites = 0;
+  f.ledger.fetch = async (url, input) => {
+    const path = new URL(url).pathname;
+    // The original writer can make inline progress, but cannot replay its
+    // queue in the background before the paused instance starts.
+    if (/community-(reply|invitation)-work-v1\/scan\.json$/.test(path)) throw new Error('Fixture scan unavailable');
+    if (blockRows && input?.method === 'PUT' && /community-inbox-v1\/.*\/rows\//.test(path)) {
+      interruptedWrites++;
+      throw new Error('Fixture inbox row unavailable');
+    }
+    return fetchBefore(url, input);
+  };
+  t.after(() => { f.ledger.fetch = fetchBefore; });
+  const on = await f.open(options);
+  const post = (request, path, token, input, headers) => request(path, { method: 'POST', token, input, headers });
+  const update = (request, action, token, input = {}) => post(request, '/api/community/updates/' + action, token,
+    { targetAccountId: f[token], ...input }, { 'x-community-updates-representation': '2' });
+  const feed = `/api/competitions/pods/${f.pod}/feed`;
+  const root = await post(on, feed + '/posts', 'alice',
+    { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text: 'Reply target' } });
+  assert.equal(root.status, 201);
+  const thread = feed + '/posts/' + root.data.data.entry.id + '/comments';
+  const reply = (request, id) => post(request, thread, 'bob',
+    { targetAccountId: f.bob, createRequestId: id, content: { text: 'A quiet reply' } });
+  const oldReply = await reply(on, randomUUID());
+  assert.equal(oldReply.status, 201);
+  const createPlan = async title => {
+    const saved = await post(on, conversation(f.pod, 'entries'), 'alice', {
+      targetAccountId: f.alice, createRequestId: randomUUID(), kind: 'meetup',
+      content: { title, startsAt: 1_900_000_000_000, timeZone: 'UTC', place: { kind: 'remote', label: 'Remote meetup' }, status: 'scheduled' },
+    });
+    assert.equal(saved.status, 201);
+    return saved.data.data.entry.id;
+  };
+  const change = (request, planId, token, operation, expectedVersion, requestId, memberId) =>
+    post(request, conversation(f.pod, 'plans/' + planId + '/challenge/change'), token, {
+      targetAccountId: f[token], planRevision: 1, operation, expectedVersion, requestId, ...(memberId ? { memberId } : {}),
+    });
+  assert.equal((await update(on, 'preferences/set', 'bob', { change: { podId: f.pod, privateInvitations: true } })).status, 204);
+  const oldPlan = await createPlan('First meetup'), pausePlan = await createPlan('Meetup while paused');
+  const allowed = await change(on, oldPlan, 'bob', 'allow', 0, randomUUID());
+  assert.equal(allowed.status, 200);
+  const { memberId } = allowed.data.data;
+  assert.equal((await change(on, oldPlan, 'alice', 'invite', 1, randomUUID(), memberId)).status, 200);
+  assert.equal((await change(on, pausePlan, 'bob', 'allow', 0, randomUUID())).status, 200);
+  const [replyNotice] = (await update(on, 'list', 'alice')).data.data.items;
+  const [inviteNotice] = (await update(on, 'list', 'bob')).data.data.items;
+  assert.equal(replyNotice.replyId, oldReply.data.data.entry.id);
+  assert.equal(inviteNotice.planId, oldPlan);
+
+  const pendingPlan = await createPlan('Pending meetup');
+  assert.equal((await change(on, pendingPlan, 'bob', 'allow', 0, randomUUID())).status, 200);
+  blockRows = true;
+  const earned = await reply(on, randomUUID());
+  assert.equal(earned.status, 201);
+  assert.equal((await change(on, pendingPlan, 'alice', 'invite', 1, randomUUID(), memberId)).status, 200);
+  assert.ok(interruptedWrites >= 2);
+  assert.deepEqual((await update(on, 'list', 'alice')).data.data.items, [replyNotice]);
+  assert.deepEqual((await update(on, 'list', 'bob')).data.data.items, [inviteNotice]);
+  await on.close();
+  f.ledger.fetch = fetchBefore;
+
+  const read = await f.open({ ...options, communityUpdatesDeliveryEnabled: false });
+  let recoveredReply, recoveredInvite, settled = false;
+  const deadline = Date.now() + 15_000;
+  while (Date.now() < deadline && !settled) {
+    const [{ data: alice }, { data: bob }] = await Promise.all([update(read, 'list', 'alice'), update(read, 'list', 'bob')]);
+    recoveredReply = alice.data.items.find(item => item.replyId === earned.data.data.entry.id);
+    recoveredInvite = bob.data.items.find(item => item.planId === pendingPlan);
+    if (recoveredReply && recoveredInvite) {
+      const queues = await Promise.all(['reply', 'invitation'].map(kind =>
+        f.competitionStore.page('community-' + kind + '-work-v1/jobs.json', { limit: 20, direction: 'asc' })));
+      settled = queues.every(page => page.items.length === 2 && page.items.every(item => item.value.state === 'closed'));
+    }
+    if (!settled) await new Promise(resolve => setTimeout(resolve, 250));
+  }
+  assert.ok(recoveredReply, 'the paused worker completed the earned reply');
+  assert.ok(recoveredInvite, 'the paused worker completed the earned invitation');
+  assert.ok(settled, 'the paused worker closed both outstanding jobs');
+  const onlyInbox = await f.open({ communityUpdatesEnabled: true, communityUpdatesDeliveryEnabled: false, podConversationEnabled: false });
+  const flags = (await onlyInbox(config)).data;
+  assert.equal(flags.communityUpdatesEnabled, true);
+  for (const flag of ['podConversationEnabled', 'podFeedEnabled', 'podChallengesEnabled']) assert.equal(flags[flag], false);
+  const openedReply = await update(onlyInbox, 'open', 'alice', { noticeId: replyNotice.id });
+  const openedInvite = await update(onlyInbox, 'open', 'bob', { noticeId: inviteNotice.id });
+  assert.equal(openedReply.status, 200);
+  assert.equal(openedReply.data.data.selectedReplyId, replyNotice.replyId);
+  assert.equal(openedInvite.status, 200);
+  assert.equal(openedInvite.data.data.invitationId, inviteNotice.invitationId);
+
+  const start = f.databaseCalls.length;
+  const replyId = randomUUID(), inviteId = randomUUID();
+  assert.equal((await reply(read, replyId)).status, 201);
+  const ordinary = await change(read, pausePlan, 'alice', 'invite', 1, inviteId, memberId);
+  assert.equal(ordinary.status, 200);
+  assert.equal(ordinary.data.data.state, 'invited');
+  const resumed = await f.open(options);
+  assert.equal((await reply(resumed, replyId)).status, 201);
+  assert.deepEqual((await change(resumed, pausePlan, 'alice', 'invite', 1, inviteId, memberId)).data, ordinary.data);
+  assert.deepEqual((await update(read, 'list', 'alice')).data.data.items, [recoveredReply, { ...replyNotice, read: true }]);
+  assert.deepEqual((await update(read, 'list', 'bob')).data.data.items, [recoveredInvite, { ...inviteNotice, read: true }]);
+  assert.deepEqual(f.databaseCalls.slice(start).filter(call => call.method !== 'GET' && /community-(reply|invitation)-work-v1\/jobs\//.test(call.path)), []);
+});
+
+test('scoped challenge management and an exact local opener retire old consent while preserving invitations', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const opts = { podChallengesEnabled: true, podScopedChallengeAccessEnabled: true };
+  const http = await f.open(opts);
+  const toMember = async account => f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod),
+    await f.competitionEraser.identity(account)).id;
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  f.outsider = await f.accountHistory.ensureAccount('outsider');
+  await f.joinMember(f.carol, 'Carol');
+  await f.joinMember(f.outsider, 'Other player');
+  const alice = await toMember(f.alice), bob = await toMember(f.bob);
+  const carol = await toMember(f.carol), other = await toMember(f.outsider);
+  const role = (targetId, enabled) => f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'admin', targetId, enabled });
+  const post = (action, token, input, request = http) => request(conversation(f.pod, action), {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input },
+  });
+  const policy = (type, token, member, input = {}, request) => post('challenge-access/' + member + '/' + type, token, input, request);
+  const change = async (type, token, member, enabled) => {
+    const before = await policy(type, token, member);
+    assert.equal(before.status, 200);
+    const updated = await policy(type, token, member, { enabled, expectedRevision: before.data.data.revision });
+    assert.equal(updated.status, 200);
+    assert.equal(updated.data.data.enabled, enabled);
+    return before.data.data.revision;
+  };
+  assert.equal((await policy('contact', 'bob', alice, {}, await f.open({ podChallengesEnabled: true }))).status, 404);
+  assert.equal((await policy('restriction', 'bob', alice)).status, 404);
+  await role(carol, true);
+  await role(other, true);
+  for (const target of [alice, carol, other]) assert.equal((await policy('restriction', 'carol', target)).status, 404);
+  await change('restriction', 'carol', bob, true);
+  await change('restriction', 'alice', bob, false);
+  await change('restriction', 'alice', other, true);
+  await change('restriction', 'alice', other, false);
+  await role(carol, false);
+  assert.equal((await policy('restriction', 'carol', bob)).status, 404);
+  const meetup = await post('entries', 'alice', { kind: 'meetup', createRequestId: 'scoped_challenge_plan', content: {
+    title: 'Private challenge fixture', startsAt: 1900000000000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'public-venue', label: 'Local fixture' }, status: 'scheduled',
+  } });
+  assert.equal(meetup.status, 201);
+  const { id: planId } = meetup.data.data.entry;
+  const { PodScopedChallengeAccess } = await import('../src/pod-scoped-challenge-access.js');
+  const access = new PodScopedChallengeAccess({ accountHistory: f.accountHistory, competitions: f.competitionEraser, registry: f.registry });
+  const exact = { podId: f.pod, planId, planRevision: 1, senderMemberId: alice, recipientMemberId: bob };
+  const open = (token, witness) => access.authorize(token, f[token], { ...exact, ...(witness ? { witness } : {}) });
+  const unavailable = { status: 404 };
+  await assert.rejects(open('alice'), unavailable);
+  const stale = await change('contact', 'bob', alice, true);
+  const witness = await open('alice');
+  assert.equal(await open('bob', witness), witness);
+  await change('restriction', 'alice', bob, true);
+  await assert.rejects(open('bob', witness), unavailable);
+  await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+  await f.joinMember(f.bob, 'Bob returns');
+  assert.equal(await toMember(f.bob), bob);
+  assert.equal((await policy('restriction', 'alice', bob)).data.data.enabled, true);
+  const restrictedContact = await policy('contact', 'bob', alice);
+  assert.equal(restrictedContact.status, 200);
+  assert.equal(restrictedContact.data.data.enabled, false);
+  const repeatedContact = await policy('contact', 'bob', alice);
+  assert.equal(repeatedContact.data.data.enabled, false);
+  assert.notEqual(repeatedContact.data.data.revision, restrictedContact.data.data.revision);
+  assert.equal((await policy('contact', 'bob', alice, { enabled: true, expectedRevision: stale })).status, 404);
+  const invitation = await post('plans/' + planId + '/challenge/change', 'bob',
+    { planRevision: 1, operation: 'allow', expectedVersion: 0, requestId: 'scoped_ordinary_invitation' });
+  assert.equal(invitation.status, 200);
+  assert.equal(invitation.data.data.state, 'available');
+  await change('restriction', 'alice', bob, false);
+  assert.equal((await policy('contact', 'bob', alice, { enabled: true, expectedRevision: stale })).status, 409);
+  await assert.rejects(open('alice'), unavailable);
+  const again = await change('contact', 'bob', alice, true);
+  const newWitness = await open('alice');
+  assert.notEqual(newWitness, witness);
+  await assert.rejects(open('bob', witness), unavailable);
+  await change('contact', 'bob', alice, false);
+  await assert.rejects(open('bob', newWitness), unavailable);
+  assert.equal((await policy('contact', 'bob', alice, { enabled: true, expectedRevision: again })).status, 409);
+  await change('contact', 'bob', alice, true);
+  await change('contact', 'alice', bob, true);
+  await change('contact', 'alice', carol, true);
+  const rosterBefore = await f.competitionEraser.getPod(f.alice, f.pod);
+  await change('restriction', 'alice', bob, true);
+  assert.deepEqual(await f.competitionEraser.getPod(f.alice, f.pod), rosterBefore);
+  assert.equal((await post('entries', 'bob', { kind: 'message', createRequestId: 'scoped_challenge_bob_public',
+    content: { text: 'Ordinary local Discussion' } })).status, 201);
+
+  const pages = async token => {
+    let cursor = null, entries = [];
+    for (let step = 0; step < 20; step++) {
+      const response = await http('/api/account/export/pod-content', {
+        method: 'POST', token, input: { targetAccountId: f[token], limit: 1, cursor },
+      });
+      assert.equal(response.status, 200);
+      entries.push(...response.data.data.entries); cursor = response.data.data.nextCursor;
+      if (!cursor) return entries.filter(entry => entry.kind === 'pod-challenge-policy');
+    }
+    assert.fail('Owned policy export did not finish within its fixture bound.');
+  };
+  assert.equal((await pages('bob'))[0].restricted, true);
+  const grants = async () => (await pages('alice')).flatMap(entry => entry.grants);
+  assert.deepEqual((await grants()).find(grant => grant.memberId === bob), { memberId: bob, enabled: false });
+  let { erased } = await f.registry.eraseAuthor(f.bob, { limit: 1 });
+  assert.equal(erased, false);
+  assert.deepEqual(await grants(), [{ memberId: carol, enabled: true }]);
+  for (let step = 0; step < 20 && !erased; step++) ({ erased } = await f.registry.eraseAuthor(f.bob, { limit: 1 }));
+  assert.equal(erased, true);
+  await assert.rejects(open('alice'), unavailable);
+  assert.equal((await policy('restriction', 'alice', bob)).status, 404);
+  assert.deepEqual(await grants(), [{ memberId: carol, enabled: true }]);
+  let podErased = false;
+  for (let step = 0; step < 20 && !podErased; step++) ({ erased: podErased } = await f.registry.erasePod(f.pod, { limit: 1 }));
+  assert.equal(podErased, true);
+  assert.deepEqual(await pages('alice'), []);
+});
+
+test('same-Pod friendly challenge confines replies, decline and export to the two players', { timeout: 120000 }, async t => {
+  const f = await fixture(t);
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(f.carol, 'Carol');
+  const options = { podChallengesEnabled: true, podScopedChallengeAccessEnabled: true, podFeedEnabled: true };
+  const staging = { APP_ENV: 'staging', POD_CONVERSATION_MODE: 'on', POD_FEED_MODE: 'on', POD_FRIENDLY_CHALLENGE_MODE: 'on' };
+  assert.equal(podFriendlyChallengesFromEnvironment({ ...staging, APP_ENV: 'production' }), false);
+  assert.equal(podFriendlyChallengesFromEnvironment({ ...staging, POD_FEED_MODE: 'privacy' }), false);
+  assert.equal(podFriendlyChallengesFromEnvironment({ ...staging, POD_FRIENDLY_CHALLENGE_MODE: undefined }), false);
+  const http = await f.open({ ...options, podFriendlyChallengesEnabled: podFriendlyChallengesFromEnvironment(staging) });
+  const post = (action, token, input = {}, request = http) => request(conversation(f.pod, action), {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input },
+  });
+  const challenge = (action, token, input, request) => post('friendly-challenges/' + action, token, input, request);
+  const toMember = async account => f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod),
+    await f.competitionEraser.identity(account)).id;
+  const alice = await toMember(f.alice), bob = await toMember(f.bob);
+  const meeting = { title: 'A casual game', startsAt: 1900000000000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'public-venue', label: 'Fixture shop' }, status: 'scheduled' };
+  const created = await post('entries', 'alice', { kind: 'meetup', createRequestId: 'friendly_test_meetup', content: meeting });
+  assert.equal(created.status, 201);
+  const planId = created.data.data.entry.id;
+  const source = { planId, planRevision: 1, memberId: bob, requestId: 'friendly_test_challenge' };
+  const off = await f.open(options);
+  assert.equal((await off(config)).data.podFriendlyChallengesEnabled, false);
+  assert.equal((await http(config)).data.podFriendlyChallengesEnabled, true);
+  assert.equal((await challenge('pending', 'bob', {}, off)).status, 404);
+  assert.equal((await challenge('create', 'alice', source, off)).status, 404);
+  const denied = await challenge('create', 'alice', source);
+  assert.equal(denied.status, 404);
+
+  const contact = action => post('challenge-access/' + alice + '/contact', 'bob', action);
+  const consent = await contact({});
+  assert.equal((await contact({ enabled: true, expectedRevision: consent.data.data.revision })).status, 200);
+  // The prior fixture schema recorded consent without this exact account binding.
+  const contactPath = 'pod-challenge-contact-accounts-v1/' + f.pod + '/' + accountDigest(f.bob) + '.json';
+  await f.competitionStore.update(contactPath, () => null);
+  const oldConsent = await contact({});
+  assert.equal(oldConsent.data.data.enabled, true);
+  assert.equal(oldConsent.data.data.needsConfirmation, true);
+  assert.equal((await challenge('create', 'alice', source)).status, 404);
+  assert.equal(await f.competitionStore.read(contactPath), null);
+  assert.equal((await contact({ enabled: true, expectedRevision: oldConsent.data.data.revision })).status, 200);
+  const first = await challenge('create', 'alice', source);
+  assert.equal(first.status, 201);
+  const id = first.data.data.id;
+  assert.match(id, /^challenge_[a-f0-9]{64}$/);
+  assert.deepEqual((await challenge('create', 'alice', source)).data, first.data);
+  const list = async token => (await challenge('pending', token)).data.data.items;
+  assert.deepEqual(await list('bob'), [{ id, role: 'recipient', memberId: alice, title: meeting.title, startsAt: meeting.startsAt }]);
+  assert.deepEqual(await list('alice'), [{ id, role: 'sender', memberId: bob, title: meeting.title, startsAt: meeting.startsAt }]);
+  assert.deepEqual(await list('carol'), []);
+  const ordinary = await http('/api/competitions/pods/' + f.pod + '/discussions/open', { method: 'POST', token: 'carol', input: {} });
+  assert.equal(ordinary.status, 200);
+  assert.ok(ordinary.data.data.entries.some(entry => entry.id === planId));
+  const other = await challenge(id + '/open', 'carol');
+  assert.equal(other.status, 404);
+  const before = await challenge(id + '/open', 'bob');
+  assert.equal(before.status, 200);
+  assert.deepEqual(before.data.data.plan, { id: planId, revision: 1, content: meeting });
+  const privateText = 'Private exact challenge reply';
+  const reply = { requestId: 'friendly_bob_reply', text: privateText };
+  const saved = await challenge(id + '/replies', 'bob', reply);
+  assert.equal(saved.status, 201);
+  assert.deepEqual((await challenge(id + '/replies', 'bob', reply)).data, saved.data);
+  assert.equal((await challenge(id + '/replies', 'bob', { ...reply, text: 'Different retry payload' })).status, 409);
+  assert.equal((await challenge(id + '/replies', 'carol', reply)).status, 404);
+  assert.deepEqual((await challenge(id + '/open', 'alice')).data.data.replies.map(row => row.text), [privateText]);
+  const ordinaryReplies = await http('/api/competitions/pods/' + f.pod + '/feed/posts/' + planId + '/comments/history', {
+    method: 'POST', token: 'carol', input: { targetAccountId: f.carol },
+  });
+  assert.equal(ordinaryReplies.status, 200);
+  assert.ok(!JSON.stringify(ordinaryReplies.data).includes(privateText));
+  const ordinaryChallengeParent = await http('/api/competitions/pods/' + f.pod + '/feed/posts/' + id + '/comments/history', {
+    method: 'POST', token: 'carol', input: { targetAccountId: f.carol },
+  });
+  assert.equal(ordinaryChallengeParent.status, 404);
+
+  const ownText = 'A separate reply from the organizer';
+  assert.equal((await challenge(id + '/replies', 'alice', { requestId: 'friendly_alice_reply', text: ownText })).status, 201);
+  const declined = await challenge(id + '/decline', 'bob', { requestId: 'friendly_bob_declines' });
+  assert.equal(declined.status, 200);
+  assert.deepEqual(await list('bob'), []);
+  assert.deepEqual(await list('alice'), []);
+  assert.deepEqual((await challenge(id + '/decline', 'bob', { requestId: 'friendly_bob_declines' })).data, declined.data);
+  assert.deepEqual((await challenge(id + '/open', 'alice')).data, other.data);
+  assert.equal((await challenge(id + '/replies', 'alice', { requestId: 'friendly_closed_reply', text: 'Closed reply' })).status, 404);
+  const attendance = await post('plans/' + planId + '/attendance/state', 'alice');
+  assert.equal(attendance.data.data.status, 'unconfigured');
+
+  const exportThreads = async token => {
+    let cursor = null, entries = [];
+    for (let step = 0; step < 24; step++) {
+      const result = await http('/api/account/export/pod-content', { method: 'POST', token,
+        input: { targetAccountId: f[token], limit: 5, cursor } });
+      assert.equal(result.status, 200);
+      entries.push(...result.data.data.entries);
+      cursor = result.data.data.nextCursor;
+      if (!cursor) return entries.filter(entry => entry.kind === 'pod-friendly-challenge');
+    }
+    assert.fail('Private challenge export did not reach the end of its fixture bound.');
+  };
+  assert.equal((await exportThreads('bob'))[0].replies[0].text, privateText);
+  assert.deepEqual((await exportThreads('alice'))[0].replies.map(row => row.text), [ownText]);
+  assert.deepEqual(await exportThreads('carol'), []);
+  const second = await challenge('create', 'alice', { ...source, requestId: 'friendly_second_challenge' });
+  assert.equal(second.status, 201);
+  const heldId = second.data.data.id, inspect = f.registry.inspectFriendlyChallenge.bind(f.registry);
+  let release, arrive;
+  const held = new Promise(resolve => { release = resolve; });
+  const entered = new Promise(resolve => { arrive = resolve; });
+  t.after(release);
+  f.registry.inspectFriendlyChallenge = async (pod, id) => {
+    const point = await inspect(pod, id);
+    if (id === heldId) { arrive(); await held; }
+    return point;
+  };
+  const pendingRead = challenge('pending', 'bob');
+  try {
+    await entered;
+    await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+    await f.joinMember(f.bob, 'Bob returns');
+  } finally {
+    release();
+    f.registry.inspectFriendlyChallenge = inspect;
+  }
+  assert.equal((await pendingRead).status, 404);
+  const afterRejoin = await contact({});
+  assert.equal((await contact({ enabled: true, expectedRevision: afterRejoin.data.data.revision })).status, 200);
+  const third = await challenge('create', 'alice', { ...source, requestId: 'friendly_third_challenge' });
+  assert.equal(third.status, 201);
+  const revised = await http(conversation(f.pod, 'entries/' + planId), { method: 'PATCH', input: {
+    targetAccountId: f.alice, requestId: 'friendly_revise_meetup', expectedRevision: 1, content: { ...meeting, title: 'Updated game' },
+  } });
+  assert.equal(revised.status, 200);
+  assert.equal((await challenge(third.data.data.id + '/open', 'bob')).status, 404);
+  const blocked = await post('plans/' + planId + '/challenge/block', 'bob', { planRevision: 2 });
+  assert.equal(blocked.status, 200);
+  assert.equal((await challenge('create', 'alice', { ...source, planRevision: 2, requestId: 'friendly_after_block' })).status, 404);
+  let { erased } = await f.registry.eraseAuthor(f.bob, { limit: 1 });
+  assert.equal(erased, false);
+  const [pending] = await exportThreads('alice');
+  assert.deepEqual(pending.replies.map(row => row.text), [ownText]);
+  assert.equal(pending.state, 'participant-erased');
+  for (let step = 0; step < 24 && !erased; step++) ({ erased } = await f.registry.eraseAuthor(f.bob, { limit: 2 }));
+  assert.equal(erased, true);
+  const [retained] = await exportThreads('alice');
+  assert.equal(retained.state, 'participant-erased');
+  assert.equal(Object.hasOwn(retained, 'planId'), false);
+  assert.deepEqual(retained.replies.map(row => row.text), [ownText]);
+  assert.equal((await challenge(id + '/open', 'alice')).status, 404);
+  let podErased = false;
+  for (let step = 0; step < 24 && !podErased; step++) ({ erased: podErased } = await f.registry.erasePod(f.pod, { limit: 2 }));
+  assert.equal(podErased, true);
+  assert.deepEqual(await exportThreads('alice'), []);
+});
+
+test('private challenge stream sends exact authorized hints and closes on consent revocation', { timeout: 90000 }, async t => {
+  const f = await fixture(t);
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(f.carol, 'Carol');
+  const options = { podChallengesEnabled: true, podScopedChallengeAccessEnabled: true, podFeedEnabled: true };
+  const http = await f.open({ ...options, podFriendlyChallengesEnabled: true });
+  const post = (action, token, input = {}) => http(conversation(f.pod, action), {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input },
+  });
+  const toMember = async account => f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod),
+    await f.competitionEraser.identity(account)).id;
+  const alice = await toMember(f.alice), bob = await toMember(f.bob);
+  const contact = 'challenge-access/' + alice + '/contact';
+  const consent = await post(contact, 'bob');
+  assert.equal((await post(contact, 'bob', { expectedRevision: consent.data.data.revision, enabled: true })).status, 200);
+  const meetup = await post('entries', 'alice', { kind: 'meetup', createRequestId: 'private_live_meetup_01',
+    content: { title: 'Private live test plan', startsAt: 1900000000000, timeZone: 'America/Los_Angeles',
+      place: { kind: 'public-venue', label: 'Fixture' }, status: 'scheduled' },
+  });
+  const created = await post('friendly-challenges/create', 'alice', { planId: meetup.data.data.entry.id, planRevision: 1,
+    memberId: bob, requestId: 'private_live_challenge_01' });
+  assert.equal(created.status, 201);
+  const path = 'friendly-challenges/' + created.data.data.id;
+  assert.equal((await post(path + '/events', 'carol')).status, 404);
+  const closedGate = await f.open(options);
+  assert.equal((await closedGate(conversation(f.pod, path + '/events'), { method: 'POST', input: { targetAccountId: f.alice } })).status, 404);
+
+  const active = [];
+  async function events(token, url) {
+    const controller = new AbortController();
+    active.push(controller);
+    const res = await fetch(http.origin + url, { method: 'POST', signal: controller.signal,
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+      body: JSON.stringify({ targetAccountId: f[token] }) });
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get('content-type'), /^text\/event-stream/);
+    const reader = res.body.getReader(), decoder = new TextDecoder();
+    let waiting = '';
+    return async function next() {
+      while (true) {
+        const end = waiting.indexOf('\n\n');
+        if (end >= 0) {
+          const row = waiting.slice(0, end);
+          waiting = waiting.slice(end + 2);
+          if (row.startsWith(':')) continue;
+          assert.match(row, /^data: /);
+          return JSON.parse(row.slice(5));
+        }
+        const { value, done } = await reader.read();
+        assert.equal(done, false);
+        waiting += decoder.decode(value, { stream: true });
+      }
+    };
+  }
+  try {
+    const [sender, recipient, bystander] = await Promise.all([
+      events('alice', conversation(f.pod, path + '/events')),
+      events('bob', conversation(f.pod, path + '/events')),
+      events('carol', '/api/competitions/pods/' + f.pod + '/discussions/events'),
+    ]);
+    assert.deepEqual(await Promise.all([sender(), recipient(), bystander()]), [{ type: 'ready' }, { type: 'ready' }, { type: 'ready' }]);
+    const pendingBystander = bystander().catch(error => ({ error }));
+    const text = 'REPLY_ONLY_IN_EXACT_THREAD';
+    assert.equal((await post(path + '/replies', 'bob', { requestId: 'private_live_fresh_reply', text })).status, 201);
+    assert.deepEqual(await Promise.all([sender(), recipient()]), [{ type: 'refresh' }, { type: 'refresh' }]);
+    const quiet = Symbol('no ordinary frame');
+    assert.equal(await Promise.race([pendingBystander, new Promise(resolve => setTimeout(() => resolve(quiet), 180))]), quiet);
+    assert.equal((await post(path + '/open', 'alice')).data.data.replies[0].text, text);
+    const allowed = await post(contact, 'bob');
+    assert.equal((await post(contact, 'bob', { enabled: false, expectedRevision: allowed.data.data.revision })).status, 200);
+    assert.deepEqual(await Promise.all([sender(), recipient()]), [{ type: 'closed' }, { type: 'closed' }]);
+    assert.equal((await post(path + '/open', 'alice')).status, 404);
+    const off = await post(contact, 'bob');
+    assert.equal((await post(contact, 'bob', { enabled: true, expectedRevision: off.data.data.revision })).status, 200);
+    const second = await post('friendly-challenges/create', 'alice', { planId: meetup.data.data.entry.id, planRevision: 1,
+      memberId: bob, requestId: 'private_live_challenge_02' });
+    assert.equal(second.status, 201);
+    const currentPath = 'friendly-challenges/' + second.data.data.id;
+    const declineWatcher = await events('alice', conversation(f.pod, currentPath + '/events'));
+    assert.deepEqual(await declineWatcher(), { type: 'ready' });
+    assert.equal((await post(currentPath + '/decline', 'bob', { requestId: 'private_live_decline_reply' })).status, 200);
+    assert.deepEqual(await declineWatcher(), { type: 'closed' });
+  } finally {
+    for (const controller of active) controller.abort();
+  }
+});
+
+test('opted friendly challenge Update recovers one committed notice across a read-mode restart', { timeout: 115000 }, async t => {
+  const f = await fixture(t);
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(f.carol, 'Carol');
+  const options = { communityUpdatesEnabled: true, podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true };
+  const writer = await f.open(options);
+  const update = (http, action, token, payload = {}, era = '4') => http('/api/community/updates/' + action, {
+    token, method: 'POST', input: { targetAccountId: f[token], ...payload }, headers: { 'x-community-updates-representation': era },
+  });
+  const post = (http, action, token, input = {}) => http(conversation(f.pod, action), {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input },
+  });
+  const member = async account => f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod),
+    await f.competitionEraser.identity(account)).id;
+  const alice = await member(f.alice), bob = await member(f.bob);
+  const contact = 'challenge-access/' + alice + '/contact';
+  const permission = await post(writer, contact, 'bob');
+  assert.equal((await post(writer, contact, 'bob', { expectedRevision: permission.data.data.revision, enabled: true })).status, 200);
+  const plan = await post(writer, 'entries', 'alice', { kind: 'meetup', createRequestId: 'challenge_update_exact_plan',
+    content: { title: 'Private Update fixture', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'public-venue', label: 'Fixture' }, status: 'scheduled' },
+  });
+  const source = { planId: plan.data.data.entry.id, planRevision: 1, memberId: bob };
+  const publish = (http, requestId) => post(http, 'friendly-challenges/create', 'alice', { ...source, requestId });
+  const notices = async (http, token, era) => {
+    const result = await update(http, 'list', token, {}, era);
+    assert.equal(result.status, 200);
+    return result.data.data.items.filter(row => row.kind === 'pod-friendly-challenge');
+  };
+  assert.equal((await publish(writer, 'challenge_update_without_optin')).status, 201);
+  assert.deepEqual(await notices(writer, 'bob'), []);
+  const legacyManifest = await writer('/api/account/export', { token: 'bob', headers: {
+    accept: WHOLE_EXPORT_V2, 'x-account-target': f.bob, 'x-community-updates-representation': '3',
+  } });
+  assert.equal(legacyManifest.status, 200);
+  const change = { podId: f.pod, friendlyChallenges: true };
+  assert.equal((await update(writer, 'preferences/set', 'bob', { change }, '3')).status, 400);
+  assert.equal((await update(writer, 'preferences/set', 'bob', { change })).status, 204);
+
+  const fetchBefore = f.ledger.fetch;
+  let lost = false;
+  f.ledger.fetch = async (url, input) => {
+    const response = await fetchBefore(url, input);
+    if (!lost && input?.method === 'PUT' && response.ok
+      && new URL(url).pathname.includes('/community-inbox-v1/recipient_' + accountDigest(f.bob) + '/rows/')) {
+      lost = true;
+      await response.arrayBuffer();
+      throw new Error('Fixture lost acknowledgment of the committed private challenge notice.');
+    }
+    return response;
+  };
+  t.after(() => { f.ledger.fetch = fetchBefore; });
+  const posted = await publish(writer, 'challenge_update_first_publication');
+  assert.equal(posted.status, 201);
+  const challengeId = posted.data.data.id;
+  const sourcePath = 'pod-friendly-challenges-v1/' + f.pod + '/' + challengeId + '.json';
+  assert.ok((await f.competitionStore.read(sourcePath)).friendlyUpdate);
+  const until = async fn => {
+    const deadline = Date.now() + 15000;
+    do {
+      const result = await fn();
+      if (result) return result;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
+    assert.fail('Friendly challenge notice did not finish within fixture window.');
+  };
+  await until(() => lost);
+  await writer.close();
+  f.ledger.fetch = fetchBefore;
+  const reader = await f.open({ ...options, communityUpdatesDeliveryEnabled: false });
+  const [notice] = await until(async () => { const items = await notices(reader, 'bob'); return items.length && items; });
+  assert.equal(notice.challengeId, challengeId);
+  assert.equal(notice.attention, 'quiet');
+  assert.deepEqual(await notices(reader, 'alice'), []);
+  assert.deepEqual(await notices(reader, 'carol'), []);
+  assert.deepEqual(await notices(reader, 'bob', '3'), []);
+  assert.equal((await update(reader, 'open', 'bob', { noticeId: notice.id }, '3')).status, 404);
+  assert.equal((await update(reader, 'open', 'carol', { noticeId: notice.id })).status, 404);
+  assert.deepEqual((await update(reader, 'open', 'bob', { noticeId: notice.id })).data.data,
+    { kind: 'pod-friendly-challenge', podId: f.pod, challengeId });
+  assert.equal((await publish(reader, 'challenge_update_first_publication')).data.data.id, challengeId);
+  assert.equal((await publish(reader, 'challenge_update_paused_new')).status, 201);
+  assert.equal((await post(reader, 'friendly-challenges/' + challengeId + '/replies', 'bob',
+    { requestId: 'challenge_update_no_reply_notice', text: 'No extra notice' })).status, 201);
+  assert.deepEqual((await notices(reader, 'bob')).map(row => row.id), [notice.id]);
+  const owned = await reader('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob }, headers: { 'x-community-updates-representation': '4' } });
+  assert.equal(owned.status, 200);
+  assert.equal(owned.data.data.items.find(row => row.kind === 'pod-friendly-challenge').id, notice.id);
+  const manifest = era => reader('/api/account/export', { token: 'bob', headers: {
+    accept: WHOLE_EXPORT_V2, 'x-account-target': f.bob, 'x-community-updates-representation': era,
+  } });
+  const older = await manifest('3');
+  assert.equal(older.status, 406);
+  assert.equal(older.data.error.code, 'ACCOUNT_EXPORT_CLIENT_UPDATE_REQUIRED');
+  assert.equal((await manifest('4')).data.exportVersion, 2);
+  const exportInbox = (era, state = false) => reader('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob, ...(state ? { section: 'state' } : {}) }, headers: { 'x-community-updates-representation': era } });
+  assert.equal((await exportInbox('3')).status, 406);
+  assert.equal((await exportInbox('3', true)).status, 406);
+  assert.equal((await exportInbox('4', true)).data.data.preferences.pods[f.pod].friendlyChallenges, true);
+  const allowed = await post(reader, contact, 'bob');
+  assert.equal((await post(reader, contact, 'bob', { expectedRevision: allowed.data.data.revision, enabled: false })).status, 200);
+  assert.equal((await update(reader, 'open', 'bob', { noticeId: notice.id })).status, 404);
+  let erased = false;
+  for (let step = 0; step < 24 && !erased; step++) ({ erased } = await f.registry.eraseAuthor(f.alice, { limit: 2 }));
+  assert.equal(erased, true);
+  assert.deepEqual(await notices(reader, 'bob'), []);
+  assert.ok((await exportInbox('4')).data.data.items.every(row => row.kind !== 'pod-friendly-challenge'));
+  let cursor = null, ownReplies = [];
+  for (let step = 0; step < 24; step++) {
+    const page = await reader('/api/account/export/pod-content', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, cursor } });
+    assert.equal(page.status, 200);
+    ownReplies.push(...page.data.data.entries.filter(row => row.challengeId === challengeId).flatMap(row => row.replies));
+    cursor = page.data.data.nextCursor;
+    if (!cursor) break;
+  }
+  assert.equal(cursor, null);
+  assert.deepEqual(ownReplies.map(reply => reply.text), ['No extra notice']);
+});
+
+test('sender erasure fences a friendly challenge Update held before its inbox reservation', { timeout: 40000 }, async t => {
+  const f = await fixture(t), request = await f.open({ communityUpdatesEnabled: true, podFeedEnabled: true,
+    podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true });
+  const post = (action, token, input = {}) => request(conversation(f.pod, action), {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input },
+  });
+  const member = async account => f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod),
+    await f.competitionEraser.identity(account)).id;
+  const contact = 'challenge-access/' + await member(f.bob) + '/contact';
+  const permission = await post(contact, 'alice');
+  assert.equal((await post(contact, 'alice', { expectedRevision: permission.data.data.revision, enabled: true })).status, 200);
+  const updatesHeaders = { 'x-community-updates-representation': '4' };
+  assert.equal((await request('/api/community/updates/preferences/set', { method: 'POST', headers: updatesHeaders,
+    input: { targetAccountId: f.alice, change: { podId: f.pod, friendlyChallenges: true } } })).status, 204);
+  const plan = await post('entries', 'bob', { kind: 'meetup', createRequestId: 'challenge_update_erase_race_plan',
+    content: { title: 'Held challenge Update', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'public-venue', label: 'Fixture' }, status: 'scheduled' } });
+  const headPath = inboxRoot(f.alice) + '/head.json', fetchBefore = f.ledger.fetch;
+  const captured = Promise.withResolvers(), release = Promise.withResolvers(), attempted = Promise.withResolvers();
+  let rowWrites = 0;
+  f.ledger.fetch = async (url, input) => {
+    const path = new URL(url).pathname;
+    if (input?.method === 'PUT' && path.includes('/' + inboxRoot(f.alice) + '/rows/')) rowWrites++;
+    if (input?.method === 'PUT' && path.endsWith('/' + headPath)
+      && Object.values(JSON.parse(input.body).notices ?? {}).some(slot => slot.challengePhase === 'pending')) {
+      captured.resolve();
+      await release.promise;
+      const response = await fetchBefore(url, input);
+      attempted.resolve(response.status);
+      return response;
+    }
+    return fetchBefore(url, input);
+  };
+  try {
+    const published = await post('friendly-challenges/create', 'bob', { planId: plan.data.data.entry.id, planRevision: 1,
+      memberId: await member(f.alice), requestId: 'challenge_update_erase_race_publish' });
+    assert.equal(published.status, 201);
+    const held = await Promise.race([captured.promise.then(() => true), new Promise(resolve => {
+      const timer = setTimeout(() => resolve(false), 10000); timer.unref();
+    })]);
+    assert.equal(held, true, 'Delivery reached the conditional write for an unregistered notice.');
+    const before = await f.competitionStore.read(headPath);
+    assert.deepEqual(before.notices ?? {}, {});
+    const intent = { targetAccountId: f.bob, deletionId: randomUUID() };
+    let deletion;
+    for (let step = 0; step < 16; step++) {
+      deletion = await request('/api/account', { method: 'DELETE', token: 'bob', input: intent });
+      if (deletion.status === 204) break;
+      assert.equal(deletion.data.error.code, 'ACCOUNT_DELETION_UNAVAILABLE');
+    }
+    assert.equal(deletion.status, 204);
+    assert.deepEqual(await f.competitionStore.read('community-friendly-challenge-work-v1/jobs/' + published.data.data.id + '.json'), { state: 'closed' });
+    const after = await f.competitionStore.read(headPath);
+    assert.ok(after.challengeReservationGeneration > (before.challengeReservationGeneration ?? 0));
+    assert.equal(after.reservationGeneration, before.reservationGeneration);
+    release.resolve();
+    assert.equal(await attempted.promise, 412);
+    assert.equal(rowWrites, 0);
+    assert.deepEqual((await f.competitionStore.read(headPath)).notices ?? {}, {});
+    const inbox = await request('/api/community/updates/list', { method: 'POST', headers: updatesHeaders, input: { targetAccountId: f.alice } });
+    assert.equal(inbox.status, 200);
+    assert.deepEqual(inbox.data.data.items, []);
+  } finally {
+    release.resolve();
+    f.ledger.fetch = fetchBefore;
+  }
+});
+
+test('mounted player-to-Pod challenge keeps the survivor export until either Pod erases the exact point', { timeout: 115000 }, async t => {
+  const f = await fixture(t), carol = await f.accountHistory.ensureAccount('carol');
+  const receiving = (await f.competitionEraser.createPod(carol, { name: 'Receiving Pod', displayName: 'Carol' })).id;
+  const options = { podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true };
+  const inactive = await f.open(options), request = await f.open({ ...options, podPlayerToPodChallengesEnabled: true });
+  const accounts = { alice: f.alice, bob: f.bob, carol };
+  const post = (http, podId, action, token, input = {}) => http(conversation(podId, action), {
+    method: 'POST', token, input: { targetAccountId: accounts[token], ...input },
+  });
+  const cross = (podId, action, token, input, http = request) => post(http, podId, 'player-to-pod-challenges/' + action, token, input);
+  const plan = await post(request, f.pod, 'entries', 'alice', { kind: 'meetup', createRequestId: 'cross_challenge_plan_fixture',
+    content: { title: 'Shared date', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Private source location' }, status: 'scheduled' } });
+  assert.equal(plan.status, 201);
+  const planFields = { planId: plan.data.data.entry.id, planRevision: 1 };
+  const member = f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod), await f.competitionEraser.identity(f.alice));
+  const consent = { ...planFields, sourcePodId: f.pod, sourceMemberId: member.id };
+  const create = { ...planFields, receivingPodId: receiving, requestId: 'cross_challenge_publish_fixture' };
+  assert.equal((await cross(f.pod, 'create', 'alice', create, inactive)).status, 404);
+  assert.equal((await cross(f.pod, 'create', 'alice', create)).status, 404);
+  assert.equal((await cross(receiving, 'contact', 'bob', consent)).status, 404);
+  const first = await cross(receiving, 'contact', 'carol', consent);
+  assert.equal(first.status, 200, JSON.stringify(first.data));
+  assert.equal(first.data.data.enabled, false);
+  const granted = await cross(receiving, 'contact', 'carol', { ...consent, enabled: true, expectedRevision: first.data.data.revision });
+  assert.equal(granted.status, 200, JSON.stringify(granted.data));
+  assert.equal(granted.data.data.enabled, true);
+  const created = await cross(f.pod, 'create', 'alice', create);
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const id = created.data.data.id, sourcePointer = { sourcePodId: f.pod };
+  assert.equal((await cross(f.pod, 'create', 'alice', create)).data.data.id, id);
+  assert.deepEqual((await cross(receiving, 'pending', 'carol')).data.data.items.map(item => item.id), [id]);
+  const opened = await cross(receiving, id + '/open', 'carol', sourcePointer);
+  assert.equal(opened.status, 200, JSON.stringify(opened.data));
+  assert.deepEqual(opened.data.data.plan.content, { title: 'Shared date', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' });
+  assert.equal((await post(request, f.pod, 'history', 'carol')).status, 403);
+  assert.equal((await cross(receiving, id + '/open', 'bob', sourcePointer)).status, 404);
+  assert.equal((await post(request, f.pod, 'friendly-challenges/' + id + '/open', 'alice')).status, 404);
+  assert.equal((await cross(f.pod, id + '/replies', 'alice', { requestId: 'cross_source_reply_fixture', text: 'Source owns this reply' })).status, 201);
+  assert.equal((await cross(receiving, id + '/replies', 'carol', { ...sourcePointer, requestId: 'cross_target_reply_fixture', text: 'Receiver owns this reply' })).status, 201);
+
+  const invite = await f.competitionEraser.invite(carol, 'pod', receiving);
+  await f.competitionEraser.joinPod(f.bob, invite.token, { displayName: 'Bob' });
+  const successor = f.competitionEraser.member(await f.competitionEraser.readScope('pod', receiving), await f.competitionEraser.identity(f.bob));
+  await f.competitionEraser.podMemberAction(carol, receiving, { action: 'admin', targetId: successor.id, enabled: true });
+  const denyHeldOpen = async (challengeId, actor, change) => {
+    const readGrant = f.registry.readPlayerToPodContact.bind(f.registry), held = Promise.withResolvers(), release = Promise.withResolvers();
+    let reads = 0;
+    f.registry.readPlayerToPodContact = async value => {
+      const snapshot = await readGrant(value);
+      if (++reads === 4) { held.resolve(); await release.promise; }
+      return snapshot;
+    };
+    const interrupted = cross(receiving, challengeId + '/open', actor, sourcePointer);
+    try {
+      assert.equal(await Promise.race([held.promise.then(() => true), interrupted.then(() => false)]), true);
+      await change();
+    } finally { release.resolve(); f.registry.readPlayerToPodContact = readGrant; }
+    assert.equal((await interrupted).status, 404);
+  };
+  await denyHeldOpen(id, 'carol', () => f.competitionEraser.podMemberAction(carol, receiving, { action: 'leave' }));
+  assert.equal((await cross(receiving, id + '/open', 'bob', sourcePointer)).status, 404);
+  const successorConsent = await cross(receiving, 'contact', 'bob', consent);
+  assert.equal(successorConsent.data.data.enabled, false);
+  const newGrant = await cross(receiving, 'contact', 'bob', { ...consent, enabled: true, expectedRevision: successorConsent.data.data.revision });
+  assert.equal(newGrant.status, 200);
+  const fresh = await cross(f.pod, 'create', 'alice', { ...create, requestId: 'fresh_cross_challenge_publish' });
+  assert.equal(fresh.status, 201);
+  await denyHeldOpen(fresh.data.data.id, 'bob', async () => {
+    const revoked = await cross(receiving, 'contact', 'bob', { ...consent, enabled: false, expectedRevision: newGrant.data.data.revision });
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.data.data.enabled, false);
+  });
+
+  let erased = false;
+  for (let step = 0; step < 30 && !erased; step++) ({ erased } = await f.registry.eraseAuthor(carol, { limit: 2 }));
+  assert.equal(erased, true);
+  assert.equal((await cross(f.pod, id + '/open', 'alice')).status, 404);
+  const ownReplies = async () => {
+    let cursor = null, rows = [];
+    for (let step = 0; step < 30; step++) {
+      const exported = await request('/api/account/export/pod-content', { method: 'POST', input: { targetAccountId: f.alice, cursor } });
+      assert.equal(exported.status, 200, JSON.stringify(exported.data));
+      rows.push(...exported.data.data.entries.filter(row => row.challengeId === id));
+      cursor = exported.data.data.nextCursor;
+      if (!cursor) break;
+    }
+    assert.equal(cursor, null);
+    return rows;
+  };
+  const [survivor] = await ownReplies();
+  assert.equal(survivor.state, 'participant-erased');
+  assert.deepEqual(survivor.replies.map(row => row.text), ['Source owns this reply']);
+
+  const exactPoint = `pod-friendly-challenges-v1/${f.pod}/${id}.json`, beforeFetch = f.ledger.fetch;
+  let lost = false;
+  f.ledger.fetch = async (url, input) => {
+    const response = await beforeFetch(url, input);
+    if (!lost && input?.method === 'PUT' && response.ok && new URL(url).pathname.endsWith('/' + exactPoint)
+      && JSON.parse(input.body).state === 'erased') {
+      lost = true;
+      await response.arrayBuffer();
+      throw new Error('Fixture lost the exact shared point cleanup acknowledgement.');
+    }
+    return response;
+  };
+  try {
+    erased = false;
+    let resumed = false;
+    for (let step = 0; step < 30 && !erased; step++) {
+      try { ({ erased } = await f.registry.erasePod(receiving, { limit: 2 })); }
+      catch (error) { assert.equal(error.code, 'GROUP_REGISTRY_STORAGE'); resumed = true; }
+    }
+    assert.equal(lost && resumed && erased, true);
+  } finally { f.ledger.fetch = beforeFetch; }
+  assert.deepEqual(await f.competitionStore.read(exactPoint), { schemaVersion: 1, state: 'erased' });
+  assert.deepEqual(await ownReplies(), []);
+});
+
+test('private Pod handoff requires an explicit approval and retires copied requests across a host restriction lift', { timeout: 95000 }, async t => {
+  const env = { APP_ENV: 'staging', POD_CONVERSATION_MODE: 'on', POD_FEED_MODE: 'on', POD_FRIENDLY_CHALLENGE_MODE: 'on' };
+  assert.equal(podPlayerToPodHandoffFromEnvironment(env), false);
+  assert.equal(podPlayerToPodHandoffFromEnvironment({ ...env, POD_PLAYER_TO_POD_HANDOFF_MODE: 'on' }), true);
+  assert.equal(podPlayerToPodHandoffFromEnvironment({ ...env, APP_ENV: 'production', POD_PLAYER_TO_POD_HANDOFF_MODE: 'on' }), false);
+  const f = await fixture(t), carol = await f.accountHistory.ensureAccount('carol');
+  const receiver = (await f.competitionEraser.createPod(carol, { name: 'Handoff Pod', displayName: 'Carol' })).id;
+  const http = await f.open({ podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true, podPlayerToPodHandoffEnabled: true });
+  const accounts = { alice: f.alice, bob: f.bob, carol };
+  const post = (podId, action, token, input = {}) => http(conversation(podId, action), { method: 'POST', token,
+    input: { targetAccountId: accounts[token], ...input } });
+  const cross = (podId, action, token, input) => post(podId, 'player-to-pod-challenges/' + action, token, input);
+  const plan = await post(f.pod, 'entries', 'bob', { kind: 'meetup', createRequestId: 'private_handoff_stale_meetup',
+    content: { title: 'Handoff date', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Hidden address' }, status: 'scheduled' } });
+  assert.equal(plan.status, 201);
+  const source = { planId: plan.data.data.entry.id, planRevision: 1 };
+  assert.equal((await cross(f.pod, 'request', 'alice', source)).status, 404);
+  assert.equal((await cross(f.pod, 'create', 'bob', { ...source, receivingPodId: receiver, requestId: 'factory_must_stay_closed' })).status, 404);
+  const issued = await cross(f.pod, 'request', 'bob', source);
+  assert.equal(issued.status, 200, JSON.stringify(issued.data));
+  const { requestCode } = issued.data.data;
+  assert.equal((await cross(f.pod, 'request', 'bob', source)).data.data.requestCode, requestCode);
+  const review = code => cross(receiver, 'review-request', 'carol', { requestCode: code });
+  const initial = await review(requestCode);
+  assert.equal(initial.status, 200, JSON.stringify(initial.data));
+  assert.deepEqual(initial.data.data.plan.content, { title: 'Handoff date', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' });
+  const member = f.competitionEraser.member(await f.competitionEraser.readScope('pod', f.pod), await f.competitionEraser.identity(f.bob));
+  const path = 'challenge-access/' + member.id + '/restriction';
+  for (const enabled of [true, false]) {
+    const permission = await post(f.pod, path, 'alice');
+    assert.equal((await post(f.pod, path, 'alice', { expectedRevision: permission.data.data.revision, enabled })).status, 200);
+    assert.equal((await review(requestCode)).status, 404);
+  }
+  const fresh = (await cross(f.pod, 'request', 'bob', source)).data.data.requestCode;
+  assert.notEqual(fresh, requestCode);
+  assert.equal((await review(requestCode)).status, 404);
+  const reviewed = await review(fresh);
+  assert.equal(reviewed.status, 200);
+  const approved = await cross(receiver, 'approve-request', 'carol', { requestCode: fresh, expectedRevision: reviewed.data.data.revision });
+  assert.equal(approved.status, 200, JSON.stringify(approved.data));
+  const { approvalCode } = approved.data.data;
+  assert.deepEqual((await cross(receiver, 'pending', 'carol')).data.data.items, []);
+  assert.equal((await cross(f.pod, 'review-approval', 'alice', { ...source, approvalCode })).status, 404);
+  assert.deepEqual((await cross(f.pod, 'review-approval', 'bob', { ...source, approvalCode })).data.data.destination,
+    { id: receiver, name: 'Handoff Pod' });
+  const sent = await cross(f.pod, 'send-approved', 'bob', { ...source, approvalCode, requestId: 'handoff_explicit_send' });
+  assert.equal(sent.status, 201, JSON.stringify(sent.data));
+  assert.deepEqual((await cross(receiver, 'pending', 'carol')).data.data.items.map(item => item.id), [sent.data.data.id]);
+});
+
+test('synthetic Pod-to-Pod handoff keeps representation distinct from personal consent and defaults off', { timeout: 95000 }, async t => {
+  const f = await fixture(t), carol = await f.accountHistory.ensureAccount('carol');
+  const receiver = (await f.competitionEraser.createPod(carol, { name: 'Represented Pod', displayName: 'Carol' })).id;
+  const options = { podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true, podPlayerToPodHandoffEnabled: true };
+  const off = await f.open(options), http = await f.open({ ...options, podToPodChallengesEnabled: true });
+  const accounts = { alice: f.alice, bob: f.bob, carol };
+  const post = (podId, action, token, input = {}, server = http) => server(conversation(podId, action), { method: 'POST', token,
+    input: { targetAccountId: accounts[token], ...input } });
+  const cross = (podId, action, token, input, server = http) => post(podId, 'pod-to-pod-challenges/' + action, token, input, server);
+  const personal = (podId, action, token, input) => post(podId, 'player-to-pod-challenges/' + action, token, input);
+  const plan = async (token, requestId) => {
+    const value = await post(f.pod, 'entries', token, { kind: 'meetup', createRequestId: requestId,
+      content: { title: 'Pod match', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Hidden address' }, status: 'scheduled' } });
+    assert.equal(value.status, 201);
+    return { planId: value.data.data.entry.id, planRevision: 1 };
+  };
+  const source = await plan('alice', 'represented_owner_plan');
+  const beforeOff = f.databaseCalls.length;
+  assert.equal((await cross(f.pod, 'request', 'alice', source, off)).status, 404);
+  assert.equal(f.databaseCalls.length, beforeOff, 'disabled routes deny before storage or notification work');
+  assert.equal((await http(config)).data.podToPodChallengesEnabled, undefined, 'fixture gate has no UI capability');
+  const memberPlan = await plan('bob', 'represented_member_plan');
+  assert.equal((await cross(f.pod, 'request', 'bob', memberPlan)).status, 404, 'a meetup host cannot represent their Pod as an ordinary member');
+  assert.equal((await cross(f.pod, 'request', 'alice', memberPlan)).status, 404, 'Pod ownership does not replace original meetup hosting');
+  const old = await personal(f.pod, 'request', 'alice', source);
+  assert.equal(old.status, 200);
+  const issued = await cross(f.pod, 'request', 'alice', source);
+  assert.equal(issued.status, 200, JSON.stringify(issued.data));
+  const { requestCode } = issued.data.data;
+  assert.match(requestCode, /^gc1\./);
+  assert.notEqual(requestCode, old.data.data.requestCode);
+  assert.equal((await cross(receiver, 'review-request', 'carol', { requestCode: old.data.data.requestCode })).status, 400);
+  assert.equal((await personal(receiver, 'review-request', 'carol', { requestCode })).status, 400);
+  const reviewed = await cross(receiver, 'review-request', 'carol', { requestCode });
+  assert.equal(reviewed.status, 200, JSON.stringify(reviewed.data));
+  assert.deepEqual(reviewed.data.data.plan.content, { title: 'Pod match', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' });
+  const approved = await cross(receiver, 'approve-request', 'carol', { requestCode, expectedRevision: reviewed.data.data.revision });
+  assert.equal(approved.status, 200, JSON.stringify(approved.data));
+  const { approvalCode } = approved.data.data;
+  assert.match(approvalCode, /^ga1\./);
+  assert.equal((await personal(f.pod, 'send-approved', 'alice', { ...source, approvalCode, requestId: 'represented_send' })).status, 400);
+  const sent = await cross(f.pod, 'send-approved', 'alice', { ...source, approvalCode, requestId: 'represented_send' });
+  assert.equal(sent.status, 201, JSON.stringify(sent.data));
+  const id = sent.data.data.id;
+  assert.equal((await cross(f.pod, 'send-approved', 'alice', { ...source, approvalCode, requestId: 'represented_send' })).data.data.id, id);
+  const point = await f.competitionStore.read(`pod-friendly-challenges-v1/${f.pod}/${id}.json`);
+  assert.equal(point.admission.direction, 'pod-to-pod');
+  assert.equal(point.admission.actingSourcePodId, f.pod);
+  assert.equal((await personal(f.pod, id + '/open', 'alice')).status, 404);
+  assert.equal((await cross(receiver, id + '/open', 'carol', { sourcePodId: f.pod })).status, 200);
+  assert.equal((await post(f.pod, 'history', 'carol')).status, 403);
+  assert.deepEqual((await cross(receiver, 'pending', 'carol')).data.data.items.map(row => row.id), [id]);
+  assert.deepEqual((await personal(receiver, 'pending', 'carol')).data.data.items, []);
+
+  assert.deepEqual(issued.data.data.representation, { direction: 'pod-to-pod', actingSourcePodId: f.pod, source: { id: f.pod, name: 'Friday Pod' } });
+  assert.deepEqual(approved.data.data.representation, { ...issued.data.data.representation, destination: { id: receiver, name: 'Represented Pod' } });
+  assert.equal((await cross(f.pod, id + '/replies', 'alice', { requestId: 'represented_source_reply', text: 'Our source reply' })).status, 201);
+  assert.equal((await cross(receiver, id + '/replies', 'carol', { sourcePodId: f.pod, requestId: 'represented_receiver_reply', text: 'Our receiving reply' })).status, 201);
+  assert.equal((await cross(f.pod, id + '/replies', 'alice', { requestId: 'represented_source_reply', text: 'Conflicting retry' })).status, 409);
+
+  const savedFetch = f.ledger.fetch;
+  let lostReservation = false;
+  f.ledger.fetch = async (url, input) => {
+    const response = await savedFetch(url, input);
+    if (!lostReservation && input?.method === 'PUT' && response.ok && new URL(url).pathname.includes('/pod-friendly-challenges-v1/')
+      && JSON.parse(input.body).state === 'reserved') {
+      lostReservation = true;
+      assert.deepEqual(Object.keys(JSON.parse(input.body)).sort(), ['intent', 'schemaVersion', 'state']);
+      await response.arrayBuffer();
+      throw new Error('Fixture lost a digest-only reservation acknowledgement.');
+    }
+    return response;
+  };
+  const replayInput = { ...source, approvalCode, requestId: 'represented_reserved_retry' };
+  try { assert.equal((await cross(f.pod, 'send-approved', 'alice', replayInput)).status, 503); }
+  finally { f.ledger.fetch = savedFetch; }
+  assert.equal(lostReservation, true);
+  assert.equal((await cross(f.pod, 'send-approved', 'alice', replayInput)).status, 201);
+
+  let representedCursor = null, representedIds = [], firstCursor;
+  for (let step = 0; step < 20; step++) {
+    const page = await cross(receiver, 'pending', 'carol', { cursor: representedCursor, limit: 1 });
+    assert.equal(page.status, 200, JSON.stringify(page.data));
+    representedIds.push(...page.data.data.items.map(row => row.id)); representedCursor = page.data.data.nextCursor;
+    if (representedCursor && !firstCursor) firstCursor = representedCursor;
+    if (!representedCursor) break;
+  }
+  assert.equal(representedCursor, null); assert.equal(new Set(representedIds).size, 2); assert.ok(representedIds.includes(id));
+  assert.match(firstCursor, /^fc2\./);
+  const personalCursor = JSON.parse(Buffer.from(firstCursor.slice(4), 'base64url').toString('utf8')).cursor;
+  assert.equal((await cross(receiver, 'pending', 'carol', { cursor: personalCursor, limit: 1 })).status, 400);
+  assert.equal((await personal(receiver, 'pending', 'carol', { cursor: firstCursor, limit: 1 })).status, 400);
+  const retainedPage = await personal(receiver, 'pending', 'carol', { limit: 1 });
+  assert.equal(retainedPage.status, 200); assert.deepEqual(retainedPage.data.data.items, []);
+  if (retainedPage.data.data.nextCursor) {
+    assert.match(retainedPage.data.data.nextCursor, /^fc1\./);
+    assert.equal((await personal(receiver, 'pending', 'carol', { cursor: retainedPage.data.data.nextCursor, limit: 1 })).status, 200);
+  }
+
+  const exported = async token => {
+    let cursor = null, rows = [];
+    for (let step = 0; step < 40; step++) {
+      const page = await http('/api/account/export/pod-content', { method: 'POST', token, input: { targetAccountId: accounts[token], cursor, limit: 2 } });
+      assert.equal(page.status, 200, JSON.stringify(page.data));
+      rows.push(...page.data.data.entries); cursor = page.data.data.nextCursor;
+      if (!cursor) break;
+    }
+    assert.equal(cursor, null);
+    return rows;
+  };
+  const sourceRows = await exported('alice'), receivingRows = await exported('carol');
+  assert.deepEqual(sourceRows.find(row => row.challengeId === id).replies.map(row => row.text), ['Our source reply']);
+  assert.deepEqual(receivingRows.find(row => row.challengeId === id).replies.map(row => row.text), ['Our receiving reply']);
+  assert.equal(sourceRows.find(row => row.kind === 'pod-to-pod-handoff').actingSourcePodId, f.pod);
+  assert.equal(receivingRows.find(row => row.kind === 'pod-to-pod-contact').direction, 'pod-to-pod');
+  assert.equal(Object.hasOwn(sourceRows.find(row => row.kind === 'pod-player-to-pod-handoff'), 'direction'), false);
+  let erased = false;
+  for (let step = 0; step < 40 && !erased; step++) ({ erased } = await f.registry.eraseAuthor(carol, { limit: 2 }));
+  assert.equal(erased, true);
+  assert.equal((await cross(f.pod, id + '/open', 'alice')).status, 404);
+  const survivor = (await exported('alice')).find(row => row.challengeId === id);
+  assert.equal(survivor.state, 'participant-erased');
+  assert.equal(survivor.direction, 'pod-to-pod');
+  assert.equal(survivor.actingSourcePodId, f.pod);
+  assert.deepEqual(survivor.replies.map(row => row.text), ['Our source reply']);
+  let lostCleanup = false;
+  const exactPoint = `pod-friendly-challenges-v1/${f.pod}/${id}.json`;
+  f.ledger.fetch = async (url, input) => {
+    const response = await savedFetch(url, input);
+    if (!lostCleanup && input?.method === 'PUT' && response.ok && new URL(url).pathname.endsWith('/' + exactPoint)
+      && JSON.parse(input.body).state === 'erased') {
+      lostCleanup = true; await response.arrayBuffer(); throw new Error('Fixture lost Pod cleanup acknowledgement.');
+    }
+    return response;
+  };
+  try {
+    erased = false;
+    for (let step = 0; step < 40 && !erased; step++) {
+      try { ({ erased } = await f.registry.erasePod(receiver, { limit: 2 })); }
+      catch (error) { assert.equal(error.code, 'GROUP_REGISTRY_STORAGE'); }
+    }
+    assert.equal(lostCleanup && erased, true);
+  } finally { f.ledger.fetch = savedFetch; }
+  assert.deepEqual(await f.competitionStore.read(exactPoint), { schemaVersion: 1, state: 'erased' });
+  assert.equal((await exported('alice')).some(row => row.challengeId === id), false);
+});
+
+test('represented Pod requests fail closed when a retained meetup has no original host epoch', async t => {
+  const f = await fixture(t);
+  const http = await f.open({ podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true,
+    podPlayerToPodHandoffEnabled: true, podToPodChallengesEnabled: true });
+  const post = (action, input) => http(conversation(f.pod, action), { method: 'POST', input: { targetAccountId: f.alice, ...input } });
+  const literal = { podId: f.pod, ownerId: f.alice, kind: 'meetup', createRequestId: 'represented_legacy_host_epoch' };
+  const staged = await f.registry.stage(literal,
+    { title: 'Legacy plan', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'remote', label: 'Private link' }, status: 'scheduled' });
+  const plan = await f.registry.publish(literal, staged.revision);
+  const source = { planId: plan.id, planRevision: plan.revision };
+  const canonical = await f.registry.resolvePublished(f.pod, plan.id, undefined, true);
+  assert.equal(Object.hasOwn(canonical, 'attendanceHost'), false);
+  assert.equal((await post('pod-to-pod-challenges/request', source)).status, 404);
+  assert.equal((await post('player-to-pod-challenges/request', source)).status, 200, 'personal retained-record behavior is unchanged');
+});
+
+test('normal represented handoff has a separate default-off capability and exact read-only source preflight', { timeout: 95000 }, async t => {
+  const env = { APP_ENV: 'staging', POD_CONVERSATION_MODE: 'on', POD_FEED_MODE: 'on', POD_FRIENDLY_CHALLENGE_MODE: 'on' };
+  assert.equal(podToPodHandoffFromEnvironment(env), false);
+  assert.equal(podToPodHandoffFromEnvironment({ ...env, POD_POD_TO_POD_HANDOFF_MODE: 'on' }), true);
+  assert.equal(podToPodHandoffFromEnvironment({ ...env, APP_ENV: 'production', POD_POD_TO_POD_HANDOFF_MODE: 'on' }), false);
+  const f = await fixture(t), options = { podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true };
+  const off = await f.open(options), raw = await f.open({ ...options, podToPodChallengesEnabled: true });
+  const http = await f.open({ ...options, podToPodHandoffEnabled: true });
+  assert.equal((await off(config)).data.podToPodHandoffEnabled, undefined);
+  assert.equal((await raw(config)).data.podToPodHandoffEnabled, undefined);
+  assert.equal((await http(config)).data.podToPodHandoffEnabled, true);
+  assert.equal((await http(config)).data.podPlayerToPodHandoffEnabled, undefined);
+  const post = (action, token, input = {}, server = http) => server(conversation(f.pod, action), { method: 'POST', token,
+    input: { targetAccountId: token === 'bob' ? f.bob : f.alice, ...input } });
+  const created = await post('entries', 'alice', { kind: 'meetup', createRequestId: 'represented_browser_preflight',
+    content: { title: 'Pod match', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Hidden address' }, status: 'scheduled' } });
+  assert.equal(created.status, 201);
+  const source = { planId: created.data.data.entry.id, planRevision: 1 };
+  const beforeOff = f.databaseCalls.length;
+  assert.equal((await post('pod-to-pod-challenges/preflight', 'alice', source, off)).status, 404);
+  assert.equal(f.databaseCalls.length, beforeOff);
+  assert.equal((await post('pod-to-pod-challenges/preflight', 'alice', source, raw)).status, 404);
+  const beforeRead = f.databaseCalls.length;
+  const checked = await post('pod-to-pod-challenges/preflight', 'alice', source);
+  assert.equal(checked.status, 200, JSON.stringify(checked.data));
+  assert.deepEqual(checked.data.data, { podId: f.pod, ...source, eligible: true });
+  assert.ok(f.databaseCalls.slice(beforeRead).every(call => call.method === 'GET'), 'preflight never mints or writes references');
+  assert.equal((await post('pod-to-pod-challenges/preflight', 'bob', source)).status, 404);
+  assert.equal((await post('pod-to-pod-challenges/preflight', 'alice', { ...source, planRevision: 2 })).status, 404);
+  assert.equal((await post('pod-to-pod-challenges/create', 'alice', { ...source, receivingPodId: 'pod_other', requestId: 'closed_factory' })).status, 404);
+  assert.equal((await post('pod-to-pod-challenges/request', 'alice', source)).status, 200);
+});
+test('review held last preflight source loses original owner while resolve waits', { timeout: 95000 }, async t => {
+  const f = await fixture(t);
+  const http = await f.open({ podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true, podToPodHandoffEnabled: true });
+  const post = (action, input) => http(conversation(f.pod, action), { method: 'POST', token: 'alice', input: { targetAccountId: f.alice, ...input } });
+  const created = await post('entries', { kind: 'meetup', createRequestId: 'review_preflight_hold', content: { title: 'Review race', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'private-area', label: 'Hidden' }, status: 'scheduled' } });
+  assert.equal(created.status, 201);
+  const source = { planId: created.data.data.entry.id, planRevision: 1 };
+  const pod = await f.competitionEraser.getPod(f.bob, f.pod);
+  await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'admin', targetId: pod.me, enabled: true });
+  const resolve = f.registry.resolvePublished.bind(f.registry);
+  let count = 0, reached, release;
+  const held = new Promise(done => { reached = done; });
+  const released = new Promise(done => { release = done; });
+  f.registry.resolvePublished = async (...args) => {
+    const value = await resolve(...args);
+    if (args[1] === source.planId && ++count === 2) { reached(); await released; }
+    return value;
+  };
+  const pending = post('pod-to-pod-challenges/preflight', source);
+  await held;
+  await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'leave' });
+  assert.equal((await f.competitionEraser.getPod(f.bob, f.pod)).ownerId, pod.me);
+  release();
+  const result = await pending;
+
+  assert.equal(result.status, 404, 'eligibility must not survive losing source owner/original-host membership while final resolve waits');
+});
+
+
+test('represented preflight rechecks original owner after its final account observation', { timeout: 95000 }, async t => {
+  const f = await fixture(t), http = await f.open({ podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true, podToPodHandoffEnabled: true });
+  const post = (action, input) => http(conversation(f.pod, action), { method: 'POST', input: { targetAccountId: f.alice, ...input } });
+  const created = await post('entries', { kind: 'meetup', createRequestId: 'represented_account_wait', content: { title: 'Account wait', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'remote', label: 'Hidden' }, status: 'scheduled' } });
+  assert.equal(created.status, 201);
+  const source = { planId: created.data.data.entry.id, planRevision: 1 }, pod = await f.competitionEraser.getPod(f.bob, f.pod);
+  await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'admin', targetId: pod.me, enabled: true });
+  const read = f.accountHistory.existingAccount.bind(f.accountHistory), held = Promise.withResolvers(), released = Promise.withResolvers();
+  let reads = 0;
+  f.accountHistory.existingAccount = async (...args) => {
+    const value = await read(...args);
+    if (args[0] === 'alice' && ++reads === 4) { held.resolve(); await released.promise; }
+    return value;
+  };
+  const pending = post('pod-to-pod-challenges/preflight', source);
+  try {
+    assert.equal(await Promise.race([held.promise.then(() => true), pending.then(() => false)]), true);
+    await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'leave' });
+    assert.equal((await f.competitionEraser.getPod(f.bob, f.pod)).ownerId, pod.me);
+  } finally { released.resolve(); f.accountHistory.existingAccount = read; }
+  assert.equal((await pending).status, 404);
+});
+test('review source-last preflight rejects owner succession during final directory read', { timeout: 95000 }, async t => {
+  const f = await fixture(t);
+  const http = await f.open({ competitions: f.competitionEraser, podFeedEnabled: true, podScopedChallengeAccessEnabled: true, podFriendlyChallengesEnabled: true, podToPodHandoffEnabled: true });
+  const post = (action, input) => http(conversation(f.pod, action), { method: 'POST', token: 'alice', input: { targetAccountId: f.alice, ...input } });
+  const created = await post('entries', { kind: 'meetup', createRequestId: 'review_directory_hold', content: { title: 'Directory race', startsAt: 1900000000000, timeZone: 'UTC', place: { kind: 'remote', label: 'Hidden' }, status: 'scheduled' } });
+  assert.equal(created.status, 201);
+  const source = { planId: created.data.data.entry.id, planRevision: 1 };
+  const pod = await f.competitionEraser.getPod(f.bob, f.pod);
+  await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'admin', targetId: pod.me, enabled: true });
+  const resolve = f.registry.resolvePublished.bind(f.registry), directory = f.competitionEraser.directory.bind(f.competitionEraser);
+  let plans = 0, finalizing = false, dirs = 0;
+  const held = Promise.withResolvers(), released = Promise.withResolvers();
+  f.registry.resolvePublished = async (...args) => {
+    const value = await resolve(...args);
+    if (args[1] === source.planId && ++plans === 3) finalizing = true;
+    return value;
+  };
+  f.competitionEraser.directory = async (...args) => {
+    const value = await directory(...args);
+    if (finalizing && ++dirs === 2) { finalizing = false; held.resolve(); await released.promise; }
+    return value;
+  };
+  const pending = post('pod-to-pod-challenges/preflight', source);
+  try {
+    assert.equal(await Promise.race([held.promise.then(() => true), pending.then(() => false)]), true);
+    await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'leave' });
+    assert.equal((await f.competitionEraser.getPod(f.bob, f.pod)).ownerId, pod.me);
+  } finally { released.resolve(); }
+  const result = await pending;
+
+  assert.equal(result.status, 404, 'final directory wait must not hide newer source membership or owner tenure');
 });

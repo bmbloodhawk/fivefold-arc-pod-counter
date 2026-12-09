@@ -1,7 +1,29 @@
 import { createHash } from 'node:crypto';
-import { cleanText, competitionId } from './competition-values.js';
-import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope } from './pod-group-store.js';
+import { isDeepStrictEqual } from 'node:util';
+import { retireFriendlyChallengeWork } from './community-friendly-challenge-delivery.js';
+import { CommunityInboxStore } from './community-inbox-store.js';
+import { closeMeetupAnnouncementPod, closeMeetupAnnouncementRecipient, registerMeetupAnnouncementRecipient,
+  confirmMeetupAnnouncementRecipient, readMeetupAnnouncementRecipient } from './community-meetup-announcement-index.js';
+import { cleanText, competitionId, digest } from './competition-values.js';
+import { scopePath } from './competitions.js';
+import {
+  captureFriendlyChallengeIdentity, capturePodToPlayerChallengeIdentity, captureFriendlyUpdate, captureFriendlyChallengeScope, captureFriendlyChallengePoint, changeFriendlyChallengePoint,
+  encodeFriendlyChallengePoint, publishFriendlyChallengePoint, reserveFriendlyChallengePoint, erasedFriendlyChallenge, friendlyChallengeId, friendlyChallengeKind, friendlyChallengePath,
+  friendlyCanonicalPod, friendlyChallengeRef, friendlyMissing, friendlyPodId, friendlyTime, ownedFriendlyChallenge, redactFriendlyChallenge,
+  redactedFriendlyExport, playerToPodContactKind, captureOwnedPlayerToPodContact,
+  playerToPodHandoffKind, playerToPodHandoffKey, friendlyPlanRevision, capturePlayerToPodHandoffScope, captureOwnedPlayerToPodHandoff,
+  podToPodContactKind, podToPodHandoffKind, friendlyRepresentation, friendlyRequestId, friendlyRole,
+} from './pod-friendly-challenge-values.js';
+import { captureOwnedChallengePolicy, challengeGrant, challengeMemberId, challengePolicyKind, challengeRevision, eraseChallengePolicy, ownedChallengePolicy } from './pod-scoped-challenge-values.js';
+import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
+import { podToPlayerChallengeKind, challengeLifecyclePod } from './pod-to-player-challenge-values.js';
+import { podToPlayerHandoffKind, capturePodToPlayerHandoff, capturePodToPlayerHandoffAttempt, podToPlayerContactKind,
+  capturePodToPlayerConsentReference, capturePodToPlayerConsentIdentity, capturePodToPlayerConsentAttempt, podToPlayerConsentReferences } from './pod-to-player-contact-values.js';
+import { PodToPlayerContactStore } from './pod-to-player-contact-store.js';
+import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
+import { captureStoryIntent, capturePublicStory, selectedStorySource } from './pod-game-story.js';
+import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -22,13 +44,44 @@ const unavailableContent = () => Object.assign(new Error('That group content is 
 const removedParent = () => Object.assign(new Error('That parent post was removed.'), { status: 409, code: 'GROUP_CONTENT_ERASED' });
 const io = async operation => { try { return await operation(); } catch (error) { throw error instanceof RegistryError ? error : corrupt(); } };
 const terminal = () => ({ schemaVersion: 1, state: 'closed' });
-const removed = (namespace, id, peer) => ({ state: 'erased', peer, binding: hash({ namespace, id, peer }) });
+const removed = (namespace, id, peer, cross) => ({ state: 'erased', peer, ...(cross ? { cross } : {}), binding: hash({ namespace, id, peer, ...(cross ? { cross } : {}) }) });
 const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key, map[key]]));
 // Reuse the point's exact private input/binding schema; registry admission and
 // lifecycle authority remain separate from the point's state transitions.
 const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
+  if (input?.kind === podToPlayerContactKind) {
+    try { return capturePodToPlayerConsentReference(input); } catch { throw invalid(); }
+  }
+  if (input?.kind === podToPlayerHandoffKind) {
+    try { return capturePodToPlayerHandoff(input); } catch { throw invalid(); }
+  }
+  if (input?.kind === podToPlayerChallengeKind) {
+    try { return captureFriendlyChallengeScope(input); } catch { throw invalid(); }
+  }
+  if ([playerToPodHandoffKind, podToPodHandoffKind].includes(input?.kind)) {
+    try { return capturePlayerToPodHandoffScope(input); } catch { throw invalid(); }
+  }
+  if (crossKinds.includes(input?.kind)) {
+    try { return captureFriendlyChallengeScope(input); } catch { throw invalid(); }
+  }
+  if (input?.kind === challengePolicyKind) {
+    if (!exact(input, ['kind', 'podId', 'memberId', 'identityId', 'subjectKey']) || !podId(input.podId)
+      || !challengeMemberId(input.memberId) || typeof input.identityId !== 'string' || !/^identity_[A-Za-z0-9_-]{1,100}$/.test(input.identityId)
+      || !challengeRevision(input.subjectKey)) throw invalid();
+    const { kind, podId: id, memberId, identityId, subjectKey } = input;
+    return { kind, podId: id, memberId, identityId, subjectKey };
+  }
+  if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(input?.kind)) {
+    if (!exact(input, ['kind', 'podId', 'ownerId']) || !podId(input.podId) || !ownerId(input.ownerId)) throw invalid();
+    return { kind: input.kind, podId: input.podId, ownerId: input.ownerId };
+  }
+  if (input?.kind === 'pod-report') {
+    if (!exact(input, ['kind', 'podId', 'ownerId', 'requestId']) || !podId(input.podId) || !ownerId(input.ownerId)
+      || typeof input.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(input.requestId)) throw invalid();
+    return { kind: 'pod-report', podId: input.podId, ownerId: input.ownerId, requestId: input.requestId };
+  }
   try { return input?.kind === 'plan-participation' ? participation.owned(input) : captureGroupScope(input); } catch { throw invalid(); }
 }
 export function captureMemberLive(input, entry = false) {
@@ -48,8 +101,92 @@ export function captureMemberLive(input, entry = false) {
   return { podId: input.podId, surface: input.surface, ...(entry ? { kind: input.kind, id: input.id } : {}), ...(hasParent ? { parentId: input.parentId } : {}) };
 }
 function author(owner) { if (!ownerId(owner)) throw invalid(); return `author_${hash(owner)}`; }
+// Admins know a current roster identity and its existing competition digest.
+// Keep this index separate from authored content and merge it in owned export.
+const policyAuthor = key => `author_${hash({ challengePolicy: key })}`;
+const contactKinds = [playerToPodContactKind, podToPodContactKind];
+const handoffKinds = [playerToPodHandoffKind, podToPodHandoffKind];
+const crossKinds = [friendlyChallengeKind, ...contactKinds];
+const privateChallengeKinds = [challengePolicyKind, podToPlayerChallengeKind, podToPlayerHandoffKind, podToPlayerContactKind, ...handoffKinds, ...crossKinds];
+const threadKinds = [friendlyChallengeKind, podToPlayerChallengeKind];
+const authorOf = value => privateChallengeKinds.includes(value.kind) ? policyAuthor(value.subjectKey) : author(value.ownerId);
+const lifecyclePod = value => value.kind === podToPlayerContactKind
+  ? value.role === 'recipient' ? value.sourcePodId : value.podId : challengeLifecyclePod(value);
+const challengeAccountPath = value => 'pod-challenge-contact-accounts-v1/' + value.podId + '/' + value.subjectKey + '.json';
+function contactAccountRecord(raw, key) {
+  if (raw === null || isDeepStrictEqual(raw, terminal())) return raw;
+  if (!exact(raw, ['accountId']) || !ownerId(raw.accountId) || digest(raw.accountId) !== key) throw corrupt();
+  return raw;
+}
 function pod(pod) { if (!podId(pod)) throw invalid(); return pod; }
 const refKey = value => `ref_${hash(value)}`;
+const authorKey = value => typeof value === 'string' && /^author_[a-f0-9]{64}$/.test(value);
+const contactKind = value => value.direction === 'pod-to-pod' ? podToPodContactKind : playerToPodContactKind;
+const crossAnchor = value => ({ kind: value.kind, canonicalPodId: value.canonicalPodId, challengeId: value.challengeId, ...friendlyRepresentation(value) });
+const crossPointPath = ({ kind, canonicalPodId, challengeId }) => kind === friendlyChallengeKind
+  ? friendlyChallengePath(canonicalPodId, challengeId) : `${kind === podToPodContactKind ? 'pod-to-pod-contacts-v1' : 'pod-player-to-pod-contacts-v1'}/${canonicalPodId}/${challengeId}.json`;
+const crossCleanupPath = ({ kind, canonicalPodId, challengeId }) => `pod-cross-challenge-cleanup-v1/${kind}/${canonicalPodId}/${challengeId}.json`;
+function validCrossAnchor(value) {
+  try {
+    const represented = friendlyRepresentation(value);
+    return exact(value, ['kind', 'canonicalPodId', 'challengeId', ...Object.keys(represented)]) && crossKinds.includes(value.kind)
+      && represented.direction !== 'pod-to-player'
+      && friendlyPodId(value.canonicalPodId) && friendlyChallengeId(value.challengeId)
+      && (value.kind === friendlyChallengeKind || (value.kind === podToPodContactKind) === Boolean(represented.direction))
+      && (!represented.direction || value.kind !== friendlyChallengeKind || represented.actingSourcePodId === value.canonicalPodId);
+  } catch { return false; }
+}
+function crossCleanupRecord(raw, anchor) {
+  if (raw === null || isDeepStrictEqual(raw, terminal())) return raw;
+  if (!exact(raw, ['sender', 'recipient', 'binding']) || ![raw.sender, raw.recipient].every(tuple => exact(tuple, ['podId', 'author', 'id'])
+    && friendlyPodId(tuple.podId) && authorKey(tuple.author) && referenceId(tuple.id))
+    || raw.sender.podId === raw.recipient.podId || raw.sender.author === raw.recipient.author || raw.sender.id === raw.recipient.id
+    || (anchor.kind === friendlyChallengeKind ? raw.sender : raw.recipient).podId !== anchor.canonicalPodId
+    || raw.binding !== hash({ anchor, sender: raw.sender, recipient: raw.recipient })) throw corrupt();
+  return raw;
+}
+function crossContactRecord(raw, expected) {
+  if (raw === null || isDeepStrictEqual(raw, terminal())) return raw;
+  let represented;
+  try { represented = friendlyRepresentation(raw); } catch { throw corrupt(); }
+  if (represented.direction === 'pod-to-player'
+    || !exact(raw, ['generation', 'authority', 'enabled', ...Object.keys(represented)]) || !challengeRevision(raw.generation) || !challengeRevision(raw.authority)
+    || expected && !isDeepStrictEqual(represented, friendlyRepresentation(expected))
+    || typeof raw.enabled !== 'boolean') throw corrupt();
+  return raw;
+}
+const handoffPath = key => `pod-player-to-pod-handoffs-v1/${key}.json`;
+function handoffRecord(raw, key) {
+  if (raw === null || isDeepStrictEqual(raw, terminal())) return raw;
+  if (!exact(raw, ['source', 'planRevision', 'secret', 'witness']) || !friendlyPlanRevision(raw.planRevision) || !challengeRevision(raw.witness)
+    || typeof raw.secret !== 'string' || !/^[a-f0-9]{32}$/.test(raw.secret)) throw corrupt();
+  let source;
+  try { source = capturePlayerToPodHandoffScope(raw.source); } catch { throw corrupt(); }
+  if (playerToPodHandoffKey(source.podId, source.planId, source.kind) !== key) throw corrupt();
+  return { ...raw, source };
+}
+const reportKey = value => `report_${hash(value)}`;
+const reportsPath = id => `pod-group-reports-v1/${id}`;
+const reportPath = (id, key) => `${reportsPath(id)}/${key}.json`;
+const erasedReport = () => ({ state: 'erased' });
+const reportTime = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
+
+function reportRecord(raw, key, pod) {
+  if (raw === null || isDeepStrictEqual(raw, erasedReport())) return raw;
+  if (!exact(raw, ['scope', 'target', 'reason', 'state', 'createdAt', 'updatedAt', ...(raw.state === 'removing' ? ['removeRevision'] : [])])
+    || !['open', 'dismissed', 'removing', 'removed'].includes(raw.state) || !isPodReportReason(raw.reason)
+    || raw.state === 'removing' && !isPodReportRevision(raw.removeRevision)
+    || !reportTime(raw.createdAt) || !reportTime(raw.updatedAt) || raw.updatedAt < raw.createdAt) throw corrupt();
+  try {
+    const value = scope(raw.scope);
+    const { observedRevision, ...target } = raw.target;
+    const point = captureGroupId({ podId: pod, ...target });
+    if (value.kind !== 'pod-report' || value.podId !== pod || reportKey(value) !== key || !Object.hasOwn(podReportKinds, point.kind)
+      || !exact(raw.target, ['id', 'observedRevision', ...(point.kind === 'comment' ? ['parentId'] : [])])
+      || !isPodReportRevision(observedRevision)) throw corrupt();
+  } catch { throw corrupt(); }
+  return raw;
+}
 const bucketKey = key => `b_${key.slice(4, 6)}`;
 const headPath = key => `pod-group-registry-v1/${key}/head.json`;
 const bucketPath = (key, bucket) => `pod-group-registry-v1/${key}/buckets/${bucket}.json`;
@@ -64,14 +201,16 @@ function head(raw) {
 function reference(raw, namespaceKey, bucket, key) {
   if (!referenceId(key) || bucketKey(key) !== bucket) throw corrupt();
   if (raw?.state === 'erased') {
-    if (!exact(raw, ['state', 'peer', 'binding'])
-      || !(namespaceKey.startsWith('author_') ? podId(raw.peer) : typeof raw.peer === 'string' && /^author_[a-f0-9]{64}$/.test(raw.peer))
-      || raw.binding !== removed(namespaceKey, key, raw.peer).binding) throw corrupt();
-    return removed(namespaceKey, key, raw.peer);
+    const cross = Object.hasOwn(raw, 'cross');
+    if (!exact(raw, ['state', 'peer', 'binding', ...(cross ? ['cross'] : [])])
+      || !(namespaceKey.startsWith('author_') ? podId(raw.peer) : authorKey(raw.peer))
+      || cross && (namespaceKey.startsWith('author_') || !validCrossAnchor(raw.cross))
+      || raw.binding !== removed(namespaceKey, key, raw.peer, raw.cross).binding) throw corrupt();
+    return removed(namespaceKey, key, raw.peer, raw.cross);
   }
   let value;
   try { value = scope(raw); } catch { throw corrupt(); }
-  if (refKey(value) !== key || (namespaceKey.startsWith('author_') ? author(value.ownerId) !== namespaceKey : value.podId !== namespaceKey)) throw corrupt();
+  if (refKey(value) !== key || (namespaceKey.startsWith('author_') ? authorOf(value) !== namespaceKey : lifecyclePod(value) !== namespaceKey)) throw corrupt();
   return value;
 }
 function bucket(raw, namespaceKey, key) {
@@ -99,26 +238,50 @@ function cursor(value, key) {
     || cursorFor(key, parsed.bucket, parsed.after) !== value) throw invalid();
   return parsed;
 }
+const privateChallengeCursorFor = (subjectKey, position) => 'pfc1.'
+  + Buffer.from(JSON.stringify({ subjectKey, kind: podToPlayerChallengeKind, position })).toString('base64url');
+// Pure caller validation shared with HTTP. Position is never access authority;
+// the reader repeats this against the actual verified account before storage.
+export function capturePodToPlayerChallengePage(accountId, input) {
+  const limit = options(input, ['limit', 'cursor']);
+  if (!ownerId(accountId) || limit > 8) throw invalid();
+  const subjectKey = digest(accountId), key = policyAuthor(subjectKey);
+  let position = null;
+  if (input.cursor !== null && input.cursor !== undefined) {
+    const token = input.cursor;
+    try {
+      if (typeof token !== 'string' || token.length > 1400 || !/^pfc1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
+      const value = JSON.parse(Buffer.from(token.slice(5), 'base64url').toString('utf8'));
+      if (!exact(value, ['subjectKey', 'kind', 'position']) || value.subjectKey !== subjectKey || value.kind !== podToPlayerChallengeKind
+        || typeof value.position !== 'string' || privateChallengeCursorFor(subjectKey, value.position) !== token) throw invalid();
+      cursor(value.position, key); position = value.position;
+    } catch { throw invalid(); }
+  }
+  return { limit, position };
+}
 
 // Public continuation exposes only the requester's own target and physical position.
 // It is editable position data, never identity or access authority.
 const ownedCursorFor = (owner, position) => 'oe1.' + Buffer.from(JSON.stringify({
-  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after,
+  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after, ...(position.phase === 'policy' ? { phase: 'policy' } : {}),
 })).toString('base64url');
 function ownedOptions(owner, input) {
-  if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor'].includes(key))) throw invalid();
-  const { limit = 20, cursor: token = null } = input, key = author(owner);
+  if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'includeReports'].includes(key))) throw invalid();
+  const { limit = 20, cursor: token = null, includeReports = false } = input, key = author(owner);
+  if (typeof includeReports !== 'boolean') throw invalid();
   options({ limit }, ['limit']);
-  if (token === null) return { limit, cursor: null };
+  if (token === null) return { limit, cursor: null, includeReports, policy: false };
   if (typeof token !== 'string' || token.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
   let position;
   try { position = JSON.parse(Buffer.from(token.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
-  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after']) || position.version !== 1
-    || position.targetAccountId !== owner || ownedCursorFor(owner, position) !== token) throw invalid();
+  const policy = position?.phase === 'policy';
+  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after', ...(policy ? ['phase'] : [])])
+    || position.version !== 1 || position.targetAccountId !== owner || ownedCursorFor(owner, position) !== token) throw invalid();
   // Reuse the existing namespace/position validator inside the registry only.
-  const internal = cursorFor(key, position.bucket, position.after);
-  cursor(internal, key);
-  return { limit, cursor: internal };
+  const namespace = policy ? policyAuthor(digest(owner)) : key;
+  const internal = cursorFor(namespace, position.bucket, position.after);
+  cursor(internal, namespace);
+  return { limit, cursor: internal, includeReports, policy };
 }
 function invitations(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 32) throw corrupt();
@@ -131,10 +294,15 @@ function invitations(value) {
   return result;
 }
 function participantEntry(value, entry) {
-  if (!exact(entry, ['state', 'version', 'planRevision']) || !['available', 'interested', 'declined', 'withdrawn'].includes(entry.state)
-    || !Number.isSafeInteger(entry.version) || entry.version < 1 || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128) throw corrupt();
+  const own = Object.hasOwn(entry, 'state'), seat = Object.hasOwn(entry, 'attendance');
+  if (!own && !seat || !exact(entry, [...(own ? ['state', 'version', 'planRevision'] : []), ...(seat ? ['attendance'] : [])])
+    || own && (!['available', 'interested', 'declined', 'withdrawn'].includes(entry.state)
+      || !attendancePositive(entry.version) || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128)
+    || seat && (!exact(entry.attendance, ['state', 'version', 'termsRevision']) || !attendanceStates.includes(entry.attendance.state)
+      || !attendancePositive(entry.attendance.version) || !attendancePositive(entry.attendance.termsRevision))) throw corrupt();
   return { kind: value.kind, podId: value.podId, planId: value.planId, memberId: value.memberId,
-    state: entry.state, version: entry.version, planRevision: entry.planRevision };
+    ...(own ? { state: entry.state, version: entry.version, planRevision: entry.planRevision } : {}),
+    ...(seat ? { attendance: { ...entry.attendance } } : {}) };
 }
 function ownedEntry(value, entry, includeInvitations = false) {
   if (entry.ownerId !== value.ownerId || entry.kind !== value.kind
@@ -142,10 +310,16 @@ function ownedEntry(value, entry, includeInvitations = false) {
     || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0 || entry.createdAt > 8_640_000_000_000_000
     || !Number.isSafeInteger(entry.updatedAt) || entry.updatedAt < entry.createdAt || entry.updatedAt > 8_640_000_000_000_000
     || !Number.isInteger(entry.revision) || entry.revision < 1 || entry.revision > 128) throw corrupt();
-  let content;
+  let content, story;
   try { content = captureGroupStage(value, entry.content).content; } catch { throw corrupt(); }
+  if (Object.hasOwn(entry, 'story')) { if (value.kind !== 'post') throw corrupt(); story = capturePublicStory(entry.story); }
+  const seating = includeInvitations && value.kind === 'meetup' ? entry.attendance : undefined;
+  if (seating !== undefined && (!exact(seating, ['capacity', 'logistics', 'termsRevision', 'closed']) || !attendanceCapacity(seating.capacity)
+    || !attendanceLogistics(seating.logistics) || !attendancePositive(seating.termsRevision) || typeof seating.closed !== 'boolean')) throw corrupt();
   return { id: entry.id, podId: value.podId, kind: value.kind, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), createdAt: entry.createdAt,
     updatedAt: entry.updatedAt, revision: entry.revision, content,
+    ...(story ? { story } : {}),
+    ...(seating ? { attendance: { ...seating } } : {}),
     ...(includeInvitations && value.kind === 'meetup' && Object.hasOwn(entry, 'invitations') ? { invitations: invitations(entry.invitations) } : {}) };
 }
 const genericAuthorLabels = new Set(['Former Pod member', 'Pod member unavailable']);
@@ -182,6 +356,7 @@ function confirmedAuthorLabels(authors, confirmed) {
 // admission and permissions; neither registry membership nor a scope ID grants them.
 export class PodGroupRegistry {
   #point;
+  #accountContact;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
   #removalBatches = new WeakMap();
@@ -191,7 +366,8 @@ export class PodGroupRegistry {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
     }
-    this.store = store; this.#point = new PodGroupStore({ store, now });
+    this.store = store; this.now = now; this.#point = new PodGroupStore({ store, now });
+    this.#accountContact = new PodToPlayerContactStore({ store });
   }
   async #change(path, change, check) {
     let expected;
@@ -217,7 +393,7 @@ export class PodGroupRegistry {
     const after = await this.#head(key);
     if (!after || after.state !== 'active' || !after.buckets[part]) throw closed();
   }
-  async #assertBoth(value) { await this.#assertOne(author(value.ownerId), value); await this.#assertOne(value.podId, value); }
+  async #assertBoth(value) { await this.#assertOne(authorOf(value), value); await this.#assertOne(lifecyclePod(value), value); }
   async #enroll(key, value) {
     const id = refKey(value), part = bucketKey(id);
     await this.#change(headPath(key), current => {
@@ -237,10 +413,477 @@ export class PodGroupRegistry {
   }
   async register(input) {
     const value = scope(input);
-    await this.#available(author(value.ownerId)); await this.#available(value.podId);
-    await this.#enroll(author(value.ownerId), value); await this.#enroll(value.podId, value);
+    const key = authorOf(value), podRoot = lifecyclePod(value);
+    await this.#available(key); await this.#available(podRoot);
+    await this.#enroll(key, value); await this.#enroll(podRoot, value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
+  }
+  async registerChallengePolicy(binding) {
+    return this.register({ kind: challengePolicyKind, ...binding });
+  }
+  async assertChallengeSubjectsAvailable(bindings) {
+    for (const binding of bindings) {
+      const value = scope({ kind: challengePolicyKind, ...binding });
+      await this.#available(authorOf(value));
+      await this.#available(value.podId);
+    }
+  }
+  async confirmChallengePolicy(bindings) {
+    for (const binding of bindings) await this.#assertBoth(scope({ kind: challengePolicyKind, ...binding }));
+  }
+  async bindChallengeContactAccount(binding, accountId) {
+    const value = scope({ kind: challengePolicyKind, ...binding });
+    if (!ownerId(accountId) || digest(accountId) !== value.subjectKey) throw invalid();
+    const path = challengeAccountPath(value), capture = raw => contactAccountRecord(raw, value.subjectKey);
+    return this.#withBoth(value, () => this.#change(path, raw => {
+      const current = capture(raw);
+      if (current?.state === 'closed') throw closed();
+      return current ?? { accountId };
+    }, capture));
+  }
+  async challengeContactAccount(binding) {
+    const value = scope({ kind: challengePolicyKind, ...binding });
+    return this.#withBoth(value, async () => {
+      const record = contactAccountRecord(await io(() => this.store.read(challengeAccountPath(value))), value.subjectKey);
+      if (record?.state === 'closed') throw closed();
+      return record?.accountId ?? null;
+    });
+  }
+  async #withChallenge(record, operation, kind = friendlyChallengeKind) {
+    if (record.direction === 'pod-to-player') {
+      return this.#withConsent(friendlyChallengeRef(record, 'sender', kind), friendlyChallengeRef(record, 'recipient', kind), operation);
+    }
+    return this.#withBoth(friendlyChallengeRef(record, 'sender', kind),
+      () => this.#withBoth(friendlyChallengeRef(record, 'recipient', kind), operation));
+  }
+  async #bindCrossCleanup(sender, recipient) {
+    const anchor = crossAnchor(sender);
+    const tuple = value => ({ podId: value.podId, author: authorOf(value), id: refKey(value) });
+    const body = { sender: tuple(sender), recipient: tuple(recipient) }, value = { ...body, binding: hash({ anchor, ...body }) };
+    const saved = await this.#change(crossCleanupPath(anchor), raw => raw ?? value, raw => crossCleanupRecord(raw, anchor));
+    if (saved.state === 'closed') throw closed();
+    if (!isDeepStrictEqual(saved, value)) throw corrupt();
+  }
+  async assertFriendlyChallengeReference(record, role) {
+    await this.#assertBoth(friendlyChallengeRef(record, role));
+  }
+  async mintPodToPlayerHandoff(input, attempt, confirm) {
+    const source = scope(input);
+    let captured;
+    try { captured = capturePodToPlayerHandoffAttempt(attempt); } catch { throw invalid(); }
+    if (source.kind !== podToPlayerHandoffKind || typeof confirm !== 'function') throw invalid();
+    await this.register(source);
+    return this.#withBoth(source, () => this.#accountContact.mintHandoff(source, captured, async () => {
+      await confirm();
+      await this.#assertBoth(source);
+    }));
+  }
+  async readPodToPlayerHandoff(key, secret) {
+    const saved = await this.#accountContact.readHandoff(key, secret);
+    return this.#withBoth(saved.source, () => saved);
+  }
+  async #withAvailableBoth(value, operation, accountId) {
+    const confirm = async () => {
+      await this.#available(authorOf(value)); await this.#available(lifecyclePod(value));
+      if (accountId !== undefined) await this.assertAccountLifetimesAvailable(accountId);
+    };
+    await confirm();
+    let result, failure, failed = false;
+    try { result = await operation(); } catch (error) { failure = error; failed = true; }
+    try { await confirm(); }
+    catch (error) { throw failed && failure?.code === 'GROUP_REGISTRY_CLOSED' ? failure : error; }
+    if (failed) throw failure;
+    return result;
+  }
+  async #withAvailableConsent(sender, recipient, operation) {
+    let closure;
+    const observe = async action => {
+      try { return await action(); }
+      catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') closure = error; throw error; }
+    };
+    try {
+      return await observe(() => this.#withAvailableBoth(sender,
+        () => observe(() => this.#withAvailableBoth(recipient, () => observe(operation), recipient.accountId))));
+    } catch (error) { throw closure ?? error; }
+  }
+  async preparePodToPlayerHandoff(input) {
+    const source = scope(input);
+    if (source.kind !== podToPlayerHandoffKind) throw invalid();
+    return this.#withAvailableBoth(source, async () => {
+      const prepared = await this.#accountContact.prepareHandoff(source);
+      if (prepared.current) await this.#assertBoth(source);
+      return prepared;
+    });
+  }
+  async preparePodToPlayerConsent(input) {
+    let identity;
+    try { identity = capturePodToPlayerConsentIdentity(input); } catch { throw invalid(); }
+    const { sender, recipient } = podToPlayerConsentReferences(identity);
+    return this.#withAvailableConsent(sender, recipient, async () => {
+      const prepared = await this.#accountContact.prepareConsent(identity);
+      if (prepared.current) {
+        // The body is already loaded. Keep the original trailing reference
+        // order and closure precedence without bracketing a literal return.
+        let failure, failed = false;
+        try { await this.#assertBoth(recipient); } catch (error) { failure = error; failed = true; }
+        try { await this.#assertBoth(sender); }
+        catch (error) { throw failed && failure?.code === 'GROUP_REGISTRY_CLOSED' ? failure : error; }
+        if (failed) throw failure;
+      }
+      return prepared;
+    });
+  }
+  async readOwnPodToPlayerConsent(input, accountId) {
+    if (!exact(input, ['sourcePodId', 'contactId']) || !ownerId(accountId)) throw invalid();
+    let ref;
+    try { ref = capturePodToPlayerConsentReference({ kind: podToPlayerContactKind, role: 'recipient', direction: 'pod-to-player',
+      sourcePodId: input.sourcePodId, contactId: input.contactId, accountId, subjectKey: digest(accountId) }); } catch { throw invalid(); }
+    const saved = await this.#withAvailableBoth(ref,
+      () => this.#accountContact.readOwnConsent({ sourcePodId: ref.sourcePodId, contactId: ref.contactId }, accountId), accountId);
+    const { sender, recipient } = podToPlayerConsentReferences(saved.identity);
+    return this.#withAvailableConsent(sender, recipient, () => this.#withConsent(sender, recipient, () => saved));
+  }
+  async #withConsent(sender, recipient, operation) {
+    // A later source-root I/O failure must not obscure an already observed
+    // recipient closure. Keep the established nested lifetime ordering.
+    let closure;
+    const observe = async action => {
+      try { return await action(); }
+      catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') closure = error; throw error; }
+    };
+    try {
+      return await observe(() => this.#withBoth(sender,
+        () => observe(() => this.#withBoth(recipient, () => observe(operation)))));
+    } catch (error) { throw closure ?? error; }
+  }
+  async savePodToPlayerConsent(input, attempt, confirm) {
+    let identity, captured;
+    try { identity = capturePodToPlayerConsentIdentity(input); captured = capturePodToPlayerConsentAttempt(attempt); }
+    catch { throw invalid(); }
+    if (typeof confirm !== 'function') throw invalid();
+    const { sender, recipient } = podToPlayerConsentReferences(identity);
+    await this.register(sender); await this.register(recipient);
+    return this.#withConsent(sender, recipient, () => this.#accountContact.saveConsent(identity, captured,
+      () => this.#withConsent(sender, recipient, confirm)));
+  }
+  async readPodToPlayerConsent(sourcePodId, contactId, generation) {
+    const saved = await this.#accountContact.readConsent(sourcePodId, contactId, generation);
+    const { sender, recipient } = podToPlayerConsentReferences(saved.identity);
+    return this.#withConsent(sender, recipient, () => saved);
+  }
+  async disableOwnPodToPlayerConsent(input, attempt, confirm) {
+    let identity, captured;
+    try { identity = capturePodToPlayerConsentIdentity(input); captured = capturePodToPlayerConsentAttempt(attempt); }
+    catch { throw invalid(); }
+    if (captured.enabled || captured.expectedVersion < 1 || typeof confirm !== 'function') throw invalid();
+    const { sender, recipient } = podToPlayerConsentReferences(identity);
+    // A reduction uses retained refs only. Never repair or enroll missing refs.
+    return this.#withAvailableConsent(sender, recipient, () => this.#withConsent(sender, recipient,
+      () => this.#accountContact.saveConsent(identity, captured, () => this.#withConsent(sender, recipient, confirm))));
+  }
+  async #readPlayerToPodContact(record) {
+    const anchor = crossAnchor(friendlyChallengeRef(record, 'recipient', contactKind(record)));
+    const raw = await io(() => this.store.read(crossPointPath(anchor)));
+    const current = crossContactRecord(raw, record);
+    if (current?.state === 'closed') throw closed();
+    return current;
+  }
+  async readPlayerToPodContact(record) { return this.#readPlayerToPodContact(record); }
+  async confirmPlayerToPodContact(record, expected) {
+    if (!isDeepStrictEqual(await this.#readPlayerToPodContact(record), expected)) throw friendlyMissing();
+  }
+  async mintPlayerToPodHandoff(input, planRevision, secret, witness, confirm) {
+    const source = capturePlayerToPodHandoffScope(input), key = playerToPodHandoffKey(source.podId, source.planId, source.kind);
+    await this.register(source);
+    const saved = await this.#withBoth(source, async () => {
+      const before = handoffRecord(await io(() => this.store.read(handoffPath(key))), key);
+      await confirm();
+      return this.#change(handoffPath(key), raw => {
+        const current = handoffRecord(raw, key);
+        if (current?.state === 'closed') throw closed();
+        if (!isDeepStrictEqual(current, before) || current?.planRevision > planRevision
+          || current?.planRevision === planRevision && current.witness === witness) return raw;
+        return { source, planRevision, secret, witness };
+      }, raw => handoffRecord(raw, key));
+    });
+    if (saved?.planRevision !== planRevision || saved.witness !== witness || !isDeepStrictEqual(saved.source, source)) throw friendlyMissing();
+    return `${source.direction ? 'gc1' : 'pc1'}.${key}.${saved.secret}`;
+  }
+  async readPlayerToPodHandoff(key, secret) {
+    if (!challengeRevision(key)) throw invalid();
+    const value = handoffRecord(await io(() => this.store.read(handoffPath(key))), key);
+    if (!value || value.secret !== secret) throw friendlyMissing();
+    await this.#assertBoth(value.source);
+    return value;
+  }
+  async #ownedPlayerToPodHandoff(value) {
+    const key = playerToPodHandoffKey(value.podId, value.planId, value.kind);
+    const saved = handoffRecord(await io(() => this.store.read(handoffPath(key))), key);
+    if (!saved || saved.state === 'closed') return null;
+    if (!isDeepStrictEqual(saved.source, value)) throw corrupt();
+    return { witness: saved.witness, entry: captureOwnedPlayerToPodHandoff({ kind: value.kind, id: refKey(value), podId: value.podId, planId: value.planId,
+      planRevision: saved.planRevision, ...friendlyRepresentation(value) }) };
+  }
+  async #ownedPlayerToPodContact(value) {
+    if (value.role !== 'recipient') return null;
+    const anchor = crossAnchor(value);
+    const recovered = crossCleanupRecord(await io(() => this.store.read(crossCleanupPath(anchor))), anchor);
+    if (!recovered || recovered.state === 'closed') return null;
+    if (recovered.recipient.id !== refKey(value) || recovered.recipient.author !== authorOf(value)) throw corrupt();
+    const peer = recovered.sender, part = bucketKey(peer.id);
+    await this.#assertReference(peer.author, peer.id, part);
+    await this.#assertReference(peer.podId, peer.id, part);
+    const current = crossContactRecord(await io(() => this.store.read(crossPointPath(anchor))), value);
+    if (!current || current.state === 'closed') return null;
+    const entry = captureOwnedPlayerToPodContact({ kind: value.kind, podId: value.podId, id: refKey(value), enabled: current.enabled, ...friendlyRepresentation(value) });
+    return { entry, generation: current.generation };
+  }
+  async changePlayerToPodContact(record, change) {
+    const kind = contactKind(record), capture = raw => crossContactRecord(raw, record);
+    const sender = friendlyChallengeRef(record, 'sender', kind);
+    const recipient = friendlyChallengeRef(record, 'recipient', kind);
+    const anchor = crossAnchor(recipient);
+    await this.register(sender);
+    await this.#bindCrossCleanup(sender, recipient);
+    await this.register(recipient);
+    return this.#withChallenge(record, async () => {
+      let rejected;
+      const saved = await this.#change(crossPointPath(anchor), raw => {
+        rejected = undefined;
+        const current = capture(raw);
+        if (current?.state === 'closed') throw closed();
+        try { return change(current); }
+        catch (error) {
+          if (error?.code !== 'GROUP_CONTENT_CONFLICT') throw error;
+          rejected = error;
+          return raw;
+        }
+      }, capture);
+      if (rejected) throw rejected;
+      return saved;
+    }, kind);
+  }
+  async #changeFriendlyPoint(podId, id, operation) {
+    const path = friendlyChallengePath(podId, id), capture = raw => captureFriendlyChallengePoint(raw, podId, id);
+    let rejection;
+    const result = await this.#change(path, raw => {
+      rejection = undefined;
+      const current = capture(raw);
+      try {
+        const next = operation(current);
+        return next === current ? raw : encodeFriendlyChallengePoint(next);
+      } catch (error) {
+        if (['GROUP_CONTENT_CONFLICT', 'GROUP_CONTENT_UNAVAILABLE', 'GROUP_CONTENT_LIMIT'].includes(error?.code)) {
+          rejection = error;
+          return raw;
+        }
+        throw error;
+      }
+    }, capture);
+    if (rejection) throw rejection;
+    return result;
+  }
+  async createFriendlyChallenge(input, prepareUpdate, confirm) {
+    const identity = captureFriendlyChallengeIdentity(input), { podId, id } = identity;
+    // Generic creation cannot establish account-direction consent. Only the
+    // separately confirmed private producer may create that direction.
+    if (identity.direction === 'pod-to-player') throw friendlyMissing();
+    const sender = friendlyChallengeRef(identity, 'sender');
+    await this.register(sender);
+    // Claim the exact sender request first. A conflicting retry must never
+    // enroll a different recipient against the original thread's identifier.
+    const reserved = await this.#withBoth(sender,
+      () => this.#changeFriendlyPoint(podId, id, current => reserveFriendlyChallengePoint(current, identity)));
+    try {
+      const recipient = friendlyChallengeRef(identity, 'recipient');
+      if (sender.canonicalPodId) await this.#bindCrossCleanup(sender, recipient);
+      await this.register(recipient);
+    }
+    catch (error) {
+      if (['GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT'].includes(error?.code)) {
+        await this.#changeFriendlyPoint(podId, id, current => current?.state === 'reserved' ? erasedFriendlyChallenge() : current);
+      }
+      throw error;
+    }
+    return this.#withChallenge(identity, async () => {
+      await confirm?.();
+      const update = reserved.state === 'reserved' ? await prepareUpdate?.(identity) : undefined;
+      return this.#changeFriendlyPoint(podId, id, current => publishFriendlyChallengePoint(current, identity, this.now(), update));
+    });
+  }
+  async createApprovedPodToPlayerChallenge(input, confirm) {
+    const identity = capturePodToPlayerChallengeIdentity(input), { podId, id } = identity;
+    if (typeof confirm !== 'function') throw invalid();
+    const sender = friendlyChallengeRef(identity, 'sender');
+    await this.register(sender);
+    // Freeze the exact recipient/plan/witness before enrolling its refs. The
+    // stable sender request ID alone never establishes the target audience.
+    await this.#withBoth(sender,
+      () => this.#changeFriendlyPoint(podId, id, current => reserveFriendlyChallengePoint(current, identity)));
+    try { await this.register(friendlyChallengeRef(identity, 'recipient')); }
+    catch (error) {
+      if (['GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT'].includes(error?.code)) {
+        try { await this.#changeFriendlyPoint(podId, id, current => current?.state === 'reserved' ? erasedFriendlyChallenge() : current); }
+        catch (cleanupError) { throw error.code === 'GROUP_REGISTRY_CLOSED' ? error : cleanupError; }
+      }
+      throw error;
+    }
+    return this.#withChallenge(identity, async () => {
+      if (await confirm() !== true) throw corrupt();
+      return this.#changeFriendlyPoint(podId, id, current => publishFriendlyChallengePoint(current, identity, this.now()));
+    });
+  }
+  async listFriendlyChallengeReferences(accountId, podId, input, cross = false) {
+    const limit = options(input, ['limit', 'cursor']);
+    if (!ownerId(accountId) || !friendlyPodId(podId)) throw invalid();
+    const key = policyAuthor(digest(accountId));
+    const encode = position => 'fc1.' + Buffer.from(JSON.stringify({ podId, position, ...(cross ? { cross: true } : {}) })).toString('base64url');
+    let position = null;
+    if (input.cursor !== null && input.cursor !== undefined) {
+      const token = input.cursor;
+      if (typeof token !== 'string' || token.length > 768 || !/^fc1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
+      try {
+        const value = JSON.parse(Buffer.from(token.slice(4), 'base64url').toString('utf8'));
+        if (value.podId !== podId || typeof value.position !== 'string' || encode(value.position) !== token) throw invalid();
+        cursor(value.position, key);
+        position = value.position;
+      } catch { throw invalid(); }
+    }
+    await this.#available(key);
+    const items = [];
+    // These references are indexed by owner. Bound physical work even if
+    // most of an account's references belong to other Pods or policy rows.
+    for (let step = 0; step < 12 && items.length < limit; step++) {
+      const page = await this.#list(key, { limit: limit - items.length, cursor: position });
+      items.push(...page.items.filter(value => value.kind === friendlyChallengeKind && value.podId === podId && Boolean(value.canonicalPodId) === cross));
+      position = page.nextCursor;
+      if (!position) break;
+    }
+    await this.#available(key);
+    return { items, nextCursor: position ? encode(position) : null };
+  }
+  async listPodToPlayerChallengeReferences(accountId, input) {
+    const captured = capturePodToPlayerChallengePage(accountId, input), limit = captured.limit;
+    const subjectKey = digest(accountId), key = policyAuthor(subjectKey);
+    let position = captured.position;
+    await this.assertAccountLifetimesAvailable(accountId);
+    const items = [];
+    for (let step = 0; step < 12 && items.length < limit; step++) {
+      const page = await this.#list(key, { limit: limit - items.length, cursor: position });
+      items.push(...page.items.filter(value => value.kind === podToPlayerChallengeKind));
+      position = page.nextCursor;
+      if (!position) break;
+    }
+    await this.assertAccountLifetimesAvailable(accountId);
+    return { items, nextCursor: position ? privateChallengeCursorFor(subjectKey, position) : null };
+  }
+  async enrollFriendlyChallengeRecipient(ownerId, podId) {
+    return this.register({ kind: 'friendly-challenge-update-recipient', podId, ownerId });
+  }
+  async readFriendlyChallengeUpdate(podId, id) {
+    if (!friendlyChallengeId(id)) throw invalid();
+    const path = friendlyChallengePath(pod(podId), id).slice(0, -5);
+    const state = await io(() => this.store.read(path + '/state.json'));
+    if (state === 'reserved') return { state };
+    if (state !== 'open') return null;
+    const point = await this.inspectFriendlyChallenge(podId, id);
+    return this.#withChallenge(point, async () => {
+      const [raw, createdAt] = await Promise.all([
+        io(() => this.store.read(path + '/friendlyUpdate.json')),
+        io(() => this.store.read(path + '/createdAt.json')),
+      ]);
+      await this.confirmFriendlyChallengeState(point);
+      if (!friendlyTime(createdAt)) throw corrupt();
+      return { ...point, createdAt, ...(raw ? { friendlyUpdate: captureFriendlyUpdate(raw) } : {}) };
+    });
+  }
+  async inspectFriendlyChallenge(podId, id) {
+    if (!friendlyChallengeId(id)) throw invalid();
+    const path = friendlyChallengePath(pod(podId), id).slice(0, -5);
+    const [state, source] = await Promise.all([
+      io(() => this.store.read(path + '/state.json')),
+      io(() => this.store.read(path + '/admission.json')),
+    ]);
+    if (!['open', 'declined'].includes(state) || !source) throw friendlyMissing();
+    try {
+      const identity = captureFriendlyChallengeIdentity(source);
+      if (identity.podId !== podId || identity.id !== id) throw friendlyMissing();
+      return { ...identity, state };
+    } catch { throw friendlyMissing(); }
+  }
+  async #readFriendlyPoint(podId, id) {
+    if (!friendlyChallengeId(id)) throw invalid();
+    const path = friendlyChallengePath(pod(podId), id);
+    const point = captureFriendlyChallengePoint(await io(() => this.store.read(path)), podId, id);
+    if (!point || !['open', 'declined'].includes(point.state)) throw friendlyMissing();
+    return point;
+  }
+  async readFriendlyChallenge(podId, id) {
+    const point = await this.#readFriendlyPoint(podId, id);
+    return this.#withChallenge(point, () => point);
+  }
+  // Internal typed read: the service owns admission and terminal release.
+  async readAdmittedPodToPlayerChallenge(input) {
+    const identity = capturePodToPlayerChallengeIdentity(captureFriendlyChallengeIdentity(input));
+    const point = await this.#readFriendlyPoint(identity.podId, identity.id);
+    if (!isDeepStrictEqual(captureFriendlyChallengeIdentity(point), identity)) throw friendlyMissing();
+    return point;
+  }
+  async #readOwnedFriendlyChallenge(value) {
+    const { challengeId, role } = value, podId = friendlyCanonicalPod(value), path = friendlyChallengePath(podId, challengeId);
+    return this.#withBoth(value, async () => {
+      const point = captureFriendlyChallengePoint(await io(() => this.store.read(path)), podId, challengeId);
+      if (!point || ['reserved', 'erased'].includes(point.state)) return null;
+      const owned = point.state === 'survivor' ? point.owner : friendlyChallengeRef(point, role);
+      if (!isDeepStrictEqual(owned, value)) throw corrupt();
+      const entry = ownedFriendlyChallenge(point, role, refKey(value)), version = point.version;
+      if (point.state === 'survivor') return { entry, version };
+      const peer = friendlyChallengeRef(point, role === 'sender' ? 'recipient' : 'sender');
+      try { await this.#assertBoth(peer); return { entry, version, friendlyPeer: peer }; }
+      catch (error) {
+        if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
+        const redacted = redactedFriendlyExport(entry);
+        return redacted ? { entry: redacted, version } : null;
+      }
+    });
+  }
+  async confirmFriendlyChallengeStreamVersion(point) {
+    const path = friendlyChallengePath(point.podId, point.id).slice(0, -5);
+    const version = await io(() => this.store.read(path + '/version.json'));
+    await this.confirmFriendlyChallengeState(point);
+    if (!Number.isSafeInteger(version) || version < 1) throw friendlyMissing();
+    return version;
+  }
+  async confirmFriendlyChallengeState(point) {
+    const path = friendlyChallengePath(point.podId, point.id).slice(0, -5) + '/state.json';
+    // An unrelated append must not invalidate the acknowledgement of a
+    // committed reply. A decline or erasure changes the state permanently.
+    if (await io(() => this.store.read(path)) !== point.state) throw friendlyMissing();
+  }
+  async changeFriendlyChallenge(point, input, confirm) {
+    const { podId, id } = point;
+    return this.#withChallenge(point, async () => {
+      await confirm?.();
+      return this.#changeFriendlyPoint(podId, id, current => changeFriendlyChallengePoint(current, { ...input, now: this.now() }));
+    });
+  }
+  async changeApprovedPodToPlayerChallenge(point, input, confirm) {
+    const identity = capturePodToPlayerChallengeIdentity(captureFriendlyChallengeIdentity(point));
+    const reply = input?.operation === 'reply';
+    if (!['open', 'declined'].includes(point.state) || !exact(input, ['operation', 'role', 'requestId', ...(reply ? ['text'] : [])])
+      || !['reply', 'decline'].includes(input.operation) || !friendlyRole(input.role) || !friendlyRequestId(input.requestId)
+      || !reply && input.role !== 'recipient' || typeof confirm !== 'function') throw invalid();
+    const change = { operation: input.operation, role: input.role, requestId: input.requestId };
+    if (reply) { change.text = captureGroupText(input.text); if (change.text !== input.text) throw invalid(); }
+    return this.#withChallenge(identity, async () => {
+      if (await confirm() !== true) throw corrupt();
+      return this.#changeFriendlyPoint(identity.podId, identity.id, current => {
+        if (!current || !['open', 'declined'].includes(current.state)
+          || !isDeepStrictEqual(captureFriendlyChallengeIdentity(current), identity)) throw friendlyMissing();
+        return changeFriendlyChallengePoint(current, { ...change, now: this.now() });
+      });
+    });
   }
   async #withBoth(value, operation) {
     await this.#assertBoth(value);
@@ -250,7 +893,7 @@ export class PodGroupRegistry {
     if (failed) throw failure;
     return result;
   }
-  async stage(input, content) {
+  async stage(input, content, attendanceHost) {
     const { scope: value, content: body } = captureGroupStage(input, content);
     if (value.kind === 'comment') {
       await this.#available(author(value.ownerId)); await this.#available(value.podId);
@@ -260,17 +903,150 @@ export class PodGroupRegistry {
       if (!exact(observed, ['admitted']) || typeof observed.admitted !== 'boolean') throw corrupt();
     }
     await this.register(value);
-    return this.#withBoth(value, () => this.#point.stage(value, body));
+    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost));
   }
-  async publish(input, revision) {
+  async stageStory(input, content, selection, resolve) {
+    const { scope: value, content: body } = captureGroupStage(input, content), selected = captureStoryIntent(selection);
+    if (value.kind !== 'post' || selectedStorySource(selected) && typeof resolve !== 'function') throw invalid();
+    await this.register(value); return this.#withBoth(value, () => this.#point.stageStory(value, body, selected, resolve));
+  }
+  async prepareReplyDelivery(input, expiresAt) { const value = scope(input); return this.#withBoth(value, () => this.#point.prepareReplyDelivery(value, expiresAt)); }
+  async cancelReplyDelivery(input, workId, abort = false) { const value = scope(input); return this.#withBoth(value, () => this.#point.cancelReplyDelivery(value, workId, abort)); }
+  async inspectReplyDelivery(podId, replyId, parentId) {
+    await this.#available(podId);
+    const observed = await this.#point.inspectReplyDelivery(podId, replyId, parentId);
+    if (observed) await this.#assertBoth(observed.scope);
+    await this.#available(podId); return observed;
+  }
+  async enrollMeetupAnnouncementRecipient(ownerId, podId) {
+    const value = scope({ kind: 'meetup-announcement-recipient', podId, ownerId });
+    await this.register(value);
+    await this.#withBoth(value, () => io(() => registerMeetupAnnouncementRecipient(this.store, podId, ownerId)));
+  }
+  async confirmMeetupAnnouncementRecipient(ownerId, podId, epoch) {
+    const value = scope({ kind: 'meetup-announcement-recipient', podId, ownerId });
+    await this.#withBoth(value, () => io(() => confirmMeetupAnnouncementRecipient(this.store, podId, ownerId, epoch, this.now())));
+  }
+  async meetupAnnouncementPreferenceConfirmed(ownerId, podId, epoch) {
+    const hint = await io(() => readMeetupAnnouncementRecipient(this.store, podId, ownerId));
+    return hint?.requestEpoch === epoch;
+  }
+  async readMeetupAnnouncement(podId, planId) {
+    await this.#available(pod(podId));
+    const saved = await this.#point.readMeetupAnnouncement(podId, planId);
+    if (saved) await this.#assertBoth(saved.scope);
+    await this.#available(podId);
+    return saved;
+  }
+  async advanceMeetupAnnouncement(saved, nextCursor) {
+    return this.#withBoth(saved.scope, () => this.#point.advanceMeetupAnnouncement(saved.scope, saved.placement, saved.work, nextCursor));
+  }
+  async pageMeetupAnnouncements(podId, cursor, limit) {
+    await this.#available(pod(podId));
+    return this.#point.pageMeetupAnnouncements(podId, cursor, limit);
+  }
+  async publish(input, revision, delivery, announceMeetup) {
     const { scope: value } = captureGroupPublication(input, revision);
     return this.#withBoth(value, () => this.#point.publish(value, revision, value.kind === 'comment' ? async () => {
       if ((await this.#postState(value.podId, value.parentId)).removed) throw removedParent();
-    } : undefined));
+    } : undefined, delivery, announceMeetup));
   }
   async revise(input, change, original) { const { scope: value, change: edit, placement } = captureGroupChange(input, change, original); return this.#withBoth(value, () => this.#point.revise(value, edit, placement)); }
   async readPublished(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readPublished(value)); }
   async readOwned(input) { const value = scope(input); return this.#withBoth(value, () => this.#point.readOwned(value)); }
+
+  async #report(id, key) {
+    if (!isPodReportId(key)) throw invalid();
+    const saved = reportRecord(await io(() => this.store.read(reportPath(pod(id), key))), key, id);
+    if (saved === null || saved.state === 'erased') return null;
+    try { return await this.#withBoth(scope(saved.scope), async () => {
+      const fresh = reportRecord(await io(() => this.store.read(reportPath(id, key))), key, id);
+      return fresh?.state === 'erased' ? null : fresh;
+    }); }
+    catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') return null; throw error; }
+  }
+
+  async reportByRequest(podId, ownerId, requestId) {
+    const value = scope({ kind: 'pod-report', podId, ownerId, requestId }), key = reportKey(value);
+    return this.#report(podId, key);
+  }
+
+  async createReport(podId, ownerId, requestId, target, reason) {
+    const value = scope({ kind: 'pod-report', podId, ownerId, requestId }), key = reportKey(value), time = this.now();
+    const candidate = reportRecord({ scope: value, target, reason, createdAt: time, updatedAt: time, state: 'open' }, key, podId);
+    await this.register(value);
+    const row = await this.#withBoth(value, () => this.#change(reportPath(podId, key), raw => {
+      const saved = reportRecord(raw, key, podId);
+      if (saved?.state === 'erased') throw closed();
+      if (saved && (!isDeepStrictEqual(saved.target, target) || saved.reason !== reason)) throw closed();
+      return saved ?? candidate;
+    }, raw => reportRecord(raw, key, podId)));
+    return { key, row };
+  }
+
+  async readReport(podId, key) {
+    const row = await this.#report(podId, key);
+    if (!row) throw unavailableContent();
+    return row;
+  }
+
+  async reportPage(podId, after = null) {
+    const id = pod(podId), limit = 15;
+    if (after !== null && !isPodReportId(after)) throw invalid();
+    await this.#available(id);
+    const page = await io(() => this.store.page(`${reportsPath(id)}.json`, { limit, cursor: after, direction: 'asc' }));
+    if (!exact(page, ['items', 'nextCursor']) || !Array.isArray(page.items) || page.items.length > limit
+      || page.nextCursor !== null && (!isPodReportId(page.nextCursor) || page.nextCursor !== page.items.at(-1)?.key)) throw corrupt();
+    let last = after;
+    for (const item of page.items) {
+      if (!exact(item, ['key', 'value']) || !isPodReportId(item.key) || last !== null && item.key <= last) throw corrupt();
+      reportRecord(item.value, item.key, id);
+      last = item.key;
+    }
+    await this.#available(id);
+    return { keys: page.items.filter(item => item.value?.state !== 'erased').map(item => item.key), nextCursor: page.nextCursor };
+  }
+
+  async finalizeReportPage(podId, keys) {
+    const id = pod(podId);
+    const rows = await Promise.all(keys.map(async key => ({ key, row: await this.#report(id, key) })));
+    await this.#available(id);
+    return rows.filter(item => item.row !== null);
+  }
+
+  async transitionReport(podId, key, from, to, revision) {
+    const row = await this.readReport(podId, key), value = scope(row.scope), time = this.now();
+    return this.#withBoth(value, () => this.#change(reportPath(podId, key), raw => {
+      const saved = reportRecord(raw, key, podId);
+      if (!saved || saved.state === 'erased') throw closed();
+      if (saved.state === to && to !== 'removing' || to === 'removing' && saved.state === 'removed') return saved;
+      if (to === 'removing' && saved.state === 'removing') {
+        if (saved.removeRevision > revision) throw closed();
+        if (saved.removeRevision === revision) return saved;
+      } else if (saved.state !== from || from === 'removing' && saved.removeRevision !== revision) throw closed();
+      const { removeRevision, ...rest } = saved;
+      return { ...rest, state: to, updatedAt: Math.max(saved.updatedAt, time), ...(to === 'removing' ? { removeRevision: revision } : {}) };
+    }, raw => reportRecord(raw, key, podId)));
+  }
+
+  async reportSource(podId, target) {
+    const value = captureGroupId({ podId, id: target.id, ...(target.parentId ? { parentId: target.parentId } : {}) });
+    await this.#available(podId);
+    const key = `ref_${value.id.slice(value.id.indexOf('_') + 1)}`;
+    const found = (await this.#bucket(podId, bucketKey(key)))?.refs?.[key];
+    if (!found || found.kind !== value.kind || found.parentId !== value.parentId) return null;
+    try { return await this.resolvePublished(podId, value.id, value.parentId); }
+    catch (error) {
+      if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
+      await this.#available(podId);
+      return null;
+    }
+  }
+
+  async reportSourceRevision(found) {
+    try { return await this.#withBoth(scope(found.scope), () => this.#point.reportSourceRevision(found.scope, found.placement)); }
+    catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') return null; throw error; }
+  }
   async #participantPlan(value, original) {
     if (!exact(original, ['id', 'key']) || original.id !== value.planId) throw invalid();
     const found = await this.resolvePublished(value.podId, value.planId);
@@ -312,9 +1088,93 @@ export class PodGroupRegistry {
     proof.recipientScope = proof.binding ? await this.#participantScope(value, proof.binding) : null;
     return this.#withParticipant(proof, () => this.#participantResult(value, proof, { state: observed.state, version: observed.version }));
   }
-  async changePlanParticipant(input, original, recipientOwnerId) {
+  async #withAttendance(found, run) {
+    const { scope: planScope, placement } = captureGroupRemoval(found.scope, found.placement);
+    if (planScope.kind !== 'meetup') throw invalid();
+    const input = { podId: planScope.podId, planId: placement.id };
+    return this.#withBoth(planScope, () => run(input, placement));
+  }
+  async changePlanAttendance(found, authority, change, requester, observe) {
+    return this.#withAttendance(found, async (input, placement) => {
+      const point = await this.#point.inspectPlanAttendance(input, placement);
+      const selected = change.operation === 'confirm' ? change.memberId : authority.viewerId;
+      const proof = { planScope: found.scope, placement };
+      let binding;
+      if (change.operation === 'request') {
+        const projected = this.#point.projectPlanAttendance(point, input.podId, authority);
+        if (projected.status !== 'open' || projected.isHost) throw closed();
+        proof.recipientScope = participation.owned({ ...input, kind: 'plan-participation', memberId: selected, ownerId: requester });
+        await this.register(proof.recipientScope);
+        binding = participation.ownerBinding(proof.recipientScope);
+      } else if (change.operation !== 'configure') {
+        const slot = point.attendance?.slots[participation.key(selected)];
+        if (!slot || slot.state === 'erased') throw closed();
+        proof.recipientScope = await this.#participantScope({ ...input, memberId: selected }, slot.binding);
+        if (change.operation !== 'confirm' && requester !== proof.recipientScope.ownerId) throw closed();
+        binding = slot.binding;
+      }
+      return this.#withParticipant(proof, async () => {
+        await observe();
+        return this.#point.changePlanAttendance(input, placement, authority, change, binding);
+      });
+    });
+  }
+  async readPlanAttendance(found, authority, requester) {
+    return this.#withAttendance(found, async (input, placement) => {
+      let point = await this.#point.inspectPlanAttendance(input, placement);
+      if (this.#point.needsPlanAttendanceReconciliation(point, authority)) {
+        point = await this.#point.changePlanAttendance(input, placement, authority);
+      }
+      const projection = this.#point.projectPlanAttendance(point, input.podId, authority);
+      const own = point.attendance?.slots[participation.key(authority.viewerId)];
+      let recipientScope;
+      if (own && own.state !== 'erased' && projection.mySeat && projection.mySeat.state !== 'none') {
+        recipientScope = await this.#participantScope({ ...input, memberId: authority.viewerId }, own.binding);
+        if (recipientScope.ownerId !== requester) throw closed();
+      }
+      return { projection, revision: point.revision, digest: hash(point.attendance ?? null), recipientScope };
+    });
+  }
+  async confirmPlanAttendance(found, observed, recheckAuthority) {
+    const { scope: planScope, placement } = captureGroupRemoval(found.scope, found.placement);
+    if (planScope.kind !== 'meetup') throw invalid();
+    await this.#assertBoth(planScope);
+    if (observed.recipientScope) await this.#assertBoth(observed.recipientScope);
+    if (await recheckAuthority() !== true) return false;
+    // Source last. Account and roster I/O can outlast a withdrawal, cancellation
+    // or a terms change without changing the Pod membership revision.
+    const point = await this.#point.inspectPlanAttendance({ podId: planScope.podId, planId: placement.id }, placement);
+    return point.revision === observed.revision && hash(point.attendance ?? null) === observed.digest;
+  }
+  async inspectPlanInvitation(route) {
+    const { podId, planId, planRevision, memberKey } = route;
+    if (typeof memberKey !== 'string' || !/^p_[a-f0-9]{64}$/.test(memberKey)) throw invalid();
+    const found = await this.resolvePublished(podId, planId);
+    if (!found || found.entry.revision !== planRevision || found.entry.content.status !== 'scheduled') throw unavailableContent();
+    const slot = await this.#point.inspectPlanInvitation(route);
+    if (!slot || slot.state === 'erased') return { slot, found };
+    const recipient = await this.#participantScope({ podId, planId, memberId: slot.memberId }, slot.binding);
+    await this.#assertBoth(found.scope);
+    await this.#assertBoth(recipient);
+    // Enrollment reads may wait. Confirm the exact canonical slot after them.
+    const current = await this.#point.inspectPlanInvitation(route);
+    if (!isDeepStrictEqual(current, slot)) throw corrupt();
+    return { slot, found, recipientAccountId: recipient.ownerId };
+  }
+  async confirmPlanInvitation({ found, slot, recipientAccountId }) {
+    const { scope: plan, placement } = captureGroupRemoval(found.scope, found.placement);
+    if (plan.kind !== 'meetup' || !slot?.inviteUpdate || slot.planRevision !== found.entry.revision) throw invalid();
+    const { memberId, planRevision, hostEpoch, memberEpoch, state, version, binding, inviteUpdate } = slot;
+    const input = participation.capture({ podId: plan.podId, planId: placement.id, planRevision, memberId, hostEpoch, memberEpoch });
+    await this.#assertBoth(plan);
+    const recipient = await this.#participantScope(input, binding);
+    if (recipient.ownerId !== recipientAccountId) throw closed();
+    return this.#point.confirmPlanParticipant(input, placement, { state, version }, binding, inviteUpdate);
+  }
+  async changePlanParticipant(input, original, recipientOwnerId, prepareInvitation, authorizeInvitation) {
     const captured = participation.capture(input, true), value = participation.capture(Object.fromEntries(Object.entries(captured).filter(([key]) => !['operation', 'expectedVersion', 'requestId'].includes(key))));
     const proof = await this.#participantPlan(value, original);
+    let available = false;
     if (captured.operation === 'allow') {
       if (!ownerId(recipientOwnerId)) throw invalid();
       proof.recipientScope = participation.owned({ kind: 'plan-participation', podId: value.podId, planId: value.planId, memberId: value.memberId, ownerId: recipientOwnerId });
@@ -322,10 +1182,18 @@ export class PodGroupRegistry {
     } else {
       const observed = await this.#withParticipant(proof, () => this.#point.inspectPlanParticipant(value, proof.placement));
       if (!exact(observed, ['state', 'version', 'binding']) || observed.binding === null) throw closed();
+      available = observed.state === 'available' && observed.version === captured.expectedVersion;
       proof.binding = participation.binding(observed.binding); proof.recipientScope = await this.#participantScope(value, proof.binding);
       if (recipientOwnerId !== undefined && recipientOwnerId !== proof.recipientScope.ownerId) throw invalid();
     }
-    const result = await this.#withParticipant(proof, () => this.#point.changePlanParticipant(captured, proof.placement, proof.binding));
+    const result = await this.#withParticipant(proof, async () => {
+      const newInvitation = available && captured.operation === 'invite';
+      if (newInvitation && authorizeInvitation) await authorizeInvitation(proof.recipientScope.ownerId);
+      const marker = newInvitation && typeof prepareInvitation === 'function'
+        ? await prepareInvitation(proof.recipientScope.ownerId) : undefined;
+      if (newInvitation && prepareInvitation && authorizeInvitation) await authorizeInvitation(proof.recipientScope.ownerId);
+      return this.#point.changePlanParticipant(captured, proof.placement, proof.binding, marker);
+    });
     return this.#participantResult(captured, proof, result);
   }
   prepareMemberPlanParticipant(requester, purpose, input, original, result) {
@@ -347,19 +1215,22 @@ export class PodGroupRegistry {
     if (await this.#point.confirmPlanParticipant(value, proof.placement, proof.result, proof.binding) !== true) throw corrupt();
     return { ...proof.result };
   }
-  async resolvePublished(id, recordId, parentId) {
+  async resolvePublished(id, recordId, parentId, includeAttendanceHost = false) {
     const value = captureGroupId({ podId: id, id: recordId, ...(parentId === undefined ? {} : { parentId }) }), key = pod(value.podId);
     await this.#available(key);
-    let result, failure, failed = false;
+    let result, observedScope, failure, failed = false;
     try {
-      result = await this.#point.resolvePublished(key, value.id, value.parentId);
+      result = await this.#point.resolvePublished(key, value.id, value.parentId, includeAttendanceHost);
       if (result) {
         if (result.scope.podId !== key || result.entry.id !== value.id || result.entry.kind !== value.kind) throw corrupt();
-        await this.#assertBoth(result.scope);
+        observedScope = result.scope;
         if (!await io(() => this.#point.isRetained(result.scope, result.placement))) result = null;
-        else await this.#assertBoth(result.scope);
       }
     } catch (error) { failure = error; failed = true; }
+    if (observedScope) {
+      try { await this.#assertBoth(observedScope); }
+      catch (error) { failure = error; failed = true; }
+    }
     await this.#available(key);
     if (failed) throw failure;
     return result;
@@ -397,9 +1268,9 @@ export class PodGroupRegistry {
     if (failed) throw failure;
     return result ?? null;
   }
-  async removePublished(input, original) {
+  async removePublished(input, original, expectedRevision) {
     const { scope: value, placement } = captureGroupRemoval(input, original);
-    return this.#withBoth(value, () => this.#point.removePublished(value, placement));
+    return this.#withBoth(value, () => this.#point.removePublished(value, placement, expectedRevision));
   }
   prepareMemberRemoval(requester, input, original, receipt) {
     if (!ownerId(requester)) throw invalid();
@@ -646,6 +1517,19 @@ export class PodGroupRegistry {
     const key = pod(id), options = captureGroupComments(key, parentId, input), page = await this.#feedResponse(key, options, parentId);
     return this.#prepareMember(requester, key, 'comments', page.candidates, page.nextCursor, { collection: 'comments', parentId });
   }
+  async prepareMemberSelectedReply(requester, input) {
+    const value = captureMemberLive(input, true);
+    if (value.kind !== 'comment' || value.surface !== 'discussions') throw invalid();
+    await this.#available(value.podId);
+    const parentState = await this.#postState(value.podId, value.parentId);
+    const parent = parentState.removed ? { id: value.parentId, kind: 'post', removed: true }
+      : await this.resolvePublished(value.podId, value.parentId);
+    if (!parent) throw unavailableContent();
+    const page = await this.#point.selectedCommentCandidates(value.podId, value.parentId, value.id);
+    await this.#available(value.podId);
+    return this.#prepareMember(requester, value.podId, 'selected-reply', [parent.removed ? parent : { scope: parent.scope, entry: parent.entry }, ...page.candidates],
+      page.nextCursor, { parentId: value.parentId, selectedReplyId: value.id, liveBinding: JSON.stringify(value) });
+  }
   async prepareMemberLiveAuthorization(requester, input) {
     const value = captureMemberLive(input);
     await this.#available(value.podId);
@@ -687,7 +1571,7 @@ export class PodGroupRegistry {
     // Projection consumes its source before any validation, callback or await.
     this.#memberBatches.delete(handle);
     if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose
-      || (['comments', 'live-authorize', 'live-entry'].includes(purpose) ? batch.parentId !== parentId : parentId !== undefined)
+      || (['comments', 'live-authorize', 'live-entry', 'selected-reply'].includes(purpose) ? batch.parentId !== parentId : parentId !== undefined)
       || batch.liveBinding !== liveBinding
       || batch.authors !== undefined || typeof acquire !== 'function') throw invalid();
     const owners = [...new Set(batch.candidates.filter(candidate => !candidate.removed).map(candidate => candidate.scope.ownerId))];
@@ -703,7 +1587,7 @@ export class PodGroupRegistry {
     // failed I/O and reentry while its first finalizer is still awaiting storage.
     this.#memberBatches.delete(handle);
     if (batch.requester !== requester || batch.podId !== id || batch.purpose !== purpose
-      || (['comments', 'live-authorize', 'live-entry'].includes(purpose) ? batch.parentId !== parentId : parentId !== undefined)
+      || (['comments', 'live-authorize', 'live-entry', 'selected-reply'].includes(purpose) ? batch.parentId !== parentId : parentId !== undefined)
       || batch.liveBinding !== liveBinding
       || batch.authors === undefined && confirmAuthors !== undefined) throw invalid();
     const key = pod(id);
@@ -722,12 +1606,13 @@ export class PodGroupRegistry {
         ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement)
         : this.#postState(key, recordId, candidate?.scope, candidate?.placement);
       for (const candidate of batch.candidates) {
+        const rootCandidate = rootCollection || purpose === 'selected-reply' && (candidate.removed ? candidate.id : candidate.entry.id) === batch.parentId;
         if (candidate.removed === true) {
-          if (!rootCollection || !(await stateOf(candidate.id))?.removed) throw corrupt();
+          if (!rootCandidate || !(await stateOf(candidate.id))?.removed) throw corrupt();
           entries.push({ id: candidate.id, kind: candidate.kind, removed: true }); continue;
         }
         try {
-          if (rootCollection) {
+          if (rootCandidate) {
             const state = await stateOf(candidate.entry.id, candidate); if (!state) continue;
             if (state.removed) { entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true }); continue; }
           }
@@ -736,7 +1621,7 @@ export class PodGroupRegistry {
             : () => this.#assertBoth(candidate.scope);
           await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
-            if (rootCollection && (await stateOf(candidate.entry.id, candidate))?.removed) {
+            if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
               entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
             }
             continue;
@@ -746,7 +1631,7 @@ export class PodGroupRegistry {
             : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
         } catch (error) {
           if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
-          if (rootCollection && (await stateOf(candidate.entry.id, candidate))?.removed) {
+          if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
             entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
           }
         }
@@ -755,6 +1640,10 @@ export class PodGroupRegistry {
         if (batch.candidates.length !== 0) throw corrupt();
         if (batch.parentId !== undefined) await this.#postState(key, batch.parentId);
         result = { podId: key };
+      } else if (purpose === 'selected-reply') {
+        const roots = entries.filter(entry => entry.id === batch.parentId), replies = entries.filter(entry => entry.kind === 'comment');
+        if (roots.length !== 1 || replies.filter(entry => entry.id === batch.selectedReplyId).length !== 1) throw unavailableContent();
+        result = { root: roots[0], entries: replies, nextCursor: batch.nextCursor, parentRemoved: roots[0].removed === true };
       } else if (['history', 'feed', 'discussions', 'comments'].includes(purpose)) {
         result = { entries, nextCursor: batch.nextCursor };
         if (purpose === 'comments') result.parentRemoved = (await this.#postState(key, batch.parentId)).removed;
@@ -772,6 +1661,11 @@ export class PodGroupRegistry {
     return result;
   }
   async assertAuthorAvailable(owner) { await this.#available(author(owner)); }
+  async assertAccountLifetimesAvailable(owner) {
+    if (!ownerId(owner)) throw invalid();
+    await this.#available(author(owner)); await this.#available(policyAuthor(digest(owner)));
+    return true;
+  }
   async #withAuthor(owner, operation) {
     const key = author(owner);
     await this.#available(key);
@@ -800,15 +1694,97 @@ export class PodGroupRegistry {
     }
     return retained;
   }
+  async #retainChallengeGrants(witnesses) {
+    const retained = [];
+    for (const witness of witnesses) {
+      try { await this.#assertBoth(witness.scope); retained.push(witness); }
+      catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+    }
+    return retained;
+  }
   async prepareOwnedExport(owner, input = {}) {
-    const captured = ownedOptions(owner, input);
+    const { includeReports, policy, ...captured } = ownedOptions(owner, input);
+    const ownerKey = digest(owner), policyKey = policyAuthor(ownerKey), key = policy ? policyKey : author(owner);
     return this.#withAuthor(owner, async () => {
-      const page = await this.listAuthor(owner, captured), candidates = [];
+      const page = policy ? await this.#list(key, captured) : await this.listAuthor(owner, captured);
+      const candidates = [];
       // Validate continuation before retaining any request-local payload batch.
-      cursor(page.nextCursor, author(owner));
+      let position = cursor(page.nextCursor, key);
+      if (policy && position) position.phase = 'policy';
+      if (!policy && !position) {
+        const next = await this.#head(policyKey);
+        const first = next?.state === 'active' ? Object.keys(next.buckets)[0] : null;
+        if (first) position = { bucket: first, after: null, phase: 'policy' };
+      }
       for (const candidate of page.items) {
         const value = scope(candidate);
-        if (value.ownerId !== owner) throw corrupt();
+        if (policy) {
+          if (!privateChallengeKinds.includes(value.kind) || value.subjectKey !== ownerKey) throw corrupt();
+          if (value.kind === podToPlayerContactKind) {
+            if (value.role === 'sender') continue;
+            try {
+              const saved = await this.#withBoth(value, () => this.#accountContact.prepareOwnedConsent(value, refKey(value)));
+              if (saved && await this.#withConsent(saved.sender, saved.recipient, () => true)) candidates.push({ scope: value, ...saved });
+            } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+            continue;
+          }
+          if (value.kind === podToPlayerHandoffKind) {
+            try {
+              const saved = await this.#withBoth(value, () => this.#accountContact.prepareOwnedHandoff(value, refKey(value)));
+              if (saved) candidates.push({ scope: value, ...saved });
+            } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+            continue;
+          }
+          if (threadKinds.includes(value.kind)) {
+            try {
+              const saved = await this.#readOwnedFriendlyChallenge(value);
+              if (saved) candidates.push({ scope: value, ...saved });
+            } catch (error) {
+              if (!['GROUP_CONTENT_UNAVAILABLE', 'GROUP_REGISTRY_CLOSED'].includes(error?.code)) throw error;
+            }
+            continue;
+          }
+          if (contactKinds.includes(value.kind) || handoffKinds.includes(value.kind)) {
+            try {
+              const saved = await this.#withBoth(value, () => contactKinds.includes(value.kind)
+                ? this.#ownedPlayerToPodContact(value) : this.#ownedPlayerToPodHandoff(value));
+              if (saved) candidates.push({ scope: value, ...saved });
+            } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+            continue;
+          }
+          try {
+            const path = scopePath('pod', value.podId);
+            const source = await this.#withBoth(value, () => io(() => this.store.read(path)));
+            if (!source || source.deleted) continue;
+            const entry = ownedChallengePolicy(source, { ...value, id: refKey(value) });
+            if (!entry) continue;
+            const witnesses = entry.grants.map(grant => {
+              const sender = source.members[grant.memberId];
+              const subjectKey = challengeGrant(source, value.memberId, grant.memberId)?.senderSubjectKey;
+              return { grant, scope: scope({ kind: challengePolicyKind, podId: value.podId, memberId: grant.memberId,
+                identityId: sender?.identityId, subjectKey }) };
+            });
+            const policyWitnesses = await this.#retainChallengeGrants(witnesses);
+            const ownRestriction = Boolean(source.members[value.memberId].scopedChallenge);
+            if (ownRestriction || policyWitnesses.length) {
+              candidates.push({ scope: value, entry, policyWitnesses, ownRestriction, version: source.version,
+                policyVersion: source.scopedChallengeVersion });
+            }
+          } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+          continue;
+        }
+        if (value.ownerId !== owner || privateChallengeKinds.includes(value.kind)) throw corrupt();
+        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) continue;
+        if (value.kind === 'pod-report') {
+          if (!includeReports) continue;
+          const id = reportKey(value), saved = await this.#report(value.podId, id);
+          if (!saved) continue;
+          const { target, reason, state, createdAt, updatedAt } = saved;
+          const entry = captureOwnedPodReport({ kind: value.kind, id, podId: value.podId, sourceId: target.id, observedRevision: target.observedRevision,
+            reason, state: state === 'removing' ? 'open' : state, createdAt, updatedAt, ...(target.parentId ? { parentId: target.parentId } : {}) });
+          candidates.push({ scope: value, entry });
+          continue;
+        }
         if (value.kind === 'plan-participation') {
           let observed;
           try { observed = await this.#withBoth(value, () => this.#point.readOwnedPlanParticipant(value)); }
@@ -853,7 +1829,7 @@ export class PodGroupRegistry {
           placement: { id, key: observed.placement.key } });
       }
       const handle = Object.freeze(Object.create(null));
-      this.#ownedBatches.set(handle, { owner, candidates, nextCursor: page.nextCursor });
+      this.#ownedBatches.set(handle, { owner, candidates, position });
       return handle;
     });
   }
@@ -867,16 +1843,66 @@ export class PodGroupRegistry {
       const entries = [];
       for (const candidate of batch.candidates) {
         try {
+          if (candidate.scope.kind === podToPlayerContactKind) {
+            const retained = await this.#withConsent(candidate.sender, candidate.recipient,
+              () => this.#accountContact.isConsentRetained(candidate.scope, candidate));
+            if (retained === true) entries.push(candidate.entry);
+            else if (retained !== false) throw corrupt();
+            continue;
+          }
           await this.#assertBoth(candidate.scope);
           if (candidate.planScope) await this.#assertBoth(candidate.planScope);
-          const retained = await io(() => candidate.scope.kind === 'plan-participation'
-            ? this.#point.isPlanParticipantRetained(candidate.scope, candidate.placement, candidate.binding)
-            : this.#point.isOwnedRetained(candidate.scope, candidate.placement));
+          let entry = candidate.entry;
+          let retained;
+          if (candidate.scope.kind === podToPlayerHandoffKind) {
+            retained = await this.#accountContact.isHandoffRetained(candidate.scope, candidate);
+          } else if (threadKinds.includes(candidate.scope.kind)) {
+            const marker = friendlyChallengePath(friendlyCanonicalPod(candidate.scope), candidate.scope.challengeId).slice(0, -5) + '/version.json';
+            retained = await io(() => this.store.read(marker)) === candidate.version;
+            if (retained && candidate.friendlyPeer) {
+              try { await this.#assertBoth(candidate.friendlyPeer); }
+              catch (error) {
+                if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
+                entry = redactedFriendlyExport(entry);
+                if (!entry) continue;
+              }
+            }
+          } else if (contactKinds.includes(candidate.scope.kind)) {
+            retained = (await this.#ownedPlayerToPodContact(candidate.scope))?.generation === candidate.generation;
+          } else if (handoffKinds.includes(candidate.scope.kind)) {
+            const current = await this.#ownedPlayerToPodHandoff(candidate.scope);
+            retained = current?.entry.planRevision === entry.planRevision && current.witness === candidate.witness;
+          } else if (candidate.scope.kind === challengePolicyKind) {
+            const marker = scopePath('pod', candidate.scope.podId).slice(0, -5);
+            const checks = await Promise.all([
+              io(() => this.store.read(marker + '/version.json')),
+              io(() => this.store.read(marker + '/scopedChallengeVersion.json')),
+            ]);
+            retained = checks[0] === candidate.version && checks[1] === candidate.policyVersion;
+          } else if (candidate.scope.kind === 'pod-report') {
+            const marker = reportPath(candidate.scope.podId, entry.id).slice(0, -5) + '/state.json';
+            const state = await io(() => this.store.read(marker));
+            if (state !== null && !['open', 'dismissed', 'removing', 'removed', 'erased'].includes(state)) throw corrupt();
+            retained = state !== null && state !== 'erased';
+          } else if (candidate.scope.kind === 'plan-participation') {
+            const invite = Object.hasOwn(entry, 'state') && await io(() => this.#point.isPlanParticipantRetained(candidate.scope, candidate.placement, candidate.binding));
+            const seat = Object.hasOwn(entry, 'attendance') && await io(() => this.#point.isPlanParticipantRetained(candidate.scope, candidate.placement, candidate.binding, 'attendance'));
+            if (invite || seat) {
+              entry = { ...entry };
+              if (!invite) { delete entry.state; delete entry.version; delete entry.planRevision; }
+              if (!seat) delete entry.attendance;
+              retained = true;
+            } else retained = false;
+          } else retained = await io(() => this.#point.isOwnedRetained(candidate.scope, candidate.placement));
           if (retained === false) continue;
           if (retained !== true) throw corrupt();
           await this.#assertBoth(candidate.scope);
           if (candidate.planScope) await this.#assertBoth(candidate.planScope);
-          let entry = candidate.entry;
+          if (candidate.policyWitnesses !== undefined) {
+            const grants = (await this.#retainChallengeGrants(candidate.policyWitnesses)).map(witness => witness.grant);
+            if (!candidate.ownRestriction && !grants.length) continue;
+            entry = captureOwnedChallengePolicy({ ...entry, grants });
+          }
           if (candidate.invitationWitnesses !== undefined) {
             const retainedInvitations = [];
             for (const witness of candidate.invitationWitnesses) {
@@ -901,8 +1927,7 @@ export class PodGroupRegistry {
           entries.push(entry);
         } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
       }
-      const position = cursor(batch.nextCursor, author(owner));
-      return { entries, nextCursor: position === null ? null : ownedCursorFor(owner, position) };
+      return { entries, nextCursor: batch.position === null ? null : ownedCursorFor(owner, batch.position) };
     });
   }
   async #close(key) {
@@ -913,7 +1938,7 @@ export class PodGroupRegistry {
   }
   async closeAuthor(owner) { const value = await this.#close(author(owner)); return { state: value.state }; }
   async closePod(id) { const value = await this.#close(pod(id)); return { state: value.state }; }
-  async #peerTombstone(key, id, origin) {
+  async #peerTombstone(key, id, origin, anchor, retireAnchor = false) {
     const part = bucketKey(id);
     const before = await this.#change(headPath(key), current => {
       const row = head(current);
@@ -927,13 +1952,46 @@ export class PodGroupRegistry {
       if (row?.state === 'closed') return current;
       if (row?.refs[id]?.state === 'erased') {
         if (row.refs[id].peer !== origin) throw corrupt();
-        return current;
+        if (anchor ? row.refs[id].cross : !retireAnchor || !row.refs[id].cross) return current;
       }
       // Active slots never disappear/evict; a full bucket already excludes this
       // absent key. Once closing, registrations are forbidden regardless of size.
       if (!row?.refs[id] && Object.keys(row?.refs || {}).length >= 128) return current;
-      return { schemaVersion: 1, state: row?.state || 'active', refs: { ...row?.refs, [id]: removed(key, id, origin) } };
+      return { schemaVersion: 1, state: row?.state || 'active', refs: { ...row?.refs, [id]: removed(key, id, origin, anchor) } };
     }, raw => bucket(raw, key, part));
+  }
+  async #eraseCross(key, id, value, anchor) {
+    const accountErased = key.startsWith('author_'), path = crossPointPath(anchor);
+    if (anchor.kind === friendlyChallengeKind) {
+      const capture = raw => captureFriendlyChallengePoint(raw, anchor.canonicalPodId, anchor.challengeId);
+      const saved = await this.#change(path, raw => {
+        const current = capture(raw), next = redactFriendlyChallenge(current, value, !accountErased);
+        return next === current ? raw : encodeFriendlyChallengePoint(next);
+      }, capture);
+      if (saved.state === 'survivor') {
+        // The account copy is erased. Its Pod must still be able to erase
+        // the shared point even when only the other author's replies survive.
+        await this.#peerTombstone(value.podId, id, key, anchor);
+        return;
+      }
+    } else {
+      await this.#change(path, terminal, crossContactRecord);
+    }
+    const routePath = crossCleanupPath(anchor), check = raw => crossCleanupRecord(raw, anchor);
+    // Claim an absent route as closed, so an outstanding reservation cannot
+    // install new references after this cleanup has acknowledged.
+    const route = await this.#change(routePath, raw => raw ?? terminal(), check);
+    if (route.state !== 'closed') {
+      const tuples = [route.sender, route.recipient];
+      if (!tuples.some(tuple => tuple.id === id && (key === tuple.podId || key === tuple.author))) throw corrupt();
+      for (const tuple of tuples) {
+        if (tuple.podId !== key) await this.#peerTombstone(tuple.podId, tuple.id, tuple.author, anchor);
+        if (tuple.author !== key) await this.#peerTombstone(tuple.author, tuple.id, tuple.podId);
+      }
+      await this.#change(routePath, terminal, check);
+    }
+    const peer = value.state === 'erased' ? value.peer : accountErased ? value.podId : authorOf(value);
+    await this.#peerTombstone(peer, id, key, undefined, true);
   }
   async #erase(key, input) {
     const limit = options(input, ['limit']), closedHead = await this.#close(key);
@@ -946,13 +2004,66 @@ export class PodGroupRegistry {
     const selected = Object.keys(snapshot.refs || {}).slice(0, limit);
     for (const id of selected) {
       const value = snapshot.refs[id];
+      const cross = value.state === 'erased' ? value.cross : value.canonicalPodId ? crossAnchor(value) : null;
+      if (cross) {
+        await this.#eraseCross(key, id, value, cross);
+        continue;
+      }
       if (value.state !== 'erased') {
-        const acknowledgement = await io(() => value.kind === 'plan-participation' ? this.#point.erasePlanParticipant(value) : this.#point.erase(value));
-        if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
+        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) {
+          if (value.kind === 'meetup-announcement-recipient')
+            await io(() => closeMeetupAnnouncementRecipient(this.store, value.podId, value.ownerId));
+          const inbox = new CommunityInboxStore({ store: this.store, now: this.now });
+          const result = await io(() => inbox.eraseMeetupAnnouncements(value.ownerId, value.podId, limit));
+          if (!result.erased) return { erased: false };
+        } else {
+          const acknowledgement = await io(async () => {
+            if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);
+            if (value.kind === podToPlayerHandoffKind) return this.#accountContact.eraseHandoff(value);
+            if (threadKinds.includes(value.kind)) {
+              const canonicalPod = friendlyCanonicalPod(value);
+              const path = friendlyChallengePath(canonicalPod, value.challengeId), podErased = !key.startsWith('author_');
+              const capture = raw => captureFriendlyChallengePoint(raw, canonicalPod, value.challengeId);
+              await this.#change(path, raw => {
+                const current = capture(raw), next = redactFriendlyChallenge(current, value, podErased);
+                return next === current ? raw : encodeFriendlyChallengePoint(next);
+              }, capture);
+              const inbox = new CommunityInboxStore({ store: this.store, now: this.now });
+              await retireFriendlyChallengeWork(this.store, inbox, canonicalPod, value.challengeId);
+              return { erased: true };
+            }
+            if (value.kind === challengePolicyKind) {
+              await this.#change(challengeAccountPath(value), terminal, raw => {
+                if (!isDeepStrictEqual(raw, terminal())) throw corrupt();
+                return raw;
+              });
+              await this.store.update(scopePath('pod', value.podId), current => {
+                const next = eraseChallengePolicy(current, value);
+                if (next !== current) next.scopedChallengeVersion = (current.scopedChallengeVersion ?? 0) + 1;
+                return next;
+              });
+              return { erased: true };
+            }
+            if (handoffKinds.includes(value.kind)) {
+              const handoff = playerToPodHandoffKey(value.podId, value.planId, value.kind);
+              await this.#change(handoffPath(handoff), terminal, raw => handoffRecord(raw, handoff));
+              return { erased: true };
+            }
+            if (value.kind === 'pod-report') {
+              await this.#change(reportPath(value.podId, reportKey(value)), erasedReport, raw => {
+                if (!isDeepStrictEqual(raw, erasedReport())) throw corrupt();
+                return raw;
+              });
+              return { erased: true };
+            }
+            return value.kind === 'plan-participation' ? this.#point.erasePlanParticipant(value) : this.#point.erase(value);
+          });
+          if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
+        }
       }
       // Even an erased marker retains a route to the other witness: its worker
       // may have lost the marker ACK before retiring the counterpart tuple.
-      const peer = value.state === 'erased' ? value.peer : key.startsWith('author_') ? value.podId : author(value.ownerId);
+      const peer = value.state === 'erased' ? value.peer : key.startsWith('author_') ? lifecyclePod(value) : authorOf(value);
       await this.#peerTombstone(peer, id, key);
     }
     const progress = await this.#change(bucketPath(key, part), current => {
@@ -972,8 +2083,20 @@ export class PodGroupRegistry {
     }, head);
     return { erased: final.state === 'closed' };
   }
-  async eraseAuthor(owner, input = {}) { return this.#erase(author(owner), input); }
-  async erasePod(id, input = {}) { return this.#erase(pod(id), input); }
+  async eraseAuthor(owner, input = {}) {
+    const key = author(owner), policyKey = policyAuthor(digest(owner));
+    options(input, ['limit']);
+    await this.#close(policyKey);
+    const current = await this.#erase(key, input);
+    return current.erased ? this.#erase(policyKey, input) : current;
+  }
+  async erasePod(id, input = {}) {
+    const key = pod(id);
+    options(input, ['limit']);
+    await this.#close(key);
+    await io(() => closeMeetupAnnouncementPod(this.store, key));
+    return this.#erase(key, input);
+  }
 
   async #list(key, input) {
     const limit = options(input, ['limit', 'cursor']), previous = cursor(input.cursor ?? null, key);

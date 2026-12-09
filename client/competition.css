@@ -24,6 +24,30 @@
 .competition-row span { color: var(--muted); font-size: .9rem; }
 .competition-row strong, .competition-member strong { overflow-wrap: anywhere; min-width: 0; }
 .competition-help { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+.community-updates-list { display: grid; gap: 12px; list-style: none; padding: 0; margin-block: 16px; }
+.community-update { min-width: 0; padding: 16px; border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 10px; background: var(--surface); overflow-wrap: anywhere; }
+.community-update h3 { margin-block: 0 8px; font-size: 1rem; }
+.community-update time { color: var(--muted); font-size: .9rem; }
+.community-update-settings { margin-block: 12px; }
+.community-update-settings summary { min-block-size: 44px; padding-block: 12px; cursor: pointer; }
+.community-update-pod { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-block: 12px; }
+.community-update-pod label { display: inline-flex; align-items: center; gap: 8px; min-block-size: 44px; cursor: pointer; }
+.community-update-pod input { inline-size: 1.25rem; block-size: 1.25rem; flex: 0 0 auto; margin: 0; }
+.pod-game-story-composer fieldset { min-inline-size: 0; }
+.pod-game-story-composer fieldset label { display: flex; align-items: center; gap: .65rem; min-block-size: 44px; overflow-wrap: anywhere; }
+.pod-game-story-composer input[type="checkbox"] { inline-size: 1.25rem; block-size: 1.25rem; min-block-size: 1.25rem; flex: 0 0 auto; margin: 0; }
+.pod-deck-note-editor:not([hidden]) { display: grid; gap: 8px; }
+.pod-game-story-composer :is([aria-label="Game story preview"], [aria-label="Deck field note preview"]) { border: 1px solid var(--muted); border-radius: 10px; padding: 12px; overflow-wrap: anywhere; }
+.pod-game-story-facts { overflow-wrap: anywhere; }
+.pod-game-story-facts dl { margin: 0; }
+.pod-game-story-facts dl > div { display: grid; grid-template-columns: minmax(min-content, 1fr) minmax(0, 2fr); gap: .6rem; margin-block: .4rem; }
+.pod-game-story-facts dt { overflow-wrap: normal; word-break: normal; }
+.pod-game-story-facts dd { margin: 0; }
+.pod-personal-moment { min-inline-size: 0; margin-block: 12px; padding: 12px; border-inline-start: 2px solid var(--brass); overflow-wrap: anywhere; }
+.pod-personal-moment img { display: block; inline-size: min(100%, 9rem); block-size: auto; aspect-ratio: 3 / 4; object-fit: contain; }
+.pod-personal-moment h3 { margin-block: 8px; }
+.pod-feed-comment[data-selected-reply] { outline: 2px solid var(--brass); outline-offset: 3px; }
+.pod-selected-reply-label { font-weight: 700; }
 .competition-empty { padding: 20px 4px; color: var(--muted); }
 .competition-ranks, .competition-order { list-style: none; padding: 0; margin: 12px 0; }
 .competition-ranks li { display: grid; grid-template-columns: 2rem minmax(0, 1fr) auto; gap: 12px; align-items: center; padding: 16px 0; border-bottom: 1px solid color-mix(in srgb, var(--muted) 25%, transparent); }
@@ -117,6 +141,9 @@
 .pod-group-history article { border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); border-radius: 10px; padding: 12px; background: var(--surface); }
 .pod-group-history strong, .pod-group-history time, .pod-group-place { display: block; overflow-wrap: anywhere; line-height: 1.5; }
 .pod-group-text { white-space: pre-wrap; }
+.pod-report-dialog { inline-size: min(calc(100% - 24px), 26rem); max-block-size: calc(100dvh - 24px); box-sizing: border-box; padding: 0; color: var(--ink); background: var(--surface); border: 0; border-radius: 10px; }
+.pod-report-dialog::backdrop { background: rgb(0 0 0 / 60%); }
+.pod-report-source { overflow-wrap: anywhere; }
 .pod-group-actions, .pod-group-pagination { display: flex; flex-wrap: wrap; gap: 8px; }
 .pod-group-actions > button { flex: 1 1 96px; min-width: 0; }
 .pod-group-view .pod-group-pagination > button { flex: 0 1 auto; inline-size: fit-content; min-inline-size: min(100%, 5rem); }
@@ -148,6 +175,11 @@
 .pod-feed-view { display: grid; gap: 12px; margin-block: 16px 24px; overflow-wrap: anywhere; }
 .pod-discussion-surface > .pod-feed-view { margin-block-start: 0; }
 .pod-discussion-surface > .pod-group-view { padding-block-start: 0; }
+.pod-discussion-surface > .pod-group-view[hidden] { display: none; }
+.pod-private-challenge-list { display: grid; gap: 10px; margin-block: 8px 16px; padding-inline: 0; list-style: none; }
+.pod-private-challenge-list li { min-inline-size: 0; padding: 10px; border: 1px solid var(--line); border-radius: var(--radius-control, 5px); }
+.pod-private-challenge-list button { max-inline-size: 100%; text-align: start; }
+.pod-private-challenge-form + .pod-group-actions { margin-block-start: 12px; }
 :is(.pod-group-view, .pod-feed-view) :is(button, input, select, textarea) { box-sizing: border-box; min-inline-size: 0; max-inline-size: 100%; min-block-size: 48px; font: inherit; font-size: max(1rem, 1em); }
 :is(.pod-group-view, .pod-feed-view) button { padding: 8px 12px; white-space: normal; overflow-wrap: anywhere; }
 :is(.pod-group-view, .pod-feed-view) :is(input, select, textarea) { inline-size: 100%; }

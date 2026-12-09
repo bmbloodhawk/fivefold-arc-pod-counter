@@ -6,6 +6,9 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
+import { CommunityInboxStore } from '../src/community-inbox-store.js';
+import { CommunityReplyDelivery } from '../src/community-reply-delivery.js';
+import { PodGameStorySources } from '../src/pod-game-story.js';
 
 // Test-only native-shape adapter: production MemoryAccountHistoryStore has no
 // page method. Each page reads at most the requested physical rows, not a fill.
@@ -48,6 +51,149 @@ const denied = error => error?.status === 403 && error.code === 'COMPETITION_ACC
 const changed = error => error?.status === 409 && error.code === 'ACCOUNT_TARGET_CHANGED';
 const privateFree = value => assert.ok(!JSON.stringify(value).includes('PRIVATE'));
 const deferred = () => { let resolve; const promise = new Promise(done => { resolve = done; }); return { promise, resolve }; };
+test('private reports resolve current canonical sources and remain with the Pod after members leave', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob', 'reported_message_1', 'PRIVATE original text')).data.entry;
+  const input = { podId, id: message.id, observedRevision: 1, reason: 'harassment', requestId: 'report_message_1' };
+  const report = (await f.service.submitReport('carol', f.accounts.carol, input)).data.report;
+  assert.deepEqual(Object.keys(report).sort(), ['id', 'state']);
+  assert.deepEqual((await f.service.submitReport('carol', f.accounts.carol, input)).data.report, report);
+  await assert.rejects(f.service.submitReport('carol', f.accounts.carol, { ...input, reason: 'spam' }), { status: 409 });
+  await assert.rejects(f.service.reviewReports('bob', f.accounts.bob, { podId }), denied);
+  await assert.rejects(f.service.submitReport('stranger', f.accounts.stranger, input), denied);
+  await f.service.reviseOwnById('bob', f.accounts.bob, { podId, id: message.id, requestId: 'revision_message_2',
+    expectedRevision: 1, content: { text: 'Current canonical text' } });
+  await f.leave('bob');
+  await f.leave('carol');
+  await assert.rejects(f.service.submitReport('carol', f.accounts.carol, input), denied);
+  const listed = (await f.service.reviewReports('alice', f.accounts.alice, { podId })).data.reports;
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0].id, report.id);
+  assert.equal(JSON.stringify(listed).includes(f.accounts.carol), false);
+  assert.equal(JSON.stringify(listed).includes('Current canonical text'), false);
+  const opened = (await f.service.openReport('alice', f.accounts.alice, { podId, reportId: report.id })).data.report;
+  assert.deepEqual(opened.source, { state: 'changed', revision: 2, text: 'Current canonical text' });
+  await assert.rejects(f.service.decideReport('alice', f.accounts.alice, { podId, reportId: report.id, decision: 'remove', expectedRevision: 1 }),
+    { code: 'GROUP_CONTENT_CONFLICT' });
+  const removed = (await f.service.decideReport('alice', f.accounts.alice, { podId, reportId: report.id, decision: 'remove', expectedRevision: 2 })).data.report;
+  assert.equal(removed.state, 'removed');
+  assert.deepEqual(removed.source, { state: 'removed' });
+  assert.equal(await f.registry.resolvePublished(podId, message.id), null);
+  assert.deepEqual((await f.service.decideReport('alice', f.accounts.alice, { podId, reportId: report.id, decision: 'remove', expectedRevision: 2 })).data.report, removed);
+  privateFree([...f.store.values].filter(([path]) => path.startsWith('pod-group-reports-v1/')));
+});
+
+test('private reports distinguish replies and meetups, hide logistics, and follow account and Pod erasure', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const reply = (await f.service.createFeed('bob', f.accounts.bob, { podId, parentId: message.id, kind: 'comment',
+    createRequestId: 'reported_reply_1', content: { text: 'Canonical reply' } })).data.entry;
+  const meetupEntry = (await f.service.create('bob', f.accounts.bob, { podId, kind: 'meetup', createRequestId: 'reported_meetup_1',
+    content: { ...meetup(), place: { kind: 'private-area', label: 'PRIVATE meet location' } } })).data.entry;
+  const submit = async (entry, parentId) => (await f.service.submitReport('carol', f.accounts.carol, { podId, id: entry.id,
+    requestId: 'report_' + entry.kind, reason: 'other', observedRevision: 1, ...(parentId ? { parentId } : {}) })).data.report;
+  await assert.rejects(submit(reply, meetupEntry.id), { status: 404 });
+  const replyReport = await submit(reply, message.id), meetupReport = await submit(meetupEntry);
+  const open = async report => (await f.service.openReport('alice', f.accounts.alice, { podId, reportId: report.id })).data.report;
+  assert.deepEqual((await open(replyReport)).source, { state: 'current', revision: 1, text: 'Canonical reply' });
+  assert.deepEqual((await open(meetupReport)).source, { state: 'current', revision: 1, text: meetupEntry.content.title });
+  const dismissed = (await f.service.decideReport('alice', f.accounts.alice, { podId, reportId: replyReport.id, decision: 'dismiss' })).data.report;
+  assert.equal(dismissed.state, 'dismissed');
+  assert.ok(await f.registry.resolvePublished(podId, reply.id, message.id));
+  await f.service.remove('bob', f.accounts.bob, { podId, id: meetupEntry.id });
+  assert.deepEqual((await open(meetupReport)).source, { state: 'removed' });
+  privateFree([...f.store.values].filter(([path]) => path.startsWith('pod-group-reports-v1/')));
+  while (!(await f.registry.eraseAuthor(f.accounts.carol, { limit: 20 })).erased) { /* drain bounded work */ }
+  await assert.rejects(open(replyReport), { status: 404 });
+  assert.equal((await f.service.reviewReports('alice', f.accounts.alice, { podId })).data.reports.length, 0);
+  const independentlyOwned = (await f.service.submitReport('bob', f.accounts.bob, { podId, id: message.id,
+    requestId: 'pod_cleanup_report', reason: 'spam', observedRevision: 1 })).data.report;
+  assert.equal((await open(independentlyOwned)).state, 'open');
+  while (!(await f.registry.erasePod(podId, { limit: 20 })).erased) { /* drain bounded work */ }
+  const physical = [...f.store.values].filter(([path]) => path.startsWith('pod-group-reports-v1/'));
+  assert.equal(physical.length, 3);
+  for (const [, row] of physical) assert.deepEqual(row, { state: 'erased' });
+});
+
+test('private report detail drops source bytes after late removal and checks the revision in the removal write', { timeout: 5000 }, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const reportId = (await f.service.submitReport('carol', f.accounts.carol, { podId, id: message.id,
+    requestId: 'report_concurrent', observedRevision: 1, reason: 'spam' })).data.report.id;
+  const heldWrite = holdOnce(f.registry, 'removePublished');
+  const action = f.service.decideReport('alice', f.accounts.alice, { podId, reportId, decision: 'remove', expectedRevision: 1 });
+  const rejected = assert.rejects(action, { code: 'GROUP_CONTENT_CONFLICT' });
+  await heldWrite.entered;
+  try {
+    await f.service.reviseOwnById('bob', f.accounts.bob, { podId, id: message.id, requestId: 'after_review_edit',
+      expectedRevision: 1, content: { text: 'Updated after the admin opened the report' } });
+  } finally { heldWrite.release(); }
+  await rejected;
+  assert.equal((await f.registry.resolvePublished(podId, message.id)).entry.revision, 2);
+  assert.equal((await f.service.openReport('alice', f.accounts.alice, { podId, reportId })).data.report.state, 'open');
+  const heldRead = holdOnce(f.registry, 'reportSource', () => true, true);
+  const detail = f.service.openReport('alice', f.accounts.alice, { podId, reportId });
+  await heldRead.entered;
+  try { await f.service.remove('bob', f.accounts.bob, { podId, id: message.id }); }
+  finally { heldRead.release(); }
+  assert.deepEqual((await detail).data.report.source, { state: 'removed' });
+});
+
+test('private report removal resumes with its reviewed revision after canonical deletion and a lost acknowledgement', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const reportId = (await f.service.submitReport('carol', f.accounts.carol, { podId, id: message.id,
+    requestId: 'report_removal_recovery', observedRevision: 1, reason: 'spam' })).data.report.id;
+  await f.service.reviseOwnById('bob', f.accounts.bob, { podId, id: message.id, requestId: 'edited_before_review',
+    expectedRevision: 1, content: { text: 'Second revision' } });
+  const original = f.registry.transitionReport.bind(f.registry);
+  f.registry.transitionReport = async (...args) => {
+    if (args[3] === 'removed') throw new Error('Lost removal decision ACK');
+    return original(...args);
+  };
+  const request = { podId, reportId, decision: 'remove', expectedRevision: 2 };
+  await assert.rejects(f.service.decideReport('alice', f.accounts.alice, request), { status: 503 });
+  f.registry.transitionReport = original;
+  const { report } = (await f.service.openReport('alice', f.accounts.alice, { podId, reportId })).data;
+  assert.equal(report.pendingRevision, 2);
+  assert.deepEqual(report.source, { state: 'removed' });
+  assert.equal((await f.service.decideReport('alice', f.accounts.alice, request)).data.report.state, 'removed');
+});
+
+test('private report queue rechecks administrator access after the last report read', { timeout: 5000 }, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  await f.service.submitReport('bob', f.accounts.bob, { podId, id: message.id,
+    requestId: 'report_pending_queue', observedRevision: 1, reason: 'privacy' });
+  await removalAdmin(f);
+  const held = holdOnce(f.registry, 'finalizeReportPage', () => true, true);
+  const checking = f.service.reviewReports('carol', f.accounts.carol, { podId });
+  const rejected = assert.rejects(checking, denied);
+  await held.entered;
+  try { await removalAdmin(f, 'carol', false); } finally { held.release(); }
+  await rejected;
+});
+
+test('private report detail checks its canonical revision after the late account observation', { timeout: 5000 }, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const { id: reportId } = (await f.service.submitReport('carol', f.accounts.carol, { podId, id: message.id,
+    requestId: 'report_late_revision', observedRevision: 1, reason: 'spam' })).data.report;
+  let reportReads = 0;
+  const originalRead = f.registry.readReport.bind(f.registry);
+  f.registry.readReport = (...args) => { reportReads++; return originalRead(...args); };
+  const held = holdOnce(f.accountHistory, 'isAccountAvailable', id => id === f.accounts.alice && reportReads === 2, true);
+  const checking = f.service.openReport('alice', f.accounts.alice, { podId, reportId });
+  const rejected = assert.rejects(checking, { code: 'GROUP_CONTENT_CONFLICT' });
+  await held.entered;
+  try {
+    await f.service.reviseOwnById('bob', f.accounts.bob, { podId, id: message.id,
+      requestId: 'report_late_edit', expectedRevision: 1, content: { text: 'Current source after edit' } });
+  } finally { held.release(); }
+  await rejected;
+  const refreshed = (await f.service.openReport('alice', f.accounts.alice, { podId, reportId })).data.report;
+  assert.deepEqual(refreshed.source, { state: 'changed', revision: 2, text: 'Current source after edit' });
+});
 function holdOnce(object, method, matches = () => true, after = false) {
   const original = object[method].bind(object), entered = deferred(), released = deferred(); let held = false;
   object[method] = async (...args) => {
@@ -81,6 +227,216 @@ async function fixture() {
     history: (subject = 'alice', options = {}) => service.history(subject, accounts[subject], { podId: pod.id, ...options }),
     leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
 }
+
+async function selectedReplyFixture(count = 25) {
+  const f = await fixture();
+  const post = (await f.service.createFeed('alice', f.accounts.alice, { podId: f.pod.id, kind: 'post', createRequestId: 'selected_root_post', content: { text: 'Canonical parent' } })).data.entry;
+  const replies = [];
+  for (let n = 0; n < count; n++) {
+    f.tick(); replies.push((await f.service.createFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: post.id,
+      kind: 'comment', createRequestId: 'selected_reply_' + n, content: { text: 'Canonical reply ' + n } })).data.entry);
+  }
+  return { ...f, post, replies, selected: index => ({ podId: f.pod.id, parentId: post.id, replyId: replies[index].id }) };
+}
+
+for (const loss of ['account', 'membership']) test(`Game story held source resolution cannot publish after ${loss} incarnation changes`, async () => {
+  const f = await fixture(), { PodGroupService } = await import('../src/pod-group-service.js');
+  await f.accountHistory.store.update(`account-history/verified-progress/${f.accounts.bob}.json`, () => ({ games: { owned: { gameId: 'game_owned', completionVerified: true, tableSize: 4, won: true, completedAt: 1000 } } }));
+  const service = new PodGroupService({ accountHistory: f.accountHistory, competitions: f.competitions, registry: f.registry, gameStories: new PodGameStorySources({ accountHistory: f.accountHistory }) });
+  const hold = holdOnce(f.accountHistory, 'ownedVerifiedGame'), input = { podId: f.pod.id, kind: 'post', createRequestId: 'held_story_source', content: { text: 'Owned commentary' }, story: { gameId: 'game_owned', fields: ['tableSize'] } };
+  const pending = service.createFeed('bob', f.accounts.bob, input), denied = assert.rejects(pending, { code: loss === 'account' ? 'ACCOUNT_TARGET_CHANGED' : 'COMPETITION_ACCESS' }); await hold.entered;
+  try { if (loss === 'account') { await f.accountHistory.deleteAccount('bob'); await f.accountHistory.ensureAccount('bob'); }
+    else { await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' }); await f.competitions.joinPod(f.accounts.bob, f.invite.token, { displayName: 'Bob again' }); } }
+  finally { hold.release(); }
+  await denied; assert.deepEqual((await f.service.feed('alice', f.accounts.alice, { podId: f.pod.id })).data.entries, []);
+});
+
+async function deliveryFixture() {
+  const f = await fixture(), { PodGroupService } = await import('../src/pod-group-service.js');
+  const inbox = new CommunityInboxStore({ store: f.store, now: () => 1000 });
+  const delivery = new CommunityReplyDelivery({ registry: f.registry, inbox, accountHistory: f.accountHistory, competitions: f.competitions, now: () => 1000 });
+  const service = new PodGroupService({ accountHistory: f.accountHistory, competitions: f.competitions, registry: f.registry, replyDelivery: delivery });
+  const parent = (await service.createFeed('alice', f.accounts.alice, { podId: f.pod.id, kind: 'post', createRequestId: 'delivery_parent_01', content: { text: 'Parent' } })).data.entry;
+  const reply = (request = 'delivery_reply_01', who = 'bob') => service.createFeed(who, f.accounts[who], { podId: f.pod.id, kind: 'comment', parentId: parent.id, createRequestId: request, content: { text: 'Actual reply' } });
+  return { ...f, inbox, delivery, service, parent, reply };
+}
+
+for (const phase of ['prepareReplyDelivery', 'publish']) {
+  test(`quiet delivery concurrent exact replay recovers a retired job at ${phase}`, async () => {
+    const f = await deliveryFixture(), hold = holdOnce(f.registry, phase, value => value.kind === 'comment', phase === 'prepareReplyDelivery');
+    const first = f.reply(); await hold.entered;
+    let winner;
+    try {
+      winner = await f.reply(); const saved = (await f.inbox.list(f.accounts.alice)).items[0];
+      assert.ok(saved); await f.inbox.markRead(f.accounts.alice, saved.id);
+    } finally { hold.release(); }
+    assert.deepEqual(await first, winner);
+    const rows = (await f.inbox.list(f.accounts.alice)).items; assert.equal(rows.length, 1); assert.equal(rows[0].read, true);
+    assert.ok([...f.store.values].filter(([path]) => path.includes('community-reply-work-v1/jobs/')).every(([, job]) => job.state === 'closed'));
+  });
+}
+
+test('quiet delivery suppression avoids the work namespace for self/off/mute/category-off and never catches up', async () => {
+  const f = await deliveryFixture();
+  await f.reply('delivery_self_01', 'alice');
+  await f.inbox.setPreferences(f.accounts.alice, { mode: 'off' }); await f.reply('delivery_off_001');
+  await f.inbox.setPreferences(f.accounts.alice, { mode: 'quiet' });
+  await f.inbox.setPreferences(f.accounts.alice, { podId: f.pod.id, muted: true }); await f.reply('delivery_muted_01');
+  await f.inbox.setPreferences(f.accounts.alice, { podId: f.pod.id, muted: false });
+  await f.inbox.setPreferences(f.accounts.alice, { ownPostReplies: false }); await f.reply('delivery_category_01');
+  await f.inbox.setPreferences(f.accounts.alice, { ownPostReplies: true });
+  for (const id of ['delivery_self_01', 'delivery_off_001', 'delivery_muted_01', 'delivery_category_01']) await f.reply(id, id.includes('self') ? 'alice' : 'bob');
+  assert.equal([...f.store.values.keys()].some(path => path.startsWith('community-reply-work-v1/')), false);
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  await f.reply('delivery_allowed_01'); assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+});
+
+test('quiet delivery acknowledges a published reply with durable pending work and recovers independently of list', async () => {
+  const f = await deliveryFixture(), original = f.inbox.materializeDelivery.bind(f.inbox); let failed = false;
+  f.inbox.materializeDelivery = async (...args) => { if (!failed) { failed = true; throw null; } return original(...args); };
+  const saved = await f.reply(); assert.equal(saved.data.entry.content.text, 'Actual reply'); assert.equal(failed, true);
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  const driver = new CommunityReplyDelivery({ registry: f.registry, inbox: new CommunityInboxStore({ store: f.store }), accountHistory: f.accountHistory, competitions: f.competitions });
+  assert.deepEqual(await driver.sweep(), { visited: 1 });
+  const rows = (await f.inbox.list(f.accounts.alice)).items; assert.equal(rows.length, 1); assert.equal(rows[0].replyId, saved.data.entry.id);
+});
+
+test('quiet delivery cancels pending work when parent closure is observed after retention failure', async t => {
+  const f = await deliveryFixture(), materialize = f.inbox.materializeDelivery.bind(f.inbox);
+  f.inbox.materializeDelivery = async () => { throw new Error('Hold pending work'); };
+  const saved = await f.reply(), jobPath = [...f.store.values.keys()].find(path => path.includes('community-reply-work-v1/jobs/'));
+  assert.ok(jobPath); assert.notEqual(f.store.values.get(jobPath).state, 'closed');
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  f.inbox.materializeDelivery = materialize;
+  const authorBucket = [...f.store.values].find(([path, row]) => path.startsWith('pod-group-registry-v1/author_')
+    && path.includes('/buckets/') && Object.values(row.refs ?? {}).some(value => value.kind === 'post' && value.ownerId === f.accounts.alice));
+  assert.ok(authorBucket);
+  const authorHead = authorBucket[0].slice(0, authorBucket[0].indexOf('/buckets/')) + '/head.json';
+  assert.equal(f.store.values.get(authorHead).state, 'active');
+  const retained = PodGroupStore.prototype.isRetained;
+  let observed = false;
+  t.after(() => { PodGroupStore.prototype.isRetained = retained; });
+  PodGroupStore.prototype.isRetained = async function (value, original) {
+    if (!observed && value.kind === 'post' && value.podId === f.pod.id && value.ownerId === f.accounts.alice) {
+      observed = true;
+      f.store.values.set(authorHead, { schemaVersion: 1, state: 'closed' });
+      throw new Error('PRIVATE parent retention I/O failure');
+    }
+    return retained.call(this, value, original);
+  };
+  await f.delivery.sweep(); assert.equal(observed, true);
+  assert.equal(f.store.values.get(jobPath).state, 'closed'); assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  assert.equal((await f.registry.inspectReplyDelivery(f.pod.id, saved.data.entry.id, f.parent.id)).state, 'published');
+});
+test('quiet delivery pending work is suppressed by Off and re-enable while the canonical reply remains posted', async () => {
+  const f = await deliveryFixture(), original = f.inbox.materializeDelivery.bind(f.inbox); let first = true;
+  f.inbox.materializeDelivery = async (...args) => { if (first) { first = false; throw new Error('UNKNOWN'); } return original(...args); };
+  const saved = await f.reply(); await f.inbox.setPreferences(f.accounts.alice, { mode: 'off' }); await f.inbox.setPreferences(f.accounts.alice, { mode: 'quiet' });
+  await f.delivery.sweep(); assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  assert.equal((await f.registry.resolvePublished(f.pod.id, saved.data.entry.id, f.parent.id)).entry.content.text, 'Actual reply');
+});
+
+test('quiet delivery lost visibility ACK still confirms the original source before retirement', async () => {
+  const f = await deliveryFixture(), visible = f.inbox.makeDeliveryVisible.bind(f.inbox); let lost = false;
+  f.inbox.makeDeliveryVisible = async (...args) => { const value = await visible(...args); if (!lost) { lost = true; throw null; } return value; };
+  const saved = await f.reply(); assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+  await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: f.parent.id });
+  await f.delivery.sweep(); assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  assert.equal((await f.registry.resolvePublished(f.pod.id, saved.data.entry.id, f.parent.id)).entry.content.text, 'Actual reply');
+});
+
+test('quiet delivery lost reservation ACK and removed original parent aborts staged source before expiry', async () => {
+  const f = await deliveryFixture(), reserve = f.inbox.reserveDelivery.bind(f.inbox);
+  f.inbox.reserveDelivery = async (...args) => { await reserve(...args); throw null; };
+  await assert.rejects(f.reply(), { status: 503 });
+  await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: f.parent.id });
+  await f.delivery.sweep(); const job = [...f.store.values].find(([path]) => path.includes('community-reply-work-v1/jobs/'))[1];
+  assert.equal(job.state, 'closed');
+  const child = [...f.store.values].find(([path, value]) => path.includes('/bodies/') && value.kind === 'comment')[1]; assert.equal(child.replyDelivery.decision, 'aborted');
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+  const state = await f.inbox.finalizeExportState(f.accounts.alice, await f.inbox.prepareExportState(f.accounts.alice)); assert.deepEqual(state.deliveryOperations, []);
+});
+
+test('quiet recovery scans remain bounded and a stale worker cannot move the shared checkpoint backwards', async () => {
+  const f = await deliveryFixture(), scan = 'community-reply-work-v1/scan.json';
+  for (let n = 1; n <= 45; n++) f.store.values.set('community-reply-work-v1/jobs/reply_' + n.toString(16).padStart(64, '0') + '.json', { schemaVersion: 1, state: 'closed' });
+  const update = f.store.update.bind(f.store), entered = deferred(), gate = deferred(); let held = false;
+  f.store.update = async (path, change) => { if (!held && path === scan) { held = true; entered.resolve(); await gate.promise; } return update(path, change); };
+  const first = f.delivery.sweep(); await entered.promise;
+  const other = new CommunityReplyDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions });
+  try { await other.sweep(); await other.sweep(); } finally { gate.resolve(); }
+  await first; assert.equal(f.store.values.get(scan).after, 'reply_' + (40).toString(16).padStart(64, '0'));
+  assert.ok(f.store.pages.filter(page => page.path === 'community-reply-work-v1/jobs.json').every(page => page.limit === 20));
+});
+
+test('quiet recovery finds owed work beyond forty closed jobs through fresh bounded workers', async () => {
+  const f = await deliveryFixture(), materialize = f.inbox.materializeDelivery.bind(f.inbox); let fail = true;
+  f.inbox.materializeDelivery = async (...args) => { if (fail) { fail = false; throw null; } return materialize(...args); };
+  const saved = await f.reply();
+  for (let n = 1; n <= 41; n++) f.store.values.set('community-reply-work-v1/jobs/reply_' + n.toString(16).padStart(64, '0') + '.json', { schemaVersion: 1, state: 'closed' });
+  f.store.pages = [];
+  for (let pass = 0; pass < 3; pass++) {
+    const driver = new CommunityReplyDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions }); await driver.sweep();
+  }
+  assert.equal((await f.inbox.list(f.accounts.alice)).items[0].replyId, saved.data.entry.id);
+  const pages = f.store.pages.filter(page => page.path === 'community-reply-work-v1/jobs.json'); assert.equal(pages.length, 3); assert.ok(pages.every(page => page.limit === 20));
+  assert.equal(f.store.values.get('community-reply-work-v1/scan.json').after, null);
+});
+
+test('selected reply window uses exact off-page canonical placement and one bounded following page', async () => {
+  const f = await selectedReplyFixture(30); f.store.pages = [];
+  const value = await f.service.selectedReply('alice', f.accounts.alice, f.selected(21));
+  assert.equal(value.targetAccountId, f.accounts.alice); assert.equal(value.data.root.id, f.post.id);
+  assert.equal(value.data.selectedReplyId, f.replies[21].id);
+  assert.deepEqual(value.data.entries.map(row => row.id), f.replies.slice(21, 26).map(row => row.id));
+  assert.equal(value.data.entries.filter(row => row.id === f.replies[21].id).length, 1);
+  assert.equal(f.store.pages.length, 1); assert.equal(f.store.pages[0].limit, 4); assert.ok(f.store.pages[0].cursor);
+  assert.match(value.data.nextCursor, /^pc1\./); assert.equal(value.data.parentRemoved, false); assert.doesNotMatch(JSON.stringify(value), /ownerId|createRequestId/);
+});
+
+test('selected reply window preserves surviving reply beneath a canonical removed parent', async () => {
+  const f = await selectedReplyFixture(1);
+  await f.service.removeFeed('alice', f.accounts.alice, { podId: f.pod.id, id: f.post.id });
+  const value = await f.service.selectedReply('carol', f.accounts.carol, f.selected(0));
+  assert.deepEqual(value.data.root, { id: f.post.id, kind: 'post', removed: true });
+  assert.equal(value.data.parentRemoved, true); assert.equal(value.data.entries[0].id, f.replies[0].id);
+});
+
+test('selected reply window never substitutes a sibling for a removed exact reply', async () => {
+  const f = await selectedReplyFixture(2);
+  await f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: f.post.id, id: f.replies[0].id });
+  await assert.rejects(f.service.selectedReply('alice', f.accounts.alice, f.selected(0)), error => error.code === 'GROUP_CONTENT_UNAVAILABLE');
+});
+
+test('selected reply window activation retains physical cursor progress across removed following rows', async () => {
+  const f = await selectedReplyFixture(8);
+  await f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: f.post.id, id: f.replies[4].id });
+  const { CommunityInboxStore } = await import('../src/community-inbox-store.js');
+  const { CommunityInboxService } = await import('../src/community-inbox-service.js');
+  const { communityInboxRoute } = await import('../src/community-inbox-http.js');
+  const inbox = new CommunityInboxStore({ store: f.store }), notice = await inbox.append(f.accounts.alice,
+    { kind: 'pod-reply', podId: f.pod.id, postId: f.post.id, replyId: f.replies[0].id, attention: 'quiet' });
+  const path = '/api/community/updates/open';
+  const result = await communityInboxRoute({ req: { url: path, method: 'POST', headers: { 'content-type': 'application/json' } },
+    url: new URL(path, 'http://fixture'), enabled: true, verifySubject: async () => 'alice', admit: async () => true,
+    readBody: async () => ({ targetAccountId: f.accounts.alice, noticeId: notice.id }),
+    service: new CommunityInboxService({ accountHistory: f.accountHistory, inbox, groups: f.service }) });
+  assert.equal(result.status, 200); assert.equal(result.data.data.entries.length, 4);
+  assert.equal(result.data.data.entries[0].id, f.replies[0].id); assert.match(result.data.data.nextCursor, /^pc1\./);
+});
+
+for (const loss of ['member', 'reply']) test('selected reply window finalizes after held account authority: ' + loss, { timeout: 5000 }, async t => {
+  const f = await selectedReplyFixture(2); let observations = 0;
+  const held = holdOnce(f.accountHistory, 'isAccountAvailable', id => id === f.accounts.carol && ++observations === 2, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.selectedReply('carol', f.accounts.carol, f.selected(0));
+  const rejected = assert.rejects(pending, error => error.code === (loss === 'member' ? 'COMPETITION_ACCESS' : 'GROUP_CONTENT_UNAVAILABLE'));
+  await held.entered;
+  try { if (loss === 'member') await f.leave('carol');
+    else await f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: f.post.id, id: f.replies[0].id }); }
+  finally { held.release(); }
+  await rejected;
+});
 
 test('two current members share canonical messages and meetups through a minimal private DTO', async () => {
   const f = await fixture();

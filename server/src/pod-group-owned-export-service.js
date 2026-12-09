@@ -1,4 +1,10 @@
+import { captureOwnedFriendlyChallenge, captureOwnedPodToPlayerChallenge, friendlyChallengeKind, captureOwnedPlayerToPodContact, playerToPodContactKind,
+  captureOwnedPlayerToPodHandoff, playerToPodHandoffKind, podToPodContactKind, podToPodHandoffKind } from './pod-friendly-challenge-values.js';
+import { podToPlayerChallengeKind } from './pod-to-player-challenge-values.js';
+import { podToPlayerHandoffKind, captureOwnedPodToPlayerHandoff, podToPlayerContactKind, captureOwnedPodToPlayerConsent } from './pod-to-player-contact-values.js';
+import { captureOwnedChallengePolicy, challengePolicyKind } from './pod-scoped-challenge-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -19,21 +25,33 @@ function safeSourceFailure(error) {
 }
 function captureOptions(input) {
   try {
-    if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor'].includes(key))) throw null;
-    const { limit = 20, cursor = null } = input;
+    if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'includeReports'].includes(key))) throw null;
+    const { limit = 20, cursor = null, includeReports = false } = input;
     if (!Number.isInteger(limit) || limit < 1 || limit > 20
+      || typeof includeReports !== 'boolean'
       || cursor !== null && (typeof cursor !== 'string' || cursor.length > 1024)) throw null;
-    return { limit, cursor };
+    return { limit, cursor, ...(includeReports ? { includeReports } : {}) };
   } catch { throw safeSourceFailure({ code: 'GROUP_EXPORT_INPUT' }); }
 }
 const row = entry => {
+  if (entry.kind === podToPlayerContactKind) return captureOwnedPodToPlayerConsent(entry);
+  if (entry.kind === podToPlayerHandoffKind) return captureOwnedPodToPlayerHandoff(entry);
+  if (entry.kind === podToPlayerChallengeKind) return captureOwnedPodToPlayerChallenge(entry);
+  if (entry.kind === challengePolicyKind) return captureOwnedChallengePolicy(entry);
+  if (entry.kind === friendlyChallengeKind) return captureOwnedFriendlyChallenge(entry);
+  if ([playerToPodContactKind, podToPodContactKind].includes(entry.kind)) return captureOwnedPlayerToPodContact(entry);
+  if ([playerToPodHandoffKind, podToPodHandoffKind].includes(entry.kind)) return captureOwnedPlayerToPodHandoff(entry);
+  if (entry.kind === 'pod-report') return captureOwnedPodReport(entry);
   if (entry.kind === 'plan-participation') return { kind: entry.kind, podId: entry.podId, planId: entry.planId, memberId: entry.memberId,
-    state: entry.state, version: entry.version, planRevision: entry.planRevision };
+    ...(Object.hasOwn(entry, 'state') ? { state: entry.state, version: entry.version, planRevision: entry.planRevision } : {}),
+    ...(entry.attendance ? { attendance: { ...entry.attendance } } : {}) };
   const parent = entry.kind === 'comment' ? { parentId: entry.parentId } : {};
   if (entry.state === 'body-unobserved') return { id: entry.id, podId: entry.podId, kind: entry.kind, ...parent, state: 'body-unobserved' };
   if (entry.state !== undefined && entry.state !== 'staged') throw safeSourceFailure({ code: 'GROUP_EXPORT_UNAVAILABLE' });
   return { id: entry.id, podId: entry.podId, kind: entry.kind, ...parent, createdAt: entry.createdAt,
     updatedAt: entry.updatedAt, revision: entry.revision, content: structuredClone(entry.content),
+    ...(entry.story ? { story: structuredClone(entry.story) } : {}),
+    ...(entry.kind === 'meetup' && entry.attendance ? { attendance: { ...entry.attendance } } : {}),
     ...(entry.state === 'staged' ? { state: 'staged' } : {}),
     ...(entry.kind === 'meetup' && Object.hasOwn(entry, 'invitations') ? { invitations: structuredClone(entry.invitations) } : {}) };
 };

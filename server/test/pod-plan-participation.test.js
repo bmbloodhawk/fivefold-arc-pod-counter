@@ -118,6 +118,40 @@ async function native(t,options){const database=await startCompetitionRestFixtur
   const writer=()=>{const ledger=new FirebasePlaytestLedger({databaseUrl:database.url,clientEmail:'fixture',privateKey:'fixture'});ledger.accessToken=async()=> 'local-fixture-only';return ledger;};
   return{database,writer};}
 
+test('two native host approvals check the actual pending requests and one last seat in the same CAS', { timeout: 10000 }, async t => {
+  let armed = false, arrivals = 0;
+  const gate = deferred(); t.after(gate.release);
+  const n = await native(t, { beforeConditionalPut: async ({ path }) => {
+    if (armed && path.includes('/entries/') && ++arrivals <= 2) {
+      if (arrivals === 2) gate.release();
+      await gate.promise;
+    }
+  } });
+  const f = await fixture(n.writer()), second = { ...participant('member_second', 'acct_second'), planId: f.saved.id };
+  const right = new PodGroupStore({ store: n.writer() });
+  const authority = { version: 1, hostId: 'member_host', viewerId: 'member_host',
+    members: new Map([['member_host', 0], [f.own.memberId, 0], [second.memberId, 0]]) };
+  const input = { podId: scope.podId, planId: f.saved.id };
+  const configure = { operation: 'configure', termsRevision: 0, expectedVersion: 0, requestId: 'native_seat_settings',
+    capacity: 1, logistics: 'Private meeting details' };
+  await f.point.changePlanAttendance(input, f.found.placement, authority, configure);
+  for (const recipient of [f.own, second]) {
+    await f.point.changePlanAttendance(input, f.found.placement, { ...authority, viewerId: recipient.memberId },
+      { operation: 'request', termsRevision: 1, expectedVersion: 0, requestId: 'native_seat_request' }, binding(recipient));
+  }
+  armed = true;
+  const results = await Promise.allSettled([f.point, right].map((writer, index) =>
+    writer.changePlanAttendance(input, f.found.placement, authority,
+      { operation: 'confirm', termsRevision: 1, expectedVersion: 1, requestId: 'native_seat_confirm_' + index,
+        memberId: [f.own, second][index].memberId })));
+  assert.equal(results.filter(result => result.status === 'fulfilled').length, 1);
+  assert.equal(results.find(result => result.status === 'rejected').reason.code, 'GROUP_CONTENT_ATTENDANCE_FULL');
+  assert.ok(n.database.conflicts > 0);
+  const saved = await right.inspectPlanAttendance(input, f.found.placement);
+  assert.equal(saved.revision, 1);
+  assert.deepEqual(Object.values(saved.attendance.slots).map(slot => slot.state).sort(), ['confirmed', 'requested']);
+});
+
 test('native independent private operations have one CAS winner without consuming a public edit revision',{timeout:10000},async t=>{
   let armed=false,count=0;const gate=deferred();t.after(()=>gate.release());
   const n=await native(t,{beforeConditionalPut:async({path})=>{if(armed&&path.includes('/entries/')&&++count<=2){if(count===2)gate.release();await gate.promise;}}});

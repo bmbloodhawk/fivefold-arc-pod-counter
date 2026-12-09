@@ -6,7 +6,33 @@ import { Competitions } from '../server/src/competitions.js';
 import { PodGroupRegistry } from '../server/src/pod-group-registry.js';
 import { PodGroupService } from '../server/src/pod-group-service.js';
 import { podGroupRoute } from '../server/src/pod-group-http.js';
-import { createPodGroupRequest } from './pod-group-request.mjs';
+import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
+
+test('private challenge reply keeps its exact uncertain attempt across a rate-denied retry', async () => {
+  const lease = Object.freeze({ status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: Object.freeze({}),
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
+  const podId = 'pod_fixture', id = 'challenge_' + 'a'.repeat(64), calls = [];
+  const response = (status, data) => new Response(JSON.stringify(data), { status });
+  const open = { targetAccountId: lease.targetAccountId, data: { podId, entries: [], nextCursor: null } };
+  const group = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'local-fixture-token', fetchImpl: async (url, options) => {
+      if (url.endsWith('/discussions/open') || url.endsWith('/discussions/history')) return response(200, open);
+      calls.push(options.body);
+      if (calls.length === 1) throw new Error('Lost response.');
+      if (calls.length === 2) return response(429, { error: { code: 'GROUP_HTTP_RATE_LIMIT', message: 'Try later.' } });
+      return response(201, { targetAccountId: lease.targetAccountId, data: { podId, id,
+        reply: { id: 'challenge_reply_' + 'b'.repeat(64), text: 'The original text', createdAt: 3, isMine: true } } });
+    } });
+  const view = group.open(podId);
+  await view.opened;
+  await assert.rejects(view.friendly.reply(id, { requestId: 'friendly_retry_one', text: 'The original text' }), { code: 'POD_GROUP_UNKNOWN' });
+  await assert.rejects(view.friendly.retry(), { code: 'GROUP_HTTP_RATE_LIMIT' });
+  assert.equal(view.friendly.hasUncertain(), true);
+  await view.history();
+  assert.equal((await view.friendly.retry()).data.reply.text, 'The original text');
+  assert.equal(new Set(calls).size, 1);
+  assert.equal(view.friendly.hasUncertain(), false);
+});
 
 const noTransportCall = () => assert.fail('Retired or guest work reached a dependency.');
 const codeIs = code => error => error?.code === code && !String(error.message).includes('PRIVATE') && !JSON.stringify(error).includes('PRIVATE');
@@ -74,6 +100,15 @@ async function requestFixture(t) {
   };
   return { store, accounts, accountHistory, competitions, pod, invite, registry, service, requests, escaped, rate, makeClient };
 }
+
+test('a definitive unpublished reply abort settles the saved attempt without retiring its account lease', async t => {
+  const f = await requestFixture(t), client = f.makeClient(), handle = client.controller.open(f.pod.id); await handle.opened;
+  client.setFetch(async () => new Response(JSON.stringify({ error: { code: 'GROUP_CONTENT_ABORTED', message: 'Not published.' } }), { status: 409 }));
+  await assert.rejects(handle.create(requestMessage('expired_create_01', 'Kept draft')), codeIs('GROUP_CONTENT_ABORTED'));
+  await assert.rejects(handle.retry(), codeIs('POD_GROUP_BUSY'));
+  assert.equal(handle.isCurrent(), true); client.setFetch(client.realFetch);
+  assert.equal((await handle.create(requestMessage('new_create_after_abort', 'Kept draft'))).data.entry.content.text, 'Kept draft');
+});
 
 test('conversation request actual loopback two-subject flow preserves canonical messages plans roles and content-free removal', async t => {
   const f = await requestFixture(t), alice = f.makeClient('alice'), bob = f.makeClient('bob');
@@ -330,9 +365,12 @@ test('conversation request parses text only and masks malformed or private serve
   }
 });
 
-test('conversation request source has no imports and transport writes no browser storage', async t => {
+test('conversation request uses only local pure value contracts and writes no browser storage', async t => {
   const { readFile } = await import('node:fs/promises'), source = await readFile(new URL('./pod-group-request.mjs', import.meta.url), 'utf8');
-  assert.equal(/^\s*import\s|\bimport\s*\(/m.test(source), false);
+  const imports = [...source.matchAll(/^import\s+.+?from\s+'([^']+)';/gm)].map(match => match[1]);
+  assert.deepEqual(imports.map(path => path.replace(/\?v=\d+$/, '')),
+    ['./pod-game-story.mjs', './deck-field-note-values.mjs', './pod-attendance-values.mjs', './pod-report-values.mjs']);
+  assert.ok(imports.every(path => /\?v=\d+$/.test(path))); assert.equal(/\bimport\s*\(/.test(source), false);
   const previous = new Map();
   for (const name of ['localStorage', 'sessionStorage', 'indexedDB']) {
     previous.set(name, Object.getOwnPropertyDescriptor(globalThis, name)); Object.defineProperty(globalThis, name, { configurable: true, get: () => assert.fail('Conversation transport accessed browser storage.') });
@@ -510,4 +548,40 @@ test('Messages refuses a repeated physical continuation and permits retry from t
   await assert.rejects(h.history({ direction: 'desc', cursor }), codeIs('POD_GROUP_UNAVAILABLE'));
   client.setFetch(async () => Response.json({ targetAccountId: f.accounts.bob, data: { podId: f.pod.id, entries: [], nextCursor: null } }));
   assert.equal((await h.history({ direction: 'desc', cursor })).data.nextCursor, null); h.close();
+});
+
+test('private challenge stream forwards only exact hint frames and keeps the Pod lease after closure', async () => {
+  const lease = { status: 'authorized', uid: 'one', sessionKey: {}, hostEpoch: 1, profileEpoch: 1,
+    targetAccountId: 'acct_one', viewGeneration: 1 };
+  const podId = 'pod_fixture', id = 'challenge_' + 'a'.repeat(64), delivered = [], completed = pending();
+  let malformed = false;
+  const requests = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: access => access === lease,
+    getAccountToken: async () => 'fixture-token', fetchImpl: async (url, options) => {
+      if (!url.endsWith('/events')) return new Response(JSON.stringify({ targetAccountId: 'acct_one', data: { podId, entries: [], nextCursor: null } }));
+      assert.equal(url, '/api/competitions/pods/' + podId + '/conversation/friendly-challenges/' + id + '/events');
+      assert.equal(options.body, JSON.stringify({ targetAccountId: 'acct_one' }));
+      assert.equal(options.credentials, 'omit');
+      const frames = malformed ? 'data: {"type":"ready"}\n\ndata: {"type":"refresh","body":"PRIVATE"}\n\n'
+        : 'data: {"type":"ready"}\n\n: keepalive\n\ndata: {"type":"refresh"}\n\ndata: {"type":"closed"}\n\ndata: {"type":"refresh"}\n\n';
+      return new Response(frames, { headers: { 'content-type': 'text/event-stream' } });
+    } });
+  const handle = requests.open(podId); await handle.opened;
+  handle.friendly.subscribe(id, {
+    onReady: () => delivered.push('ready'), onRefresh: () => delivered.push('refresh'),
+    onClosed: () => { delivered.push('closed'); completed.resolve(); }, onUnavailable: noTransportCall,
+  });
+  await completed.promise;
+  assert.deepEqual(delivered, ['ready', 'refresh', 'closed']);
+  assert.equal(handle.isCurrent(), true);
+
+  malformed = true;
+  const fallback = pending();
+  handle.friendly.subscribe(id, {
+    onReady: () => delivered.push('ready-again'), onRefresh: noTransportCall, onClosed: noTransportCall,
+    onUnavailable: fallback.resolve,
+  });
+  await fallback.promise;
+  assert.deepEqual(delivered, ['ready', 'refresh', 'closed', 'ready-again']);
+  assert.equal(handle.isCurrent(), true);
+  handle.close();
 });

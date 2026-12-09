@@ -4,6 +4,13 @@ export const digest = value => createHash('sha256').update(typeof value === 'str
 export function competitionError(message, status = 400, code = 'COMPETITION_INPUT') {
   return Object.assign(new Error(message), { status, code });
 }
+export function podRepresentationRevision(scope) {
+  const invalid = () => competitionError('The Pod representation could not be confirmed.', 503, 'POD_REPRESENTATION_UNAVAILABLE');
+  if (!scope || typeof scope !== 'object' || Array.isArray(scope)) throw invalid();
+  const value = Object.hasOwn(scope, 'representationRevision') ? scope.representationRevision : 0;
+  if (!Number.isSafeInteger(value) || value < 0) throw invalid();
+  return value;
+}
 export function cleanText(value, label, max = 80) {
   if (typeof value !== 'string' || /[\p{Cc}\p{Cf}<>]/u.test(value)) throw competitionError(`${label} must be printable text.`);
   const text = value.normalize('NFC').trim().replace(/\s+/gu, ' ');

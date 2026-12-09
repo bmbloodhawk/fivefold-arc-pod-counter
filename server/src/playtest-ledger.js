@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { archivedSource, assertSameSource, publicLedgerValue, sourceArchive } from './competition-source.js';
 import { keyPageRequest, keyPageResult } from './database-key-page.js';
+import { childQueryRequest, childQueryResult } from './database-child-query.js';
 import { KeyedWriteQueue } from './keyed-write-queue.js';
 
 // The ledger intentionally records only a compact, playtest-focused history.
@@ -340,6 +341,16 @@ export class FirebasePlaytestLedger {
   async page(path, options) {
     const request = keyPageRequest(path, options);
     return keyPageResult(await this.read(request.path), request);
+  }
+
+  async queryChildren(path, options) {
+    const request = childQueryRequest(path, options);
+    return childQueryResult(await this.read(request.path), request);
+  }
+
+  async readShallow(path) {
+    if (typeof path !== 'string' || !/^[\w-]+(?:\/[\w-]+)*\.json$/.test(path)) throw new TypeError('Invalid shallow record path.');
+    return this.read(path + '?shallow=true');
   }
 
   // Conditional PUT keeps a profile's save and its unlock decisions in one write.

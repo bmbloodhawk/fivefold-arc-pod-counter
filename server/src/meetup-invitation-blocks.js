@@ -1,0 +1,101 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { cleanText } from './competition-values.js';
+
+const limit = 64;
+const accountId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export const isMeetupBlockId = value => typeof value === 'string' && /^block_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
+const plain = value => value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
+const failure = (code, status) => Object.assign(new Error('Meetup invitation settings are unavailable.'), { code, status });
+const corrupt = () => failure('GROUP_CONTENT_STORAGE', 503);
+const closed = () => failure('ACCOUNT_TARGET_CHANGED', 409);
+const terminal = { state: 'closed' };
+
+function path(owner) {
+  if (!accountId(owner)) throw corrupt();
+  return 'account-history/meetup-invitation-blocks/' + owner + '.json';
+}
+
+function key(owner, organizer) {
+  if (!accountId(organizer) || owner === organizer) throw corrupt();
+  return createHash('sha256').update(owner + ':' + organizer).digest('hex');
+}
+
+function decode(value) {
+  if (value === null) return { state: 'active' };
+  if (isDeepStrictEqual(value, terminal)) return terminal;
+  if (!plain(value) || value.state !== 'active' || Object.keys(value).some(field => !['state', 'blocks'].includes(field))) throw corrupt();
+  if (!Object.hasOwn(value, 'blocks')) return value;
+  if (!plain(value.blocks) || Object.keys(value.blocks).length > limit) throw corrupt();
+  const ids = new Set();
+  for (const [id, block] of Object.entries(value.blocks)) {
+    if (!hex(id) || !plain(block) || Object.keys(block).length !== 2 || !isMeetupBlockId(block.id)
+      || ids.has(block.id) || typeof block.label !== 'string' || cleanText(block.label, 'Organizer name') !== block.label) throw corrupt();
+    ids.add(block.id);
+  }
+  return value;
+}
+
+export class MeetupInvitationBlocks {
+  constructor(store) {
+    this.store = store;
+  }
+
+  async #read(owner) {
+    try { return decode(await this.store.read(path(owner))); }
+    catch { throw corrupt(); }
+  }
+
+  async #update(owner, change) {
+    let expected;
+    const result = await this.store.update(path(owner), raw => {
+      const current = decode(raw);
+      expected = change(current);
+      return expected === current ? raw : expected;
+    });
+    if (expected === undefined || !isDeepStrictEqual(decode(result), expected)) throw corrupt();
+    return expected;
+  }
+
+  async list(owner) {
+    const value = await this.#read(owner);
+    if (value.state === 'closed') throw closed();
+    return Object.values(value.blocks ?? {});
+  }
+
+  async blocks(owner, organizer) {
+    const id = key(owner, organizer), value = await this.#read(owner);
+    return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);
+  }
+
+  async block(owner, organizer, organizerAlias) {
+    const id = key(owner, organizer), block = { id: 'block_' + randomUUID(), label: cleanText(organizerAlias, 'Organizer name') };
+    await this.#update(owner, value => {
+      if (value.state === 'closed') throw closed();
+      const blocks = value.blocks ?? {};
+      if (Object.hasOwn(blocks, id)) return value;
+      if (Object.keys(blocks).length >= limit) throw failure('GROUP_CONTENT_LIMIT', 409);
+      return { state: 'active', blocks: { ...blocks, [id]: block } };
+    });
+  }
+
+  async unblock(owner, blockId) {
+    const value = await this.#update(owner, current => {
+      if (current.state === 'closed') throw closed();
+      const blocks = { ...current.blocks };
+      const selected = Object.keys(blocks).find(key => blocks[key].id === blockId);
+      if (!selected) return current;
+      delete blocks[selected];
+      return Object.keys(blocks).length ? { state: 'active', blocks } : { state: 'active' };
+    });
+    return Object.values(value.blocks ?? {});
+  }
+
+  async erase(owner) {
+    // Overwrite the same record used for conditional writes. A delayed writer
+    // can observe the tombstone but can never recreate the owner's list.
+    const saved = await this.store.update(path(owner), () => terminal);
+    if (!isDeepStrictEqual(saved, terminal)) throw corrupt();
+  }
+}
