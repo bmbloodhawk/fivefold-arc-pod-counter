@@ -47,6 +47,8 @@ import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
+import { createPublicIntroductionService } from './public-introduction-service.js';
+import { publicIntroductionRoute } from './public-introduction-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2333,6 +2335,8 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
+  const publicIntroductions = typeof accountVerifier?.verify === 'function' ? createPublicIntroductionService({ appEnv,
+    manifest: options.publicIntroductionTestManifest, accountHistory }) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
   const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
@@ -2548,6 +2552,11 @@ export function createRealtimeServer(options = {}) {
         const response = await studioReleaseRoute({req,url,parts,origin: scheme + '://' + req.headers.host,
           authorize: () => feedbackKeyMatches(req.headers['x-feedback-portal-key']), readBody: limit => readJson(req,limit)});
         return json(res,response.status,response.data);
+      }
+      if (url.pathname.startsWith('/api/community/introductions') || req.url.startsWith('/api/community/introductions')) {
+        const introduction = await publicIntroductionRoute({ req, url, service: publicIntroductions, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearby });
+        if (introduction) return json(res, introduction.status, introduction.data, introduction.headers);
       }
       if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
         const nearby = await nearbyRequestRoute({ req, url, service: nearbyRequests, verifySubject: verifyPodSubject,
