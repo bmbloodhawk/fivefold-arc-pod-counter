@@ -1,0 +1,91 @@
+import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
+
+const failure = (code, status = 503) => Object.assign(new Error(code === 'NEARBY_SAVE_UNKNOWN'
+  ? 'This save could not be confirmed. Read your profile or retry the same change.' : 'Nearby settings are unavailable.'), { code, status });
+const terminal = Object.freeze({ state: 'closed' });
+const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
+const defaults = { discoverable: false, acceptChallenges: false, areaId: null, displayName: '', introduction: '', deckExpectations: [], availability: [] };
+const plain = value => value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const shape = (value, allowed, required = allowed) => plain(value) && Reflect.ownKeys(value).every(key => allowed.includes(key)) && required.every(key => Object.hasOwn(value, key));
+const text = (value, max) => typeof value === 'string' && value.length <= max && value.trim() === value && value.normalize('NFC') === value && !/[\p{Cc}\p{Cf}]/u.test(value);
+function tags(value, allowed) {
+  if (!Array.isArray(value) || value.length > allowed.length || new Set(value).size !== value.length) throw failure('NEARBY_INPUT', 400);
+  for (const item of value) if (!allowed.includes(item)) throw failure('NEARBY_INPUT', 400);
+  return allowed.filter(item => value.includes(item));
+}
+export function nearbyDesiredProfile(input) {
+  if (!shape(input, fields) || typeof input.discoverable !== 'boolean' || typeof input.acceptChallenges !== 'boolean'
+    || input.areaId !== null && !nearbyAreaId(input.areaId) || !text(input.displayName, 64) || !text(input.introduction, 160)
+    || input.discoverable && (!input.displayName || input.areaId === null)) throw failure('NEARBY_INPUT', 400);
+  return { discoverable: input.discoverable, acceptChallenges: input.acceptChallenges, areaId: input.areaId,
+    displayName: input.displayName, introduction: input.introduction,
+    deckExpectations: tags(input.deckExpectations, ['precon', 'upgraded', 'high-power']),
+    availability: tags(input.availability, ['fri-evening', 'sat-afternoon', 'sun-afternoon']) };
+}
+export function nearbyProfilePath(accountId) {
+  if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');
+  return 'account-history/nearby-profiles-v1/' + accountId + '.json';
+}
+export function decodeNearbyProfile(raw) {
+  if (raw === null) return null;
+  if (isDeepStrictEqual(raw, terminal)) return terminal;
+  try {
+    if (!shape(raw, ['schemaVersion', 'state', 'revision', 'listingId', 'browseAreaId', ...fields],
+      ['schemaVersion', 'state', 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'displayName', 'introduction'])
+      || raw.schemaVersion !== 1 || raw.state !== 'active' || !Number.isSafeInteger(raw.revision) || raw.revision < 1
+      || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw failure('NEARBY_STORAGE');
+    // RTDB removes explicit null fields and empty arrays; absence has these exact meanings.
+    const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
+    const browseAreaId = desired.discoverable && desired.acceptChallenges ? desired.areaId : null;
+    if ((raw.browseAreaId ?? null) !== browseAreaId) throw failure('NEARBY_STORAGE');
+    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, browseAreaId };
+  } catch { throw failure('NEARBY_STORAGE'); }
+}
+const desiredOf = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
+const owned = profile => ({ revision: profile?.revision ?? 0, listingId: profile?.listingId ?? null, ...desiredOf(profile ?? defaults) });
+
+export class NearbyProfiles {
+  constructor({ store, createId = randomUUID } = {}) { this.store = store; this.createId = createId; }
+  async read(accountId) {
+    try { return decodeNearbyProfile(await this.store.read(nearbyProfilePath(accountId))); }
+    catch { throw failure('NEARBY_STORAGE'); }
+  }
+  async get(accountId) {
+    const profile = await this.read(accountId);
+    if (profile?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
+    return owned(profile);
+  }
+  async export(accountId) { const profile = await this.read(accountId); return profile?.state === 'active' ? owned(profile) : undefined; }
+  async save(accountId, input) {
+    if (!shape(input, ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
+    const expectedRevision = input.expectedRevision, desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]])));
+    const listingId = 'nl_' + this.createId();
+    if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
+    let expected;
+    try {
+      const result = await this.store.update(nearbyProfilePath(accountId), raw => {
+        const current = decodeNearbyProfile(raw);
+        if (current?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
+        const revision = current?.revision ?? 0, same = current && isDeepStrictEqual(desiredOf(current), desired);
+        if (same && (revision === expectedRevision || revision === expectedRevision + 1)) { expected = current; return raw; }
+        if (revision !== expectedRevision || revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);
+        expected = { schemaVersion: 1, state: 'active', revision: revision + 1, listingId: current?.listingId ?? listingId,
+          ...desired, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null };
+        return structuredClone(expected);
+      });
+      if (!expected || !isDeepStrictEqual(decodeNearbyProfile(result), expected)) throw failure('NEARBY_SAVE_UNKNOWN');
+      return owned(expected);
+    } catch (cause) {
+      if (['NEARBY_CONFLICT', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_STORAGE'].includes(cause?.code)) throw cause;
+      throw failure('NEARBY_SAVE_UNKNOWN');
+    }
+  }
+  async close(accountId) {
+    try {
+      const saved = await this.store.update(nearbyProfilePath(accountId), raw => isDeepStrictEqual(raw, terminal) ? raw : { ...terminal });
+      if (!isDeepStrictEqual(saved, terminal)) throw new Error();
+    } catch { throw failure('ACCOUNT_DELETION_UNAVAILABLE'); }
+  }
+}

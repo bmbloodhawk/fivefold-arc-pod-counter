@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { archivedSource, assertSameSource, publicLedgerValue, sourceArchive } from './competition-source.js';
 import { keyPageRequest, keyPageResult } from './database-key-page.js';
 import { childQueryRequest, childQueryResult } from './database-child-query.js';
+import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby-query.js';
 import { KeyedWriteQueue } from './keyed-write-queue.js';
 
 // The ledger intentionally records only a compact, playtest-focused history.
@@ -346,6 +347,10 @@ export class FirebasePlaytestLedger {
   async queryChildren(path, options) {
     const request = childQueryRequest(path, options);
     return childQueryResult(await this.read(request.path), request);
+  }
+  async queryNearbyArea(path, areaId) {
+    const request = nearbyAreaQueryRequest(path, areaId);
+    return nearbyAreaQueryResult(await this.read(request.path), request);
   }
 
   async readShallow(path) {

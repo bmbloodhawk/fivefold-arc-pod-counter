@@ -12,6 +12,7 @@ import { ownedDeck, ownedDeckPage } from './owned-deck-history.js';
 import { databaseKeyCompare, keyPageRequest, keyPageResult } from './database-key-page.js';
 import { EXPLORATION_COMMISSION, beginExplorationCommission, advanceExplorationCommission, explorationCommissionProgress } from './exploration-commission.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby-query.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
@@ -417,6 +418,18 @@ export class MemoryAccountHistoryStore {
     }
     return childQueryResult(Object.fromEntries(rows), request);
   }
+  async queryNearbyArea(path, areaId) {
+    const request = nearbyAreaQueryRequest(path, areaId), prefix = path.replace(/\.json$/, '/');
+    // This fixture store keeps individually written leaves. Gather only this
+    // canonical collection; do not turn ordinary reads into collection scans.
+    const rows = { ...await this.read(path) };
+    for (const [key, value] of this.values) if (key.startsWith(prefix) && /^[^/]+\.json$/.test(key.slice(prefix.length))) {
+      rows[key.slice(prefix.length, -5)] = value;
+    }
+    const selected = Object.entries(rows).filter(([, row]) => row?.browseAreaId === areaId)
+      .sort(([a], [b]) => databaseKeyCompare(a, b)).slice(0, 50);
+    return nearbyAreaQueryResult(Object.fromEntries(selected), request);
+  }
   async update(path, change) {
     const current = this.values.get(path) ?? null;
     const next = change(current);
@@ -434,6 +447,7 @@ export function accountHistoryStoreForEnvironment(store, appEnv) {
     read: path => store.read("staging/" + path),
     readShallow: path => store.readShallow("staging/" + path),
     queryChildren: (path, options) => store.queryChildren("staging/" + path, options),
+    queryNearbyArea: (path, areaId) => store.queryNearbyArea("staging/" + path, areaId),
     page: (path, options) => store.page("staging/" + path, options),
     write: (path, value) => store.write("staging/" + path, value),
     update: (path, change) => store.update("staging/" + path, change),

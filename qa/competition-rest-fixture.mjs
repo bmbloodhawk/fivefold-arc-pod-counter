@@ -3,6 +3,7 @@ import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { databaseKeyCompare } from '../server/src/database-key-page.js';
 import { childCompare } from '../server/src/database-child-query.js';
+import { nearbyAreaQueryRequest } from '../server/src/database-nearby-query.js';
 
 export function firebaseShape(value) {
   if (value == null) return null;
@@ -65,6 +66,14 @@ export async function startCompetitionRestFixture({ delayMs = 0, beforeCondition
           const query = url.searchParams;
           if (query.get('shallow') === 'true' && [...query.keys()].length === 1) {
             if (current && typeof current === 'object') current = Array.isArray(current) ? current.map(() => true) : Object.fromEntries(Object.keys(current).map(key => [key, true]));
+          } else if (query.get('orderBy') === '"browseAreaId"') {
+            const areaId = JSON.parse(query.get('equalTo'));
+            nearbyAreaQueryRequest(path.replace(/^\//, ''), areaId);
+            if ([...query].length !== 3 || query.get('limitToFirst') !== '50'
+              || [...query.keys()].some(key => !['orderBy', 'equalTo', 'limitToFirst'].includes(key))) throw new Error('Invalid Nearby query.');
+            const entries = Object.entries(current ?? {}).filter(([, row]) => row?.browseAreaId === areaId)
+              .sort(([a], [b]) => databaseKeyCompare(a, b)).slice(0, 50);
+            current = entries.length ? Object.fromEntries(entries.reverse()) : null;
           } else if (['"completedAt"', '"gameId"'].includes(query.get('orderBy'))) {
             const orderBy = JSON.parse(query.get('orderBy')), limit = Number(query.get('limitToLast') ?? query.get('limitToFirst'));
             if (!Number.isInteger(limit) || limit < 1 || limit > 21) throw new Error('Invalid child query limit.');
