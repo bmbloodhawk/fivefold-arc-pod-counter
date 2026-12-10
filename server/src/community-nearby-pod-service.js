@@ -5,6 +5,7 @@ import { digest } from './competition-values.js';
 import { podOwnership, requirePodOwner } from './pod-ownership.js';
 import { challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
+import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
 import { PodPublicListings, capturePodPublisherBinding, exactPodListingShape as shape, ownedPodListing,
   podListingFailure as failure, podListingId, podListingKind } from './community-nearby-pod-listings.js';
@@ -38,7 +39,7 @@ class NearbyPodDiscovery {
       return operation(account);
     });
   }
-  async #owner(account, id) {
+  async ownerWitness(account, id) {
     const identity = await this.competitions.identity(account);
     const directory = await this.competitions.directory(), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[id] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw failure('NEARBY_FORBIDDEN', 403);
@@ -49,10 +50,12 @@ class NearbyPodDiscovery {
       || typeof member.scopedChallenge.restricted !== 'boolean')) throw failure();
     if (!member || member.scopedChallengeErased || challengeRestricted(member)) throw failure('NEARBY_FORBIDDEN', 403);
     const tenure = policy.tenures.get(member.id);
-    return capturePodPublisherBinding({ accountId: account, memberId: member.id, identityId: identity,
+    const binding = capturePodPublisherBinding({ accountId: account, memberId: member.id, identityId: identity,
       membershipEpoch: challengeMembershipEpoch(member), adminOrder: tenure?.order, adminSince: tenure?.since,
       restrictionGeneration: challengeGeneration(member) });
+    return { binding, podId: id, version: source.version };
   }
+  async ownerBinding(account, id) { return (await this.ownerWitness(account, id)).binding; }
   #pod(input, fields) {
     if (!shape(input, fields) || !this.manifest.pods.has(input.podId)) throw failure('NEARBY_INPUT', 400);
     return input.podId;
@@ -60,11 +63,11 @@ class NearbyPodDiscovery {
   get(subject, target, input) {
     const id = this.#pod(input, ['podId']);
     return this.#run(subject, target, async account => {
-      const binding = await this.#owner(account, id);
+      const binding = await this.ownerBinding(account, id);
       await this.registry.assertPublicPodListingAvailable({ kind: podListingKind, podId: id, ownerId: account, ownerBinding: binding });
       const point = await this.listings.read(id);
       if (point?.state === 'closed') throw failure('NEARBY_CONFLICT', 409);
-      if (!isDeepStrictEqual(await this.#owner(account, id), binding)) throw failure('NEARBY_CONFLICT', 409);
+      if (!isDeepStrictEqual(await this.ownerBinding(account, id), binding)) throw failure('NEARBY_CONFLICT', 409);
       await this.registry.assertPublicPodListingAvailable({ kind: podListingKind, podId: id, ownerId: account, ownerBinding: binding });
       return { profile: ownedPodListing(point, binding) };
     });
@@ -75,14 +78,40 @@ class NearbyPodDiscovery {
     if (fixed.areaId !== null && !this.manifest.areas.has(fixed.areaId)) throw failure('NEARBY_INPUT', 400);
     const { podId, ...change } = fixed;
     return this.#run(subject, target, async account => {
-      const binding = await this.#owner(account, id);
+      const binding = await this.ownerBinding(account, id);
       const value = { kind: podListingKind, podId: id, ownerId: account, ownerBinding: binding };
       const attempt = await this.listings.prepare(id, change, binding);
       const confirm = async () => {
-        if (await this.history.isAccountAvailable(account) !== true || !isDeepStrictEqual(await this.#owner(account, id), binding)) throw failure('NEARBY_CONFLICT', 409);
+        if (await this.history.isAccountAvailable(account) !== true || !isDeepStrictEqual(await this.ownerBinding(account, id), binding)) throw failure('NEARBY_CONFLICT', 409);
       };
       return { profile: await this.registry.savePublicPodListing(value, attempt, confirm) };
     });
+  }
+  async #candidate(viewer, { id, point }) {
+    const account = point.ownerBinding.accountId;
+    if (!this.manifest.pods.has(id) || !this.manifest.accounts.has(account) || viewer === account || await this.history.isAccountAvailable(account) !== true) return null;
+    const value = { kind: podListingKind, podId: id, ownerId: account, ownerBinding: point.ownerBinding };
+    try {
+      if (!isDeepStrictEqual(await this.ownerBinding(account, id), point.ownerBinding)) return null;
+      if (await this.blocks.blocks(viewer, account) || await this.blocks.blocks(account, viewer)) return null;
+      await this.registry.confirmPublicPodListing(value);
+    } catch (cause) { if ([403, 404, 409].includes(cause?.status)) return null; throw cause; }
+    const current = await this.listings.read(id);
+    if (!isDeepStrictEqual(current, point)) return null;
+    return { id, accountId: account, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+      deckExpectations: current.deckExpectations, availability: current.availability } };
+  }
+  async resolveForRequest(viewer, input) {
+    const target = captureNearbyTarget(input);
+    if (target.kind !== 'pod' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
+    const rows = (await this.listings.area(target.areaId)).filter(row => row.point.listingId === target.listingId);
+    if (rows.length !== 1 || rows[0].point.revision !== target.publicationRevision) throw requestConflict();
+    const result = await this.#candidate(viewer, rows[0]);
+    if (!result) throw requestConflict(); return result;
+  }
+  async confirmForRequest(viewer, witness) {
+    const result = await this.#candidate(viewer, witness);
+    if (!result) throw requestConflict(); return result;
   }
   async browse(subject, target, input) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
@@ -92,25 +121,13 @@ class NearbyPodDiscovery {
     return this.#run(subject, target, async viewer => {
       const rows = await this.listings.area(area), eligible = [];
       for (let offset = 0; offset < rows.length; offset += 8) {
-        const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(async ({ id, point }) => {
-          const account = point.ownerBinding.accountId;
-          if (!this.manifest.pods.has(id) || !this.manifest.accounts.has(account) || viewer === account) return null;
-          if (await this.history.isAccountAvailable(account) !== true) return null;
-          const value = { kind: podListingKind, podId: id, ownerId: account, ownerBinding: point.ownerBinding };
-          try {
-            if (!isDeepStrictEqual(await this.#owner(account, id), point.ownerBinding)) return null;
-            if (await this.blocks.blocks(viewer, account) || await this.blocks.blocks(account, viewer)) return null;
-            await this.registry.confirmPublicPodListing(value);
-          } catch (cause) { if ([403, 404, 409].includes(cause?.status)) return null; throw cause; }
-          const current = await this.listings.read(id);
-          if (!isDeepStrictEqual(current, point)) return null;
-          return { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
-            deckExpectations: current.deckExpectations, availability: current.availability };
-        }));
+        const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
         if (completed.some(result => result.status === 'rejected')) throw failure();
         for (const result of completed) if (result.value) eligible.push(result.value);
       }
-      return { pods: rankNearbyPlayers({ viewer: preferences, candidates: eligible, rotationDay: Math.floor(this.now() / 86_400_000) }) };
+      const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
+      return { pods: rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay: Math.floor(this.now() / 86_400_000) })
+        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) })) };
     });
   }
 }

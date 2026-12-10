@@ -463,6 +463,24 @@ export class PodGroupRegistry {
     const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
     await this.#assertBoth(value);
   }
+  async confirmNearbyPlan(witness) {
+    const value = scope(witness.scope);
+    if (value.kind !== 'meetup') throw invalid();
+    await this.#assertBoth(value);
+    const retained = await io(() => this.#point.reportSourceRevision(value, witness.placement)) === witness.revision;
+    await this.#assertBoth(value); return retained;
+  }
+  async nearbyRequestRetained(point, role, shared) {
+    const refs = nearbyRequestReferences(point), own = refs.find(ref => ref.purpose === 'actor' && ref.role === role);
+    if (!own) return false;
+    if (shared) { for (const ref of refs) await this.#assertBoth(ref); } else await this.assertNearbyRequestOwn(own);
+    const path = 'nearby-requests-v1/' + point.id;
+    const [id, state, revision, intent, actor] = await io(() => Promise.all([
+      this.store.read(path + '/id.json'), this.store.read(path + '/state.json'), this.store.read(path + '/revision.json'),
+      this.store.read(path + '/intentDigest.json'), this.store.read(path + '/actors/' + role + '/accountId.json'),
+    ]));
+    return id === point.id && state === point.state && revision === point.revision && intent === point.intentDigest && actor === own.ownerId;
+  }
   async saveNearbyRequest(inputs, attempt, confirm) {
     if (!Array.isArray(inputs) || inputs.length < 2 || inputs.length > 3 || typeof confirm !== 'function') throw invalid();
     const refs = inputs.map(scope);

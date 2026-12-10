@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
+import { createHash } from 'node:crypto';
+import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { NearbyRequests } from '../src/community-nearby-request-store.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
-import { createNearbyRequestPoint, decodeNearbyRequest, captureNearbyHost, nearbyRequestPath, nearbyRequestReferences, nearbyRequestView, nearbyRequestAuthorRoot, nearbyRequestPodRoot } from '../src/community-nearby-request-values.js';
+import { AccountHistory } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { NearbyProfiles } from '../src/community-nearby-profiles.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { createNearbyPodDiscovery } from '../src/community-nearby-pod-service.js';
+import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { capturePodStoryExportEntries } from '../../client/pod-game-story.mjs';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
+import { createNearbyRequestPoint, decodeNearbyRequest, captureNearbyHost, nearbyRequestPath, nearbyRequestIdFor, nearbyRequestReferences, nearbyRequestView, nearbyRequestAuthorRoot, nearbyRequestPodRoot } from '../src/community-nearby-request-values.js';
 
 const sender = { kind: 'self', accountId: 'acct_request_sender' };
 const recipient = { kind: 'self', accountId: 'acct_request_recipient' };
@@ -225,4 +234,270 @@ test('native third owned export phase returns only owned contributions and survi
   const retained = await ownedEntries(registry, recipient.accountId);
   assert.equal(retained.length, 1); assert.equal(retained[0].status, 'unavailable');
   assert.equal(retained[0].replies[0].text, 'Keep my own reply.');
+});
+
+const publicState = { discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'Bob public', introduction: 'Precons welcome.', deckExpectations: ['precon'], availability: ['sat-afternoon'] };
+async function appFixture(t, options) {
+  const f = await fixture(t, options), history = new AccountHistory({ store: f.store }), accounts = {};
+  for (const name of ['alice', 'bob', 'carol', 'dave']) accounts[name] = await history.ensureAccount('nearby-' + name);
+  const registry = new PodGroupRegistry({ store: f.store, now: () => 1000 });
+  const competitions = new Competitions({ store: f.store, podContentEraser: registry, podOwnershipEnabled: true, now: () => 1000 });
+  const pods = { alice: await competitions.createPod(accounts.alice, { name: 'Private Alice Pod', displayName: 'Alice private' }),
+    bob: await competitions.createPod(accounts.bob, { name: 'Private Bob Pod', displayName: 'Bob private' }) };
+  const manifest = { accounts: Object.entries(accounts).map(([name, accountId]) => ({ providerSubject: 'nearby-' + name, accountId })),
+    pods: Object.values(pods).map(pod => pod.id), areas: ['fixture-salem'] };
+  const player = createNearbyDiscovery({ appEnv: 'test', manifest: { accounts: manifest.accounts, areas: manifest.areas }, accountHistory: history, now: () => 1000 });
+  const pod = createNearbyPodDiscovery({ appEnv: 'test', manifest, podPrivacyReady: true, accountHistory: history, competitions, registry, now: () => 1000 });
+  const profiles = new NearbyProfiles({ store: f.store });
+  await profiles.save(accounts.bob, { expectedRevision: 0, ...publicState });
+  await profiles.save(accounts.carol, { expectedRevision: 0, ...publicState, displayName: 'Carol public' });
+  for (const name of ['alice', 'bob']) await pod.save('nearby-' + name, accounts[name], { podId: pods[name].id, expectedRevision: 0, ...publicState, displayName: name + ' public Pod' });
+  const plans = {};
+  for (const name of ['alice', 'bob']) {
+    const raw = await competitions.observeScope('pod', pods[name].id), member = raw.members[raw.ownerId];
+    const scope = { kind: 'meetup', podId: pods[name].id, ownerId: accounts[name], createRequestId: 'nearby_plan_' + name };
+    const staged = await registry.stage(scope, { title: name + ' existing game', startsAt: 20000, timeZone: 'America/Los_Angeles', place: { kind: 'private-area', label: 'Secret home address' }, status: 'scheduled' }, { id: member.id, epoch: 0 });
+    await registry.publish(scope, staged.revision);
+    plans[name] = { podId: pods[name].id, planId: staged.id, planRevision: staged.revision };
+  }
+  const requestManifest = { ...manifest, plans: Object.values(plans).map(({ podId, planId }) => ({ podId, planId })) };
+  return { ...f, history, accounts, registry, competitions, pods, plans, manifest, requestManifest, player, pod, profiles };
+}
+
+test('native public card revisions resolve one current player or Pod and reject withdrawn or stale cards', async t => {
+  const f = await appFixture(t), browse = { areaId: 'fixture-salem', preferences: { deckExpectations: ['precon'], availability: ['sat-afternoon'] } };
+  const players = (await f.player.browse('nearby-alice', f.accounts.alice, browse)).data.players;
+  const pods = (await f.pod.browse('nearby-alice', f.accounts.alice, browse)).data.pods;
+  assert.equal(players[0].publicationRevision, 1); assert.equal(pods[0].publicationRevision, 1);
+  const playerTarget = { kind: 'player', areaId: 'fixture-salem', listingId: players.find(row => row.displayName === 'Bob public').listingId, publicationRevision: 1 };
+  const podTarget = { kind: 'pod', areaId: 'fixture-salem', listingId: pods[0].listingId, publicationRevision: 1 };
+  assert.equal((await f.player.resolveForRequest(f.accounts.alice, playerTarget)).accountId, f.accounts.bob);
+  assert.equal((await f.pod.resolveForRequest(f.accounts.alice, podTarget)).accountId, f.accounts.bob);
+  await f.profiles.save(f.accounts.bob, { expectedRevision: 1, ...publicState, acceptChallenges: false });
+  await assert.rejects(f.player.resolveForRequest(f.accounts.alice, playerTarget));
+  await f.pod.save('nearby-bob', f.accounts.bob, { podId: f.pods.bob.id, expectedRevision: 1, ...publicState, displayName: 'Changed public Pod' });
+  await assert.rejects(f.pod.resolveForRequest(f.accounts.alice, podTarget));
+  assert.equal(await f.profiles.read(f.accounts.alice), null);
+});
+
+test('native request service completes all four directions and both settled paths without membership or seat writes', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const publicPlayer = await f.profiles.read(f.accounts.bob), publicPod = await f.pod.listings.read(f.pods.bob.id);
+  let number = 0;
+  for (const senderKind of ['self', 'pod']) for (const targetKind of ['player', 'pod']) for (const mode of ['arrange', 'planned']) {
+    const body = { requestId: 'complete_flow_' + ++number, sender: senderKind === 'self' ? { kind: 'self' } : { kind: 'pod', podId: f.pods.alice.id },
+      target: { kind: targetKind, areaId: 'fixture-salem', listingId: (targetKind === 'player' ? publicPlayer : publicPod).listingId, publicationRevision: 1 },
+      mode, privateLabel: 'Alice private', text: 'Would you like to play?', ...(senderKind === 'pod' ? { representationLabel: 'Alice chosen Pod' } : {}), ...(mode === 'planned' ? { plan: f.plans.alice } : {}) };
+    const beforePreview = f.db.calls.length;
+    const preview = await service.preview('nearby-alice', f.accounts.alice, body);
+    assert.equal(preview.data.preview.mode, mode); assert.ok(f.db.calls.slice(beforePreview).every(call => call.method === 'GET'));
+    const sent = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+    assert.equal(sent.status, 'pending'); assert.equal(sent.canReply, false);
+    assert.equal(JSON.stringify(sent).includes('Secret home address'), false);
+    let opened = (await service.accept('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 1, operationId: 'accept_flow_' + number })).data.request;
+    assert.equal(opened.status, 'accepted'); assert.equal(opened.canReply, true);
+    opened = (await service.reply('nearby-alice', f.accounts.alice, { id: sent.id, expectedRevision: 2, operationId: 'reply_flow_' + number, text: 'My sender reply.' })).data.request;
+    assert.equal(opened.replies[0].text, 'My sender reply.');
+    opened = (await service.decline('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 3, operationId: 'decline_flow_' + number })).data.request;
+    assert.equal(opened.status, 'declined'); assert.equal(opened.canReply, false);
+    assert.deepEqual((await service.send('nearby-alice', f.accounts.alice, body)).data.request, (await service.open('nearby-alice', f.accounts.alice, { id: sent.id })).data.request);
+  }
+  assert.equal(await f.profiles.read(f.accounts.alice), null);
+  const source = await f.registry.resolvePublished(f.plans.alice.podId, f.plans.alice.planId, undefined, true);
+  assert.equal(source.entry.revision, 1); assert.equal(source.entry.attendance, undefined);
+});
+
+test('native final account wait cannot release cached peer messages after peer erasure', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob), body = { ...input, requestId: 'late_final_account_001', privateLabel: 'Alice private',
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } };
+  const sent = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  await service.accept('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 1, operationId: 'late_account_accept_1' });
+  const entered = gate(), released = gate(), original = f.history.existingAccount.bind(f.history); let count = 0;
+  t.after(() => released.resolve());
+  f.history.existingAccount = async subject => { const account = await original(subject); if (subject === 'nearby-bob' && ++count === 3) { entered.resolve(); await released.promise; } return account; };
+  const opening = service.open('nearby-bob', f.accounts.bob, { id: sent.id }), rejected = assert.rejects(opening);
+  await entered.promise;
+  for (let tries = 0; tries < 12; tries++) if ((await f.registry.eraseAuthor(f.accounts.alice, { limit: 20 })).erased) break;
+  released.resolve(); await rejected;
+});
+
+test('native planned preview rechecks original host after an awaited canonical plan read', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const invitation = await f.competitions.invite(f.accounts.alice, 'pod', f.pods.alice.id);
+  const joined = await f.competitions.joinPod(f.accounts.bob, invitation.token, { displayName: 'Bob successor' });
+  const member = joined.members.find(row => row.name === 'Bob successor');
+  await f.competitions.podMemberAction(f.accounts.alice, f.pods.alice.id, { action: 'admin', targetId: member.id, enabled: true });
+  const entered = gate(), released = gate(), original = f.registry.resolvePublished.bind(f.registry); let held = false;
+  t.after(() => released.resolve());
+  f.registry.resolvePublished = async (...args) => { const plan = await original(...args); if (!held && args[1] === f.plans.alice.planId) { held = true; entered.resolve(); await released.promise; } return plan; };
+  const target = await f.profiles.read(f.accounts.bob);
+  const previewing = service.preview('nearby-alice', f.accounts.alice, { ...input, requestId: 'late_plan_host_001', privateLabel: 'Alice private', mode: 'planned', plan: f.plans.alice,
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } });
+  const rejected = assert.rejects(previewing);
+  await entered.promise;
+  await f.competitions.podMemberAction(f.accounts.alice, f.pods.alice.id, { action: 'leave' });
+  released.resolve(); await rejected;
+});
+
+async function mounted(t, f, overrides = {}, omitManifest = false, requestOnly = false) {
+  const { createRealtimeServer } = await import('../src/app.js');
+  let verifications = 0;
+  const options = { appEnv: 'test', now: () => 1000, autoRecoverRooms: false, durableRecoveryEnabled: false, ledger: new MemoryPlaytestLedger(),
+    accountHistory: f.history, competitions: f.competitions, competitionEraser: f.competitions,
+    podContentPrivacy: { registry: f.registry, setups: new TrackerSetupStore({ store: f.store, authorize: () => false }) },
+    accountVerifier: { verify: async subject => { verifications++; return { providerSubject: subject }; } },
+    nearbyTestManifest: { accounts: f.manifest.accounts, areas: f.manifest.areas }, nearbyPodTestManifest: f.manifest,
+    nearbyRequestTestManifest: f.requestManifest, ...overrides };
+  if (omitManifest) delete options.nearbyRequestTestManifest;
+  if (requestOnly) { delete options.nearbyTestManifest; delete options.nearbyPodTestManifest; }
+  const app = createRealtimeServer(options); await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => { app.closePrivateChallengeLive(); app.server.closeAllConnections(); await new Promise(resolve => app.server.close(resolve)); });
+  const call = async (path, { method, subject = 'alice', body, headers = {}, contentType = 'application/json' } = {}) => {
+    const response = await fetch('http://127.0.0.1:' + app.server.address().port + path, { method: method ?? (body === undefined ? 'GET' : 'POST'),
+      headers: { authorization: 'Bearer nearby-' + subject, 'x-account-target': f.accounts[subject], ...(body === undefined ? {} : { 'content-type': contentType }), ...headers },
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const text = await response.text(); return { status: response.status, text, data: text ? JSON.parse(text) : null, headers: response.headers };
+  };
+  return { call, verifications: () => verifications };
+}
+
+test('mounted request capability, preview, send, pending, accept, reply, decline and block form a complete private path', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests';
+  assert.equal((await app.call(base + '/capability')).status, 200);
+  const profile = await f.profiles.read(f.accounts.bob), body = { ...input, requestId: 'mounted_complete_001', privateLabel: 'Alice private',
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: profile.listingId, publicationRevision: profile.revision } };
+  const preview = await app.call(base + '/preview', { body }); assert.equal(preview.status, 200, preview.text);
+  const sent = await app.call(base + '/send', { body }); assert.equal(sent.status, 200, sent.text);
+  const request = sent.data.data.request; assert.equal(sent.headers.get('cache-control'), 'no-store');
+  assert.equal((await app.call(base + '/pending', { subject: 'bob', body: { limit: 8, cursor: null } })).status, 200);
+  assert.equal((await app.call(base + '/open', { subject: 'bob', body: { id: request.id } })).status, 200);
+  const accepted = await app.call(base + '/accept', { subject: 'bob', body: { id: request.id, expectedRevision: 1, operationId: 'mounted_accept_001' } }); assert.equal(accepted.status, 200, accepted.text);
+  const replied = await app.call(base + '/reply', { body: { id: request.id, expectedRevision: 2, operationId: 'mounted_reply_001', text: 'My private reply.' } }); assert.equal(replied.status, 200, replied.text);
+  const declined = await app.call(base + '/decline', { subject: 'bob', body: { id: request.id, expectedRevision: 3, operationId: 'mounted_decline_001' } }); assert.equal(declined.status, 200, declined.text);
+  const blocked = await app.call(base + '/block', { subject: 'bob', body: { id: request.id } }); assert.equal(blocked.status, 200, blocked.text);
+  assert.equal(JSON.stringify(replied.data).includes('acct_'), true); // only the existing own target envelope
+  assert.equal(JSON.stringify(replied.data.data).includes('acct_'), false);
+  assert.equal(JSON.stringify(replied.data.data).includes('Secret home address'), false);
+});
+
+test('mounted request lookalike paths are refused before auth or storage', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), before = f.db.calls.length, auth = app.verifications();
+  for (const path of ['/api/community/nearby/requestsXsend', '/api/community/nearby/requestsXopen', '/api/community/nearby/requests/send?next=1']) {
+    const response = await app.call(path, { body: {} }); assert.equal(response.status, 404, response.text);
+  }
+  assert.equal(f.db.calls.length, before); assert.equal(app.verifications(), auth);
+});
+
+test('mounted request default invalid non-test and incomplete nominal privacy deny before effects', async t => {
+  const f = await appFixture(t), base = '/api/community/nearby/requests';
+  for (const [overrides, omitted] of [[{}, true], [{ nearbyRequestTestManifest: null }], [{ nearbyRequestTestManifest: { ...f.requestManifest, accounts: [] } }], [{ appEnv: 'staging' }], [{ appEnv: 'production' }]]) {
+    const app = await mounted(t, f, overrides, omitted, true), before = f.db.calls.length;
+    assert.equal((await app.call(base + '/capability')).status, 404);
+    assert.equal((await app.call(base + '/send', { body: {} })).status, 404);
+    assert.equal(app.verifications(), 0); assert.equal(f.db.calls.length, before);
+  }
+  const incomplete = await mounted(t, f, { podContentPrivacy: undefined }, false, true), before = f.db.calls.length;
+  assert.equal((await incomplete.call(base + '/capability')).status, 404);
+  assert.equal((await incomplete.call('/api/account/export', { headers: { accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION } })).status, 503);
+  assert.equal((await incomplete.call('/api/account', { method: 'DELETE', body: { deletionId: '82345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.alice } })).status, 503);
+  assert.equal(incomplete.verifications(), 0); assert.equal(f.db.calls.length, before);
+});
+
+test('mounted zero-Pod Unicode request retries a lost Send ACK and retains private consent after withdrawal', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests';
+  await f.profiles.save(f.accounts.carol, { expectedRevision: 1, ...publicState, displayName: 'C'.repeat(64) });
+  const target = await f.profiles.read(f.accounts.carol), text = '🧙'.repeat(2048);
+  assert.equal(Buffer.byteLength(text), 8192);
+  const body = { ...input, requestId: 'maximum_unknown_001', privateLabel: 'Dave private', text,
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: 2 } };
+  const identity = f.competitions.identity.bind(f.competitions);
+  f.competitions.identity = (account, ...args) => { assert.notEqual(account, f.accounts.dave); assert.notEqual(account, f.accounts.carol); return identity(account, ...args); };
+  const originalFetch = f.store.fetch, id = nearbyRequestIdFor(f.accounts.dave, body.requestId); let lose = true;
+  f.store.fetch = async (url, options) => { const response = await originalFetch(url, options);
+    if (lose && options?.method === 'PUT' && new URL(url).pathname === '/' + nearbyRequestPath(id)) { lose = false; await response.arrayBuffer(); throw new Error('Synthetic lost Send ACK'); } return response; };
+  const unknown = await app.call(base + '/send', { subject: 'dave', body }); assert.equal(unknown.status, 503, unknown.text);
+  const before = f.db.calls.filter(call => call.method === 'PUT').length;
+  const retry = await app.call(base + '/send', { subject: 'dave', body }); assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.data.data.request.initial.text, text); assert.equal(retry.data.data.request.recipientLabel, 'C'.repeat(64));
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, before);
+  await f.profiles.save(f.accounts.carol, { expectedRevision: 2, ...publicState, displayName: 'C'.repeat(64), acceptChallenges: false });
+  const accepted = await app.call(base + '/accept', { subject: 'carol', body: { id, expectedRevision: 1, operationId: 'unicode_accept_001' } }); assert.equal(accepted.status, 200, accepted.text);
+  const blocked = await app.call(base + '/block', { subject: 'carol', body: { id } }); assert.equal(blocked.status, 200, blocked.text);
+  const denied = await app.call(base + '/reply', { subject: 'dave', body: { id, expectedRevision: 2, operationId: 'unicode_reply_001', text: 'Must remain blocked' } }); assert.equal(denied.status, 404, denied.text);
+  assert.equal(await f.profiles.read(f.accounts.dave), null);
+});
+
+test('mounted producer-off export and complete account erasure preserve independent recipient history', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests', profile = await f.profiles.read(f.accounts.bob);
+  const body = { ...input, requestId: 'mounted_export_001', privateLabel: 'Alice private', target: { kind: 'player', areaId: 'fixture-salem', listingId: profile.listingId, publicationRevision: 1 } };
+  const sent = await app.call(base + '/send', { body }); assert.equal(sent.status, 200, sent.text); const id = sent.data.data.request.id;
+  assert.equal((await app.call(base + '/accept', { subject: 'bob', body: { id, expectedRevision: 1, operationId: 'owned_accept_001' } })).status, 200);
+  assert.equal((await app.call(base + '/reply', { subject: 'bob', body: { id, expectedRevision: 2, operationId: 'owned_reply_001', text: 'Keep my independent reply.' } })).status, 200);
+  const off = await mounted(t, f, {}, true), invalid = await mounted(t, f, { nearbyRequestTestManifest: { ...f.requestManifest, accounts: [] } });
+  assert.equal((await off.call(base + '/capability')).status, 404); assert.equal((await invalid.call(base + '/capability')).status, 404);
+  const exportAll = async (server, subject) => { let cursor = null; const rows = []; do {
+    const page = await server.call('/api/account/export/pod-content', { subject, body: { targetAccountId: f.accounts[subject], cursor, limit: 20 } });
+    assert.equal(page.status, 200, page.text); rows.push(...page.data.data.entries); cursor = page.data.data.nextCursor;
+  } while (cursor); return rows; };
+  const owned = (await exportAll(invalid, 'alice')).filter(row => row.kind === 'nearby-request');
+  assert.equal(owned.length, 1); assert.equal(owned[0].initial.text, body.text); assert.deepEqual(capturePodStoryExportEntries(owned), owned);
+  const deletion = { deletionId: '92345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.alice }; let receipt;
+  for (let attempt = 0; attempt < 24; attempt++) { receipt = await off.call('/api/account', { method: 'DELETE', body: deletion }); if (receipt.status === 204) break; assert.equal(receipt.status, 503, receipt.text); }
+  assert.equal(receipt.status, 204, receipt.text);
+  const retained = (await exportAll(off, 'bob')).filter(row => row.kind === 'nearby-request');
+  assert.equal(retained.length, 1); assert.equal(retained[0].initial, null); assert.equal(retained[0].replies[0].text, 'Keep my independent reply.');
+  assert.equal(JSON.stringify(retained).includes('Alice private'), false);
+  const incomplete = await mounted(t, f, { podContentPrivacy: undefined }, false, true), before = f.db.calls.length;
+  assert.equal((await incomplete.call('/api/account', { method: 'DELETE', body: deletion })).status, 503);
+  assert.equal(incomplete.verifications(), 0); assert.equal(f.db.calls.length, before);
+});
+
+test('native full Nearby author and receiving Pod buckets leave ordinary post capacity usable', async t => {
+  const f = await fixture(t), registry = new PodGroupRegistry({ store: f.store, now: () => 1000 });
+  const binding = { accountId: recipient.accountId, memberId: 'member_capacity', identityId: 'identity_capacity', membershipEpoch: 0, adminOrder: 1, adminSince: 1000, restrictionGeneration: null };
+  const original = point({ input: { ...input, target: { ...input.target, kind: 'pod' } }, recipient: { kind: 'pod', accountId: recipient.accountId, podId: 'pod_capacity', ownerBinding: binding } });
+  const refs = nearbyRequestReferences(original), hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+  const saturate = async (root, ref) => {
+    const target = hash(ref).slice(0, 2), rows = {};
+    for (let n = 0; Object.keys(rows).length < 128; n++) {
+      const seed = { ...ref, id: 'nearby_request_' + hash(['seed', n]), intentDigest: hash(['intent', n]) }, key = 'ref_' + hash(seed);
+      if (key.slice(4, 6) === target) rows[key] = seed;
+    }
+    await f.store.write('pod-group-registry-v1/' + root + '/head.json', { schemaVersion: 1, state: 'active', buckets: { ['b_' + target]: true } });
+    await f.store.write('pod-group-registry-v1/' + root + '/buckets/b_' + target + '.json', { schemaVersion: 1, state: 'active', refs: rows });
+  };
+  await saturate(nearbyRequestPodRoot('pod_capacity'), refs[1]);
+  await assert.rejects(registry.register(refs[1]), { code: 'GROUP_REGISTRY_LIMIT' });
+  await saturate(nearbyRequestAuthorRoot(recipient.accountId), refs[1]);
+  await assert.rejects(registry.register(refs[1]), { code: 'GROUP_REGISTRY_LIMIT' });
+  await saturate(nearbyRequestAuthorRoot(sender.accountId), refs[0]);
+  await assert.rejects(registry.saveNearbyRequest(refs, await f.requests.prepareSend(original), async () => true), { code: 'GROUP_REGISTRY_LIMIT' });
+  assert.equal(await f.requests.read(original.id), null);
+  const scope = { kind: 'message', podId: 'pod_capacity', ownerId: recipient.accountId, createRequestId: 'ordinary_after_capacity' };
+  const staged = await registry.stage(scope, { text: 'Ordinary posts still work.' }); await registry.publish(scope, staged.revision);
+  assert.equal((await registry.resolvePublished(scope.podId, staged.id)).entry.content.text, 'Ordinary posts still work.');
+});
+
+test('native lost peer-ref removal ACK resumes after canonical role erasure without losing survivor content', async t => {
+  const f = await fixture(t), registry = new PodGroupRegistry({ store: f.store, now: () => 1000 });
+  const binding = { accountId: recipient.accountId, memberId: 'member_ack', identityId: 'identity_ack', membershipEpoch: 0, adminOrder: 1, adminSince: 1000, restrictionGeneration: null };
+  const original = point({ input: { ...input, target: { ...input.target, kind: 'pod' } }, recipient: { kind: 'pod', accountId: recipient.accountId, podId: 'pod_peer_ack', ownerBinding: binding } });
+  await registry.saveNearbyRequest(nearbyRequestReferences(original), await f.requests.prepareSend(original), async () => true);
+  const fetchOriginal = f.store.fetch; let lost = false;
+  f.store.fetch = async (url, options) => { const response = await fetchOriginal(url, options);
+    if (!lost && options?.method === 'PUT' && options.body === 'null' && new URL(url).pathname.startsWith('/pod-group-registry-v1/' + nearbyRequestPodRoot('pod_peer_ack') + '/buckets/')) {
+      lost = true; await response.arrayBuffer(); throw new Error('Synthetic lost peer retirement ACK');
+    } return response; };
+  await assert.rejects(registry.eraseAuthor(recipient.accountId, { limit: 20 }), { code: 'GROUP_REGISTRY_STORAGE' });
+  assert.equal(lost, true); const retained = await f.requests.read(original.id);
+  assert.equal(retained.actors.recipient, null); assert.equal(retained.initial.text, input.text);
+  assert.deepEqual(await registry.eraseAuthor(recipient.accountId, { limit: 20 }), { erased: true });
+  assert.deepEqual(await f.requests.read(original.id), retained);
 });

@@ -43,6 +43,8 @@ import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
+import { createNearbyRequestService } from './community-nearby-request-service.js';
+import { nearbyRequestRoute } from './community-nearby-request-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2256,7 +2258,9 @@ export function createRealtimeServer(options = {}) {
   });
   const nominalPodToPlayerMode = ['on', 'read'].includes(options.podToPlayerMode) ? options.podToPlayerMode : 'off';
   const nearbyPodConfigured = Object.hasOwn(options, 'nearbyPodTestManifest');
-  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || nearbyPodConfigured;
+  const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
+  const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
+  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || nearbyPrivacyConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
   const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
@@ -2337,8 +2341,10 @@ export function createRealtimeServer(options = {}) {
     && typeof accountHistory?.isAccountAvailable === 'function' && typeof accountHistory?.store?.read === 'function'
     && typeof accountHistory?.store?.update === 'function';
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
-    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!nearbyPodConfigured || nearbyPodDependenciesReady);
+    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!nearbyPrivacyConfigured || nearbyPodDependenciesReady);
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, manifest: options.nearbyPodTestManifest,
+    podPrivacyReady, accountHistory, competitions, registry, now: options.now });
+  const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
@@ -2532,6 +2538,11 @@ export function createRealtimeServer(options = {}) {
         const response = await studioReleaseRoute({req,url,parts,origin: scheme + '://' + req.headers.host,
           authorize: () => feedbackKeyMatches(req.headers['x-feedback-portal-key']), readBody: limit => readJson(req,limit)});
         return json(res,response.status,response.data);
+      }
+      if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
+        const nearby = await nearbyRequestRoute({ req, url, service: nearbyRequests, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearby });
+        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
       }
       if (url.pathname.startsWith('/api/community/nearby/pods') || req.url.startsWith('/api/community/nearby/pods')) {
         const nearby = await nearbyPodRoute({ req, url, service: nearbyPodDiscovery, verifySubject: verifyPodSubject,
@@ -2735,7 +2746,7 @@ export function createRealtimeServer(options = {}) {
       }
       if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
         || (req.method === 'DELETE' && url.pathname === '/api/account')) {
-        if (nearbyPodConfigured && !podPrivacyReady) return json(res, 503,
+        if (nearbyPrivacyConfigured && !podPrivacyReady) return json(res, 503,
           errorBody('ACCOUNT_DELETION_UNAVAILABLE', 'Account deletion could not be confirmed. Try again.'));
         let subject;
         try {

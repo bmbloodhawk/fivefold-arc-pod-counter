@@ -4,6 +4,7 @@ import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { NearbyProfiles, decodeNearbyProfile } from './community-nearby-profiles.js';
 import { nearbyAccountId, nearbyAreaId, nearbyCollectionPath } from './database-nearby-query.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
+import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
 
 const failure = (code, status = 503) => Object.assign(new Error('Nearby is unavailable.'), { code, status });
 const shape = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
@@ -44,6 +45,39 @@ class NearbyDiscovery {
     if (fixed?.areaId !== null && !this.manifest.areas.has(fixed?.areaId)) throw failure('NEARBY_INPUT', 400);
     return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed) }));
   }
+  async #area(areaId) {
+    const rows = await this.history.store.queryNearbyArea(nearbyCollectionPath, areaId);
+    if (!Array.isArray(rows) || rows.length > 50) throw failure('NEARBY_STORAGE');
+    const seen = new Set();
+    return rows.map(row => {
+      if (!shape(row, ['key', 'value']) || !nearbyAccountId(row.key) || seen.has(row.key)) throw failure('NEARBY_STORAGE');
+      seen.add(row.key);
+      const captured = decodeNearbyProfile(row.value);
+      if (!captured || captured.state !== 'active' || captured.browseAreaId !== areaId) throw failure('NEARBY_STORAGE');
+      return { accountId: row.key, captured };
+    });
+  }
+  async #candidate(viewer, { accountId, captured }) {
+    if (viewer === accountId || !this.manifest.accounts.has(accountId) || await this.history.isAccountAvailable(accountId) !== true) return null;
+    if (await this.blocks.blocks(viewer, accountId) || await this.blocks.blocks(accountId, viewer)) return null;
+    const current = await this.profiles.read(accountId);
+    if (!isDeepStrictEqual(current, captured)) return null;
+    return { accountId, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+      deckExpectations: current.deckExpectations, availability: current.availability } };
+  }
+  // Trusted composition after the request service has captured its viewer.
+  async resolveForRequest(viewer, input) {
+    const target = captureNearbyTarget(input);
+    if (target.kind !== 'player' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
+    const rows = (await this.#area(target.areaId)).filter(row => row.captured.listingId === target.listingId);
+    if (rows.length !== 1 || rows[0].captured.revision !== target.publicationRevision) throw requestConflict();
+    const result = await this.#candidate(viewer, rows[0]);
+    if (!result) throw requestConflict(); return result;
+  }
+  async confirmForRequest(viewer, witness) {
+    const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
+    if (!result) throw requestConflict(); return result;
+  }
   async browse(subject, target, input) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
@@ -52,35 +86,18 @@ class NearbyDiscovery {
     catch { throw failure('NEARBY_INPUT', 400); }
     return this.#run(subject, target, async viewer => {
       try {
-        const rows = await this.history.store.queryNearbyArea(nearbyCollectionPath, areaId);
-        if (!Array.isArray(rows) || rows.length > 50) throw failure('NEARBY_STORAGE');
-        const seen = new Set(), candidates = [], eligible = [];
-        for (const row of rows) {
-          if (!shape(row, ['key', 'value']) || !nearbyAccountId(row.key) || seen.has(row.key)) throw failure('NEARBY_STORAGE');
-          seen.add(row.key);
-          const captured = decodeNearbyProfile(row.value);
-          if (!captured || captured.state !== 'active' || captured.browseAreaId !== areaId) throw failure('NEARBY_STORAGE');
-          if (row.key === viewer || !this.manifest.accounts.has(row.key)) continue;
-          candidates.push({ accountId: row.key, captured });
-        }
+        const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer && this.manifest.accounts.has(row.accountId)), eligible = [];
         for (let offset = 0; offset < candidates.length; offset += 8) {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
-          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(async ({ accountId, captured }) => {
-            if (await this.history.isAccountAvailable(accountId) !== true) return null;
-            // Candidate checks follow awaited eligibility. The outer authority then
-            // rechecks the viewer; these are ordered observations, not one global snapshot.
-            if (await this.blocks.blocks(viewer, accountId) || await this.blocks.blocks(accountId, viewer)) return null;
-            const current = await this.profiles.read(accountId);
-            if (!isDeepStrictEqual(current, captured)) return null;
-            return { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
-              deckExpectations: current.deckExpectations, availability: current.availability };
-          }));
+          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }
         const rotationDay = Math.floor(this.now() / 86_400_000);
-        return { players: rankNearbyPlayers({ viewer: preferences, candidates: eligible, rotationDay }) };
+        const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
+        return { players: rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay })
+          .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) })) };
       } catch { throw failure('NEARBY_STORAGE'); }
     });
   }
