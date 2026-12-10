@@ -25,7 +25,11 @@ class PublicIntroductionService {
     });
     for (const check of checks) await check(); return result;
   }
-  get(subject, target) { return this.#run(subject, target, async account => ({ profile: await this.points.own(account) })); }
+  get(subject, target) { return this.#run(subject, target, async (account, checks) => {
+    const profile = await this.points.own(account);
+    checks.push(async () => { if (await this.history.isAccountAvailable(account) !== true || !isDeepStrictEqual(await this.points.own(account), profile)) throw fail('INTRODUCTION_UNAVAILABLE', 404); });
+    return { profile };
+  }); }
   save(subject, target, input) { const fixed = structuredClone(input); return this.#run(subject, target, async (account, checks) => {
     const profile = await this.points.save(account, fixed);
     checks.push(async () => { if (!isDeepStrictEqual(await this.points.own(account), profile)) throw fail('INTRODUCTION_CONFLICT', 409); });

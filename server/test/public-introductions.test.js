@@ -45,6 +45,14 @@ test('native lost storage ACK recovers only exact desired state and revision', a
   await assert.rejects(f.points.save(owner, { expectedRevision: 0, ...desired }), { code: 'INTRODUCTION_SAVE_UNKNOWN' });
   assert.equal((await f.points.save(owner, { expectedRevision: 0, ...desired })).revision, 1);
 });
+test('owner GET final account wait cannot return a profile after terminal owner closure', async t => {
+  const f = await fixture(t), owner = f.accounts['intro-owner']; await f.service.save('intro-owner', owner, { expectedRevision: 0, ...desired });
+  const entered = gate(), released = gate(), original = f.history.existingAccount.bind(f.history); let count = 0;
+  t.after(() => released.release());
+  f.history.existingAccount = async subject => { const account = await original(subject); if (subject === 'intro-owner' && ++count === 4) { entered.release(); await released.promise; } return account; };
+  const reading = f.service.get('intro-owner', owner), rejected = assert.rejects(reading, { code: 'INTRODUCTION_UNAVAILABLE' });
+  await entered.promise; await f.history.closeDeletionTarget(owner); released.release(); await rejected;
+});
 test('exact signed-in nonmember read releases only chosen fields and fails after withdrawal', async t => {
   const f = await fixture(t), owner = f.accounts['intro-owner'], viewer = f.accounts['intro-viewer'], introductionId = introductionIdFor(owner);
   await f.service.save('intro-owner', owner, { expectedRevision: 0, ...desired });
