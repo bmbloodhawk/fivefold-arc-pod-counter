@@ -66,6 +66,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
+    if (conversation?.surface === 'nearby' && conversation.canClose?.() === false) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -277,6 +278,26 @@ export function createCompetitionHub(adapter) {
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Private challenges are unavailable. Use Back to return.'); }
+    if (!current()) owner.close();
+  }
+  function nearbyScreen() {
+    if (typeof adapter.mountNearby !== 'function') return;
+    const returnHome = () => close();
+    draw('Nearby', '<div id="nearbySurface"></div>', returnHome);
+    const root = content.querySelector('#nearbySurface'), navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, mounted;
+    const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
+    const oldCloseLabel = closeButton.getAttribute('aria-label'); closeButton.setAttribute('aria-label', 'Close Nearby');
+    const current = () => !retired && conversation === owner && isScreenCurrent();
+    const owner = { label: 'Nearby', surface: 'nearby', back: returnHome, isScreenCurrent,
+      close() { if (retired) return; retired = true; try { mounted?.close(); } finally { root.replaceChildren(); closeButton.setAttribute('aria-label', oldCloseLabel); } },
+      canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
+    conversation = owner;
+    try {
+      mounted = adapter.mountNearby({ root, isForeground: current, onBack: returnHome,
+        onUnavailable: () => { if (current()) retireConversation(); } });
+      if (typeof mounted?.close !== 'function') throw new TypeError();
+    } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }
     if (!current()) owner.close();
   }
   async function createForm(kind) {
@@ -1212,7 +1233,10 @@ export function createCompetitionHub(adapter) {
   }
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
-  dialog.addEventListener('cancel', () => { retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++; });
+  dialog.addEventListener('cancel', event => {
+    if (conversation?.surface === 'nearby' && conversation.canClose?.() === false) { event.preventDefault(); return; }
+    retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
+  });
   dialog.addEventListener('close', () => {
     stopInviteScanner(); stopView(); viewer = null; const next = afterClose; afterClose = null;
     if (next) next(); else adapter.onClose();
@@ -1223,7 +1247,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (conversation?.surface !== 'private-challenges' && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1277,6 +1301,8 @@ export function createCompetitionHub(adapter) {
   return {
     init, isOpen: () => dialog.open, openSpectator,
     openPrivateChallenges: () => { void run(privateChallengesScreen); },
+    openNearby: () => { void run(nearbyScreen); },
+    retireNearby: () => { if (conversation?.surface === 'nearby') retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },

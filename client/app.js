@@ -13,10 +13,12 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=28';
+import { createCompetitionHub } from './competition-ui.js?v=29';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
+import { createNearbyRequest } from './nearby-request.mjs?v=1';
+import { mountNearbyView } from './nearby-view.mjs?v=1';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=19';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
 import { mountPodGroupView } from './pod-group-view.mjs?v=32';
@@ -107,6 +109,8 @@ const privateChallengeOptions = {
   getAccountToken: personalAccountToken, fetchImpl: (path, init) => fetch(path, init),
 };
 const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
+const nearbyRequests = createNearbyRequest(privateChallengeOptions);
+let nearbyProbeEpoch = 0, nearbyHomeProbe;
 let privateChallengeProbeEpoch = 0;
 let privateChallengeHomeProbe;
 const competitionHub = createCompetitionHub({
@@ -116,6 +120,8 @@ const competitionHub = createCompetitionHub({
   getAccountAccess: currentPersonalAccess,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
+  mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
+    createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountCommunityUpdates: options => mountCommunityUpdatesFlow({ ...options, inboxRequests: communityUpdatesRequests, discussionsRequests: podDiscussionsRequests, invitationRequests: podConversationRequests }),
   mountPodConversation: ({ root, podId, onBack, onUnavailable, isForeground, showBack, challengeContext }) => mountPodGroupView({
     root, handle: podConversationRequests.open(podId, { latest: true, limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack, challengeContext,
@@ -380,6 +386,8 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     privateChallengeProbeEpoch++;
     privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined;
     privateChallengeRequests.close();
+    nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
+    $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
     $('#privateChallengesButton').hidden = true;
     competitionHub.retirePrivateChallenges?.();
     competitionHub.retirePodConversation?.();
@@ -1336,7 +1344,7 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); } });
+myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); refreshNearbyEntry(homeAccountSignedIn); } });
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;
@@ -1998,6 +2006,17 @@ function renderHomeAccount(signedIn) {
   myDecksButton.disabled = !signedIn;
   signInButton.hidden = signedIn;
   refreshPrivateChallengeEntry(signedIn);
+  refreshNearbyEntry(signedIn);
+}
+function refreshNearbyEntry(signedIn) {
+  const button = $('#nearbyButton'), epoch = ++nearbyProbeEpoch;
+  nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; button.hidden = true;
+  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
+  try {
+    const probe = createNearbyRequest(privateChallengeOptions).open(); nearbyHomeProbe = probe;
+    void probe.opened.then(capability => { if (epoch === nearbyProbeEpoch && probe.isCurrent()) button.hidden = !capability?.enabled; }, () => {})
+      .finally(() => { probe.close(); if (nearbyHomeProbe === probe) nearbyHomeProbe = undefined; });
+  } catch { /* Default-off or retired accounts do not expose Nearby. */ }
 }
 function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
 async function signInWithEmailPassword() {
@@ -4156,6 +4175,7 @@ createAccountButton.addEventListener('click', () => {
 });
 myDecksButton.addEventListener('click', openMyDecks);
 $('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
+$('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);

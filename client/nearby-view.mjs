@@ -1,0 +1,288 @@
+let sequence = 0;
+const deckOptions = [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']];
+const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Saturday afternoon'], ['sun-afternoon', 'Sunday afternoon']];
+const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
+const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+
+export function mountNearbyView({ root, handle, createPlanReader, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
+  const doc = root.ownerDocument, win = doc.defaultView;
+  const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
+  let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
+  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {};
+  const replyDrafts = new Map();
+  const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
+  const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
+  const current = view => !closed && handle.isCurrent() && isForeground() && (!view || screen === view);
+  const nav = node('nav', undefined, 'nearby-tabs'); nav.setAttribute('aria-label', 'Nearby views');
+  const players = button('Players', () => { if (!locked()) { kind = 'player'; void showList(); } });
+  const pods = button('Pods', () => { if (!locked()) { kind = 'pod'; void showList(); } });
+  const requests = button('Requests', () => { if (!locked()) void showRequests(); }); requests.hidden = true;
+  nav.append(players, pods, requests);
+  const status = node('p', '', 'nearby-status'); status.setAttribute('role', 'status');
+  const retry = button('Retry same request', () => void run(uncertain, true)); retry.hidden = true;
+  const discard = button('Discard draft and close', () => { allowClose = true; onBack?.(); }); discard.hidden = true;
+  const content = node('div', undefined, 'nearby-content'); panel.append(nav, status, retry, discard, content);
+  const dirty = () => !!compose?.text || !!compose?.privateLabel || [...replyDrafts.values()].some(Boolean);
+  function locked() {
+    if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
+    return false;
+  }
+  function controls() {
+    for (const el of panel.querySelectorAll('button,input,textarea,select')) {
+      if (el === retry) { el.disabled = busy; continue; }
+      if (el === discard) continue;
+      if (el.tagName === 'BUTTON') el.disabled = busy || !!uncertain && !el.dataset.reducing;
+      else if (el.tagName === 'SELECT' || el.type === 'checkbox') el.disabled = busy || !!uncertain;
+      else el.readOnly = busy || !!uncertain;
+    }
+  }
+  function draw(title, previous, focus = true) {
+    release(); release = () => {}; screen = { visit: ++visit, previous }; readEpoch++;
+    content.replaceChildren(); const heading = node('h3', title); heading.tabIndex = -1; content.append(heading);
+    if (!uncertain) { status.textContent = ''; retry.hidden = true; } discard.hidden = true;
+    players.setAttribute('aria-pressed', String(title === 'Players nearby')); pods.setAttribute('aria-pressed', String(title === 'Pods nearby'));
+    requests.setAttribute('aria-pressed', String(title === 'Requests'));
+    if (focus && !doc.hidden) heading.focus({ preventScroll: true });
+    return screen;
+  }
+  async function run(job, retrying = false) {
+    if (!job || !current() || busy || uncertain && !retrying && !job.reducing) return;
+    const view = screen; busy = true; controls(); status.textContent = retrying ? 'Checking the same request…' : 'Checking…';
+    try {
+      const data = await (retrying ? handle.retry() : job.send());
+      if (!current(view)) return;
+      uncertain = null; retry.hidden = true; busy = false; status.textContent = ''; controls(); job.done(data);
+    } catch (error) {
+      if (!current() || ['NEARBY_AUTH', 'NEARBY_STALE'].includes(error?.code)) { close(); onUnavailable?.(error?.code); return; }
+      if (!current(view)) return;
+      if (error?.code === 'NEARBY_UNKNOWN') { uncertain = job; retry.hidden = false; }
+      status.textContent = error?.message || 'Nearby is unavailable. Try again.';
+    } finally { busy = false; if (current()) controls(); }
+  }
+  function field(form, label, value = '', multiline = false, maxLength) {
+    const group = node('label', label, 'select-field'), input = node(multiline ? 'textarea' : 'input');
+    input.id = 'nearby-field-' + ++sequence; group.htmlFor = input.id; input.value = value; input.required = true;
+    if (maxLength) input.maxLength = maxLength; if (multiline) input.rows = 4;
+    group.append(input); form.append(group); return input;
+  }
+  function form(title, submitLabel, action) {
+    const el = node('form'); el.setAttribute('aria-label', title); let composing = false;
+    el.addEventListener('compositionstart', () => { composing = true; }); el.addEventListener('compositionend', () => { composing = false; });
+    el.addEventListener('submit', event => { event.preventDefault(); if (!composing && current() && !locked()) action(); });
+    const submit = node('button', submitLabel, 'primary-action'); submit.type = 'submit'; content.append(el); return { el, submit };
+  }
+  function showTime(parent, plan) {
+    parent.append(node('strong', plan.title), node('p', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: plan.timeZone }).format(plan.startsAt) + ' · ' + plan.timeZone));
+  }
+  function focusButton(label) { if (!doc.hidden) [...content.querySelectorAll('button')].find(el => el.textContent === label)?.focus({ preventScroll: true }); }
+  async function showList(restore = false) {
+    const view = draw(kind === 'pod' ? 'Pods nearby' : 'Players nearby', onBack);
+    if (!areaId) { content.append(node('p', 'A playing area has not been saved. Nearby is unavailable until an area is chosen.')); return; }
+    content.append(node('p', 'Playing area: ' + areaId.replace(/^fixture-/, '').replaceAll('-', ' ') + ' · Fictional local preview', 'nearby-help'));
+    const filters = node('div', undefined, 'nearby-filters');
+    for (const [key, legend, options] of [['deckExpectations', 'Deck expectations', deckOptions], ['availability', 'Usually free', timeOptions]]) {
+      const group = node('fieldset'); group.append(node('legend', legend));
+      for (const [value, label] of options) {
+        const holder = node('label'), input = node('input'); input.type = 'checkbox'; input.checked = preferences[key].includes(value);
+        input.addEventListener('change', () => { preferences[key] = options.map(([tag]) => tag).filter(tag => [...group.querySelectorAll('input')].find(el => el.value === tag)?.checked); void load(); });
+        input.value = value; holder.append(input, doc.createTextNode(label)); group.append(holder);
+      }
+      filters.append(group);
+    }
+    const list = node('div', undefined, 'nearby-cards'); content.append(filters, list);
+    async function load() {
+      const epoch = ++readEpoch, type = kind; list.setAttribute('aria-busy', 'true');
+      try {
+        const data = await handle.browse(type, areaId, structuredClone(preferences));
+        if (!current(view) || epoch !== readEpoch) return;
+        const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
+        for (const row of rows) {
+          const card = node('article', undefined, 'nearby-card'); card.dataset.listingId = row.listingId;
+          card.append(node('h4', row.displayName), node('p', row.introduction));
+          const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
+          if (!row.reasons.length) reasons.append(node('li', 'No shared preferences.'));
+          card.append(reasons);
+          if (requestEnabled) card.append(button('Challenge', () => {
+            if (locked()) return;
+            listScroll = (root.closest('.competition-content') ?? root).scrollTop;
+            selectedCard = { ...structuredClone(row), kind: type, areaId }; compose = null; showChoices();
+          }, 'secondary-action'));
+          list.append(card);
+        }
+        if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
+        if (restore) {
+          const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
+          card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = listScroll;
+        }
+      } catch (error) { if (current(view) && epoch === readEpoch) status.textContent = error.message; }
+      finally { if (current(view)) list.removeAttribute('aria-busy'); }
+    }
+    await load();
+  }
+  function showChoices(mode) {
+    draw('Challenge ' + selectedCard.displayName, () => showList(true));
+    content.append(node('p', 'Choose how you would like to play.'));
+    content.append(button('Set up a game', () => beginCompose('arrange'), 'nearby-choice'), node('p', 'Ask if they would like to play and work out when.', 'nearby-help'),
+      button('Invite to a planned game', () => beginCompose('planned'), 'nearby-choice'), node('p', 'Choose one of your existing scheduled games.', 'nearby-help'));
+    if (mode) focusButton(mode === 'planned' ? 'Invite to a planned game' : 'Set up a game');
+  }
+  function beginCompose(mode) {
+    compose = { requestId: createId(), mode, sender: { kind: 'self' }, privateLabel: '', representationLabel: '', text: '', plan: null };
+    if (mode === 'planned') void choosePlan(() => showChoices('planned')); else showCompose();
+  }
+  async function getPods() { if (!memberships) memberships = (await handle.memberships()).pods; return memberships; }
+  function showCompose(focusLabel) {
+    const draft = compose, view = draw(draft.mode === 'planned' ? 'Invite to a planned game' : 'Set up a game', () => showChoices(draft.mode));
+    content.append(node('p', 'To: ' + selectedCard.displayName));
+    const entry = form('Prepare a Nearby request', 'Review request', () => {
+      if (draft.sender.kind === 'pod' && !draft.sender.podId || draft.mode === 'planned' && !draft.plan) { status.textContent = 'Choose the Pod and planned game first.'; return; }
+      const body = { requestId: draft.requestId, sender: { ...draft.sender }, target: { kind: selectedCard.kind, areaId: selectedCard.areaId,
+        listingId: selectedCard.listingId, publicationRevision: selectedCard.publicationRevision }, mode: draft.mode,
+        privateLabel: normalized(draft.privateLabel), text: draft.text,
+        ...(draft.sender.kind === 'pod' ? { representationLabel: normalized(draft.representationLabel) } : {}), ...(draft.plan ? { plan: { ...draft.plan } } : {}) };
+      if (!body.privateLabel || [...body.privateLabel].length > 24 || !body.text.trim() || new TextEncoder().encode(body.text).length > 8192) { status.textContent = 'Enter your private name and a message of at most 8192 bytes.'; return; }
+      void run({ send: () => handle.preview(body), done: data => data.request ? showRequest(data.request) : showReview(Object.freeze(structuredClone(body)), data.preview) });
+    });
+    const asLabel = node('label', 'Send as', 'select-field'), as = node('select'); asLabel.append(as); entry.el.append(asLabel);
+    as.setAttribute('aria-label', 'Send as');
+    as.append(new Option('Just me', 'self'), new Option('A Pod I own', 'pod')); as.value = draft.sender.kind;
+    const podFields = node('div'); entry.el.append(podFields);
+    async function podSelector() {
+      podFields.replaceChildren(); if (draft.sender.kind !== 'pod') return;
+      const rows = await getPods(); if (!current(view)) return;
+      const label = node('label', 'Pod to represent', 'select-field'), select = node('select'); select.required = true;
+      select.setAttribute('aria-label', 'Pod to represent');
+      select.append(new Option('Choose a Pod', '')); for (const row of rows) select.append(new Option(row.name, row.id)); select.value = draft.sender.podId ?? ''; label.append(select); podFields.append(label);
+      const name = field(podFields, 'Pod name shown in this request', draft.representationLabel, false, 64);
+      name.addEventListener('input', () => { draft.representationLabel = name.value; });
+      select.addEventListener('change', () => { const podId = select.value; if (!podId) { draft.sender = { kind: 'pod' }; return; }
+        void run({ send: () => handle.pod(podId), done: data => {
+          if (data.ownerId !== data.me || data.ownershipNeedsReview) { draft.sender = { kind: 'pod' }; select.value = ''; status.textContent = 'Only the current Pod owner can send as this Pod.'; return; }
+          draft.sender = { kind: 'pod', podId }; if (draft.plan && draft.plan.podId !== podId) { draft.plan = null; draft.planLabel = ''; showCompose(); }
+        } });
+      });
+    }
+    as.addEventListener('change', () => { draft.sender = { kind: as.value }; void podSelector().catch(error => { if (current(view)) status.textContent = error.message; }); });
+    if (draft.sender.kind === 'pod') void podSelector().catch(error => { if (current(view)) status.textContent = error.message; });
+    const name = field(entry.el, 'Your private name', draft.privateLabel, false, 48); name.autocomplete = 'nickname';
+    name.addEventListener('input', () => { draft.privateLabel = name.value; });
+    const message = field(entry.el, 'Message', draft.text, true, 8192); message.addEventListener('input', () => { draft.text = message.value; });
+    if (draft.mode === 'planned') { if (draft.planLabel) content.append(node('p', 'Selected game: ' + draft.planLabel)); content.append(button(draft.plan ? 'Change planned game' : 'Choose a planned game', () => { if (!locked()) void choosePlan(); })); }
+    entry.el.append(entry.submit); controls();
+    if (focusLabel) focusButton(focusLabel);
+  }
+  async function choosePlan(previous = () => showCompose(compose.plan ? 'Change planned game' : 'Choose a planned game')) {
+    planReader?.close(); planReader = null;
+    const view = draw('Choose a planned game', previous), choices = node('div'); content.append(choices);
+    try {
+      const rows = await getPods(); if (!current(view)) return;
+      if (!rows.length) { choices.append(node('p', 'You have no Pod plans to choose from. Go Back to set up a game instead.')); return; }
+      const label = node('label', 'Plan Pod', 'select-field'), select = node('select'); label.append(select); choices.append(label);
+      select.setAttribute('aria-label', 'Plan Pod');
+      select.append(new Option('Choose a Pod', ''));
+      for (const row of rows.filter(row => compose.sender.kind !== 'pod' || row.id === compose.sender.podId)) select.append(new Option(row.name, row.id));
+      const plans = node('div', undefined, 'nearby-cards'); choices.append(plans);
+      async function load(podId, cursor = null) {
+        if (!podId) return; const epoch = ++readEpoch; plans.setAttribute('aria-busy', 'true');
+        try {
+          let data;
+          if (cursor === null) { planReader?.close(); planReader = createPlanReader(podId); data = await planReader.opened; }
+          else data = await planReader.history({ cursor, limit: 20 });
+          if (!current(view) || epoch !== readEpoch) return;
+          plans.replaceChildren();
+          const candidates = data.data.entries.filter(row => row.kind === 'meetup' && row.isMine && !row.removed && row.content.status === 'scheduled');
+          for (const row of candidates) {
+            const item = node('article', undefined, 'nearby-card'); showTime(item, row.content);
+            item.append(button(row.content.title, () => { compose.plan = { podId, planId: row.id, planRevision: row.revision }; compose.planLabel = row.content.title; showCompose(); })); plans.append(item);
+          }
+          if (!candidates.length) plans.append(node('p', 'No scheduled games of yours on this page.'));
+          if (data.data.nextCursor) plans.append(button('Load older plans', () => void load(podId, data.data.nextCursor)));
+        } catch (error) { if (current(view)) status.textContent = error.message; }
+        finally { if (current(view)) plans.removeAttribute('aria-busy'); }
+      }
+      select.addEventListener('change', () => void load(select.value));
+      if (select.options.length === 2) { select.selectedIndex = 1; void load(select.value); }
+    } catch (error) { if (current(view)) status.textContent = error.message; }
+  }
+  function showReview(body, preview) {
+    draw('Review request', () => showCompose('Review request'));
+    content.append(node('p', 'To: ' + preview.recipientLabel), node('p', 'From: ' + (preview.representationLabel ?? preview.privateLabel)));
+    if (preview.representationLabel) content.append(node('p', 'Your private name: ' + preview.privateLabel));
+    if (preview.plan) showTime(content, preview.plan);
+    content.append(node('p', preview.text, 'pod-group-text'), node('p', 'Accepting starts a private discussion. It does not add members or reserve a seat.', 'nearby-help'));
+    content.append(button('Send request', () => void run({ send: () => handle.send(body), done: data => { compose = null; showRequest(data.request); } }), 'primary-action'));
+  }
+  async function showRequests(cursor = null, focusId) {
+    const view = draw('Requests', () => showList(true));
+    content.append(node('p', 'Incoming and outgoing private requests.', 'nearby-help'));
+    try {
+      const data = await handle.pending(cursor); if (!current(view)) return;
+      for (const request of data.requests) {
+        const card = node('article', undefined, 'nearby-card'), peer = request.role === 'sender' ? request.recipientLabel : request.senderLabel;
+        card.dataset.requestId = request.id;
+        card.append(node('h4', peer ?? 'Unavailable participant'), node('p', (request.role === 'sender' ? 'Outgoing · ' : 'Incoming · ') + statuses[request.status]),
+          button('Open request', () => void run({ send: () => handle.openRequest(request.id), done: result => showRequest(result.request) }))); content.append(card);
+      }
+      if (!data.requests.length) content.append(node('p', 'No requests on this page.'));
+      pageCursor = cursor;
+      if (data.nextCursor) content.append(button('More requests', () => { if (!locked()) void showRequests(data.nextCursor); }));
+      content.append(button('Refresh requests', () => { if (!locked()) void showRequests(); }));
+      if (focusId && !doc.hidden) [...content.querySelectorAll('article')].find(el => el.dataset.requestId === focusId)?.querySelector('button')?.focus({ preventScroll: true });
+    } catch (error) { if (current(view)) status.textContent = error.message; }
+  }
+  function showRequest(request) {
+    const view = draw('Private request', () => showRequests(pageCursor ?? null, request.id));
+    content.append(node('p', (request.role === 'sender' ? 'To: ' + (request.recipientLabel ?? 'Unavailable participant') : 'From: ' + (request.senderLabel ?? 'Unavailable participant'))), node('p', statuses[request.status], 'nearby-request-status'));
+    if (request.plan) showTime(content, request.plan);
+    else if (request.mode === 'planned') content.append(node('p', 'The planned game is no longer available. Your own history is kept.'));
+    const history = node('div', undefined, 'nearby-messages');
+    for (const message of [request.initial, ...request.replies].filter(Boolean)) {
+      const item = node('article'); item.append(node('strong', message.isMine ? 'You' : request.role === 'sender' ? request.recipientLabel ?? 'Participant' : request.senderLabel ?? 'Participant'), node('p', message.text, 'pod-group-text')); history.append(item);
+    }
+    content.append(history);
+    const actions = node('div', undefined, 'nearby-actions'); content.append(actions);
+    const mutate = operation => { const body = { id: request.id, expectedRevision: request.revision, operationId: createId() };
+      void run({ reducing: operation === 'decline', send: () => handle[operation](body), done: data => showRequest(data.request) }); };
+    if (request.canAccept) actions.append(button('Accept', () => mutate('accept'), 'primary-action'));
+    if (request.canDecline) { const decline = button('Decline', () => mutate('decline')); decline.dataset.reducing = 'yes'; actions.append(decline); }
+    if (request.canBlock) { const block = button('Block', () => void run({ reducing: true, send: () => handle.block(request.id), done: () => {
+      replyDrafts.delete(request.id); void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
+    } })); block.dataset.reducing = 'yes'; actions.append(block); }
+    actions.append(button('Refresh request', () => void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) })));
+    if (request.canReply) {
+      const entry = form('Reply privately', 'Reply', () => {
+        const text = input.value; if (!text.trim() || new TextEncoder().encode(text).length > 8192) { status.textContent = 'A reply can contain at most 8192 bytes.'; return; }
+        const body = { id: request.id, expectedRevision: request.revision, operationId: createId(), text };
+        void run({ send: () => handle.reply(body), done: data => { replyDrafts.delete(request.id); showRequest(data.request); } });
+      });
+      const input = field(entry.el, 'Reply', replyDrafts.get(request.id) ?? '', true, 8192); input.addEventListener('input', () => replyDrafts.set(request.id, input.value)); entry.el.append(entry.submit);
+      const viewport = win?.visualViewport, scroller = root.closest('.competition-content') ?? root;
+      const anchor = () => { if (!current(view) || doc.activeElement !== input || doc.hidden) return;
+        const bottom = Math.min(scroller.getBoundingClientRect().bottom, viewport ? viewport.offsetTop + viewport.height : win.innerHeight);
+        const overflow = entry.submit.getBoundingClientRect().bottom - bottom + 16; if (overflow > 0) scroller.scrollTop += overflow; };
+      input.addEventListener('focus', anchor); viewport?.addEventListener('resize', anchor); release = () => { input.removeEventListener('focus', anchor); viewport?.removeEventListener('resize', anchor); };
+    } else if (replyDrafts.get(request.id)) {
+      const draft = field(content, 'Your unsent reply', replyDrafts.get(request.id), true); draft.readOnly = true;
+      content.append(button('Discard reply draft', () => { replyDrafts.delete(request.id); showRequest(request); }));
+    }
+    if (request.replyLimitReached) content.append(node('p', 'This request has reached its 40-reply limit.'));
+    controls();
+  }
+  function back() { if (!current()) return false; if (locked()) return true; screen?.previous?.(); return true; }
+  function canClose() {
+    if (allowClose || !dirty() && !uncertain && !busy) return true;
+    status.textContent = uncertain ? 'A request may already have worked. Retry it, or discard this device’s draft and close.' : 'Your unsent draft is still here. Use Back to keep it, or discard it and close.';
+    discard.hidden = false; discard.focus({ preventScroll: true }); return false;
+  }
+  function close() { if (closed) return; closed = true; readEpoch++; release(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
+  const ready = (async () => {
+    try {
+      const capability = await handle.opened; if (!current() || !capability) { onUnavailable?.(); return; }
+      const data = await handle.profile(); if (!current()) return;
+      profile = data.profile; areaId = profile.areaId; preferences = { deckExpectations: [...profile.deckExpectations], availability: [...profile.availability] };
+      const requestCapability = await handle.requestCapability(); if (!current()) return;
+      requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled; await showList();
+    } catch (error) { if (current()) { status.textContent = error.message; onUnavailable?.(error.code); } }
+  })();
+  return { ready, close, back, canClose, hasDrafts: dirty };
+}

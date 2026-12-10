@@ -1,0 +1,152 @@
+const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
+  NEARBY_INPUT: 'Check the request details.', NEARBY_BUSY: 'Finish or retry the current request first.',
+  NEARBY_CONFLICT: 'The details changed. Go Back and review them again.', NEARBY_FULL: 'This request has reached its reply limit.',
+  NEARBY_UNKNOWN: 'The change may have worked. Retry the same request to check.', NEARBY_UNAVAILABLE: 'Nearby is unavailable. Try again.' };
+const failure = code => Object.assign(new Error(messages[code]), { code });
+const fail = () => { throw failure('NEARBY_UNAVAILABLE'); };
+const plain = value => value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
+const exact = (value, keys) => plain(value) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
+const integer = value => Number.isSafeInteger(value) && value >= 0;
+const area = value => typeof value === 'string' && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value) && value.length <= 64;
+const listing = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
+const pod = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
+const id = value => typeof value === 'string' && /^nearby_request_[a-f0-9]{64}$/.test(value);
+const text = (value, max, empty = false) => typeof value === 'string' && (empty || !!value.trim()) && value.length <= max;
+const tags = (value, allowed) => Array.isArray(value) && value.length <= allowed.length && new Set(value).size === value.length && value.every(tag => allowed.includes(tag));
+const decks = ['precon', 'upgraded', 'high-power'], times = ['fri-evening', 'sat-afternoon', 'sun-afternoon'];
+function profile(value) {
+  if (!exact(value, ['revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
+    || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
+    || value.areaId !== null && !area(value.areaId) || !text(value.displayName, 64, true) || !text(value.introduction, 160, true)
+    || !tags(value.deckExpectations, decks) || !tags(value.availability, times)) fail();
+  return value;
+}
+function publicRows(value) {
+  if (!Array.isArray(value) || value.length > 12) fail();
+  const seen = new Set();
+  for (const row of value) {
+    if (!exact(row, ['listingId', 'publicationRevision', 'displayName', 'introduction', 'reasons']) || !listing(row.listingId) || seen.has(row.listingId)
+      || !integer(row.publicationRevision) || row.publicationRevision < 1 || !text(row.displayName, 64) || !text(row.introduction, 160, true)
+      || !Array.isArray(row.reasons) || row.reasons.length > 2 || !row.reasons.every(reason => text(reason, 320))) fail();
+    seen.add(row.listingId);
+  }
+  return value;
+}
+function message(value) {
+  if (!exact(value, ['id', 'text', 'createdAt', 'isMine']) || !text(value.id, 100) || !text(value.text, 8192)
+    || new TextEncoder().encode(value.text).length > 8192 || !integer(value.createdAt) || typeof value.isMine !== 'boolean') fail();
+}
+function plan(value) {
+  if (value !== null && (!exact(value, ['planId', 'planRevision', 'title', 'startsAt', 'timeZone', 'status'])
+    || !/^plan_[a-f0-9]{64}$/.test(value.planId) || !integer(value.planRevision) || value.planRevision < 1
+    || !text(value.title, 160) || !integer(value.startsAt) || !text(value.timeZone, 100) || value.status !== 'scheduled')) fail();
+}
+function request(value, summary = false) {
+  const keys = ['id', 'revision', 'role', 'status', 'mode', 'senderLabel', 'recipientLabel'];
+  if (!exact(value, [...keys, ...(summary ? ['createdAt'] : ['initial', 'replies', 'plan', 'canAccept', 'canDecline', 'canReply', 'canBlock', 'replyLimitReached'])])
+    || !id(value.id) || !integer(value.revision) || value.revision < 1 || !['sender', 'recipient'].includes(value.role)
+    || !['pending', 'accepted', 'declined', 'unavailable'].includes(value.status) || !['arrange', 'planned'].includes(value.mode)
+    || ![value.senderLabel, value.recipientLabel].every(label => label === null || text(label, 64))) fail();
+  if (summary) { if (!integer(value.createdAt)) fail(); return value; }
+  if (value.initial !== null) message(value.initial);
+  if (!Array.isArray(value.replies) || value.replies.length > 40) fail(); value.replies.forEach(message);
+  if (!['canAccept', 'canDecline', 'canReply', 'canBlock', 'replyLimitReached'].every(key => typeof value[key] === 'boolean')) fail();
+  plan(value.plan);
+  return value;
+}
+const known = new Map(Object.entries({
+  400: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT', 'INVALID_JSON', 'ACCOUNT_INPUT', 'GROUP_CONTENT_INPUT'],
+  401: ['ACCOUNT_AUTH_REQUIRED'], 403: ['NEARBY_REQUEST_FORBIDDEN', 'NEARBY_FORBIDDEN', 'POD_OWNER_REQUIRED', 'COMPETITION_ACCESS', 'IDENTITY_CLOSED'],
+  404: ['NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_REQUEST_DISABLED', 'NEARBY_UNAVAILABLE', 'COMPETITION_NOT_FOUND', 'POD_DELETED'],
+  409: ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_LIMIT', 'NEARBY_CONFLICT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT', 'GROUP_CONTENT_LIMIT', 'POD_OWNERSHIP_REVIEW_REQUIRED'],
+  413: ['BODY_TOO_LARGE'], 415: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT'], 429: ['NEARBY_REQUEST_RATE_LIMIT', 'NEARBY_RATE_LIMIT'],
+  503: ['NEARBY_REQUEST_STORAGE', 'NEARBY_REQUEST_SAVE_UNKNOWN', 'NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_STORAGE', 'NEARBY_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE', 'GROUP_REGISTRY_STORAGE', 'GROUP_CONTENT_STORAGE'],
+}).map(([status, codes]) => [Number(status), new Set(codes)]));
+
+// A Nearby visit owns its actual account lease and one frozen uncertain write.
+// Discovery, request and optional membership reads share no global account state.
+export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl } = {}) {
+  let active;
+  const fields = ['uid', 'targetAccountId', 'sessionKey', 'hostEpoch', 'profileEpoch', 'viewGeneration'];
+  const retire = state => { if (!state) return; state.controller.abort(); state.attempt = null; if (active === state) active = null; };
+  const current = state => { try { return active === state && isAccountAccessCurrent(state.lease) === true && fields.every(key => state.lease[key] === state.pinned[key]); } catch { return false; } };
+  const check = state => { if (!current(state)) { retire(state); throw failure('NEARBY_STALE'); } };
+  async function dispatch(state, call, retry = false) {
+    check(state);
+    if (call.mutation && (state.busy || state.attempt && !retry && !call.reduce)) throw failure('NEARBY_BUSY');
+    const previousAttempt = state.attempt;
+    const wasUncertain = retry && previousAttempt === call;
+    if (call.mutation) { state.busy = true; state.attempt = call; }
+    let sent = false, definitive = false;
+    try {
+      const token = await getAccountToken(state.lease); check(state);
+      if (typeof token !== 'string' || !token.trim()) { retire(state); throw failure('NEARBY_AUTH'); }
+      sent = true;
+      const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
+        headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}) }, ...(call.body ? { body: call.body } : {}) });
+      check(state); const raw = await response.text(); check(state); if (raw.length > 1024 * 1024) fail();
+      const result = JSON.parse(raw);
+      if (!response.ok) {
+        const code = exact(result, ['error']) && exact(result.error, ['code', 'message']) && known.get(response.status)?.has(result.error.code) ? result.error.code : null;
+        definitive = !!code && response.status >= 400 && response.status < 500;
+        if (call.capability && response.status === 404 && code) return null;
+        if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED'].includes(code)) { retire(state); throw failure(code === 'ACCOUNT_AUTH_REQUIRED' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
+        throw failure(response.status === 409 ? code === 'NEARBY_REQUEST_LIMIT' ? 'NEARBY_FULL' : 'NEARBY_CONFLICT' : 'NEARBY_UNAVAILABLE');
+      }
+      if (response.status !== 200) fail();
+      let data = result;
+      if (call.capability) { if (!exact(result, ['enabled', 'syntheticOnly']) || result.enabled !== true || result.syntheticOnly !== true) fail(); }
+      else if (call.envelope !== false) { if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== state.pinned.targetAccountId) fail(); data = result.data; }
+      call.validate?.(data);
+      if (call.mutation) state.attempt = null;
+      return structuredClone(data);
+    } catch (cause) {
+      if (!current(state)) { retire(state); throw failure(cause?.code === 'NEARBY_AUTH' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
+      if (call.mutation && (wasUncertain || sent && !definitive)) throw failure('NEARBY_UNKNOWN');
+      if (call.mutation) state.attempt = previousAttempt && previousAttempt !== call ? previousAttempt : null;
+      throw cause?.code?.startsWith('NEARBY_') ? cause : failure('NEARBY_UNAVAILABLE');
+    } finally { if (call.mutation) state.busy = false; }
+  }
+  return { close() { retire(active); }, open() {
+    retire(active); const lease = getAccountAccess();
+    if (lease?.status !== 'authorized' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(lease.targetAccountId) || !lease.sessionKey
+      || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(integer)) throw failure('NEARBY_AUTH');
+    const state = { lease, pinned: Object.fromEntries(fields.map(key => [key, lease[key]])), controller: new AbortController(), attempt: null, busy: false }; active = state;
+    const call = (path, body, options = {}) => {
+      const fixed = body === undefined ? undefined : JSON.stringify(structuredClone(body));
+      if (fixed && new TextEncoder().encode(fixed).length > 32 * 1024) return Promise.reject(failure('NEARBY_INPUT'));
+      return dispatch(state, Object.freeze({ path, method: body === undefined ? 'GET' : 'POST', body: fixed, ...options }));
+    };
+    const requestCall = (operation, input, mutation = false) => { const body = structuredClone(input); return call('/api/community/nearby/requests/' + operation, body, { mutation, reduce: ['decline', 'block'].includes(operation), validate: data => {
+      if (operation === 'block') { if (!exact(data, ['blocked', 'id']) || data.blocked !== true || data.id !== body.id) fail(); }
+      else if (operation === 'preview') {
+        if (!plain(data) || !plain(data.preview) || typeof data.preview.alreadySent !== 'boolean') fail();
+        if (data.preview.alreadySent) { if (!exact(data, ['preview', 'request']) || !exact(data.preview, ['mode', 'alreadySent'])) fail(); request(data.request); }
+        else {
+          if (!exact(data, ['preview']) || !exact(data.preview, ['id', 'mode', 'privateLabel', 'representationLabel', 'recipientLabel', 'text', 'plan', 'alreadySent'])
+            || !id(data.preview.id) || data.preview.mode !== body.mode || data.preview.privateLabel !== body.privateLabel || data.preview.text !== body.text
+            || data.preview.representationLabel !== (body.representationLabel ?? null) || !text(data.preview.recipientLabel, 64)) fail();
+          plan(data.preview.plan);
+          if (body.mode === 'planned' ? !data.preview.plan || data.preview.plan.planId !== body.plan.planId || data.preview.plan.planRevision !== body.plan.planRevision : data.preview.plan !== null) fail();
+        }
+      } else if (operation === 'pending') {
+        if (!exact(data, ['requests', 'nextCursor']) || !Array.isArray(data.requests) || data.requests.length > body.limit
+          || data.nextCursor !== null && !text(data.nextCursor, 1600)) fail(); data.requests.forEach(row => request(row, true));
+      } else { if (!exact(data, ['request'])) fail(); request(data.request); if (body.id && data.request.id !== body.id) fail(); }
+    } }); };
+    return { opened: call('/api/community/nearby/capability', undefined, { capability: true }), isCurrent: () => current(state), close: () => retire(state),
+      hasUncertain: () => current(state) && !!state.attempt, retry: () => { check(state); if (!state.attempt) throw failure('NEARBY_INPUT'); return dispatch(state, state.attempt, true); },
+      requestCapability: () => call('/api/community/nearby/requests/capability', undefined, { capability: true }),
+      profile: () => call('/api/community/nearby/profile', undefined, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }),
+      browse: (kind, areaId, preferences) => call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, { validate: data => {
+        const key = kind === 'pod' ? 'pods' : 'players'; if (!exact(data, [key])) fail(); publicRows(data[key]); } }),
+      preview: body => requestCall('preview', body), send: body => requestCall('send', body, true),
+      pending: (cursor = null) => requestCall('pending', { limit: 8, cursor }), openRequest: id => requestCall('open', { id }),
+      accept: body => requestCall('accept', body, true), decline: body => requestCall('decline', body, true), reply: body => requestCall('reply', body, true), block: id => requestCall('block', { id }, true),
+      memberships: () => call('/api/competitions/mine', undefined, { envelope: false, validate: data => {
+        if (!exact(data, ['pods', 'tournaments']) || !Array.isArray(data.pods) || data.pods.length > 100 || !data.pods.every(row => pod(row.id) && text(row.name, 80))) fail(); } }),
+      pod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/competitions/pod/' + podId, undefined, { envelope: false, validate: data => {
+        if (!plain(data) || data.id !== podId || !text(data.me, 110) || !Array.isArray(data.members) || !text(data.name, 80)) fail(); } }); },
+    };
+  } };
+}

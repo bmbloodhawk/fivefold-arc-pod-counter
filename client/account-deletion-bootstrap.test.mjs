@@ -97,6 +97,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     exportAccountButton: element(), deleteAccountButton: element(), signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     awardProfileEpoch: 0, profileLoadAttempt: 0, pendingSignInReturn: null, signOutInFlight: false, signOutAttempt: null, homeAccountSignedIn: true,
     privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
+    nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
     createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     registration: { hasCapturedSession: () => false, retire() {} },
     document: { createElement: () => element() },

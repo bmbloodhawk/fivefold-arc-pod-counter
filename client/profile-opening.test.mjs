@@ -14,6 +14,7 @@ function installPersonalGate(context) {
   const sessionKey = Object.freeze({}); let access = 'authorized';
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
     homeAccountSignedIn: false, privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null,
+    nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),

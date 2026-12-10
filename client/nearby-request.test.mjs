@@ -1,0 +1,68 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createNearbyRequest } from './nearby-request.mjs';
+
+const lease = () => ({ status: 'authorized', uid: 'fixture', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
+const target = { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_peer', publicationRevision: 1 };
+const input = () => ({ requestId: 'frozen_request_1', sender: { kind: 'self' }, target, mode: 'arrange', privateLabel: 'Alex', text: 'Play a game?' });
+const row = { id: 'nearby_request_' + 'a'.repeat(64), revision: 1, role: 'sender', status: 'pending', mode: 'arrange', senderLabel: 'Alex', recipientLabel: 'Nico',
+  initial: { id: 'initial_' + 'a'.repeat(64), text: 'Play a game?', createdAt: 1000, isMine: true }, replies: [], plan: null,
+  canAccept: false, canDecline: false, canReply: false, canBlock: true, replyLimitReached: false };
+function fixture() {
+  let current = lease(), respond = () => new Response(JSON.stringify({ enabled: true, syntheticOnly: true })); const calls = [];
+  const requests = createNearbyRequest({ getAccountAccess: () => current, isAccountAccessCurrent: value => value === current,
+    getAccountToken: async () => 'fixture-token', fetchImpl: async (path, init) => { calls.push({ path, init }); return respond(path, init); } });
+  return { requests, calls, retire() { current = lease(); }, respond(fn) { respond = fn; } };
+}
+test('Nearby pins the actual lease, sends captured target header, and retirement aborts its handle', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  assert.equal(f.calls[0].init.headers['x-account-target'], 'acct_viewer');
+  assert.equal(f.calls[0].init.cache, 'no-store'); assert.equal(f.calls[0].init.credentials, 'omit');
+  f.retire(); await assert.rejects(handle.profile(), { code: 'NEARBY_STALE' });
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].init.signal.aborted, true);
+});
+test('uncertain Send freezes its exact ID/body and retries without regenerating or retargeting', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened; let lose = true;
+  f.respond(() => { if (lose) { lose = false; throw new Error('lost ACK'); } return new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { request: row } })); });
+  const body = input(); await assert.rejects(handle.send(body), { code: 'NEARBY_UNKNOWN' }); body.text = 'Changed';
+  assert.equal(handle.hasUncertain(), true); assert.equal((await handle.retry()).request.status, 'pending');
+  assert.equal(f.calls[1].init.body, f.calls[2].init.body); assert.equal(JSON.parse(f.calls[2].init.body).text, 'Play a game?');
+});
+test('public rows reject private fields, missing revision and over-limit responses', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  for (const players of [[{ listingId: 'nl_peer', displayName: 'Nico', introduction: '', reasons: [] }],
+    [{ listingId: 'nl_peer', publicationRevision: 1, displayName: 'Nico', introduction: '', reasons: [], accountId: 'acct_PRIVATE' }], Array(13).fill({})]) {
+    f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { players } })));
+    await assert.rejects(handle.browse('player', 'fixture-salem', { deckExpectations: [], availability: [] }), { code: 'NEARBY_UNAVAILABLE' });
+  }
+});
+test('wrong account envelope and late response after account change cannot expose a request', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_other', data: { request: row } })));
+  await assert.rejects(handle.openRequest(row.id));
+  f.respond(() => { f.retire(); return new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { request: row } })); });
+  await assert.rejects(handle.openRequest(row.id), { code: 'NEARBY_STALE' });
+});
+test('fresh and already-sent mounted preview shapes accept safe planned context and frozen input', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const body = { ...input(), mode: 'planned', plan: { podId: 'pod_host', planId: 'plan_' + 'b'.repeat(64), planRevision: 1 } };
+  const plan = { planId: body.plan.planId, planRevision: 1, title: 'Saturday Commander', startsAt: 1000, timeZone: 'America/Los_Angeles', status: 'scheduled' };
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { preview: { id: row.id, mode: 'planned', privateLabel: 'Alex', representationLabel: null,
+    recipientLabel: 'Nico', text: 'Play a game?', plan, alreadySent: false } } })));
+  const pending = handle.preview(body); body.text = 'Changed after dispatch';
+  assert.equal((await pending).preview.plan.title, 'Saturday Commander');
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { preview: { mode: 'arrange', alreadySent: true }, request: row } })));
+  assert.equal((await handle.preview(input())).request.id, row.id);
+});
+test('a refused permission reduction preserves the exact earlier uncertain attempt', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  f.respond(() => { throw new Error('lost send ACK'); });
+  await assert.rejects(handle.send(input()), { code: 'NEARBY_UNKNOWN' });
+  f.respond(() => new Response(JSON.stringify({ error: { code: 'NEARBY_REQUEST_CONFLICT', message: 'Changed' } }), { status: 409 }));
+  await assert.rejects(handle.decline({ id: row.id, expectedRevision: 1, operationId: 'decline_request_1' }), { code: 'NEARBY_CONFLICT' });
+  assert.equal(handle.hasUncertain(), true);
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { request: row } })));
+  await handle.retry();
+  assert.equal(f.calls.at(-1).path, '/api/community/nearby/requests/send');
+  assert.equal(f.calls.at(-1).init.body, f.calls[1].init.body);
+});
