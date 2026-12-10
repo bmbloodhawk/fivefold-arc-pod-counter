@@ -132,6 +132,8 @@ class NearbyRequestService {
     if (checks) checks.push(async () => {
       if (current) {
         for (const actor of Object.values(point.actors)) if (await this.history.isAccountAvailable(actor.accountId) !== true) throw requestMissing();
+        if (await this.blocks.blocks(point.actors.sender.accountId, point.actors.recipient.accountId)
+          || await this.blocks.blocks(point.actors.recipient.accountId, point.actors.sender.accountId)) throw requestMissing();
         for (const witness of evidence) {
           if (witness.plan) { if (!await this.registry.confirmNearbyPlan(witness.plan)) throw requestMissing(); }
           else {

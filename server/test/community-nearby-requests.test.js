@@ -326,6 +326,25 @@ test('native final account wait cannot release cached peer messages after peer e
   released.resolve(); await rejected;
 });
 
+for (const blocker of ['alice', 'bob']) test(`native final account wait rejects cached shared messages after ${blocker} blocks the peer`, async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob), body = { ...input, requestId: 'late_block_account_' + blocker, privateLabel: 'Alice private',
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } };
+  const sent = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  await service.accept('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 1, operationId: 'late_block_accept_1' });
+  const entered = gate(), released = gate(), original = f.history.existingAccount.bind(f.history); let count = 0;
+  t.after(() => released.resolve());
+  f.history.existingAccount = async subject => { const account = await original(subject); if (subject === 'nearby-bob' && ++count === 3) { entered.resolve(); await released.promise; } return account; };
+  const opening = service.open('nearby-bob', f.accounts.bob, { id: sent.id }), rejected = assert.rejects(opening, { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+  await entered.promise;
+  await service.block('nearby-' + blocker, f.accounts[blocker], { id: sent.id });
+  released.resolve(); await rejected;
+  const fresh = (await service.open('nearby-bob', f.accounts.bob, { id: sent.id })).data.request;
+  assert.equal(fresh.status, 'unavailable'); assert.equal(fresh.initial, null);
+});
+
 test('native planned preview rechecks original host after an awaited canonical plan read', async t => {
   const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
   const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
