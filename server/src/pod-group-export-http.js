@@ -8,6 +8,7 @@ import { capturePublicStory, wantsStoryRepresentation } from './pod-game-story.j
 import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
 import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
 import { captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
+import { captureOwnedNearbyRequest, nearbyRequestKind } from './community-nearby-request-values.js';
 
 const path = '/api/account/export/pod-content';
 const bodyLimit = 32 * 1024;
@@ -54,7 +55,7 @@ function cursorPosition(cursor, target) {
   const position = JSON.parse(Buffer.from(cursor.slice(4), 'base64url').toString('utf8'));
   if (!fields(position, ['version', 'targetAccountId', 'bucket', 'after'], ['phase'])) throw new TypeError();
   const { version, targetAccountId, bucket, after, phase } = position;
-  if (version !== 1 || Object.hasOwn(position, 'phase') && phase !== 'policy' || targetAccountId !== target || typeof bucket !== 'string' || !/^b_[a-f0-9]{2}$/.test(bucket)
+  if (version !== 1 || Object.hasOwn(position, 'phase') && !['policy', 'nearby'].includes(phase) || targetAccountId !== target || typeof bucket !== 'string' || !/^b_[a-f0-9]{2}$/.test(bucket)
     || after !== null && (typeof after !== 'string' || !/^ref_[a-f0-9]{64}$/.test(after)
       || after.slice(4, 6) !== bucket.slice(2))
     || cursor !== 'oe1.' + Buffer.from(JSON.stringify({ version, targetAccountId, bucket, after, ...(phase ? { phase } : {}) })).toString('base64url')) throw new TypeError();
@@ -62,6 +63,7 @@ function cursorPosition(cursor, target) {
 }
 
 function validEntry(entry) {
+  if (entry?.kind === nearbyRequestKind) return Boolean(captureOwnedNearbyRequest(entry));
   if (entry?.kind === podListingKind) return Boolean(captureOwnedPodListing(entry));
   if (entry?.kind === podToPlayerHandoffKind) return Boolean(captureOwnedPodToPlayerHandoff(entry));
   if (entry?.kind === podToPlayerContactKind) return Boolean(captureOwnedPodToPlayerConsent(entry));
@@ -111,11 +113,13 @@ function publicReceipt(value, target, limit, previous) {
     || !fields(result.data, ['entries', 'nextCursor'])) throw new TypeError();
   const { entries, nextCursor } = result.data;
   if (!Array.isArray(entries) || entries.length > limit
-    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === podListingKind
+    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === nearbyRequestKind
+      ? JSON.stringify([entry.kind, entry.id, entry.role]) : entry.kind === podListingKind
       ? JSON.stringify([entry.kind, entry.podId]) : entry.kind === 'plan-participation'
         ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
   const next = cursorPosition(nextCursor, target);
-  if (next && previous && (previous.phase && !next.phase || previous.phase === next.phase
+  const phaseRank = phase => phase === 'nearby' ? 2 : phase === 'policy' ? 1 : 0;
+  if (next && previous && (phaseRank(previous.phase) > phaseRank(next.phase) || previous.phase === next.phase
     && (next.bucket < previous.bucket || next.bucket === previous.bucket
       && (next.after === null || previous.after !== null && next.after <= previous.after)))) throw new TypeError();
   return result;

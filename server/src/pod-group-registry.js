@@ -14,7 +14,8 @@ import {
   playerToPodHandoffKind, playerToPodHandoffKey, friendlyPlanRevision, capturePlayerToPodHandoffScope, captureOwnedPlayerToPodHandoff,
   podToPodContactKind, podToPodHandoffKind, friendlyRepresentation, friendlyRequestId, friendlyRole,
 } from './pod-friendly-challenge-values.js';
-import { captureOwnedChallengePolicy, challengeGrant, challengeMemberId, challengePolicyKind, challengeRevision, eraseChallengePolicy, ownedChallengePolicy } from './pod-scoped-challenge-values.js';
+import { captureOwnedChallengePolicy, challengeGrant, challengeMemberId, challengePolicyKind, challengeRevision, eraseChallengePolicy, ownedChallengePolicy,
+  challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
 import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 import { podToPlayerChallengeKind, challengeLifecyclePod } from './pod-to-player-challenge-values.js';
@@ -25,6 +26,9 @@ import { attendanceCapacity, attendancePositive, attendanceLogistics, attendance
 import { captureStoryIntent, capturePublicStory, selectedStorySource } from './pod-game-story.js';
 import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
 import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
+import { NearbyRequests } from './community-nearby-request-store.js';
+import { nearbyRequestKind, captureNearbyRequestReference, nearbyRequestAuthorRoot, nearbyRequestPodRoot, nearbyAuthorRoot, nearbyPodRoot,
+  nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -52,6 +56,9 @@ const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key
 const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
+  if (input?.kind === nearbyRequestKind) {
+    try { return captureNearbyRequestReference(input); } catch { throw invalid(); }
+  }
   if (input?.kind === podListingKind) {
     try { return capturePodListingReference(input); } catch { throw invalid(); }
   }
@@ -113,8 +120,10 @@ const handoffKinds = [playerToPodHandoffKind, podToPodHandoffKind];
 const crossKinds = [friendlyChallengeKind, ...contactKinds];
 const privateChallengeKinds = [challengePolicyKind, podToPlayerChallengeKind, podToPlayerHandoffKind, podToPlayerContactKind, ...handoffKinds, ...crossKinds];
 const threadKinds = [friendlyChallengeKind, podToPlayerChallengeKind];
-const authorOf = value => privateChallengeKinds.includes(value.kind) ? policyAuthor(value.subjectKey) : author(value.ownerId);
-const lifecyclePod = value => value.kind === podToPlayerContactKind
+const authorOf = value => value.kind === nearbyRequestKind ? nearbyRequestAuthorRoot(value.ownerId)
+  : privateChallengeKinds.includes(value.kind) ? policyAuthor(value.subjectKey) : author(value.ownerId);
+const lifecyclePod = value => value.kind === nearbyRequestKind ? (nearbyRequestReferencePod(value) ? nearbyRequestPodRoot(nearbyRequestReferencePod(value)) : null)
+  : value.kind === podToPlayerContactKind
   ? value.role === 'recipient' ? value.sourcePodId : value.podId : challengeLifecyclePod(value);
 const challengeAccountPath = value => 'pod-challenge-contact-accounts-v1/' + value.podId + '/' + value.subjectKey + '.json';
 function contactAccountRecord(raw, key) {
@@ -204,6 +213,11 @@ function head(raw) {
 }
 function reference(raw, namespaceKey, bucket, key) {
   if (!referenceId(key) || bucketKey(key) !== bucket) throw corrupt();
+  if (nearbyAuthorRoot(namespaceKey) || nearbyPodRoot(namespaceKey) || raw?.kind === nearbyRequestKind) {
+    let value; try { value = captureNearbyRequestReference(raw); } catch { throw corrupt(); }
+    if (refKey(value) !== key || ![authorOf(value), lifecyclePod(value)].includes(namespaceKey)) throw corrupt();
+    return value;
+  }
   if (raw?.state === 'erased') {
     const cross = Object.hasOwn(raw, 'cross');
     if (!exact(raw, ['state', 'peer', 'binding', ...(cross ? ['cross'] : [])])
@@ -267,25 +281,25 @@ export function capturePodToPlayerChallengePage(accountId, input) {
 // Public continuation exposes only the requester's own target and physical position.
 // It is editable position data, never identity or access authority.
 const ownedCursorFor = (owner, position) => 'oe1.' + Buffer.from(JSON.stringify({
-  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after, ...(position.phase === 'policy' ? { phase: 'policy' } : {}),
+  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after, ...(['policy', 'nearby'].includes(position.phase) ? { phase: position.phase } : {}),
 })).toString('base64url');
 function ownedOptions(owner, input) {
   if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'includeReports'].includes(key))) throw invalid();
   const { limit = 20, cursor: token = null, includeReports = false } = input, key = author(owner);
   if (typeof includeReports !== 'boolean') throw invalid();
   options({ limit }, ['limit']);
-  if (token === null) return { limit, cursor: null, includeReports, policy: false };
+  if (token === null) return { limit, cursor: null, includeReports, policy: false, nearby: false };
   if (typeof token !== 'string' || token.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
   let position;
   try { position = JSON.parse(Buffer.from(token.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
-  const policy = position?.phase === 'policy';
-  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after', ...(policy ? ['phase'] : [])])
+  const policy = position?.phase === 'policy', nearby = position?.phase === 'nearby';
+  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after', ...(policy || nearby ? ['phase'] : [])])
     || position.version !== 1 || position.targetAccountId !== owner || ownedCursorFor(owner, position) !== token) throw invalid();
   // Reuse the existing namespace/position validator inside the registry only.
-  const namespace = policy ? policyAuthor(digest(owner)) : key;
+  const namespace = nearby ? nearbyRequestAuthorRoot(owner) : policy ? policyAuthor(digest(owner)) : key;
   const internal = cursorFor(namespace, position.bucket, position.after);
   cursor(internal, namespace);
-  return { limit, cursor: internal, includeReports, policy };
+  return { limit, cursor: internal, includeReports, policy, nearby };
 }
 function invitations(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 32) throw corrupt();
@@ -361,6 +375,7 @@ function confirmedAuthorLabels(authors, confirmed) {
 export class PodGroupRegistry {
   #point;
   #podListings;
+  #nearbyRequests;
   #accountContact;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
@@ -374,6 +389,7 @@ export class PodGroupRegistry {
     this.store = store; this.now = now; this.#point = new PodGroupStore({ store, now });
     this.#accountContact = new PodToPlayerContactStore({ store });
     this.#podListings = new PodPublicListings({ store });
+    this.#nearbyRequests = new NearbyRequests({ store });
   }
   async #change(path, change, check) {
     let expected;
@@ -399,7 +415,14 @@ export class PodGroupRegistry {
     const after = await this.#head(key);
     if (!after || after.state !== 'active' || !after.buckets[part]) throw closed();
   }
-  async #assertBoth(value) { await this.#assertOne(authorOf(value), value); await this.#assertOne(lifecyclePod(value), value); }
+  async #assertBoth(value) {
+    if (value.kind === nearbyRequestKind) {
+      await this.#available(author(value.ownerId));
+      const realPod = nearbyRequestReferencePod(value); if (realPod) await this.#available(realPod);
+    }
+    await this.#assertOne(authorOf(value), value);
+    const podRoot = lifecyclePod(value); if (podRoot) await this.#assertOne(podRoot, value);
+  }
   async #enroll(key, value) {
     const id = refKey(value), part = bucketKey(id);
     await this.#change(headPath(key), current => {
@@ -420,10 +443,61 @@ export class PodGroupRegistry {
   async register(input) {
     const value = scope(input);
     const key = authorOf(value), podRoot = lifecyclePod(value);
-    await this.#available(key); await this.#available(podRoot);
-    await this.#enroll(key, value); await this.#enroll(podRoot, value);
+    if (value.kind === nearbyRequestKind) await this.assertNearbyRequestAvailable(value);
+    await this.#available(key); if (podRoot) await this.#available(podRoot);
+    await this.#enroll(key, value); if (podRoot) await this.#enroll(podRoot, value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
+  }
+  async assertNearbyRequestAvailable(input) {
+    const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
+    await this.#available(author(value.ownerId)); await this.#available(authorOf(value));
+    const realPod = nearbyRequestReferencePod(value);
+    if (realPod) { await this.#available(realPod); await this.#available(lifecyclePod(value)); }
+  }
+  async assertNearbyRequestOwn(input) {
+    const value = scope(input); if (value.kind !== nearbyRequestKind || value.purpose !== 'actor') throw invalid();
+    await this.#available(author(value.ownerId)); await this.#assertOne(authorOf(value), value);
+  }
+  async confirmNearbyRequest(input) {
+    const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
+    await this.#assertBoth(value);
+  }
+  async saveNearbyRequest(inputs, attempt, confirm) {
+    if (!Array.isArray(inputs) || inputs.length < 2 || inputs.length > 3 || typeof confirm !== 'function') throw invalid();
+    const refs = inputs.map(scope);
+    if (refs.some(ref => ref.kind !== nearbyRequestKind || ref.id !== attempt.next.id || ref.intentDigest !== attempt.next.intentDigest)) throw invalid();
+    const identities = values => values.map(ref => JSON.stringify(ref)).sort();
+    if (!isDeepStrictEqual(identities(refs), identities(nearbyRequestReferences(attempt.next)))) throw invalid();
+    for (const ref of refs) await this.assertNearbyRequestAvailable(ref);
+    await confirm();
+    for (const ref of refs) await this.register(ref);
+    return this.changeNearbyRequest(refs, attempt, confirm);
+  }
+  async changeNearbyRequest(inputs, attempt, confirm) {
+    if (!Array.isArray(inputs) || !inputs.length || inputs.length > 3 || typeof confirm !== 'function') throw invalid();
+    const refs = inputs.map(scope), reduce = attempt.operation?.operation === 'decline';
+    if (refs.some(ref => ref.kind !== nearbyRequestKind || ref.id !== attempt.next.id || ref.intentDigest !== attempt.next.intentDigest)) throw invalid();
+    const expected = nearbyRequestReferences(attempt.next).map(ref => JSON.stringify(ref)), supplied = refs.map(ref => JSON.stringify(ref));
+    if (new Set(supplied).size !== supplied.length || supplied.some(ref => !expected.includes(ref))
+      || !reduce && !isDeepStrictEqual([...supplied].sort(), [...expected].sort())) throw invalid();
+    const selected = reduce ? refs.filter(ref => ref.purpose === 'actor' && ref.role === attempt.role) : refs;
+    if (!selected.length) throw invalid();
+    const check = async () => { for (const ref of selected) await (reduce ? this.assertNearbyRequestOwn(ref) : this.#assertBoth(ref)); };
+    await check(); await confirm();
+    let saved, failure;
+    try { saved = await this.#nearbyRequests.commit(attempt.next.id, attempt); } catch (cause) { failure = cause; }
+    await confirm(); await check();
+    if (failure) throw failure;
+    return saved;
+  }
+  async listNearbyRequests(owner, input = {}) {
+    const limit = options(input, ['limit', 'cursor']); if (limit > 8) throw invalid();
+    const key = nearbyRequestAuthorRoot(owner);
+    await this.#available(author(owner)); await this.#available(key);
+    const page = await this.#list(key, input);
+    if (page.items.some(ref => ref.kind !== nearbyRequestKind || ref.ownerId !== owner)) throw corrupt();
+    await this.#available(author(owner)); await this.#available(key); return page;
   }
   async registerChallengePolicy(binding) {
     return this.register({ kind: challengePolicyKind, ...binding });
@@ -1742,22 +1816,95 @@ export class PodGroupRegistry {
     }
     return retained;
   }
+  async #nearbySource(id) {
+    const source = await io(() => this.store.read(scopePath('pod', id)));
+    if (!source || source.deleted) return null;
+    if (source.id !== id || source.kind !== 'pod' || source.schemaVersion !== 1 || !Number.isSafeInteger(source.version) || source.version < 1 || !plain(source.members)) throw corrupt();
+    return source;
+  }
+  async #nearbyOwned(value) {
+    if (value.purpose !== 'actor') return null;
+    await this.#assertBoth(value);
+    const point = await io(() => this.#nearbyRequests.read(value.id));
+    if (classifyNearbyRequestReference(point, value) !== 'matching' || !point.actors[value.role]) return null;
+    let actorSource = null, planWitness = null;
+    const actorPod = nearbyRequestReferencePod(value);
+    if (actorPod) { const source = await this.#nearbySource(actorPod); if (!source) return null; actorSource = { podId: actorPod, version: source.version }; }
+    if (point.plan) {
+      const plan = point.plan;
+      try {
+        const source = await this.#nearbySource(plan.podId), host = source?.members[plan.hostBinding.memberId];
+        await this.#available(author(plan.hostBinding.accountId));
+        const validRestriction = host?.scopedChallenge == null || exact(host.scopedChallenge, ['generation', 'restricted']) && typeof host.scopedChallenge.restricted === 'boolean';
+        if (host?.status === 'active' && host.kind === 'member' && host.identityId === plan.hostBinding.identityId && !host.scopedChallengeErased
+          && validRestriction && !challengeRestricted(host) && challengeMembershipEpoch(host) === plan.hostBinding.membershipEpoch
+          && challengeGeneration(host) === plan.hostBinding.restrictionGeneration) {
+          const observed = await this.resolvePublished(plan.podId, plan.planId, undefined, true);
+          if (observed?.scope.ownerId === plan.hostBinding.accountId && observed.entry.revision === plan.planRevision && observed.entry.content.status === 'scheduled'
+            && (!observed.attendanceHost || observed.attendanceHost.id === host.id && observed.attendanceHost.epoch === plan.hostBinding.membershipEpoch))
+            planWitness = { scope: observed.scope, placement: observed.placement, revision: plan.planRevision, source: { podId: plan.podId, version: source.version } };
+        }
+      } catch (cause) { if (![403, 404, 409].includes(cause?.status)) throw cause; }
+    }
+    const entry = ownedNearbyRequest(point, value, Boolean(planWitness));
+    await this.#assertBoth(value);
+    return entry ? { entry, revision: point.revision, actorSource, planWitness } : null;
+  }
+  async #nearbySourceRetained(witness) {
+    const path = scopePath('pod', witness.podId).slice(0, -5);
+    const [id, kind, deleted, version] = await io(() => Promise.all(['id', 'kind', 'deleted', 'version'].map(field => this.store.read(path + '/' + field + '.json'))));
+    if (id !== null && (id !== witness.podId || kind !== 'pod') || deleted !== null && typeof deleted !== 'boolean') throw corrupt();
+    return id === witness.podId && deleted !== true && version === witness.version;
+  }
+  async #finalizeNearbyOwned(candidate) {
+    const value = candidate.scope;
+    await this.#assertBoth(value);
+    let entry = candidate.entry;
+    if (candidate.planWitness) {
+      const plan = candidate.planWitness; let retained = false;
+      try {
+        await this.#assertBoth(plan.scope);
+        retained = await this.#nearbySourceRetained(plan.source) && await io(() => this.#point.reportSourceRevision(plan.scope, plan.placement)) === plan.revision;
+        await this.#assertBoth(plan.scope);
+      } catch (cause) { if (![403, 404, 409].includes(cause?.status)) throw cause; }
+      if (!retained) entry = { ...entry, plan: null };
+    }
+    if (candidate.actorSource && !await this.#nearbySourceRetained(candidate.actorSource)) return null;
+    const path = 'nearby-requests-v1/' + value.id;
+    const [id, state, revision, intent, fingerprint, account] = await io(() => Promise.all([
+      this.store.read(path + '/id.json'), this.store.read(path + '/state.json'), this.store.read(path + '/revision.json'),
+      this.store.read(path + '/intentDigest.json'), this.store.read(path + '/fingerprints/' + value.role + '.json'), this.store.read(path + '/actors/' + value.role + '/accountId.json'),
+    ]));
+    if (id !== value.id || !['active', 'survivor'].includes(state) || revision !== candidate.revision || intent !== value.intentDigest || fingerprint !== value.fingerprint || account !== value.ownerId) return null;
+    await this.#assertBoth(value); return entry;
+  }
   async prepareOwnedExport(owner, input = {}) {
-    const { includeReports, policy, ...captured } = ownedOptions(owner, input);
-    const ownerKey = digest(owner), policyKey = policyAuthor(ownerKey), key = policy ? policyKey : author(owner);
+    const { includeReports, policy, nearby, ...captured } = ownedOptions(owner, input);
+    const ownerKey = digest(owner), policyKey = policyAuthor(ownerKey), nearbyKey = nearbyRequestAuthorRoot(owner), key = nearby ? nearbyKey : policy ? policyKey : author(owner);
     return this.#withAuthor(owner, async () => {
-      const page = policy ? await this.#list(key, captured) : await this.listAuthor(owner, captured);
+      const page = policy || nearby ? await this.#list(key, captured) : await this.listAuthor(owner, captured);
       const candidates = [];
       // Validate continuation before retaining any request-local payload batch.
       let position = cursor(page.nextCursor, key);
       if (policy && position) position.phase = 'policy';
-      if (!policy && !position) {
-        const next = await this.#head(policyKey);
-        const first = next?.state === 'active' ? Object.keys(next.buckets)[0] : null;
-        if (first) position = { bucket: first, after: null, phase: 'policy' };
+      if (nearby && position) position.phase = 'nearby';
+      if (!position && !nearby) {
+        for (const [phase, nextKey] of (policy ? [['nearby', nearbyKey]] : [['policy', policyKey], ['nearby', nearbyKey]])) {
+          const next = await this.#head(nextKey), first = next?.state === 'active' ? Object.keys(next.buckets)[0] : null;
+          if (first) { position = { bucket: first, after: null, phase }; break; }
+        }
       }
       for (const candidate of page.items) {
         const value = scope(candidate);
+        if (nearby) {
+          if (value.kind !== nearbyRequestKind || value.ownerId !== owner) throw corrupt();
+          if (value.purpose === 'plan-source') continue;
+          try {
+            const saved = await this.#nearbyOwned(value);
+            if (saved && !candidates.some(candidate => candidate.scope.id === value.id && candidate.scope.role === value.role)) candidates.push({ scope: value, ...saved });
+          } catch (cause) { if (cause?.code !== 'GROUP_REGISTRY_CLOSED') throw cause; }
+          continue;
+        }
         if (policy) {
           if (!privateChallengeKinds.includes(value.kind) || value.subjectKey !== ownerKey) throw corrupt();
           if (value.kind === podToPlayerContactKind) {
@@ -1890,6 +2037,9 @@ export class PodGroupRegistry {
       const entries = [];
       for (const candidate of batch.candidates) {
         try {
+          if (candidate.scope.kind === nearbyRequestKind) {
+            const entry = await this.#finalizeNearbyOwned(candidate); if (entry) entries.push(entry); continue;
+          }
           if (candidate.scope.kind === podToPlayerContactKind) {
             const retained = await this.#withConsent(candidate.sender, candidate.recipient,
               () => this.#accountContact.isConsentRetained(candidate.scope, candidate));
@@ -1996,8 +2146,23 @@ export class PodGroupRegistry {
       return !row || row.state === 'closed' ? terminal() : row.state === 'closing' ? current : { ...row, state: 'closing' };
     }, head);
   }
-  async closeAuthor(owner) { const value = await this.#close(author(owner)); return { state: value.state }; }
-  async closePod(id) { const value = await this.#close(pod(id)); return { state: value.state }; }
+  async closeAuthor(owner) {
+    const value = await this.#close(author(owner)); await this.#close(policyAuthor(digest(owner))); await this.#close(nearbyRequestAuthorRoot(owner));
+    return { state: value.state };
+  }
+  async closePod(id) { const value = await this.#close(pod(id)); await this.#close(nearbyRequestPodRoot(id)); return { state: value.state }; }
+  async #forgetNearbyPeer(key, value) {
+    const peer = key === authorOf(value) ? lifecyclePod(value) : authorOf(value);
+    if (!peer) return;
+    const id = refKey(value), part = bucketKey(id);
+    await this.#change(bucketPath(peer, part), current => {
+      const row = bucket(current, peer, part);
+      if (!row || row.state !== 'active' || !row.refs[id]) return current;
+      if (!isDeepStrictEqual(row.refs[id], value)) throw corrupt();
+      const refs = { ...row.refs }; delete refs[id];
+      return Object.keys(refs).length ? { ...row, refs } : null;
+    }, raw => bucket(raw, peer, part));
+  }
   async #peerTombstone(key, id, origin, anchor, retireAnchor = false) {
     const part = bucketKey(id);
     const before = await this.#change(headPath(key), current => {
@@ -2064,6 +2229,11 @@ export class PodGroupRegistry {
     const selected = Object.keys(snapshot.refs || {}).slice(0, limit);
     for (const id of selected) {
       const value = snapshot.refs[id];
+      if (value.kind === nearbyRequestKind) {
+        const acknowledgement = await io(() => this.#nearbyRequests.erase(value));
+        if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
+        await this.#forgetNearbyPeer(key, value); continue;
+      }
       const cross = value.state === 'erased' ? value.cross : value.canonicalPodId ? crossAnchor(value) : null;
       if (cross) {
         await this.#eraseCross(key, id, value, cross);
@@ -2145,19 +2315,21 @@ export class PodGroupRegistry {
     return { erased: final.state === 'closed' };
   }
   async eraseAuthor(owner, input = {}) {
-    const key = author(owner), policyKey = policyAuthor(digest(owner));
+    const key = author(owner), policyKey = policyAuthor(digest(owner)), nearbyKey = nearbyRequestAuthorRoot(owner);
     options(input, ['limit']);
-    await this.#close(policyKey);
+    await this.#close(key); await this.#close(policyKey); await this.#close(nearbyKey);
     const current = await this.#erase(key, input);
-    return current.erased ? this.#erase(policyKey, input) : current;
+    if (!current.erased) return current;
+    const policy = await this.#erase(policyKey, input); return policy.erased ? this.#erase(nearbyKey, input) : policy;
   }
   async erasePod(id, input = {}) {
     const key = pod(id);
     options(input, ['limit']);
-    await this.#close(key);
+    const nearbyKey = nearbyRequestPodRoot(id);
+    await this.#close(key); await this.#close(nearbyKey);
     await io(() => this.#podListings.close(key));
     await io(() => closeMeetupAnnouncementPod(this.store, key));
-    return this.#erase(key, input);
+    const current = await this.#erase(key, input); return current.erased ? this.#erase(nearbyKey, input) : current;
   }
 
   async #list(key, input) {

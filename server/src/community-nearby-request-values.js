@@ -45,14 +45,16 @@ export function captureNearbyHost(value) {
   if (!keys(value, ['accountId', 'memberId', 'identityId', 'membershipEpoch', 'restrictionGeneration'], ['accountId', 'memberId', 'identityId', 'membershipEpoch'])
     || !nearbyAccountId(value.accountId) || typeof value.memberId !== 'string' || !/^member_[A-Za-z0-9_-]{1,93}$/.test(value.memberId)
     || typeof value.identityId !== 'string' || !/^identity_[A-Za-z0-9_-]{1,100}$/.test(value.identityId) || !revision(value.membershipEpoch)
-    || value.restrictionGeneration != null && !/^[a-f0-9]{32}$/.test(value.restrictionGeneration)) throw bad();
+    || value.restrictionGeneration != null && (typeof value.restrictionGeneration !== 'string' || !/^[a-f0-9]{32}$/.test(value.restrictionGeneration))) throw bad();
   return { accountId: value.accountId, memberId: value.memberId, identityId: value.identityId, membershipEpoch: value.membershipEpoch,
     restrictionGeneration: value.restrictionGeneration ?? null };
 }
 export function captureNearbyPlanSummary(value) {
-  if (!exact(value, ['title', 'startsAt', 'timeZone', 'status']) || typeof value.title !== 'string' || !value.title || value.title.length > 160
-    || typeof value.startsAt !== 'string' || value.startsAt.length > 100 || typeof value.timeZone !== 'string' || !value.timeZone || value.timeZone.length > 100
+  const validText = (text, bytes) => typeof text === 'string' && text.trim().length > 0 && Buffer.byteLength(text, 'utf8') <= bytes && !/[\u0000-\u001f\u007f]/.test(text);
+  if (!exact(value, ['title', 'startsAt', 'timeZone', 'status']) || !validText(value.title, 160)
+    || !time(value.startsAt) || !validText(value.timeZone, 100) || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value.timeZone)
     || value.status !== 'scheduled') throw bad();
+  try { new Intl.DateTimeFormat('en', { timeZone: value.timeZone }); } catch { throw bad(); }
   return { title: value.title, startsAt: value.startsAt, timeZone: value.timeZone, status: value.status };
 }
 export function captureNearbyPlan(value) {
@@ -125,19 +127,33 @@ export function decodeNearbyRequest(raw) {
     const target = raw.target == null ? null : captureNearbyTarget(raw.target);
     const initial = raw.initial == null ? null : exact(raw.initial, ['text']) ? { text: captureGroupText(raw.initial.text) } : null;
     if (Boolean(actors.sender) !== Boolean(initial) || raw.initial != null && !initial || raw.state === 'active' && !target) throw bad();
-    const decisions = {}, ids = new Set();
+    const decisions = {}, ids = new Set(), applied = new Set();
     if (!keys(raw.decisions ?? {}, ['accept', 'decline'], [])) throw bad();
     for (const operation of ['accept', 'decline']) if (raw.decisions?.[operation]) {
       if (!actors.recipient) throw bad(); decisions[operation] = captureReceipt(raw.decisions[operation], 'recipient', raw.fingerprints);
-      if (decisions[operation].appliedRevision > raw.revision || ids.has(decisions[operation].operationId)) throw bad(); ids.add(decisions[operation].operationId);
+      const receipt = decisions[operation];
+      if (receipt.appliedRevision > raw.revision || ids.has(receipt.operationId) || applied.has(receipt.appliedRevision)
+        || receipt.bodyDigest !== digest({ operation, expectedRevision: receipt.appliedRevision - 1, operationId: receipt.operationId })) throw bad();
+      ids.add(receipt.operationId); applied.add(receipt.appliedRevision);
     }
     if (!Array.isArray(raw.replies ?? []) || (raw.replies ?? []).length > 40) throw bad();
     const replies = (raw.replies ?? []).map(value => {
-      if (!exact(value, ['role', 'operationId', 'bodyDigest', 'fingerprint', 'appliedRevision', 'createdAt', 'text']) || !actors[value.role] || !time(value.createdAt)) throw bad();
+      if (!exact(value, ['role', 'operationId', 'bodyDigest', 'fingerprint', 'appliedRevision', 'createdAt', 'text']) || !['sender', 'recipient'].includes(value.role)
+        || !actors[value.role] || !time(value.createdAt)) throw bad();
       const receipt = captureReceipt(Object.fromEntries(['operationId', 'bodyDigest', 'fingerprint', 'appliedRevision'].map(key => [key, value[key]])), value.role, raw.fingerprints);
-      if (receipt.appliedRevision > raw.revision || ids.has(receipt.operationId)) throw bad(); ids.add(receipt.operationId);
-      return { role: value.role, ...receipt, createdAt: value.createdAt, text: captureGroupText(value.text) };
+      const text = captureGroupText(value.text);
+      if (receipt.appliedRevision > raw.revision || ids.has(receipt.operationId) || applied.has(receipt.appliedRevision)
+        || receipt.bodyDigest !== digest({ operation: 'reply', expectedRevision: receipt.appliedRevision - 1, operationId: receipt.operationId, text })) throw bad();
+      ids.add(receipt.operationId); applied.add(receipt.appliedRevision);
+      return { role: value.role, ...receipt, createdAt: value.createdAt, text };
     });
+    if (decisions.accept && decisions.decline && decisions.accept.appliedRevision >= decisions.decline.appliedRevision
+      || replies.some((reply, index) => index && reply.appliedRevision <= replies[index - 1].appliedRevision
+        || decisions.accept && reply.appliedRevision <= decisions.accept.appliedRevision
+        || decisions.decline && reply.appliedRevision >= decisions.decline.appliedRevision)) throw bad();
+    if (raw.state === 'active' && (raw.status === 'pending' && (replies.length || decisions.accept || decisions.decline)
+      || raw.status === 'accepted' && (!decisions.accept || decisions.decline)
+      || raw.status === 'declined' && !decisions.decline || replies.length && !decisions.accept)) throw bad();
     return { ...Object.fromEntries(fields.filter(key => !nullable.includes(key) && !['actors', 'labels'].includes(key)).map(key => [key, structuredClone(raw[key])])),
       actors, labels, planFingerprint, target, plan, initial, replies, decisions };
   } catch { throw bad(); }
@@ -182,6 +198,7 @@ export function nearbyRequestOperation(point, role, input) {
 export function changeNearbyRequestPoint(point, role, input, now) {
   const operation = nearbyRequestOperation(point, role, input);
   if (operation.prior) return point;
+  if (point.planRetired && input.operation !== 'decline') throw requestConflict();
   if (point.state !== 'active' || !time(now) || point.revision !== input.expectedRevision || point.revision === Number.MAX_SAFE_INTEGER) throw requestConflict();
   const next = structuredClone(point), appliedRevision = point.revision + 1;
   const receipt = { operationId: input.operationId, bodyDigest: operation.bodyDigest, fingerprint: operation.fingerprint, appliedRevision };
@@ -222,4 +239,44 @@ export function nearbyRequestView(point, role, { ownOnly = false, planVisible = 
     initial: point.initial && (!own || role === 'sender') ? { id: 'initial_' + digest(point.id), text: point.initial.text, createdAt: point.createdAt, isMine: role === 'sender' } : null,
     replies: point.replies.filter(reply => !own || reply.role === role).map(message),
     plan: !own && planVisible && point.plan ? { planId: point.plan.planId, planRevision: point.plan.planRevision, ...point.plan.summary } : null };
+}
+export function captureOwnedNearbyRequest(value) {
+  if (!exact(value, ['kind', 'id', 'role', 'revision', 'status', 'mode', 'createdAt', 'label', 'representationLabel', 'initial', 'replies', 'decisions', 'plan'])
+    || value.kind !== nearbyRequestKind || !nearbyRequestId(value.id) || !['sender', 'recipient'].includes(value.role) || !revision(value.revision) || value.revision < 1
+    || !['pending', 'accepted', 'declined', 'unavailable'].includes(value.status) || !['arrange', 'planned'].includes(value.mode) || !time(value.createdAt)) throw bad();
+  const output = { kind: nearbyRequestKind, id: value.id, role: value.role, revision: value.revision, status: value.status, mode: value.mode, createdAt: value.createdAt,
+    label: value.role === 'sender' ? label(value.label, 24) : publicLabel(value.label), representationLabel: value.representationLabel === null ? null : label(value.representationLabel, 64),
+    initial: value.initial === null ? null : exact(value.initial, ['text']) ? { text: captureGroupText(value.initial.text) } : undefined, replies: [], decisions: [], plan: null };
+  if (output.initial === undefined || value.role !== 'sender' && output.initial !== null || value.role !== 'sender' && output.representationLabel !== null
+    || !Array.isArray(value.replies) || value.replies.length > 40 || !Array.isArray(value.decisions) || value.decisions.length > 2) throw bad();
+  const ids = new Set();
+  for (const reply of value.replies) {
+    if (!exact(reply, ['operationId', 'bodyDigest', 'appliedRevision', 'createdAt', 'text']) || !token(reply.operationId) || !hash(reply.bodyDigest)
+      || !revision(reply.appliedRevision) || reply.appliedRevision < 2 || reply.appliedRevision > value.revision || !time(reply.createdAt) || ids.has(reply.operationId)) throw bad();
+    const text = captureGroupText(reply.text);
+    if (reply.bodyDigest !== digest({ operation: 'reply', expectedRevision: reply.appliedRevision - 1, operationId: reply.operationId, text })) throw bad();
+    ids.add(reply.operationId); output.replies.push({ ...reply, text });
+  }
+  for (const receipt of value.decisions) {
+    if (value.role !== 'recipient' || !exact(receipt, ['operation', 'operationId', 'bodyDigest', 'appliedRevision']) || !['accept', 'decline'].includes(receipt.operation)
+      || !token(receipt.operationId) || !revision(receipt.appliedRevision) || receipt.appliedRevision < 2 || receipt.appliedRevision > value.revision || ids.has(receipt.operationId)
+      || receipt.bodyDigest !== digest({ operation: receipt.operation, expectedRevision: receipt.appliedRevision - 1, operationId: receipt.operationId })) throw bad();
+    ids.add(receipt.operationId); output.decisions.push({ ...receipt });
+  }
+  if (value.plan !== null) {
+    if (!exact(value.plan, ['planId', 'planRevision', 'title', 'startsAt', 'timeZone', 'status']) || typeof value.plan.planId !== 'string'
+      || !/^plan_[a-f0-9]{64}$/.test(value.plan.planId) || !revision(value.plan.planRevision) || value.plan.planRevision < 1) throw bad();
+    const { planId, planRevision, ...summary } = value.plan; output.plan = { planId, planRevision, ...captureNearbyPlanSummary(summary) };
+  }
+  return output;
+}
+export function ownedNearbyRequest(point, ref, planVisible = false) {
+  if (ref.purpose !== 'actor' || classifyNearbyRequestReference(point, ref) !== 'matching' || !point.actors[ref.role]) return null;
+  const sender = ref.role === 'sender', own = point.labels[ref.role];
+  return captureOwnedNearbyRequest({ kind: nearbyRequestKind, id: point.id, role: ref.role, revision: point.revision, status: point.status, mode: point.mode, createdAt: point.createdAt,
+    label: sender ? own.privateLabel : own.publicLabel, representationLabel: sender ? own.representationLabel ?? null : null,
+    initial: sender ? point.initial : null,
+    replies: point.replies.filter(reply => reply.role === ref.role).map(({ role, fingerprint, ...receipt }) => receipt),
+    decisions: sender ? [] : Object.entries(point.decisions).map(([operation, { fingerprint, ...receipt }]) => ({ operation, ...receipt })),
+    plan: planVisible && point.plan ? { planId: point.plan.planId, planRevision: point.plan.planRevision, ...point.plan.summary } : null });
 }
