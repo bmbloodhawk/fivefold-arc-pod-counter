@@ -27,7 +27,7 @@ test('a private existing viewer browses another eligible account without a Pod o
   const before = structuredClone(f.store.values);
   const found = await f.service.browse('viewer', f.accounts.viewer, browse);
   assert.equal(found.accountId, f.accounts.viewer);
-  assert.deepEqual(found.data.players, [{ listingId: saved.data.profile.listingId, displayName: 'Rowan', introduction: 'Precons welcome.',
+  assert.deepEqual(found.data.players, [{ listingId: saved.data.profile.listingId, publicationRevision: 1, displayName: 'Rowan', introduction: 'Precons welcome.',
     reasons: ['Both open to precon games', 'Both usually free Saturday afternoon'] }]);
   assert.equal(JSON.stringify(found.data).includes('acct_'), false);
   assert.deepEqual(f.store.values, before); assert.equal(f.store.values.has(nearbyProfilePath(f.accounts.viewer)), false);
