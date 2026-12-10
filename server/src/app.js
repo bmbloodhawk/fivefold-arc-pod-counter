@@ -7,6 +7,8 @@ import { CompetitionTables } from './competition-tables.js';
 import { createStudioReleaseApi } from './studio-release-api.js';
 import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
+import { createStoreReferences } from './store-reference-service.js';
+import { storeReferenceRoute } from './store-reference-http.js';
 import { podGroupRoute } from './pod-group-http.js';
 import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
 import { COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
@@ -2333,6 +2335,8 @@ export function createRealtimeServer(options = {}) {
   const accountVerifier = options.accountVerifier ?? null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
+  const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
+    manifest: options.storeReferenceTestManifest, authority: options.storeReferenceAuthority, accountHistory, competitions, registry }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
   const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
@@ -2408,6 +2412,7 @@ export function createRealtimeServer(options = {}) {
   const admitMeetupBlocks = createPodConversationAdmission(options.now);
   const admitPrivateChallenges = createPodConversationAdmission(options.now);
   const admitNearby = createPodConversationAdmission(options.now);
+  const admitStoreReferences = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2529,6 +2534,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/store-references') || req.url.startsWith('/api/community/store-references')) {
+        const storeReference = await storeReferenceRoute({ req, url, service: storeReferences, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitStoreReferences });
+        if (storeReference) return json(res, storeReference.status, storeReference.data, storeReference.headers);
+      }
       if (req.headers['x-event-viewer-token'] !== undefined && !url.pathname.startsWith('/api/competitions/')) {
         throw Object.assign(new Error('Spectator access is read-only and limited to its event board.'), { status: 403, code: 'SPECTATOR_READ_ONLY' });
       }
@@ -2596,7 +2606,7 @@ export function createRealtimeServer(options = {}) {
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
+          return json(res, 200, { ...response.data, storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
         }
         const changedPod = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})(?:\/members)?$/.exec(url.pathname);
         if (changedPod && response.status === 200 && req.method !== 'GET') friendlyLive.podChanged(changedPod[1]);
