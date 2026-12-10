@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
-import { accountHistoryStoreForEnvironment } from '../src/account-history.js';
+import { AccountHistory, accountHistoryStoreForEnvironment } from '../src/account-history.js';
+import { AccountDeletion } from '../src/account-deletion.js';
 import { NearbyProfiles, nearbyProfilePath } from '../src/community-nearby-profiles.js';
 import { nearbyCollectionPath } from '../src/database-nearby-query.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
@@ -87,4 +88,31 @@ test('malformed native area responses and invalid requests cannot fall back to a
   assert.equal(calls, 1);
   await assert.rejects(native.queryNearbyArea('account-history/accounts.json', 'fixture-salem'));
   assert.equal(calls, 1); assert.equal(credentials, 1);
+});
+
+test('native deletion closure ACK loss stops progress and a fresh coordinator resumes without touching another account', async t => {
+  const database = await startCompetitionRestFixture(); t.after(() => database.close());
+  let losePath = null;
+  const store = ledger(database.url, async (url, options) => {
+    const response = await fetch(url, options);
+    if (options?.method === 'PUT' && new URL(url).pathname === losePath) {
+      losePath = null; await response.arrayBuffer(); throw new Error('PRIVATE closure ACK loss');
+    }
+    return response;
+  });
+  const history = new AccountHistory({ store }), owner = await history.ensureAccount('owner'), other = await history.ensureAccount('other');
+  const profiles = new NearbyProfiles({ store });
+  await profiles.save(owner, save(publicProfile)); await profiles.save(other, save(publicProfile));
+  const otherBefore = database.read(nearbyProfilePath(other));
+  const intent = { deletionId: '42345678-1234-1234-1234-123456789abc', targetAccountId: owner };
+  const competitionEraser = { eraseAccount: async () => ({ erased: true }) };
+  losePath = '/' + nearbyProfilePath(owner);
+  await assert.rejects(new AccountDeletion({ accountHistory: history, competitionEraser }).delete('owner', intent), { code: 'ACCOUNT_DELETION_UNAVAILABLE' });
+  assert.deepEqual(database.read(nearbyProfilePath(owner)), { state: 'closed' });
+  assert.equal(database.read(`account-history/verified-progress/${owner}.json`), null);
+  const fresh = new AccountHistory({ store: ledger(database.url) });
+  assert.equal((await new AccountDeletion({ accountHistory: fresh, competitionEraser }).delete('owner', intent)).status, 'complete');
+  assert.deepEqual(database.read(nearbyProfilePath(owner)), { state: 'closed' });
+  assert.deepEqual(database.read(nearbyProfilePath(other)), otherBefore);
+  await assert.rejects(new NearbyProfiles({ store: fresh.store }).save(owner, save(publicProfile, 1)), { code: 'ACCOUNT_TARGET_CHANGED' });
 });

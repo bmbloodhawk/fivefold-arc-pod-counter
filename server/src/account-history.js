@@ -13,6 +13,7 @@ import { databaseKeyCompare, keyPageRequest, keyPageResult } from './database-ke
 import { EXPLORATION_COMMISSION, beginExplorationCommission, advanceExplorationCommission, explorationCommissionProgress } from './exploration-commission.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby-query.js';
+import { NearbyProfiles } from './community-nearby-profiles.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
@@ -1115,7 +1116,9 @@ export class AccountHistory {
   }
 
   async export(accountId) {
-    return { schemaVersion: 1, exportedAt: this.now(), history: await this.summary(accountId), decks: await this.#listDecks(accountId, true, false), preferences: await this.preferences(accountId) };
+    const exportedAt = this.now(), history = await this.summary(accountId), decks = await this.#listDecks(accountId, true, false), preferences = await this.preferences(accountId);
+    const nearby = await new NearbyProfiles({ store: this.store }).export(accountId);
+    return { schemaVersion: 1, exportedAt, history, decks, preferences: { ...preferences, ...(nearby ? { nearby } : {}) } };
   }
 
   // Fixed-target primitives for the unexposed deletion coordinator. They never
@@ -1123,6 +1126,8 @@ export class AccountHistory {
   async closeDeletionTarget(accountId) {
     deletionTarget(accountId);
     if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
+    // Keep existing read-only deletion preflight; Nearby closure is the first mutation.
+    await new NearbyProfiles({ store: this.store }).close(accountId);
     for (const path of [progressPath(accountId), explorationEnrollmentPath(accountId)]) {
       const result = await this.store.update(path, () => ({ closed: true }));
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
@@ -1159,7 +1164,8 @@ export class AccountHistory {
     const accountId = mapping?.accountId; if (!accountId) return false;
     decksPath(accountId);
     if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
-    // Close the progression record first so an in-flight save cannot recreate it.
+    await new NearbyProfiles({ store: this.store }).close(accountId);
+    // Close progression before purge so an in-flight save cannot recreate it.
     await this.store.update(progressPath(accountId), () => ({ closed: true }));
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
     await new MeetupInvitationBlocks(this.store).erase(accountId);

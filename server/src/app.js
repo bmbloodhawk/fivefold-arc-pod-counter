@@ -39,6 +39,8 @@ import { communityInboxRoute } from './community-inbox-http.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { meetupInvitationBlocksRoute } from './meetup-invitation-blocks-http.js';
+import { createNearbyDiscovery } from './community-nearby-service.js';
+import { nearbyRoute } from './community-nearby-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2322,6 +2324,8 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
+  const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
+    manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
@@ -2387,6 +2391,7 @@ export function createRealtimeServer(options = {}) {
   const admitPodConversation = createPodConversationAdmission(options.now);
   const admitMeetupBlocks = createPodConversationAdmission(options.now);
   const admitPrivateChallenges = createPodConversationAdmission(options.now);
+  const admitNearby = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2517,6 +2522,11 @@ export function createRealtimeServer(options = {}) {
         const response = await studioReleaseRoute({req,url,parts,origin: scheme + '://' + req.headers.host,
           authorize: () => feedbackKeyMatches(req.headers['x-feedback-portal-key']), readBody: limit => readJson(req,limit)});
         return json(res,response.status,response.data);
+      }
+      if (url.pathname.startsWith('/api/community/nearby') || req.url.startsWith('/api/community/nearby')) {
+        const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearby });
+        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
       }
       if (url.pathname.startsWith('/api/community/private-challenges') || req.url.startsWith('/api/community/private-challenges')) {
         const privateResponse = await podToPlayerRoute({ req, url, mode: privateChallengeMode, service: privateChallenges,

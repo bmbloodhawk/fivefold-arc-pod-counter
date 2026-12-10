@@ -1,0 +1,39 @@
+const base = '/api/community/nearby';
+const media = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
+const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
+const error = (status, code, message = 'Nearby is unavailable.') => reply(status, { error: { code, message } });
+
+// GET capability; GET/PUT profile (full state + expectedRevision); POST browse
+// ({areaId, preferences:{deckExpectations,availability}}). Own operations require
+// x-account-target. No request carries provider/account IDs or a client listing ID.
+export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit }) {
+  if (!url.pathname.startsWith(base) && !req.url.startsWith(base)) return null;
+  const missing = () => error(404, 'NEARBY_UNAVAILABLE');
+  if (!service) return missing();
+  const capability = req.method === 'GET' && url.pathname === base + '/capability';
+  const get = req.method === 'GET' && url.pathname === base + '/profile';
+  const save = req.method === 'PUT' && url.pathname === base + '/profile';
+  const browse = req.method === 'POST' && url.pathname === base + '/browse';
+  if (req.url !== url.pathname || ![capability, get, save, browse].some(Boolean)) return missing();
+  if ((save || browse) && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT', 'Use a JSON Nearby request.');
+  if ((capability || get) && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)) return error(400, 'NEARBY_INPUT');
+  const target = req.headers['x-account-target'];
+  try {
+    const subject = await verifySubject(req);
+    if (typeof subject !== 'string' || !subject.trim()) return error(401, 'ACCOUNT_AUTH_REQUIRED', 'Sign in to open Nearby.');
+    if (!service.allowsSubject(subject)) return error(403, 'NEARBY_FORBIDDEN');
+    if (!admit({ subject, operation: save ? 'saveNearbyProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT', 'Too many requests. Try again later.');
+    if (capability) return reply(200, { enabled: true, syntheticOnly: true });
+    const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192))
+      : await service.browse(subject, target, await readBody(8192));
+    return reply(200, { targetAccountId: result.accountId, data: result.data });
+  } catch (cause) {
+    if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED', 'Sign in to open Nearby.');
+    const statuses = { NEARBY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
+      ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, NEARBY_CONFLICT: 409, NEARBY_FORBIDDEN: 403,
+      NEARBY_STORAGE: 503, ACCOUNT_UNAVAILABLE: 503, NEARBY_SAVE_UNKNOWN: 503 };
+    if (Object.hasOwn(statuses, cause?.code)) return error(statuses[cause.code], cause.code, cause.code === 'NEARBY_SAVE_UNKNOWN'
+      ? 'This save could not be confirmed. Read your profile or retry the same change.' : 'Nearby is unavailable. Reopen it and try again.');
+    return error(503, 'NEARBY_UNAVAILABLE');
+  }
+}

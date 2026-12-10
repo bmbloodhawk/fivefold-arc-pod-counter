@@ -1,0 +1,140 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRealtimeServer } from '../src/app.js';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { NearbyProfiles, nearbyProfilePath } from '../src/community-nearby-profiles.js';
+import { captureAccountExportManifest, ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
+
+const prefix = '/api/community/nearby';
+const profile = { discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'Rowan', introduction: 'Precons welcome.', deckExpectations: ['precon'], availability: ['sat-afternoon'] };
+async function fixture(t) {
+  const store = new MemoryAccountHistoryStore(); let serial = 0, verifications = 0;
+  const history = new AccountHistory({ store, now: () => 1000, createId: () => 'mounted_nearby_' + ++serial }), accounts = {};
+  for (const subject of ['viewer', 'player', 'unlisted']) accounts[subject] = await history.ensureAccount(subject);
+  const manifest = { accounts: ['viewer', 'player'].map(providerSubject => ({ providerSubject, accountId: accounts[providerSubject] })), areas: ['fixture-salem', 'fixture-other'] };
+  const registry = new PodGroupRegistry({ store, now: () => 1000 }), setups = new TrackerSetupStore({ store, authorize: () => false });
+  const competitions = new Competitions({ store, now: () => 1000, podContentEraser: registry });
+  const createAccount = history.ensureAccount.bind(history);
+  history.ensureAccount = () => assert.fail('Mounted Nearby ensured an account.');
+  const instances = [];
+  t.after(async () => { for (const app of instances) { app.closePrivateChallengeLive(); app.server.closeAllConnections(); await new Promise(done => app.server.close(done)); } });
+  async function open(overrides = {}) {
+    const app = createRealtimeServer({ appEnv: 'test', now: () => 1000, autoRecoverRooms: false, accountHistory: history,
+      accountVerifier: { verify: async token => { verifications++; if (!token) throw { status: 401 }; return { providerSubject: token }; } },
+      competitions, competitionEraser: competitions, podContentPrivacy: { registry, setups }, nearbyTestManifest: manifest, ...overrides });
+    await new Promise(done => app.server.listen(0, '127.0.0.1', done)); instances.push(app);
+    const origin = `http://127.0.0.1:${app.server.address().port}`;
+    async function call(path, { subject = 'viewer', method = 'GET', body, rawBody, contentType = 'application/json', headers = {} } = {}) {
+      const payload = rawBody ?? (body === undefined ? undefined : JSON.stringify(body));
+      const response = await fetch(origin + path, { method, headers: {
+        ...(subject === null ? {} : { authorization: 'Bearer ' + subject }), 'x-account-target': accounts[subject] ?? accounts.viewer,
+        ...(payload === undefined ? {} : { 'content-type': contentType }), ...headers,
+      }, ...(payload === undefined ? {} : { body: payload }), signal: AbortSignal.timeout(5000) });
+      const text = await response.text();
+      return { status: response.status, data: text ? JSON.parse(text) : null, headers: response.headers, text };
+    }
+    return { ...app, call };
+  }
+  return { store, history, accounts, manifest, registry, competitions, open, createAccount, verifications: () => verifications };
+}
+const ok = result => { assert.equal(result.status, 200, result.text); assert.equal(result.headers.get('cache-control'), 'no-store'); return result.data; };
+
+test('mounted two-account zero-Pod publication, bounded browse and withdrawal preserve the private viewer', async t => {
+  const f = await fixture(t), app = await f.open();
+  assert.deepEqual(ok(await app.call(prefix + '/capability')), { enabled: true, syntheticOnly: true });
+  assert.equal(ok(await app.call(prefix + '/profile')).data.profile.revision, 0);
+  const saved = ok(await app.call(prefix + '/profile', { subject: 'player', method: 'PUT', body: { expectedRevision: 0, ...profile } }));
+  const request = { areaId: 'fixture-salem', preferences: { deckExpectations: ['precon'], availability: ['sat-afternoon'] } };
+  const found = ok(await app.call(prefix + '/browse', { method: 'POST', body: request }));
+  assert.deepEqual(found.data.players, [{ listingId: saved.data.profile.listingId, displayName: 'Rowan', introduction: 'Precons welcome.',
+    reasons: ['Both open to precon games', 'Both usually free Saturday afternoon'] }]);
+  assert.equal(f.store.values.has(nearbyProfilePath(f.accounts.viewer)), false);
+  assert.equal(JSON.stringify(found.data).includes('acct_'), false);
+  ok(await app.call(prefix + '/profile', { subject: 'player', method: 'PUT', body: { expectedRevision: 1, ...profile, discoverable: false } }));
+  assert.deepEqual(ok(await app.call(prefix + '/browse', { method: 'POST', body: request })).data.players, []);
+});
+
+test('default/invalid/non-test HTTP paths deny before verification or account/Nearby storage', async t => {
+  const f = await fixture(t);
+  for (const overrides of [{ nearbyTestManifest: undefined }, { nearbyTestManifest: {} }, { appEnv: 'production' }, { appEnv: 'staging' },
+    { nearbyTestManifest: { ...f.manifest, areas: ['salem'] } }]) {
+    const app = await f.open(overrides), before = f.verifications(), originalRead = f.store.read, originalUpdate = f.store.update;
+    f.store.read = () => assert.fail('Disabled Nearby read storage.'); f.store.update = () => assert.fail('Disabled Nearby updated storage.');
+    try {
+      for (const [path, method, body] of [['/capability', 'GET'], ['/profile', 'GET'], ['/profile', 'PUT', { expectedRevision: 0, ...profile }], ['/browse', 'POST', {}]]) {
+        const response = await app.call(prefix + path, { method, body });
+        assert.equal(response.status, 404, response.text); assert.equal(response.headers.get('cache-control'), 'no-store');
+      }
+    } finally { f.store.read = originalRead; f.store.update = originalUpdate; }
+    assert.equal(f.verifications(), before);
+  }
+});
+
+test('enabled capability verifies a manifest subject without mapping or reading an account', async t => {
+  const f = await fixture(t), app = await f.open(), read = f.store.read, update = f.store.update;
+  f.store.read = () => assert.fail('Capability read storage.'); f.store.update = () => assert.fail('Capability updated storage.');
+  try { assert.deepEqual(ok(await app.call(prefix + '/capability')), { enabled: true, syntheticOnly: true }); }
+  finally { f.store.read = read; f.store.update = update; }
+  assert.equal((await app.call(prefix + '/capability', { subject: 'unlisted' })).status, 403);
+  assert.equal((await app.call(prefix + '/capability', { subject: null })).status, 401);
+});
+
+test('strict methods, paths, media, target and DTOs reject without profile writes', async t => {
+  const f = await fixture(t), app = await f.open(), before = structuredClone(f.store.values);
+  for (const [path, options, status] of [
+    ['/profile/', {}, 404], ['/profile?x=1', {}, 404], ['/browse', { method: 'GET' }, 404],
+    ['/profile', { method: 'POST', body: {} }, 404], ['/profile', { method: 'PUT', body: profile, contentType: 'text/plain' }, 415],
+    ['/profile', { method: 'PUT', rawBody: '{' }, 400], ['/profile', { method: 'PUT', body: { expectedRevision: 0, ...profile, latitude: 44 } }, 400],
+    ['/profile', { method: 'PUT', body: { expectedRevision: 0, ...profile, areaId: 'fixture-unlisted' } }, 400],
+    ['/profile', { headers: { 'x-account-target': f.accounts.player } }, 409],
+    ['/browse', { method: 'POST', body: { areaId: 'fixture-salem', preferences: { deckExpectations: [], availability: [] }, accountId: f.accounts.viewer } }, 400],
+    ['/profile', { method: 'PUT', rawBody: ' '.repeat(9000) }, 413],
+  ]) {
+    const response = await app.call(prefix + path, options);
+    assert.equal(response.status, status, response.text); assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(Object.keys(response.data), ['error']); assert.deepEqual(Object.keys(response.data.error).sort(), ['code', 'message']);
+  }
+  assert.deepEqual(f.store.values, before);
+});
+
+test('producer-off v2 capture keeps owned Nearby state and deletion closes it without a new participant', async t => {
+  const f = await fixture(t), enabled = await f.open();
+  ok(await enabled.call(prefix + '/profile', { subject: 'player', method: 'PUT', body: { expectedRevision: 0, ...profile } }));
+  const off = await f.open({ nearbyTestManifest: undefined });
+  const exported = ok(await off.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  const captured = captureAccountExportManifest(exported, f.accounts.player);
+  assert.equal(captured.export.preferences.nearby.displayName, 'Rowan');
+  assert.equal(JSON.parse(JSON.stringify(captured.export)).preferences.nearby.listingId, exported.export.preferences.nearby.listingId);
+  const other = structuredClone(f.store.values.get(`account-history/accounts/${f.accounts.viewer}.json`));
+  const deleted = await off.call('/api/account', { subject: 'player', method: 'DELETE', body: {
+    deletionId: '32345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.player,
+  } });
+  assert.equal(deleted.status, 204, deleted.text);
+  assert.deepEqual(f.store.values.get(nearbyProfilePath(f.accounts.player)), { state: 'closed' });
+  assert.deepEqual(f.store.values.get(`account-history/accounts/${f.accounts.viewer}.json`), other);
+  const journals = [...f.store.values].filter(([path]) => path.startsWith('account-history/deletions/'));
+  assert.equal(journals.length, 1);
+  const operation = Object.values(journals[0][1].operations)[0];
+  assert.deepEqual(Object.keys(operation.participants).sort(), ['authorContent', 'communityInbox', 'trackerAccount']);
+});
+
+for (const action of ['retire', 'recreate']) test(`mounted v2 export rejects ${action} while history awaits and returns no stale Nearby or personal data`, async t => {
+  const f = await fixture(t), app = await f.open(), summary = f.history.summary.bind(f.history);
+  await new NearbyProfiles({ store: f.store }).save(f.accounts.player, { expectedRevision: 0, ...profile });
+  let entered, release;
+  const started = new Promise(done => { entered = done; }), gate = new Promise(done => { release = done; }); t.after(() => release());
+  f.history.summary = async (...args) => { const value = await summary(...args); entered(); await gate; return value; };
+  const exporting = app.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } });
+  await started; await f.history.deleteAccount('player');
+  if (action === 'recreate') assert.notEqual(await f.createAccount('player'), f.accounts.player);
+  release(); const response = await exporting;
+  assert.equal(response.status, 409, response.text); assert.equal(response.data.error.code, 'ACCOUNT_TARGET_CHANGED');
+  assert.deepEqual(Object.keys(response.data), ['error']); assert.equal(response.text.includes('Rowan'), false);
+});
