@@ -5,6 +5,7 @@ import { podToPlayerHandoffKind, captureOwnedPodToPlayerHandoff, podToPlayerCont
 import { captureOwnedChallengePolicy, challengePolicyKind } from './pod-scoped-challenge-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
+import { captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -34,6 +35,7 @@ function captureOptions(input) {
   } catch { throw safeSourceFailure({ code: 'GROUP_EXPORT_INPUT' }); }
 }
 const row = entry => {
+  if (entry.kind === podListingKind) return captureOwnedPodListing(entry);
   if (entry.kind === podToPlayerContactKind) return captureOwnedPodToPlayerConsent(entry);
   if (entry.kind === podToPlayerHandoffKind) return captureOwnedPodToPlayerHandoff(entry);
   if (entry.kind === podToPlayerChallengeKind) return captureOwnedPodToPlayerChallenge(entry);

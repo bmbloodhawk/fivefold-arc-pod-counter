@@ -41,6 +41,8 @@ import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { meetupInvitationBlocksRoute } from './meetup-invitation-blocks-http.js';
 import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
+import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
+import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2253,7 +2255,8 @@ export function createRealtimeServer(options = {}) {
     now: options.now,
   });
   const nominalPodToPlayerMode = ['on', 'read'].includes(options.podToPlayerMode) ? options.podToPlayerMode : 'off';
-  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off';
+  const nearbyPodConfigured = Object.hasOwn(options, 'nearbyPodTestManifest');
+  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || nearbyPodConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
   const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
@@ -2328,8 +2331,15 @@ export function createRealtimeServer(options = {}) {
     manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
+  const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
+    && competitions.store === coordinateCompetitionWrites(registry.store) && competitionEraser.store === competitions.store
+    && typeof accountVerifier?.verify === 'function' && typeof accountHistory?.existingAccount === 'function'
+    && typeof accountHistory?.isAccountAvailable === 'function' && typeof accountHistory?.store?.read === 'function'
+    && typeof accountHistory?.store?.update === 'function';
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
-    && Boolean(competitionEraser && accountHistory && accountVerifier);
+    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!nearbyPodConfigured || nearbyPodDependenciesReady);
+  const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, manifest: options.nearbyPodTestManifest,
+    podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
   const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);
@@ -2522,6 +2532,11 @@ export function createRealtimeServer(options = {}) {
         const response = await studioReleaseRoute({req,url,parts,origin: scheme + '://' + req.headers.host,
           authorize: () => feedbackKeyMatches(req.headers['x-feedback-portal-key']), readBody: limit => readJson(req,limit)});
         return json(res,response.status,response.data);
+      }
+      if (url.pathname.startsWith('/api/community/nearby/pods') || req.url.startsWith('/api/community/nearby/pods')) {
+        const nearby = await nearbyPodRoute({ req, url, service: nearbyPodDiscovery, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearby });
+        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
       }
       if (url.pathname.startsWith('/api/community/nearby') || req.url.startsWith('/api/community/nearby')) {
         const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
@@ -2720,6 +2735,8 @@ export function createRealtimeServer(options = {}) {
       }
       if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
         || (req.method === 'DELETE' && url.pathname === '/api/account')) {
+        if (nearbyPodConfigured && !podPrivacyReady) return json(res, 503,
+          errorBody('ACCOUNT_DELETION_UNAVAILABLE', 'Account deletion could not be confirmed. Try again.'));
         let subject;
         try {
           const identity = await accountIdentity(req);

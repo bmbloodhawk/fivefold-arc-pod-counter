@@ -24,6 +24,7 @@ import { PodToPlayerContactStore } from './pod-to-player-contact-store.js';
 import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
 import { captureStoryIntent, capturePublicStory, selectedStorySource } from './pod-game-story.js';
 import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
+import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -51,6 +52,9 @@ const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key
 const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
+  if (input?.kind === podListingKind) {
+    try { return capturePodListingReference(input); } catch { throw invalid(); }
+  }
   if (input?.kind === podToPlayerContactKind) {
     try { return capturePodToPlayerConsentReference(input); } catch { throw invalid(); }
   }
@@ -356,6 +360,7 @@ function confirmedAuthorLabels(authors, confirmed) {
 // admission and permissions; neither registry membership nor a scope ID grants them.
 export class PodGroupRegistry {
   #point;
+  #podListings;
   #accountContact;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
@@ -368,6 +373,7 @@ export class PodGroupRegistry {
     }
     this.store = store; this.now = now; this.#point = new PodGroupStore({ store, now });
     this.#accountContact = new PodToPlayerContactStore({ store });
+    this.#podListings = new PodPublicListings({ store });
   }
   async #change(path, change, check) {
     let expected;
@@ -421,6 +427,35 @@ export class PodGroupRegistry {
   }
   async registerChallengePolicy(binding) {
     return this.register({ kind: challengePolicyKind, ...binding });
+  }
+  async assertPublicPodListingAvailable(input) {
+    const value = scope(input);
+    if (value.kind !== podListingKind) throw invalid();
+    await this.#available(authorOf(value)); await this.#available(value.podId);
+  }
+  async savePublicPodListing(input, attempt, confirm) {
+    const value = scope(input);
+    if (value.kind !== podListingKind || typeof confirm !== 'function') throw invalid();
+    await this.assertPublicPodListingAvailable(value);
+    await confirm();
+    await this.register(value);
+    return this.#withBoth(value, async () => {
+      await confirm();
+      const saved = await this.#podListings.commit(value.podId, attempt);
+      await confirm(); return saved;
+    });
+  }
+  async #ownedPublicPodListing(value) {
+    return this.#withBoth(value, async () => {
+      const source = await io(() => this.store.read(scopePath('pod', value.podId)));
+      if (!source || source.deleted) return null;
+      if (source.id !== value.podId || source.kind !== 'pod' || source.schemaVersion !== 1
+        || !Number.isSafeInteger(source.version) || source.version < 1 || !plain(source.members)) throw corrupt();
+      const point = await io(() => this.#podListings.read(value.podId));
+      if (point?.state !== 'active' || !isDeepStrictEqual(point.ownerBinding, value.ownerBinding)) return null;
+      const { ownerBinding, browseAreaId, schemaVersion, state, ...profile } = point;
+      return { entry: captureOwnedPodListing({ kind: podListingKind, podId: value.podId, ...profile }), revision: point.revision };
+    });
   }
   async assertChallengeSubjectsAvailable(bindings) {
     for (const binding of bindings) {
@@ -1775,6 +1810,13 @@ export class PodGroupRegistry {
         }
         if (value.ownerId !== owner || privateChallengeKinds.includes(value.kind)) throw corrupt();
         if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) continue;
+        if (value.kind === podListingKind) {
+          try {
+            const saved = await this.#ownedPublicPodListing(value);
+            if (saved) candidates.push({ scope: value, ...saved });
+          } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+          continue;
+        }
         if (value.kind === 'pod-report') {
           if (!includeReports) continue;
           const id = reportKey(value), saved = await this.#report(value.podId, id);
@@ -1854,7 +1896,20 @@ export class PodGroupRegistry {
           if (candidate.planScope) await this.#assertBoth(candidate.planScope);
           let entry = candidate.entry;
           let retained;
-          if (candidate.scope.kind === podToPlayerHandoffKind) {
+          if (candidate.scope.kind === podListingKind) {
+            // Only final metadata is read after account authority; the captured
+            // export payload cannot be replaced by a later owner's settings.
+            const source = scopePath('pod', candidate.scope.podId).slice(0, -5);
+            const point = 'pod-public-listings-v1/' + candidate.scope.podId;
+            const [id, deleted, state, revision, rawBinding] = await io(() => Promise.all([
+              this.store.read(source + '/id.json'), this.store.read(source + '/deleted.json'),
+              this.store.read(point + '/state.json'), this.store.read(point + '/revision.json'), this.store.read(point + '/ownerBinding.json'),
+            ]));
+            if (id !== null && id !== candidate.scope.podId || deleted !== null && typeof deleted !== 'boolean') throw corrupt();
+            const binding = rawBinding === null ? null : capturePodPublisherBinding(rawBinding);
+            retained = id === candidate.scope.podId && deleted !== true && state === 'active' && revision === candidate.revision
+              && isDeepStrictEqual(binding, candidate.scope.ownerBinding);
+          } else if (candidate.scope.kind === podToPlayerHandoffKind) {
             retained = await this.#accountContact.isHandoffRetained(candidate.scope, candidate);
           } else if (threadKinds.includes(candidate.scope.kind)) {
             const marker = friendlyChallengePath(friendlyCanonicalPod(candidate.scope), candidate.scope.challengeId).slice(0, -5) + '/version.json';
@@ -2018,6 +2073,7 @@ export class PodGroupRegistry {
           if (!result.erased) return { erased: false };
         } else {
           const acknowledgement = await io(async () => {
+            if (value.kind === podListingKind) return this.#podListings.erase(value);
             if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);
             if (value.kind === podToPlayerHandoffKind) return this.#accountContact.eraseHandoff(value);
             if (threadKinds.includes(value.kind)) {
@@ -2094,6 +2150,7 @@ export class PodGroupRegistry {
     const key = pod(id);
     options(input, ['limit']);
     await this.#close(key);
+    await io(() => this.#podListings.close(key));
     await io(() => closeMeetupAnnouncementPod(this.store, key));
     return this.#erase(key, input);
   }

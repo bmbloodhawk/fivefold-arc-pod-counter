@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { databaseKeyCompare } from '../server/src/database-key-page.js';
 import { childCompare } from '../server/src/database-child-query.js';
 import { nearbyAreaQueryRequest } from '../server/src/database-nearby-query.js';
+import { podListingAreaQuery } from '../server/src/community-nearby-pod-listings.js';
 
 export function firebaseShape(value) {
   if (value == null) return null;
@@ -68,7 +69,8 @@ export async function startCompetitionRestFixture({ delayMs = 0, beforeCondition
             if (current && typeof current === 'object') current = Array.isArray(current) ? current.map(() => true) : Object.fromEntries(Object.keys(current).map(key => [key, true]));
           } else if (query.get('orderBy') === '"browseAreaId"') {
             const areaId = JSON.parse(query.get('equalTo'));
-            nearbyAreaQueryRequest(path.replace(/^\//, ''), areaId);
+            if (/^\/(?:staging\/)?pod-public-listings-v1\.json$/.test(path)) podListingAreaQuery(areaId);
+            else nearbyAreaQueryRequest(path.replace(/^\//, ''), areaId);
             if ([...query].length !== 3 || query.get('limitToFirst') !== '50'
               || [...query.keys()].some(key => !['orderBy', 'equalTo', 'limitToFirst'].includes(key))) throw new Error('Invalid Nearby query.');
             const entries = Object.entries(current ?? {}).filter(([, row]) => row?.browseAreaId === areaId)
