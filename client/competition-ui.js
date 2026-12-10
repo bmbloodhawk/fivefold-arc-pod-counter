@@ -301,7 +301,11 @@ export function createCompetitionHub(adapter) {
     if (!current()) owner.close();
   }
   function podPublicListing(pod) {
-    const returnMenu = () => { void run(() => podMenu(pod, true)); };
+    const returnMenu = () => run(async () => {
+      const navigation = navigationEpoch;
+      const currentPod = await request(route('pod', pod.id));
+      if (navigation === navigationEpoch && dialog.open) podMenu(currentPod, true);
+    });
     draw('Public listing', '<div id="podPublicListingSurface"></div>', returnMenu);
     const root = content.querySelector('#podPublicListingSurface'), navigation = navigationEpoch, stamp = viewStamp;
     let retired = false, mounted;

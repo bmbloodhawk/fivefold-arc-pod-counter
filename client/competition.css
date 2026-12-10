@@ -1,7 +1,7 @@
 .competition-dialog { width: min(100%, 44rem); max-width: 44rem; height: 100dvh; max-height: 100dvh; margin: 0 auto; padding: 0; border: 0; border-inline: 1px solid var(--muted); border-radius: 0; color: var(--ink); background: var(--bg); overflow: hidden; }
 .nearby-view { padding-block: 12px; min-width: 0; }
 .nearby-tabs, .nearby-actions { display: flex; flex-wrap: wrap; gap: 8px; }
-.nearby-tabs > button { flex: 1; }
+.nearby-tabs > button { flex: 1 0 auto; white-space: nowrap; }
 .nearby-tabs [aria-pressed="true"] { border-color: var(--accent); font-weight: 700; }
 .nearby-status { min-height: 1.5em; margin-block: 8px; overflow-wrap: anywhere; }
 .nearby-filters { display: grid; gap: 8px; margin-block: 12px; }

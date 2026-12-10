@@ -3,6 +3,10 @@ import { nearbyFixtureAreas, fixtureAreaFromCoordinates } from './nearby-areas.m
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const desired = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
 const clean = value => value.normalize('NFC').trim();
+const preferenceOptions = {
+  deckExpectations: [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']],
+  availability: [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Saturday afternoon'], ['sun-afternoon', 'Sunday afternoon']],
+};
 let fieldSequence = 0;
 
 // One editor owns one observed profile revision and one frozen uncertain PUT.
@@ -79,9 +83,10 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
     if (preview) {
+      const labels = key => preferenceOptions[key].filter(([tag]) => draft[key].includes(tag)).map(([, label]) => label).join(', ') || 'None';
       body.append(node('p', draft.discoverable ? 'Public fields chosen for this listing:' : 'These settings stay private.'), node('h4', draft.displayName || 'No public name'),
         node('p', draft.introduction), node('p', 'Area: ' + (nearbyFixtureAreas.find(row => row.id === draft.areaId)?.label ?? 'None')),
-        node('p', 'Deck expectations: ' + (draft.deckExpectations.join(', ') || 'None')), node('p', 'Usually free (provisional): ' + (draft.availability.join(', ') || 'None')),
+        node('p', 'Deck expectations: ' + labels('deckExpectations')), node('p', 'Usually free (provisional): ' + labels('availability')),
         node('p', draft.acceptChallenges ? 'Receive new challenges: on' : 'Receive new challenges: off'),
         node('p', 'Your private account details, Pod roster, history and precise location are not included.'));
       if (draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
@@ -124,8 +129,8 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
     field(form, 'Public name', 'displayName', 64); field(form, 'Short introduction', 'introduction', 160, true);
-    for (const [key, title, options] of [['deckExpectations', 'Deck expectations', [['precon','Precons'],['upgraded','Upgraded'],['high-power','High power']]],
-      ['availability','Usually free (provisional)', [['fri-evening','Friday evening'],['sat-afternoon','Saturday afternoon'],['sun-afternoon','Sunday afternoon']]]]) {
+    for (const [key, title] of [['deckExpectations', 'Deck expectations'], ['availability', 'Usually free (provisional)']]) {
+      const options = preferenceOptions[key];
       const group = node('fieldset'); group.append(node('legend', title));
       for (const [value, label] of options) {
         const holder = node('label'), input = node('input'); input.type = 'checkbox'; input.checked = draft[key].includes(value);

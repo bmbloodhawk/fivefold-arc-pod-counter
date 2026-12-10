@@ -1,4 +1,4 @@
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=1';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { nearbyFixtureAreas, resolveFixtureArea } from './nearby-areas.mjs?v=1';
 let sequence = 0;
 const deckOptions = [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']];
@@ -140,7 +140,7 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
   }
   function showPublication() {
     const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };
-    const view = draw('My public listing', returnList);
+    const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
     publication = mountNearbyPublication({ root: content, handle, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
       onSaved: value => { profile = value; if (value.areaId) areaId = value.areaId; }, onUnavailable: () => { close(); onUnavailable?.(); } });
   }
