@@ -1142,8 +1142,8 @@ export class AccountHistory {
   async purgeDeletionTarget(accountId) {
     deletionTarget(accountId);
     if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
-    await new PublicIntroductions({ store: this.store }).close(accountId);
     await this.#legacyDeckChange(accountId, () => null);
+    await new PublicIntroductions({ store: this.store }).close(accountId);
     await Promise.all([gamesPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
     return { targetAccountId: accountId, purged: true };
   }
