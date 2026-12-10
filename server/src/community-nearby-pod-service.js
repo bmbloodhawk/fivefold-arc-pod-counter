@@ -41,11 +41,13 @@ class NearbyPodDiscovery {
   async #owner(account, id) {
     const identity = await this.competitions.identity(account);
     const directory = await this.competitions.directory(), key = digest(account);
-    if (directory.closed[key] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw failure('NEARBY_FORBIDDEN', 403);
+    if (directory.closed[key] || directory.deletedScopes[id] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw failure('NEARBY_FORBIDDEN', 403);
     const source = await this.competitions.observeScope('pod', id), policy = podOwnership(source, directory);
     const member = Object.values(source.members).find(row => row.identityId === identity && row.status === 'active' && row.kind === 'member');
     requirePodOwner(policy, member?.id);
-    if (!member || member.scopedChallengeErased === true || challengeRestricted(member)) throw failure('NEARBY_FORBIDDEN', 403);
+    if (member?.scopedChallenge != null && (!shape(member.scopedChallenge, ['generation', 'restricted'])
+      || typeof member.scopedChallenge.restricted !== 'boolean')) throw failure();
+    if (!member || member.scopedChallengeErased || challengeRestricted(member)) throw failure('NEARBY_FORBIDDEN', 403);
     const tenure = policy.tenures.get(member.id);
     return capturePodPublisherBinding({ accountId: account, memberId: member.id, identityId: identity,
       membershipEpoch: challengeMembershipEpoch(member), adminOrder: tenure?.order, adminSince: tenure?.since,
@@ -96,10 +98,10 @@ class NearbyPodDiscovery {
           if (await this.history.isAccountAvailable(account) !== true) return null;
           const value = { kind: podListingKind, podId: id, ownerId: account, ownerBinding: point.ownerBinding };
           try {
-            await this.registry.assertPublicPodListingAvailable(value);
             if (!isDeepStrictEqual(await this.#owner(account, id), point.ownerBinding)) return null;
+            if (await this.blocks.blocks(viewer, account) || await this.blocks.blocks(account, viewer)) return null;
+            await this.registry.confirmPublicPodListing(value);
           } catch (cause) { if ([403, 404, 409].includes(cause?.status)) return null; throw cause; }
-          if (await this.blocks.blocks(viewer, account) || await this.blocks.blocks(account, viewer)) return null;
           const current = await this.listings.read(id);
           if (!isDeepStrictEqual(current, point)) return null;
           return { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,

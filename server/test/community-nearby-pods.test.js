@@ -1,16 +1,21 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { AccountHistory } from '../src/account-history.js';
+import { AccountHistory, accountHistoryStoreForEnvironment } from '../src/account-history.js';
 import { Competitions, scopePath } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { createNearbyPodDiscovery } from '../src/community-nearby-pod-service.js';
-import { podListingPath } from '../src/community-nearby-pod-listings.js';
+import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingPath } from '../src/community-nearby-pod-listings.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { createRealtimeServer } from '../src/app.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
+import { capturePodStoryExportEntries } from '../../client/pod-game-story.mjs';
+import { readFile } from 'node:fs/promises';
+import { createContext, runInContext } from 'node:vm';
+import { createHash } from 'node:crypto';
+import { podGroupExportRoute } from '../src/pod-group-export-http.js';
 
 const desired = { discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'Friday Pod', introduction: 'Precons welcome.', deckExpectations: ['precon'], availability: ['sat-afternoon'] };
 const preferences = { deckExpectations: ['precon'], availability: ['sat-afternoon'] };
@@ -213,6 +218,10 @@ test('owned export fails closed on malformed canonical source at prepare and fin
   assert.deepEqual(await f.allExport(f.accounts.owner), []);
   await f.store.write(scopePath('pod', f.pod.id), { ...source, id: 'pod_wrong' });
   await assert.rejects(f.allExport(f.accounts.owner));
+  await f.store.write(scopePath('pod', f.pod.id), source);
+  const typed = await f.registry.prepareOwnedExport(f.accounts.owner, { limit: 20 });
+  await f.store.write(scopePath('pod', f.pod.id), { ...source, kind: 'tournament' });
+  await assert.rejects(f.registry.finalizeOwnedExport(f.accounts.owner, typed));
 });
 
 test('lost old-author erase ACK and held predecessor save preserve a successor publication on retry', async t => {
@@ -267,4 +276,265 @@ test('lost save ACK accepts only exact same state and binding and never advances
   await assert.rejects(f.save({ ...desired, introduction: 'Different retry' }), { code: 'NEARBY_CONFLICT' });
   await f.store.update(scopePath('pod', f.pod.id), raw => { const next = structuredClone(raw); next.members[next.ownerId].membershipRevision = 1; return next; });
   await assert.rejects(f.save(), { code: 'NEARBY_CONFLICT' });
+});
+
+test('disabled producer retains mounted owned export, actual client capture/download and account erasure with unrelated survivors', async t => {
+  const f = await fixture(t); await f.save();
+  const other = await f.competitions.createPod(f.accounts.owner, { name: 'Second private Pod', displayName: 'Owner' });
+  f.manifest.pods.push(other.id);
+  const enabled = await open(t, f);
+  const second = await enabled.call('/api/community/nearby/pods/profile', { method: 'PUT', body: { podId: other.id, expectedRevision: 0, ...desired, displayName: 'Second public Pod' } });
+  assert.equal(second.status, 200, second.text);
+  const survivorScope = { kind: 'message', podId: f.pod.id, ownerId: f.accounts.other, createRequestId: 'independent_message_1' };
+  const survivor = await f.registry.stage(survivorScope, { text: 'Unrelated author history' }); await f.registry.publish(survivorScope, survivor.revision);
+  const ownerScope = { kind: 'message', podId: f.pod.id, ownerId: f.accounts.owner, createRequestId: 'owner_message_1' };
+  const ownerMessage = await f.registry.stage(ownerScope, { text: 'Owned message with listing' }); await f.registry.publish(ownerScope, ownerMessage.revision);
+  const off = await open(t, f, {}, true);
+  assert.equal((await off.call('/api/community/nearby/pods/capability')).status, 404);
+  const entries = []; let cursor = null;
+  do {
+    const page = await off.call('/api/account/export/pod-content', { method: 'POST', body: { targetAccountId: f.accounts.owner, cursor, limit: 20 } });
+    assert.equal(page.status, 200, page.text);
+    entries.push(...page.data.data.entries); cursor = page.data.data.nextCursor;
+  } while (cursor);
+  assert.equal(entries.filter(row => row.kind === 'pod-public-listing').length, 2);
+  assert.equal(entries.some(row => row.id === ownerMessage.id), true);
+  assert.equal(JSON.stringify(entries).includes('ownerBinding'), false);
+  const captured = capturePodStoryExportEntries(entries);
+  assert.deepEqual(captured, entries); captured[0].displayName = 'Changed local copy'; assert.notEqual(captured[0].displayName, entries[0].displayName);
+  const source = await readFile(new URL('../../client/app.js', import.meta.url), 'utf8');
+  const helper = source.slice(source.indexOf('function downloadAccountJson('), source.indexOf('function offerAccountExportSection('));
+  let blob, clicks = 0, revoked = 0;
+  const context = createContext({ Blob, URL: { createObjectURL(value) { blob = value; return 'blob:fixture'; }, revokeObjectURL() { revoked++; } },
+    document: { createElement(tag) { assert.equal(tag, 'a'); return { click() { clicks++; } }; } } });
+  runInContext(helper, context); context.file = { schemaVersion: 2, section: 'podContent', entries: capturePodStoryExportEntries(entries) };
+  runInContext("downloadAccountJson(file, 'fivefold-arc-pod-content-part-1.json')", context);
+  assert.deepEqual(JSON.parse(await blob.text()), context.file); assert.equal(clicks, 1); assert.equal(revoked, 1);
+  const intent = { deletionId: '42345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.owner };
+  let receipt;
+  for (let tries = 0; tries < 20; tries++) { receipt = await off.call('/api/account', { method: 'DELETE', body: intent }); if (receipt.status === 204) break; assert.equal(receipt.status, 503, receipt.text); }
+  assert.equal(receipt.status, 204, receipt.text);
+  assert.equal(f.database.read(podListingPath(f.pod.id)).discoverable, false);
+  assert.equal(f.database.read(podListingPath(other.id)).discoverable, false);
+  assert.equal(f.database.read(podListingPath(f.pod.id)).state, 'active');
+  assert.equal((await f.allExport(f.accounts.other))[0].id, survivor.id);
+});
+
+test('native bounded Pod query isolates area and namespace with no collection scan fallback', async t => {
+  const f = await fixture(t); await f.save();
+  const template = f.database.read(podListingPath(f.pod.id));
+  const data = Object.fromEntries(Array.from({ length: 120 }, (_, n) => ['pod_' + String(n).padStart(3, '0'), {
+    ...template, listingId: 'nl_' + n, areaId: n < 100 ? 'fixture-salem' : 'fixture-other', browseAreaId: n < 100 ? 'fixture-salem' : 'fixture-other',
+  }]));
+  await f.store.write('staging/pod-public-listings-v1.json', data);
+  const scoped = new PodPublicListings({ store: accountHistoryStoreForEnvironment(f.store, 'staging') });
+  const before = f.database.calls.length, rows = await scoped.area('fixture-salem');
+  assert.equal(rows.length, 50); assert.deepEqual(rows.map(row => row.id), Array.from({ length: 50 }, (_, n) => 'pod_' + String(n).padStart(3, '0')));
+  const calls = f.database.calls.slice(before); assert.equal(calls.length, 1);
+  assert.equal(calls[0].path, '/staging/pod-public-listings-v1.json');
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(calls[0].query)), { orderBy: '"browseAreaId"', equalTo: '"fixture-salem"', limitToFirst: '50' });
+  assert.equal(calls[0].returnedEntries, 50);
+  const reads = f.database.calls.length; await assert.rejects(scoped.area('salem'));
+  assert.equal(f.database.calls.length, reads);
+  for (const malformed of [[], { pod_wrong: { ...template, browseAreaId: 'fixture-other' } }, { account_wrong: template },
+    Object.fromEntries(Array.from({ length: 51 }, (_, n) => ['pod_' + n, { ...template, listingId: 'nl_' + n }]))]) {
+    let reads = 0;
+    const bad = new PodPublicListings({ store: { read: async path => { reads++; assert.ok(path.includes('orderBy=')); return malformed; } } });
+    await assert.rejects(bad.area('fixture-salem')); assert.equal(reads, 1);
+  }
+});
+
+test('a full existing registry bucket refuses first publication without a point or eviction', async t => {
+  const f = await fixture(t), source = f.database.read(scopePath('pod', f.pod.id)), member = source.members[source.ownerId];
+  const binding = capturePodPublisherBinding({ accountId: f.accounts.owner, memberId: member.id, identityId: member.identityId,
+    membershipEpoch: member.membershipRevision ?? 0, adminOrder: member.adminOrder, adminSince: member.adminSince, restrictionGeneration: null });
+  const listing = capturePodListingReference({ kind: 'pod-public-listing', podId: f.pod.id, ownerId: f.accounts.owner, ownerBinding: binding });
+  const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex'), referenceId = 'ref_' + hash(listing), bucket = 'b_' + referenceId.slice(4, 6);
+  const author = 'author_' + hash(f.accounts.owner), refs = {};
+  for (let n = 0; Object.keys(refs).length < 128; n++) {
+    const candidate = { podId: f.pod.id, ownerId: f.accounts.owner, createRequestId: 'full_bucket_' + n, kind: 'message' }, id = 'ref_' + hash(candidate);
+    if ('b_' + id.slice(4, 6) === bucket) refs[id] = candidate;
+  }
+  await f.store.write(`pod-group-registry-v1/${author}/head.json`, { schemaVersion: 1, state: 'active', buckets: { [bucket]: true } });
+  await f.store.write(`pod-group-registry-v1/${author}/buckets/${bucket}.json`, { schemaVersion: 1, state: 'active', refs });
+  const before = f.database.read(`pod-group-registry-v1/${author}/buckets/${bucket}.json`);
+  await assert.rejects(f.save(), { code: 'GROUP_REGISTRY_LIMIT' });
+  assert.equal(f.database.read(podListingPath(f.pod.id)), null);
+  assert.deepEqual(f.database.read(`pod-group-registry-v1/${author}/buckets/${bucket}.json`), before);
+});
+
+test('mounted invalid/default/non-test Pod manifests deny before auth and dependent storage', async t => {
+  const f = await fixture(t);
+  for (const [overrides, omitted] of [[{}, true], [{ nearbyPodTestManifest: undefined }], [{ nearbyPodTestManifest: {} }], [{ appEnv: 'staging' }], [{ appEnv: 'production' }],
+    [{ nearbyPodTestManifest: { ...f.manifest, pods: [] } }], [{ nearbyPodTestManifest: { ...f.manifest, areas: ['real-town'] } }]]) {
+    const app = await open(t, f, overrides, omitted), before = f.database.calls.length;
+    for (const [path, method, body] of [['/capability', 'GET'], ['/own', 'POST', { podId: f.pod.id }], ['/profile', 'PUT', { podId: f.pod.id, expectedRevision: 0, ...desired }], ['/browse', 'POST', { areaId: 'fixture-salem', preferences }]]) {
+      const result = await app.call('/api/community/nearby/pods' + path, { method, body });
+      assert.equal(result.status, 404, result.text); assert.equal(result.headers.get('cache-control'), 'no-store');
+    }
+    assert.equal(app.verifications(), 0); assert.equal(f.database.calls.length, before);
+  }
+});
+
+test('strict mounted Pod methods/media/shape/input/target fail without writes', async t => {
+  const f = await fixture(t), app = await open(t, f), before = f.database.calls.length, base = '/api/community/nearby/pods';
+  for (const [path, options, status] of [
+    ['/own/', { method: 'POST', body: { podId: f.pod.id } }, 404], ['/capability?extra=1', {}, 404], ['/own', {}, 404],
+    ['/own', { method: 'POST', body: { podId: f.pod.id }, contentType: 'text/plain' }, 415],
+    ['/own', { method: 'POST', rawBody: '{' }, 400], ['/own', { method: 'POST', body: { podId: f.pod.id, ownerId: f.accounts.owner } }, 400],
+    ['/own', { method: 'POST', body: { podId: 'pod_unlisted' } }, 400],
+    ['/profile', { method: 'PUT', body: { podId: f.pod.id, expectedRevision: 0, ...desired, latitude: 44 } }, 400],
+    ['/profile', { method: 'PUT', body: { podId: f.pod.id, expectedRevision: 0, ...desired, displayName: 'x'.repeat(65) } }, 400],
+    ['/profile', { method: 'PUT', body: { podId: f.pod.id, expectedRevision: 0, ...desired, areaId: 'fixture-unlisted' } }, 400],
+    ['/profile', { method: 'PUT', body: { podId: f.pod.id, expectedRevision: 0, ...desired, availability: ['mon-morning'] } }, 400],
+    ['/profile', { method: 'PUT', rawBody: ' '.repeat(9000) }, 413],
+    ['/own', { method: 'POST', body: { podId: f.pod.id }, headers: { 'x-account-target': f.accounts.viewer } }, 409],
+    ['/browse', { method: 'POST', body: { areaId: 'fixture-salem', preferences, podId: f.pod.id } }, 400],
+  ]) {
+    const result = await app.call(base + path, options); assert.equal(result.status, status, result.text); assert.equal(result.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(Object.keys(result.data), ['error']);
+  }
+  assert.equal(f.database.calls.slice(before).some(call => call.method !== 'GET'), false);
+});
+
+test('strict owned HTTP DTO accepts multiple actual listing rows and rejects private fields and duplicates', async t => {
+  const f = await fixture(t); await f.save(); const entry = (await f.allExport(f.accounts.owner))[0];
+  const next = captureOwnedPodListing({ ...entry, podId: 'pod_second', listingId: 'nl_second' });
+  let entries = [entry, next];
+  const input = { req: { method: 'POST', url: '/api/account/export/pod-content', headers: { 'content-type': 'application/json' } },
+    url: new URL('http://fixture/api/account/export/pod-content'), verifySubject: async () => 'owner',
+    readBody: async () => ({ targetAccountId: f.accounts.owner }),
+    service: { exportPage: async () => ({ targetAccountId: f.accounts.owner, data: { entries, nextCursor: null } }) } };
+  assert.equal((await podGroupExportRoute(input)).status, 200);
+  entries = [entry, entry]; assert.equal((await podGroupExportRoute(input)).status, 503);
+  entries = [{ ...entry, ownerBinding: { accountId: f.accounts.owner } }]; assert.equal((await podGroupExportRoute(input)).status, 503);
+});
+
+test('measured local synthetic browse uses one bounded query and read-only eligibility', async t => {
+  const f = await fixture(t); await f.save(); const app = await open(t, f);
+  const before = f.database.calls.length, start = performance.now();
+  const result = await app.call('/api/community/nearby/pods/browse', { subject: 'viewer', method: 'POST', body: { areaId: 'fixture-salem', preferences } });
+  const elapsedMs = performance.now() - start, calls = f.database.calls.slice(before);
+  assert.equal(result.status, 200, result.text); assert.equal(result.data.data.pods.length, 1);
+  assert.equal(calls.filter(call => call.path === '/pod-public-listings-v1.json' && call.query).length, 1); assert.equal(calls.some(call => call.method !== 'GET'), false);
+  t.diagnostic(JSON.stringify({ fixture: 'one eligible Pod / zero-Pod viewer', reads: calls.length, writes: 0,
+    boundedPodQueries: 1, allBoundedQueries: calls.filter(call => call.query).length,
+    queryBytes: calls.find(call => call.path === '/pod-public-listings-v1.json').responseBytes, responseBytes: Buffer.byteLength(result.text), elapsedMs: Math.round(elapsedMs) }));
+});
+
+test('all nominal incomplete or mismatched privacy configurations refuse complete export/deletion before auth or data effects', async t => {
+  const f = await fixture(t), otherStore = ledger(f.database.url), otherRegistry = new PodGroupRegistry({ store: otherStore });
+  const mismatched = new Competitions({ store: otherStore, podContentEraser: f.registry, podOwnershipEnabled: true });
+  const otherEraser = new Competitions({ store: f.store, podContentEraser: otherRegistry, podOwnershipEnabled: true });
+  const configurations = [
+    { podContentPrivacy: undefined }, { podContentPrivacy: { registry: f.registry } },
+    { competitions: mismatched }, { competitionEraser: mismatched }, { competitionEraser: otherEraser },
+    { competitions: null }, { competitionEraser: {} }, { accountVerifier: {} },
+    { accountHistory: { store: f.store, existingAccount: f.history.existingAccount.bind(f.history) } },
+    { nearbyPodTestManifest: undefined, podContentPrivacy: undefined, competitions: undefined, competitionEraser: undefined },
+  ];
+  for (const [index, overrides] of configurations.entries()) {
+    const app = await open(t, f, overrides), before = f.database.calls.length;
+    assert.equal((await app.call('/api/community/nearby/pods/capability')).status, 404, 'incomplete fixture ' + index);
+    assert.equal((await app.call('/api/account/export', { headers: { accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION } })).status, 503);
+    assert.equal((await app.call('/api/account', { method: 'DELETE', body: { deletionId: '42345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.owner } })).status, 503);
+    assert.equal(f.database.calls.length, before); assert.equal(app.verifications(), 0);
+  }
+});
+
+test('invalid manifest and producer ownership flag never disable correctly configured retained privacy', async t => {
+  const f = await fixture(t); await f.save();
+  for (const override of [{ nearbyPodTestManifest: {} }, { appEnv: 'production' }]) {
+    const app = await open(t, f, override);
+    assert.equal((await app.call('/api/community/nearby/pods/capability')).status, 404);
+    const result = await app.call('/api/account/export/pod-content', { method: 'POST', body: { targetAccountId: f.accounts.owner } });
+    assert.equal(result.status, 200, result.text); assert.equal(result.data.data.entries[0].kind, 'pod-public-listing');
+  }
+  f.competitions.podOwnershipEnabled = false;
+  const app = await open(t, f);
+  assert.equal((await app.call('/api/community/nearby/pods/capability')).status, 404);
+  assert.equal((await app.call('/api/account/export/pod-content', { method: 'POST', body: { targetAccountId: f.accounts.owner } })).status, 200);
+  const deletion = await app.call('/api/account', { method: 'DELETE', body: { deletionId: '42345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.owner } });
+  assert.equal(deletion.status, 204, deletion.text);
+  const incomplete = await open(t, f, { podContentPrivacy: undefined });
+  const replay = await incomplete.call('/api/account', { method: 'DELETE', body: { deletionId: '42345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.owner } });
+  assert.equal(replay.status, 503, replay.text);
+});
+
+test('actual deletePod interruption commits canonical deleted marker before listing cleanup and export suppression', async t => {
+  const f = await fixture(t); await f.save(); const handle = await f.registry.prepareOwnedExport(f.accounts.owner, { limit: 20 });
+  const erase = f.registry.erasePod;
+  f.registry.erasePod = async () => { throw new Error('PRIVATE interrupted before registry closure'); };
+  await assert.rejects(f.competitions.deletePod(f.accounts.owner, f.pod.id, { confirmationName: 'Private name' }), { code: 'POD_DELETION_UNAVAILABLE' });
+  f.registry.erasePod = erase;
+  assert.equal(f.database.read(scopePath('pod', f.pod.id)).deleted, true);
+  assert.equal(f.database.read(podListingPath(f.pod.id)).discoverable, true);
+  assert.deepEqual((await f.registry.finalizeOwnedExport(f.accounts.owner, handle)).entries, []);
+  assert.deepEqual(await f.allExport(f.accounts.owner), []);
+  await assert.rejects(f.competitions.readScope('pod', f.pod.id), { code: 'POD_DELETED' });
+  assert.deepEqual(f.database.read(podListingPath(f.pod.id)), { state: 'closed' });
+});
+
+test('first withdrawal creates an absent-point revision fence against stale publication', async t => {
+  const f = await fixture(t);
+  const privateState = { discoverable: false, acceptChallenges: false, areaId: null, displayName: '', introduction: '', deckExpectations: [], availability: [] };
+  const before = f.database.calls.length;
+  const own = await f.service.get('owner', f.accounts.owner, { podId: f.pod.id });
+  assert.equal(own.data.profile.revision, 0); assert.equal(f.database.calls.slice(before).some(call => call.method !== 'GET'), false);
+  assert.equal((await f.save(privateState)).data.profile.revision, 1);
+  await assert.rejects(f.save(), { code: 'NEARBY_CONFLICT' });
+  const point = f.database.read(podListingPath(f.pod.id));
+  for (const field of ['areaId', 'browseAreaId', 'deckExpectations', 'availability']) assert.equal(Object.hasOwn(point, field), false);
+  assert.equal((await f.service.get('owner', f.accounts.owner, { podId: f.pod.id })).data.profile.areaId, null);
+});
+
+test('browse fails closed when a public point loses its enrolled Pod witness', async t => {
+  const f = await fixture(t); await f.save();
+  await f.store.write(`pod-group-registry-v1/${f.pod.id}/head.json`, null);
+  const before = f.database.calls.length;
+  assert.deepEqual((await f.browse()).data.pods, []);
+  assert.equal(f.database.calls.slice(before).some(call => call.method !== 'GET'), false);
+});
+
+test('native successor publication defeats held predecessor CAS without needing author erasure', async t => {
+  const entered = deferred(), gate = deferred(); let path, held = false;
+  t.after(() => gate.release());
+  const f = await fixture(t, { beforeConditionalPut: async call => { if (!held && call.path === path) { held = true; entered.release(); await gate.promise; } } });
+  const invite = await f.competitions.invite(f.accounts.owner, 'pod', f.pod.id);
+  const joined = await f.competitions.joinPod(f.accounts.successor, invite.token, { displayName: 'Successor' });
+  await f.competitions.podMemberAction(f.accounts.owner, f.pod.id, { action: 'admin', targetId: joined.members.find(row => row.name === 'Successor').id, enabled: true });
+  path = '/' + podListingPath(f.pod.id);
+  const publication = f.save(), rejected = assert.rejects(publication);
+  await entered.promise;
+  await f.competitions.podMemberAction(f.accounts.owner, f.pod.id, { action: 'leave' });
+  await f.save({ ...desired, displayName: 'Successor declaration' }, 0, 'successor');
+  gate.release(); await rejected;
+  assert.ok(f.database.conflicts >= 1);
+  assert.equal(f.database.read(podListingPath(f.pod.id)).ownerBinding.accountId, f.accounts.successor);
+  assert.equal((await f.browse()).data.pods[0].displayName, 'Successor declaration');
+  assert.deepEqual(await f.allExport(f.accounts.owner), []);
+});
+
+test('withdrawal while browse eligibility awaits is observed before the public result', async t => {
+  const f = await fixture(t); await f.save();
+  const entered = deferred(), gate = deferred(), original = f.service.blocks.blocks.bind(f.service.blocks); let held = false;
+  t.after(() => gate.release());
+  f.service.blocks.blocks = async (...args) => { const blocked = await original(...args); if (!held) { held = true; entered.release(); await gate.promise; } return blocked; };
+  const browsing = f.browse(); await entered.promise;
+  await f.save({ ...desired, discoverable: false }, 1);
+  gate.release(); assert.deepEqual((await browsing).data.pods, []);
+});
+
+test('malformed canonical restriction fails own/save/browse closed without writes', async t => {
+  const f = await fixture(t);
+  await f.store.update(scopePath('pod', f.pod.id), raw => { const next = structuredClone(raw); next.members[next.ownerId].scopedChallenge = { restricted: false, generation: 'a'.repeat(32) }; return next; });
+  await f.save();
+  for (const restriction of [{ generation: 'a'.repeat(32), restricted: 'true' }, { generation: 'a'.repeat(32), restricted: false, privateExtra: true }]) {
+    await f.store.update(scopePath('pod', f.pod.id), raw => { const next = structuredClone(raw); next.members[next.ownerId].scopedChallenge = restriction; return next; });
+    const before = f.database.calls.length;
+    await assert.rejects(f.service.get('owner', f.accounts.owner, { podId: f.pod.id }), { code: 'NEARBY_STORAGE' });
+    await assert.rejects(f.save(desired, 1), { code: 'NEARBY_STORAGE' });
+    await assert.rejects(f.browse(), { code: 'NEARBY_STORAGE' });
+    assert.equal(f.database.calls.slice(before).some(call => call.method !== 'GET'), false);
+  }
 });

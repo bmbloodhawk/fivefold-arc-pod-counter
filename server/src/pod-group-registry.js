@@ -433,6 +433,11 @@ export class PodGroupRegistry {
     if (value.kind !== podListingKind) throw invalid();
     await this.#available(authorOf(value)); await this.#available(value.podId);
   }
+  async confirmPublicPodListing(input) {
+    const value = scope(input);
+    if (value.kind !== podListingKind) throw invalid();
+    await this.#assertBoth(value);
+  }
   async savePublicPodListing(input, attempt, confirm) {
     const value = scope(input);
     if (value.kind !== podListingKind || typeof confirm !== 'function') throw invalid();
@@ -1901,11 +1906,11 @@ export class PodGroupRegistry {
             // export payload cannot be replaced by a later owner's settings.
             const source = scopePath('pod', candidate.scope.podId).slice(0, -5);
             const point = 'pod-public-listings-v1/' + candidate.scope.podId;
-            const [id, deleted, state, revision, rawBinding] = await io(() => Promise.all([
-              this.store.read(source + '/id.json'), this.store.read(source + '/deleted.json'),
+            const [id, kind, deleted, state, revision, rawBinding] = await io(() => Promise.all([
+              this.store.read(source + '/id.json'), this.store.read(source + '/kind.json'), this.store.read(source + '/deleted.json'),
               this.store.read(point + '/state.json'), this.store.read(point + '/revision.json'), this.store.read(point + '/ownerBinding.json'),
             ]));
-            if (id !== null && id !== candidate.scope.podId || deleted !== null && typeof deleted !== 'boolean') throw corrupt();
+            if (id !== null && (id !== candidate.scope.podId || kind !== 'pod') || deleted !== null && typeof deleted !== 'boolean') throw corrupt();
             const binding = rawBinding === null ? null : capturePodPublisherBinding(rawBinding);
             retained = id === candidate.scope.podId && deleted !== true && state === 'active' && revision === candidate.revision
               && isDeepStrictEqual(binding, candidate.scope.ownerBinding);

@@ -7,6 +7,7 @@ import { captureGroupId, captureGroupIdChange } from './pod-group-store.js';
 import { capturePublicStory, wantsStoryRepresentation } from './pod-game-story.js';
 import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
 import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
+import { captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 
 const path = '/api/account/export/pod-content';
 const bodyLimit = 32 * 1024;
@@ -61,6 +62,7 @@ function cursorPosition(cursor, target) {
 }
 
 function validEntry(entry) {
+  if (entry?.kind === podListingKind) return Boolean(captureOwnedPodListing(entry));
   if (entry?.kind === podToPlayerHandoffKind) return Boolean(captureOwnedPodToPlayerHandoff(entry));
   if (entry?.kind === podToPlayerContactKind) return Boolean(captureOwnedPodToPlayerConsent(entry));
   if (entry?.kind === podToPlayerChallengeKind) return Boolean(captureOwnedPodToPlayerChallenge(entry));
@@ -109,8 +111,9 @@ function publicReceipt(value, target, limit, previous) {
     || !fields(result.data, ['entries', 'nextCursor'])) throw new TypeError();
   const { entries, nextCursor } = result.data;
   if (!Array.isArray(entries) || entries.length > limit
-    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === 'plan-participation'
-      ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
+    || !Array.from(entries).every(validEntry) || new Set(entries.map(entry => entry.kind === podListingKind
+      ? JSON.stringify([entry.kind, entry.podId]) : entry.kind === 'plan-participation'
+        ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
   const next = cursorPosition(nextCursor, target);
   if (next && previous && (previous.phase && !next.phase || previous.phase === next.phase
     && (next.bucket < previous.bucket || next.bucket === previous.bucket
