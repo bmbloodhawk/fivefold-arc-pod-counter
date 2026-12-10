@@ -21,6 +21,7 @@ export function localDateKey(timestamp) {
 export function parseCompetitionFragment(hash) {
   if (typeof hash !== 'string' || hash.length > 400) return null;
   const params = new URLSearchParams(hash.replace(/^#/, ''));
+  if (params.has('introduction')) return null;
   if (params.has('watch') || params.has('viewer')) {
     const eventId = params.get('watch'), viewerToken = params.get('viewer');
     return [...params.keys()].length === 2 && /^event_[\w-]{1,100}$/.test(eventId || '') && /^[\w-]{8,100}$/.test(viewerToken || '')

@@ -1,4 +1,4 @@
-import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=2';
+import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
 import { createTournamentRefresh } from './tournament-refresh.mjs?v=2';
 import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTableHtml, spectatorTableClockText } from './tournament-spectator.mjs?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
@@ -66,7 +66,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
-    if (['nearby', 'nearby-publication'].includes(conversation?.surface) && conversation.canClose?.() === false) return;
+    if (['nearby', 'nearby-publication', 'public-introduction'].includes(conversation?.surface) && conversation.canClose?.() === false) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -167,7 +167,7 @@ export function createCompetitionHub(adapter) {
     const navigation = navigationEpoch; const signedIn = await token();
     if (navigation !== navigationEpoch) return false;
     if (signedIn) return true;
-    draw(kind === 'tournament' ? 'Sign in to host a tournament' : 'Sign in for Pods', `<p>${kind === 'tournament' ? 'Sign in to create and manage this tournament. Entrants can continue as guests.' : 'Pods keep private memberships and ratings. Sign in, then choose whether to join.'}</p>${button('hubSignIn', 'Sign in', true)}`);
+    draw(kind === 'introduction' ? 'Sign in for public introductions' : kind === 'tournament' ? 'Sign in to host a tournament' : 'Sign in for Pods', `<p>${kind === 'introduction' ? 'Sign in with your saved profile to open this introduction.' : kind === 'tournament' ? 'Sign in to create and manage this tournament. Entrants can continue as guests.' : 'Pods keep private memberships and ratings. Sign in, then choose whether to join.'}</p>${button('hubSignIn', 'Sign in', true)}`);
     bind('#hubSignIn', () => signInThen(resume)); return false;
   }
   function rememberGuest(event) {
@@ -298,6 +298,22 @@ export function createCompetitionHub(adapter) {
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }
+    if (!current()) owner.close();
+  }
+  async function publicIntroductionScreen(introductionId) {
+    if (typeof adapter.mountPublicIntroduction !== 'function') return;
+    if (!await needAccount(() => publicIntroductionScreen(introductionId), 'introduction')) return;
+    const returnHome = () => close();
+    draw('Public introduction', '<div id="publicIntroductionSurface"></div>', returnHome);
+    const root = content.querySelector('#publicIntroductionSurface'), navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, mounted;
+    const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
+    const owner = { label: 'Public introduction', surface: 'public-introduction', back: returnHome, isScreenCurrent,
+      close() { if (retired) return; retired = true; mounted?.close(); root.replaceChildren(); },
+      canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
+    const current = () => !retired && conversation === owner && isScreenCurrent(); conversation = owner;
+    try { mounted = adapter.mountPublicIntroduction({ root, introductionId, isCurrent: current, onBack: returnHome, onUnavailable: () => { if (current()) retireConversation(); } }); }
+    catch { if (current()) retireConversation(); }
     if (!current()) owner.close();
   }
   function podPublicListing(pod) {
@@ -1264,7 +1280,7 @@ export function createCompetitionHub(adapter) {
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
   dialog.addEventListener('cancel', event => {
-    if (['nearby', 'nearby-publication'].includes(conversation?.surface) && conversation.canClose?.() === false) { event.preventDefault(); return; }
+    if (['nearby', 'nearby-publication', 'public-introduction'].includes(conversation?.surface) && conversation.canClose?.() === false) { event.preventDefault(); return; }
     retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
   });
   dialog.addEventListener('close', () => {
@@ -1277,7 +1293,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1332,6 +1348,8 @@ export function createCompetitionHub(adapter) {
     init, isOpen: () => dialog.open, openSpectator,
     openPrivateChallenges: () => { void run(privateChallengesScreen); },
     openNearby: () => { void run(nearbyScreen); },
+    openPublicIntroduction: introductionId => { if (conversation?.canClose?.() === false) return; void run(() => publicIntroductionScreen(introductionId)); },
+    retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireNearby: () => { if (['nearby', 'nearby-publication'].includes(conversation?.surface)) retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },

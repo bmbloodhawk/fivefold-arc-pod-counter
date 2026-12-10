@@ -13,13 +13,15 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=31';
+import { createCompetitionHub } from './competition-ui.js?v=32';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=2';
 import { mountNearbyView } from './nearby-view.mjs?v=4';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
+import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=1';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=1';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=19';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
 import { mountPodGroupView } from './pod-group-view.mjs?v=32';
@@ -28,7 +30,7 @@ import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
 import { capturePodStoryExportEntries } from './pod-game-story.mjs?v=4';
 import { captureOwnedPodReport } from './pod-report-values.mjs?v=2';
-import { parseCompetitionFragment } from './competition-model.mjs?v=2';
+import { parseCompetitionFragment } from './competition-model.mjs?v=3';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
 import { bindDialSideTaps } from './dial-side-zones.js?v=2';
@@ -111,6 +113,9 @@ const privateChallengeOptions = {
 };
 const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
+const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
+let introductionProbeEpoch = 0, introductionHomeProbe;
+let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 let nearbyProbeEpoch = 0, nearbyHomeProbe;
 let privateChallengeProbeEpoch = 0;
 let privateChallengeHomeProbe;
@@ -123,6 +128,7 @@ const competitionHub = createCompetitionHub({
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
+  mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open() }),
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -396,6 +402,8 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined;
     privateChallengeRequests.close();
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
+    introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
+    $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
     $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
     $('#privateChallengesButton').hidden = true;
     competitionHub.retirePrivateChallenges?.();
@@ -1353,7 +1361,7 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); refreshNearbyEntry(homeAccountSignedIn); } });
+myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); refreshNearbyEntry(homeAccountSignedIn); refreshIntroductionEntry(homeAccountSignedIn); } });
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;
@@ -2016,6 +2024,30 @@ function renderHomeAccount(signedIn) {
   signInButton.hidden = signedIn;
   refreshPrivateChallengeEntry(signedIn);
   refreshNearbyEntry(signedIn);
+  refreshIntroductionEntry(signedIn);
+}
+function refreshIntroductionEntry(signedIn) {
+  const button = $('#publicIntroductionButton'), epoch = ++introductionProbeEpoch;
+  introductionHomeProbe?.close(); introductionHomeProbe = undefined; button.hidden = true;
+  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
+  try {
+    const probe = createPublicIntroductionRequest(privateChallengeOptions).open(); introductionHomeProbe = probe;
+    void probe.opened.then(capability => {
+      if (epoch !== introductionProbeEpoch || !probe.isCurrent()) return;
+      button.hidden = !capability?.enabled;
+      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink) {
+        if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
+        const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id);
+      }
+    }, () => {})
+      .finally(() => { probe.close(); if (introductionHomeProbe === probe) introductionHomeProbe = undefined; });
+  } catch { /* Missing capability or retired account stays hidden. */ }
+}
+function openPendingIntroduction() {
+  if (!introductionRestoreReady || !pendingIntroductionLink) return;
+  if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
+  if (currentPersonalAccess().status === 'guest') { const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id); }
+  else refreshIntroductionEntry(homeAccountSignedIn);
 }
 function refreshNearbyEntry(signedIn) {
   const button = $('#nearbyButton'), epoch = ++nearbyProbeEpoch;
@@ -4185,6 +4217,7 @@ createAccountButton.addEventListener('click', () => {
 myDecksButton.addEventListener('click', openMyDecks);
 $('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
 $('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
+$('#publicIntroductionButton').addEventListener('click', () => { pendingIntroductionLink = null; competitionHub.openPublicIntroduction(); });
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);
@@ -4302,12 +4335,19 @@ transport.addEventListener('protocolerror', () => recordClientDiagnostic('protoc
 if (practiceRelease === null && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
+const deepIntroduction = parseIntroductionFragment(location.hash);
+pendingIntroductionLink = deepIntroduction;
+startupIntroductionPending = !!deepIntroduction;
 if (!appearancePreviewMode) {
   if (/^[A-Z0-9]{6}$/i.test(deepJoinCode || '')) void openJoinCode(deepJoinCode);
   else if (deepCompetitionFragment) { if (!deepCompetitionFragment.viewerToken) clearActiveTable(); }
   else void recoverActiveTable();
   window.addEventListener('online', recoverActiveTable);
   window.addEventListener('hashchange', () => {
+    const introduction = parseIntroductionFragment(location.hash);
+    startupIntroductionPending = false;
+    pendingIntroductionLink = introduction;
+    if (introduction) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); return; }
     const fragment = parseCompetitionFragment(location.hash);
     if (fragment) { if (!fragment.viewerToken) clearActiveTable(); cancelActiveTableRecovery(); }
   });
@@ -4317,7 +4357,10 @@ if (!appearancePreviewMode) {
   void loadPublishedSkinChoices();
   if (isStagingEnvironment) void loadStagingAppearanceReview();
 }
-if (!appearancePreviewMode) void restoreSavedAccountSession();
+if (!appearancePreviewMode) void restoreSavedAccountSession().finally(() => {
+  introductionRestoreReady = true;
+  if (pendingIntroductionLink) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); }
+});
 if (!appearancePreviewMode) void competitionHub.init();
 if (appearancePreviewMode) {
   transport.useLocal();
