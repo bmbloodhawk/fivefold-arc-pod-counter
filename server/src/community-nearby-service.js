@@ -54,21 +54,30 @@ class NearbyDiscovery {
       try {
         const rows = await this.history.store.queryNearbyArea(nearbyCollectionPath, areaId);
         if (!Array.isArray(rows) || rows.length > 50) throw failure('NEARBY_STORAGE');
-        const seen = new Set(), eligible = [];
+        const seen = new Set(), candidates = [], eligible = [];
         for (const row of rows) {
           if (!shape(row, ['key', 'value']) || !nearbyAccountId(row.key) || seen.has(row.key)) throw failure('NEARBY_STORAGE');
           seen.add(row.key);
           const captured = decodeNearbyProfile(row.value);
           if (!captured || captured.state !== 'active' || captured.browseAreaId !== areaId) throw failure('NEARBY_STORAGE');
           if (row.key === viewer || !this.manifest.accounts.has(row.key)) continue;
-          if (await this.history.isAccountAvailable(row.key) !== true) continue;
-          // Candidate checks follow awaited eligibility. The outer authority then
-          // rechecks the viewer; these are ordered observations, not one global snapshot.
-          if (await this.blocks.blocks(viewer, row.key) || await this.blocks.blocks(row.key, viewer)) continue;
-          const current = await this.profiles.read(row.key);
-          if (!isDeepStrictEqual(current, captured)) continue;
-          eligible.push({ listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
-            deckExpectations: current.deckExpectations, availability: current.availability });
+          candidates.push({ accountId: row.key, captured });
+        }
+        for (let offset = 0; offset < candidates.length; offset += 8) {
+          // Settle every candidate job in this bounded batch before failure or
+          // final viewer authority; shared availability's nested reads are unchanged.
+          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(async ({ accountId, captured }) => {
+            if (await this.history.isAccountAvailable(accountId) !== true) return null;
+            // Candidate checks follow awaited eligibility. The outer authority then
+            // rechecks the viewer; these are ordered observations, not one global snapshot.
+            if (await this.blocks.blocks(viewer, accountId) || await this.blocks.blocks(accountId, viewer)) return null;
+            const current = await this.profiles.read(accountId);
+            if (!isDeepStrictEqual(current, captured)) return null;
+            return { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+              deckExpectations: current.deckExpectations, availability: current.availability };
+          }));
+          if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
+          for (const result of completed) if (result.value) eligible.push(result.value);
         }
         const rotationDay = Math.floor(this.now() / 86_400_000);
         return { players: rankNearbyPlayers({ viewer: preferences, candidates: eligible, rotationDay }) };
