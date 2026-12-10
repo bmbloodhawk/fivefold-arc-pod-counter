@@ -49,7 +49,7 @@ test('mounted two-account zero-Pod publication, bounded browse and withdrawal pr
   const saved = ok(await app.call(prefix + '/profile', { subject: 'player', method: 'PUT', body: { expectedRevision: 0, ...profile } }));
   const request = { areaId: 'fixture-salem', preferences: { deckExpectations: ['precon'], availability: ['sat-afternoon'] } };
   const found = ok(await app.call(prefix + '/browse', { method: 'POST', body: request }));
-  assert.deepEqual(found.data.players, [{ listingId: saved.data.profile.listingId, displayName: 'Rowan', introduction: 'Precons welcome.',
+  assert.deepEqual(found.data.players, [{ listingId: saved.data.profile.listingId, publicationRevision: 1, displayName: 'Rowan', introduction: 'Precons welcome.',
     reasons: ['Both open to precon games', 'Both usually free Saturday afternoon'] }]);
   assert.equal(f.store.values.has(nearbyProfilePath(f.accounts.viewer)), false);
   assert.equal(JSON.stringify(found.data).includes('acct_'), false);
