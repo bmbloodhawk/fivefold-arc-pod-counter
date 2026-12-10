@@ -22,7 +22,8 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
   const retry = button('Retry same request', () => void run(uncertain, true)); retry.hidden = true;
   const discard = button('Discard draft and close', () => { allowClose = true; onBack?.(); }); discard.hidden = true;
   const content = node('div', undefined, 'nearby-content'); panel.append(nav, status, retry, discard, content);
-  const dirty = () => !!compose?.text || !!compose?.privateLabel || [...replyDrafts.values()].some(Boolean);
+  const hasComposeDraft = () => !!(compose?.text || compose?.privateLabel || compose?.representationLabel || compose?.plan);
+  const dirty = () => hasComposeDraft() || [...replyDrafts.values()].some(Boolean);
   function locked() {
     if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
     return false;
@@ -105,7 +106,11 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
           if (requestEnabled) card.append(button('Challenge', () => {
             if (locked()) return;
             listScroll = (root.closest('.competition-content') ?? root).scrollTop;
-            selectedCard = { ...structuredClone(row), kind: type, areaId }; compose = null; showChoices();
+            const next = { ...structuredClone(row), kind: type, areaId };
+            const sameCard = selectedCard && ['kind', 'areaId', 'listingId', 'publicationRevision'].every(key => selectedCard[key] === next[key]);
+            if (sameCard) { showChoices(); return; }
+            const changeCard = () => { selectedCard = next; compose = null; showChoices(); };
+            if (hasComposeDraft()) confirmDraftSwitch(changeCard); else changeCard();
           }, 'secondary-action'));
           list.append(card);
         }
@@ -127,8 +132,15 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
     if (mode) focusButton(mode === 'planned' ? 'Invite to a planned game' : 'Set up a game');
   }
   function beginCompose(mode) {
+    if (compose?.mode === mode) { if (mode === 'planned' && !compose.plan) void choosePlan(() => showChoices(mode)); else showCompose(); return; }
+    if (hasComposeDraft()) { confirmDraftSwitch(() => { compose = null; beginCompose(mode); }); return; }
     compose = { requestId: createId(), mode, sender: { kind: 'self' }, privateLabel: '', representationLabel: '', text: '', plan: null };
     if (mode === 'planned') void choosePlan(() => showChoices('planned')); else showCompose();
+  }
+  function confirmDraftSwitch(proceed) {
+    draw('Keep your draft?', () => showCompose());
+    content.append(node('p', 'Your unsent request to ' + selectedCard.displayName + ' is still here. Discard it before starting a different request.'),
+      button('Return to draft', () => showCompose(), 'primary-action'), button('Discard draft and continue', proceed));
   }
   async function getPods() { if (!memberships) memberships = (await handle.memberships()).pods; return memberships; }
   function showCompose(focusLabel) {
