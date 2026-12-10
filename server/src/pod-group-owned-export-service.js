@@ -7,6 +7,7 @@ import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
 import { captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 import { captureOwnedNearbyRequest, nearbyRequestKind } from './community-nearby-request-values.js';
+import { captureOwnedPrivateFollow, privateFollowKind } from './private-follows.js';
 
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -36,6 +37,7 @@ function captureOptions(input) {
   } catch { throw safeSourceFailure({ code: 'GROUP_EXPORT_INPUT' }); }
 }
 const row = entry => {
+  if (entry.kind === privateFollowKind) return captureOwnedPrivateFollow(entry);
   if (entry.kind === nearbyRequestKind) return captureOwnedNearbyRequest(entry);
   if (entry.kind === podListingKind) return captureOwnedPodListing(entry);
   if (entry.kind === podToPlayerContactKind) return captureOwnedPodToPlayerConsent(entry);

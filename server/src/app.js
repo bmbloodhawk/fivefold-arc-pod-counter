@@ -49,6 +49,8 @@ import { createNearbyRequestService } from './community-nearby-request-service.j
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
+import { createPrivateFollowService } from './private-follow-service.js';
+import { privateFollowRoute } from './private-follow-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2264,7 +2266,9 @@ export function createRealtimeServer(options = {}) {
   const nearbyPodConfigured = Object.hasOwn(options, 'nearbyPodTestManifest');
   const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
   const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
-  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || nearbyPrivacyConfigured;
+  const privateFollowConfigured = Object.hasOwn(options, 'privateFollowTestManifest');
+  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured;
+  const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || registryPrivacyConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
   const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
@@ -2349,7 +2353,9 @@ export function createRealtimeServer(options = {}) {
     && typeof accountHistory?.isAccountAvailable === 'function' && typeof accountHistory?.store?.read === 'function'
     && typeof accountHistory?.store?.update === 'function';
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
-    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!nearbyPrivacyConfigured || nearbyPodDependenciesReady);
+    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!registryPrivacyConfigured || nearbyPodDependenciesReady);
+  const privateFollows = createPrivateFollowService({ appEnv, manifest: options.privateFollowTestManifest, podPrivacyReady,
+    accountHistory, registry, publicIntroductions });
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, manifest: options.nearbyPodTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
@@ -2417,6 +2423,7 @@ export function createRealtimeServer(options = {}) {
   const admitPrivateChallenges = createPodConversationAdmission(options.now);
   const admitNearby = createPodConversationAdmission(options.now);
   const admitStoreReferences = createPodConversationAdmission(options.now);
+  const admitPrivateFollows = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2538,6 +2545,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/follows') || req.url.startsWith('/api/community/follows')) {
+        const follow = await privateFollowRoute({ req, url, service: privateFollows, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitPrivateFollows });
+        if (follow) return json(res, follow.status, follow.data, follow.headers);
+      }
       if (url.pathname.startsWith('/api/community/store-references') || req.url.startsWith('/api/community/store-references')) {
         const storeReference = await storeReferenceRoute({ req, url, service: storeReferences, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitStoreReferences });
@@ -2765,7 +2777,7 @@ export function createRealtimeServer(options = {}) {
       }
       if ((req.method === 'GET' && url.pathname === '/api/account/deletion-context')
         || (req.method === 'DELETE' && url.pathname === '/api/account')) {
-        if (nearbyPrivacyConfigured && !podPrivacyReady) return json(res, 503,
+        if (registryPrivacyConfigured && !podPrivacyReady) return json(res, 503,
           errorBody('ACCOUNT_DELETION_UNAVAILABLE', 'Account deletion could not be confirmed. Try again.'));
         let subject;
         try {

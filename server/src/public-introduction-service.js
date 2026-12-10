@@ -17,6 +17,7 @@ function manifestOf(value) {
 class PublicIntroductionService {
   constructor(history, manifest) { this.history = history; this.manifest = manifest; this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.points = new PublicIntroductions({ store: history.store }); }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsPair(subject, account) { return this.manifest.subjects.get(subject) === account; }
   async #run(subject, target, action) {
     if (!this.allowsSubject(subject)) throw fail('INTRODUCTION_FORBIDDEN', 403);
     const checks = [], result = await this.authority.run(subject, target, {}, account => {

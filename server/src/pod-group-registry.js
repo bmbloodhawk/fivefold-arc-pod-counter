@@ -29,6 +29,8 @@ import { PodPublicListings, capturePodListingReference, capturePodPublisherBindi
 import { NearbyRequests } from './community-nearby-request-store.js';
 import { nearbyRequestKind, captureNearbyRequestReference, nearbyRequestAuthorRoot, nearbyRequestPodRoot, nearbyAuthorRoot, nearbyPodRoot,
   nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
+import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
+  privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -56,6 +58,9 @@ const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key
 const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
+  if (input?.kind === privateFollowKind) {
+    try { return capturePrivateFollowReference(input); } catch { throw invalid(); }
+  }
   if (input?.kind === nearbyRequestKind) {
     try { return captureNearbyRequestReference(input); } catch { throw invalid(); }
   }
@@ -120,9 +125,11 @@ const handoffKinds = [playerToPodHandoffKind, podToPodHandoffKind];
 const crossKinds = [friendlyChallengeKind, ...contactKinds];
 const privateChallengeKinds = [challengePolicyKind, podToPlayerChallengeKind, podToPlayerHandoffKind, podToPlayerContactKind, ...handoffKinds, ...crossKinds];
 const threadKinds = [friendlyChallengeKind, podToPlayerChallengeKind];
-const authorOf = value => value.kind === nearbyRequestKind ? nearbyRequestAuthorRoot(value.ownerId)
+const authorOf = value => value.kind === privateFollowKind ? privateFollowRoot(value.ownerId, value.role)
+  : value.kind === nearbyRequestKind ? nearbyRequestAuthorRoot(value.ownerId)
   : privateChallengeKinds.includes(value.kind) ? policyAuthor(value.subjectKey) : author(value.ownerId);
-const lifecyclePod = value => value.kind === nearbyRequestKind ? (nearbyRequestReferencePod(value) ? nearbyRequestPodRoot(nearbyRequestReferencePod(value)) : null)
+const lifecyclePod = value => value.kind === privateFollowKind ? null
+  : value.kind === nearbyRequestKind ? (nearbyRequestReferencePod(value) ? nearbyRequestPodRoot(nearbyRequestReferencePod(value)) : null)
   : value.kind === podToPlayerContactKind
   ? value.role === 'recipient' ? value.sourcePodId : value.podId : challengeLifecyclePod(value);
 const challengeAccountPath = value => 'pod-challenge-contact-accounts-v1/' + value.podId + '/' + value.subjectKey + '.json';
@@ -213,6 +220,11 @@ function head(raw) {
 }
 function reference(raw, namespaceKey, bucket, key) {
   if (!referenceId(key) || bucketKey(key) !== bucket) throw corrupt();
+  if (isPrivateFollowRoot(namespaceKey) || raw?.kind === privateFollowKind) {
+    let value; try { value = capturePrivateFollowReference(raw); } catch { throw corrupt(); }
+    if (refKey(value) !== key || authorOf(value) !== namespaceKey) throw corrupt();
+    return value;
+  }
   if (nearbyAuthorRoot(namespaceKey) || nearbyPodRoot(namespaceKey) || raw?.kind === nearbyRequestKind) {
     let value; try { value = captureNearbyRequestReference(raw); } catch { throw corrupt(); }
     if (refKey(value) !== key || ![authorOf(value), lifecyclePod(value)].includes(namespaceKey)) throw corrupt();
@@ -281,25 +293,25 @@ export function capturePodToPlayerChallengePage(accountId, input) {
 // Public continuation exposes only the requester's own target and physical position.
 // It is editable position data, never identity or access authority.
 const ownedCursorFor = (owner, position) => 'oe1.' + Buffer.from(JSON.stringify({
-  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after, ...(['policy', 'nearby'].includes(position.phase) ? { phase: position.phase } : {}),
+  version: 1, targetAccountId: owner, bucket: position.bucket, after: position.after, ...(['policy', 'nearby', 'follows'].includes(position.phase) ? { phase: position.phase } : {}),
 })).toString('base64url');
 function ownedOptions(owner, input) {
   if (!plain(input) || Object.keys(input).some(key => !['limit', 'cursor', 'includeReports'].includes(key))) throw invalid();
   const { limit = 20, cursor: token = null, includeReports = false } = input, key = author(owner);
   if (typeof includeReports !== 'boolean') throw invalid();
   options({ limit }, ['limit']);
-  if (token === null) return { limit, cursor: null, includeReports, policy: false, nearby: false };
+  if (token === null) return { limit, cursor: null, includeReports, policy: false, nearby: false, follows: false };
   if (typeof token !== 'string' || token.length > 1024 || !/^oe1\.[A-Za-z0-9_-]+$/.test(token)) throw invalid();
   let position;
   try { position = JSON.parse(Buffer.from(token.slice(4), 'base64url').toString('utf8')); } catch { throw invalid(); }
-  const policy = position?.phase === 'policy', nearby = position?.phase === 'nearby';
-  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after', ...(policy || nearby ? ['phase'] : [])])
+  const policy = position?.phase === 'policy', nearby = position?.phase === 'nearby', follows = position?.phase === 'follows';
+  if (!exact(position, ['version', 'targetAccountId', 'bucket', 'after', ...(policy || nearby || follows ? ['phase'] : [])])
     || position.version !== 1 || position.targetAccountId !== owner || ownedCursorFor(owner, position) !== token) throw invalid();
   // Reuse the existing namespace/position validator inside the registry only.
-  const namespace = nearby ? nearbyRequestAuthorRoot(owner) : policy ? policyAuthor(digest(owner)) : key;
+  const namespace = follows ? privateFollowRoot(owner) : nearby ? nearbyRequestAuthorRoot(owner) : policy ? policyAuthor(digest(owner)) : key;
   const internal = cursorFor(namespace, position.bucket, position.after);
   cursor(internal, namespace);
-  return { limit, cursor: internal, includeReports, policy, nearby };
+  return { limit, cursor: internal, includeReports, policy, nearby, follows };
 }
 function invitations(value) {
   if (!Array.isArray(value) || value.length < 1 || value.length > 32) throw corrupt();
@@ -376,6 +388,7 @@ export class PodGroupRegistry {
   #point;
   #podListings;
   #nearbyRequests;
+  #follows;
   #accountContact;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
@@ -386,7 +399,7 @@ export class PodGroupRegistry {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
     }
-    this.store = store; this.now = now; this.#point = new PodGroupStore({ store, now });
+    this.store = store; this.now = now; this.#point = new PodGroupStore({ store, now }); this.#follows = new PrivateFollows({ store });
     this.#accountContact = new PodToPlayerContactStore({ store });
     this.#podListings = new PodPublicListings({ store });
     this.#nearbyRequests = new NearbyRequests({ store });
@@ -416,6 +429,7 @@ export class PodGroupRegistry {
     if (!after || after.state !== 'active' || !after.buckets[part]) throw closed();
   }
   async #assertBoth(value) {
+    if (value.kind === privateFollowKind) await this.#available(author(value.ownerId));
     if (value.kind === nearbyRequestKind) {
       await this.#available(author(value.ownerId));
       const realPod = nearbyRequestReferencePod(value); if (realPod) await this.#available(realPod);
@@ -444,10 +458,42 @@ export class PodGroupRegistry {
     const value = scope(input);
     const key = authorOf(value), podRoot = lifecyclePod(value);
     if (value.kind === nearbyRequestKind) await this.assertNearbyRequestAvailable(value);
+    if (value.kind === privateFollowKind) await this.#available(author(value.ownerId));
     await this.#available(key); if (podRoot) await this.#available(podRoot);
     await this.#enroll(key, value); if (podRoot) await this.#enroll(podRoot, value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
+  }
+  async readPrivateFollow(owner, introductionId) {
+    await this.#available(author(owner)); await this.#available(privateFollowRoot(owner));
+    const point = await io(() => this.#follows.read(owner, introductionId));
+    if (point?.state === 'active') await this.#assertBoth(privateFollowReferences(point)[0]);
+    await this.#available(author(owner)); await this.#available(privateFollowRoot(owner)); return point;
+  }
+  async assertPrivateFollowOwner(owner) {
+    await this.#available(author(owner)); await this.#available(privateFollowRoot(owner));
+  }
+  async assertPrivateFollowPair(pair) {
+    for (const ref of privateFollowReferences(pair)) await this.#assertBoth(ref);
+  }
+  async changePrivateFollow(pair, input, lifetime) {
+    const attempt = await this.#follows.prepare(pair, input, lifetime), refs = privateFollowReferences(attempt.next);
+    for (const ref of refs) await this.register(ref);
+    await this.assertPrivateFollowPair(attempt.next);
+    const result = await this.#follows.commit(pair, attempt);
+    await this.assertPrivateFollowPair(result); return result;
+  }
+  async privateFollowRetained(point, shared = false) {
+    if (shared) await this.assertPrivateFollowPair(point); else await this.#assertBoth(privateFollowReferences(point)[0]);
+    const retained = await io(() => this.#follows.retained(point));
+    if (shared) await this.assertPrivateFollowPair(point); else await this.#assertBoth(privateFollowReferences(point)[0]);
+    return retained;
+  }
+  async listPrivateFollows(owner, input) {
+    await this.#available(author(owner)); const key = privateFollowRoot(owner);
+    await this.#available(key); const page = await this.#list(key, input);
+    if (page.items.some(value => value.kind !== privateFollowKind || value.role !== 'outgoing' || value.ownerId !== owner)) throw corrupt();
+    await this.#available(author(owner)); await this.#available(key); return page;
   }
   async assertNearbyRequestAvailable(input) {
     const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
@@ -1897,23 +1943,32 @@ export class PodGroupRegistry {
     await this.#assertBoth(value); return entry;
   }
   async prepareOwnedExport(owner, input = {}) {
-    const { includeReports, policy, nearby, ...captured } = ownedOptions(owner, input);
-    const ownerKey = digest(owner), policyKey = policyAuthor(ownerKey), nearbyKey = nearbyRequestAuthorRoot(owner), key = nearby ? nearbyKey : policy ? policyKey : author(owner);
+    const { includeReports, policy, nearby, follows, ...captured } = ownedOptions(owner, input);
+    const ownerKey = digest(owner), policyKey = policyAuthor(ownerKey), nearbyKey = nearbyRequestAuthorRoot(owner), followKey = privateFollowRoot(owner),
+      key = follows ? followKey : nearby ? nearbyKey : policy ? policyKey : author(owner);
     return this.#withAuthor(owner, async () => {
-      const page = policy || nearby ? await this.#list(key, captured) : await this.listAuthor(owner, captured);
+      const page = policy || nearby || follows ? await this.#list(key, captured) : await this.listAuthor(owner, captured);
       const candidates = [];
       // Validate continuation before retaining any request-local payload batch.
       let position = cursor(page.nextCursor, key);
       if (policy && position) position.phase = 'policy';
       if (nearby && position) position.phase = 'nearby';
-      if (!position && !nearby) {
-        for (const [phase, nextKey] of (policy ? [['nearby', nearbyKey]] : [['policy', policyKey], ['nearby', nearbyKey]])) {
+      if (follows && position) position.phase = 'follows';
+      if (!position && !follows) {
+        for (const [phase, nextKey] of (nearby ? [['follows', followKey]] : policy
+          ? [['nearby', nearbyKey], ['follows', followKey]] : [['policy', policyKey], ['nearby', nearbyKey], ['follows', followKey]])) {
           const next = await this.#head(nextKey), first = next?.state === 'active' ? Object.keys(next.buckets)[0] : null;
           if (first) { position = { bucket: first, after: null, phase }; break; }
         }
       }
       for (const candidate of page.items) {
         const value = scope(candidate);
+        if (follows) {
+          if (value.kind !== privateFollowKind || value.ownerId !== owner || value.role !== 'outgoing') throw corrupt();
+          const point = await this.readPrivateFollow(owner, value.introductionId);
+          if (point?.state === 'active') candidates.push({ scope: value, point, entry: ownedPrivateFollow(point) });
+          continue;
+        }
         if (nearby) {
           if (value.kind !== nearbyRequestKind || value.ownerId !== owner) throw corrupt();
           if (value.purpose === 'plan-source') continue;
@@ -2055,6 +2110,10 @@ export class PodGroupRegistry {
       const entries = [];
       for (const candidate of batch.candidates) {
         try {
+          if (candidate.scope.kind === privateFollowKind) {
+            if (await this.privateFollowRetained(candidate.point)) entries.push(candidate.entry);
+            continue;
+          }
           if (candidate.scope.kind === nearbyRequestKind) {
             const entry = await this.#finalizeNearbyOwned(candidate); if (entry) entries.push(entry); continue;
           }
@@ -2166,9 +2225,20 @@ export class PodGroupRegistry {
   }
   async closeAuthor(owner) {
     const value = await this.#close(author(owner)); await this.#close(policyAuthor(digest(owner))); await this.#close(nearbyRequestAuthorRoot(owner));
+    await this.#close(privateFollowRoot(owner)); await this.#close(privateFollowRoot(owner, 'incoming'));
     return { state: value.state };
   }
   async closePod(id) { const value = await this.#close(pod(id)); await this.#close(nearbyRequestPodRoot(id)); return { state: value.state }; }
+  async #forgetPrivateFollowPeer(value) {
+    const peerValue = privateFollowReferences(value).find(ref => ref.role !== value.role), peer = authorOf(peerValue), id = refKey(peerValue), part = bucketKey(id);
+    await this.#change(bucketPath(peer, part), current => {
+      const row = bucket(current, peer, part);
+      if (!row || row.state !== 'active' || !row.refs[id]) return current;
+      if (!isDeepStrictEqual(row.refs[id], peerValue)) throw corrupt();
+      const refs = { ...row.refs }; delete refs[id];
+      return Object.keys(refs).length ? { ...row, refs } : null;
+    }, raw => bucket(raw, peer, part));
+  }
   async #forgetNearbyPeer(key, value) {
     const peer = key === authorOf(value) ? lifecyclePod(value) : authorOf(value);
     if (!peer) return;
@@ -2247,6 +2317,11 @@ export class PodGroupRegistry {
     const selected = Object.keys(snapshot.refs || {}).slice(0, limit);
     for (const id of selected) {
       const value = snapshot.refs[id];
+      if (value.kind === privateFollowKind) {
+        const acknowledgement = await io(() => this.#follows.erase(value));
+        if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
+        await this.#forgetPrivateFollowPeer(value); continue;
+      }
       if (value.kind === nearbyRequestKind) {
         const acknowledgement = await io(() => this.#nearbyRequests.erase(value));
         if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
@@ -2336,9 +2411,16 @@ export class PodGroupRegistry {
     const key = author(owner), policyKey = policyAuthor(digest(owner)), nearbyKey = nearbyRequestAuthorRoot(owner);
     options(input, ['limit']);
     await this.#close(key); await this.#close(policyKey); await this.#close(nearbyKey);
+    await this.#close(privateFollowRoot(owner)); await this.#close(privateFollowRoot(owner, 'incoming'));
     const current = await this.#erase(key, input);
     if (!current.erased) return current;
-    const policy = await this.#erase(policyKey, input); return policy.erased ? this.#erase(nearbyKey, input) : policy;
+    const policy = await this.#erase(policyKey, input); if (!policy.erased) return policy;
+    const nearby = await this.#erase(nearbyKey, input); return nearby.erased ? this.erasePrivateFollows(owner, input) : nearby;
+  }
+  async erasePrivateFollows(owner, input = {}) {
+    options(input, ['limit']); const outgoing = privateFollowRoot(owner), incoming = privateFollowRoot(owner, 'incoming');
+    await this.#close(outgoing); await this.#close(incoming);
+    const first = await this.#erase(outgoing, input); return first.erased ? this.#erase(incoming, input) : first;
   }
   async erasePod(id, input = {}) {
     const key = pod(id);

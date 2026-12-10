@@ -25,6 +25,10 @@ export function createAccountDeletionWithCleanup({ accountHistory, competitionEr
   }
   return new AccountDeletion({
     accountHistory, competitionEraser, now, requireCleanupParticipants: true,
+    async retainedFollowCleanup(fixed) {
+      confirmReceipt(await registry.erasePrivateFollows(fixed.targetAccountId), { erased: true });
+      return { participant: 'privateFollows', ...fixed, erased: true };
+    },
     cleanupParticipants: {
       async authorContent(fixed) {
         // One bounded batch. An incomplete result leaves the journal pending for explicit resume.

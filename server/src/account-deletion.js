@@ -92,12 +92,15 @@ const storage = async operation => { try { return await operation(); } catch { t
 export class AccountDeletion {
   #requireCleanup;
   #participants;
+  #retainedFollowCleanup;
 
-  constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants } = {}) {
+  constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants, retainedFollowCleanup } = {}) {
     if (!accountHistory?.store?.read || !accountHistory.store.update || typeof now !== 'function'
       || ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget'].some(name => typeof accountHistory?.[name] !== 'function')) throw new TypeError('Deletion requires fixed-target history and conditional storage.');
     this.#requireCleanup = requireCleanupParticipants === true;
     this.#participants = cleanupParticipants;
+    if (retainedFollowCleanup !== undefined && typeof retainedFollowCleanup !== 'function') throw new TypeError('Retained Follow cleanup must be a fixed-target callback.');
+    this.#retainedFollowCleanup = retainedFollowCleanup;
     this.history = accountHistory; this.store = accountHistory.store; this.eraser = competitionEraser; this.now = now;
   }
 
@@ -188,6 +191,12 @@ export class AccountDeletion {
     if (this.#requireCleanup && records.schemaVersion < 3) {
       records = await this.#bindOrPromote(path, intent, records);
       row = bound(records, intent);
+    }
+    // An older compatible journal can already acknowledge author cleanup or be
+    // complete. Drain only this retained type for its frozen A, never a new B.
+    if (row.step >= 1 && this.#retainedFollowCleanup) {
+      const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
+      confirmCleanup(await storage(() => this.#retainedFollowCleanup(fixed)), cleanupReceipt('privateFollows', fixed));
     }
     const currentReceipt = receipt(row, this.#requireCleanup);
     if (currentReceipt.status === 'complete') return currentReceipt;

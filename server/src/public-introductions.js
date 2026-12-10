@@ -23,9 +23,11 @@ const stateOf = value => Object.fromEntries(fields.map(key => [key, value[key]])
 export function decodeIntroduction(raw, id) {
   if (raw === null || isDeepStrictEqual(raw, { state: 'closed' })) return raw;
   try {
-    if (!introductionShape(raw, ['schemaVersion', 'state', 'revision', 'ownerId', ...fields]) || raw.schemaVersion !== 1 || raw.state !== 'active'
+    if (!introductionShape(raw, ['schemaVersion', 'state', 'revision', 'ownerId', ...fields, ...(Object.hasOwn(raw ?? {}, 'publicationLifetime') ? ['publicationLifetime'] : [])]) || raw.schemaVersion !== 1 || raw.state !== 'active'
       || !revision(raw.revision) || raw.revision < 1 || introductionIdFor(raw.ownerId) !== id) throw null;
-    desired(stateOf(raw)); return structuredClone(raw);
+    const publicationLifetime = raw.publicationLifetime ?? (raw.published ? raw.revision : 0);
+    if (!revision(publicationLifetime) || publicationLifetime > raw.revision || raw.published && publicationLifetime < 1) throw null;
+    desired(stateOf(raw)); return { ...structuredClone(raw), publicationLifetime };
   } catch { throw introductionFailure('INTRODUCTION_STORAGE'); }
 }
 const owned = (id, point) => ({ introductionId: id, revision: point?.revision ?? 0, ...stateOf(point ?? defaults) });
@@ -48,7 +50,8 @@ export class PublicIntroductions {
         const base = current?.revision ?? 0;
         if (current && isDeepStrictEqual(stateOf(current), fixed) && [expectedRevision, expectedRevision + 1].includes(base)) { expected = current; return raw; }
         if (base !== expectedRevision || base === Number.MAX_SAFE_INTEGER) throw introductionFailure('INTRODUCTION_CONFLICT', 409);
-        expected = { schemaVersion: 1, state: 'active', revision: base + 1, ownerId: account, ...fixed }; return structuredClone(expected);
+        const publicationLifetime = fixed.published && !current?.published ? base + 1 : current?.publicationLifetime ?? 0;
+        expected = { schemaVersion: 1, state: 'active', revision: base + 1, ownerId: account, ...fixed, publicationLifetime }; return structuredClone(expected);
       });
       if (!expected || !isDeepStrictEqual(decodeIntroduction(saved, id), expected)) throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
       return owned(id, expected);
