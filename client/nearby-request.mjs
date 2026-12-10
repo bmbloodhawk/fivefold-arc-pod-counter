@@ -60,7 +60,7 @@ const known = new Map(Object.entries({
   404: ['NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_REQUEST_DISABLED', 'NEARBY_UNAVAILABLE', 'COMPETITION_NOT_FOUND', 'POD_DELETED'],
   409: ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_LIMIT', 'NEARBY_CONFLICT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT', 'GROUP_CONTENT_LIMIT', 'POD_OWNERSHIP_REVIEW_REQUIRED'],
   413: ['BODY_TOO_LARGE'], 415: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT'], 429: ['NEARBY_REQUEST_RATE_LIMIT', 'NEARBY_RATE_LIMIT'],
-  503: ['NEARBY_REQUEST_STORAGE', 'NEARBY_REQUEST_SAVE_UNKNOWN', 'NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_STORAGE', 'NEARBY_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE', 'GROUP_REGISTRY_STORAGE', 'GROUP_CONTENT_STORAGE'],
+  503: ['NEARBY_REQUEST_STORAGE', 'NEARBY_REQUEST_SAVE_UNKNOWN', 'NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_STORAGE', 'NEARBY_SAVE_UNKNOWN', 'NEARBY_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE', 'GROUP_REGISTRY_STORAGE', 'GROUP_CONTENT_STORAGE'],
 }).map(([status, codes]) => [Number(status), new Set(codes)]));
 
 // A Nearby visit owns its actual account lease and one frozen uncertain write.
@@ -134,10 +134,23 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           || data.nextCursor !== null && !text(data.nextCursor, 1600)) fail(); data.requests.forEach(row => request(row, true));
       } else { if (!exact(data, ['request'])) fail(); request(data.request); if (body.id && data.request.id !== body.id) fail(); }
     } }); };
+    const saveProfile = async (input, podId) => {
+      const body = structuredClone(input), fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
+      if (!exact(body, ['expectedRevision', ...fields]) || !integer(body.expectedRevision) || podId !== undefined && !pod(podId)) throw failure('NEARBY_INPUT');
+      try { profile({ revision: body.expectedRevision, listingId: null, ...Object.fromEntries(fields.map(key => [key, body[key]])) }); } catch { throw failure('NEARBY_INPUT'); }
+      return call('/api/community/nearby/' + (podId ? 'pods/' : '') + 'profile', { ...(podId ? { podId } : {}), ...body }, { method: 'PUT', mutation: true, reduce: body.discoverable === false, validate: data => {
+        if (!exact(data, ['profile'])) fail(); const value = profile(data.profile);
+        if (!value.listingId || ![body.expectedRevision, body.expectedRevision + 1].includes(value.revision)
+          || fields.some(key => JSON.stringify(value[key]) !== JSON.stringify(body[key]))) fail();
+      } });
+    };
     return { opened: call('/api/community/nearby/capability', undefined, { capability: true }), isCurrent: () => current(state), close: () => retire(state),
       hasUncertain: () => current(state) && !!state.attempt, retry: () => { check(state); if (!state.attempt) throw failure('NEARBY_INPUT'); return dispatch(state, state.attempt, true); },
       requestCapability: () => call('/api/community/nearby/requests/capability', undefined, { capability: true }),
       profile: () => call('/api/community/nearby/profile', undefined, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }),
+      saveProfile: input => saveProfile(input), savePodProfile: (podId, input) => saveProfile(input, podId),
+      podCapability: () => call('/api/community/nearby/pods/capability', undefined, { capability: true }),
+      ownPod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/community/nearby/pods/own', { podId }, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }); },
       browse: (kind, areaId, preferences) => call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, { validate: data => {
         const key = kind === 'pod' ? 'pods' : 'players'; if (!exact(data, [key])) fail(); publicRows(data[key]); } }),
       preview: body => requestCall('preview', body), send: body => requestCall('send', body, true),

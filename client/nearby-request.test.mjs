@@ -66,3 +66,25 @@ test('a refused permission reduction preserves the exact earlier uncertain attem
   assert.equal(f.calls.at(-1).path, '/api/community/nearby/requests/send');
   assert.equal(f.calls.at(-1).init.body, f.calls[1].init.body);
 });
+
+const desired = () => ({ expectedRevision: 0, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem', displayName: 'Mira', introduction: 'Precons welcome', deckExpectations: ['precon'], availability: ['sat-afternoon'] });
+const owned = body => { const { expectedRevision, ...fields } = body; return { revision: expectedRevision + 1, listingId: 'nl_own', ...fields }; };
+test('publication PUT uses exact captured fields and lost response retries the same revision/body', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const body = desired(), result = owned(body); let lose = true;
+  f.respond(() => { if (lose) { lose = false; throw new Error('lost'); } return new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { profile: result } })); });
+  await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_UNKNOWN' }); body.displayName = 'Changed';
+  assert.equal((await handle.retry()).profile.displayName, 'Mira');
+  assert.equal(f.calls[1].init.method, 'PUT'); assert.equal(f.calls[1].init.body, f.calls[2].init.body);
+  await assert.rejects(handle.saveProfile({ ...desired(), latitude: 10.5 }), { code: 'NEARBY_INPUT' });
+});
+test('Pod own and PUT keep actual Pod ID and exact account envelope; conflict stays definitive', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { profile: owned(desired()) } })));
+  await handle.ownPod('pod_own'); assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { podId: 'pod_own' });
+  await handle.savePodProfile('pod_own', desired());
+  assert.equal(f.calls.at(-1).path, '/api/community/nearby/pods/profile'); assert.equal(f.calls.at(-1).init.method, 'PUT');
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { podId: 'pod_own', ...desired() });
+  f.respond(() => new Response(JSON.stringify({ error: { code: 'NEARBY_CONFLICT', message: 'Changed' } }), { status: 409 }));
+  await assert.rejects(handle.saveProfile(desired()), { code: 'NEARBY_CONFLICT' }); assert.equal(handle.hasUncertain(), false);
+});

@@ -66,7 +66,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
-    if (conversation?.surface === 'nearby' && conversation.canClose?.() === false) return;
+    if (['nearby', 'nearby-publication'].includes(conversation?.surface) && conversation.canClose?.() === false) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -298,6 +298,23 @@ export function createCompetitionHub(adapter) {
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }
+    if (!current()) owner.close();
+  }
+  function podPublicListing(pod) {
+    const returnMenu = () => { void run(() => podMenu(pod, true)); };
+    draw('Public listing', '<div id="podPublicListingSurface"></div>', returnMenu);
+    const root = content.querySelector('#podPublicListingSurface'), navigation = navigationEpoch, stamp = viewStamp;
+    let retired = false, mounted;
+    const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
+    const owner = { label: 'Public listing', surface: 'nearby-publication', back: returnMenu, isScreenCurrent,
+      close() { if (retired) return; retired = true; mounted?.close(); root.replaceChildren(); },
+      canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
+    const current = () => !retired && conversation === owner && isScreenCurrent();
+    conversation = owner;
+    try {
+      mounted = adapter.mountNearbyPublication({ root, podId: pod.id, isCurrent: current, onBack: returnMenu,
+        onUnavailable: () => { if (current()) retireConversation(); } });
+    } catch { if (conversation === owner) retireConversation(); }
     if (!current()) owner.close();
   }
   async function createForm(kind) {
@@ -533,7 +550,7 @@ export function createCompetitionHub(adapter) {
       submit('#podJoinTableForm', form => { setPending(null); close(() => adapter.joinTable(String(form.get('code')).trim().toUpperCase())); });
     });
   }
-  function podMenu(pod) {
+  function podMenu(pod, restorePublicListing = false) {
     const ownerRules = Object.hasOwn(pod, 'ownerId');
     const canManageAdmins = ownerRules ? pod.canManageAdmins : pod.role === 'admin';
     const owner = pod.members.find(row => row.id === pod.ownerId), successor = pod.members.find(row => row.id === pod.nextOwnerId);
@@ -561,6 +578,15 @@ export function createCompetitionHub(adapter) {
       }
     }
     content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podInvites', 'Manage invites'));
+    if (ownerRules && pod.ownerId === pod.me && !pod.ownershipNeedsReview && typeof adapter.nearbyPodCapability === 'function' && typeof adapter.mountNearbyPublication === 'function') {
+      const navigation = navigationEpoch, stamp = viewStamp;
+      void adapter.nearbyPodCapability().then(allowed => {
+        if (allowed !== true || navigation !== navigationEpoch || stamp !== viewStamp || !dialog.open) return;
+        content.querySelector('.competition-actions')?.insertAdjacentHTML('beforeend', button('podPublicListing', 'Public listing'));
+        bind('#podPublicListing', () => podPublicListing(pod));
+        if (restorePublicListing && !document.hidden) content.querySelector('#podPublicListing')?.focus();
+      }, () => {});
+    }
     bind('#podInvite', () => inviteScreen('pod', pod.id)); bind('#podInvites', () => issuedInvitesScreen('pod', pod.id));
     bind('#podLeave', () => {
       if (ownerRules && pod.ownerId === pod.me && !successor) { message('Appoint another admin before leaving, or delete the Pod if it is no longer needed.'); return; }
@@ -1234,7 +1260,7 @@ export function createCompetitionHub(adapter) {
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
   dialog.addEventListener('cancel', event => {
-    if (conversation?.surface === 'nearby' && conversation.canClose?.() === false) { event.preventDefault(); return; }
+    if (['nearby', 'nearby-publication'].includes(conversation?.surface) && conversation.canClose?.() === false) { event.preventDefault(); return; }
     retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
   });
   dialog.addEventListener('close', () => {
@@ -1247,7 +1273,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1302,7 +1328,7 @@ export function createCompetitionHub(adapter) {
     init, isOpen: () => dialog.open, openSpectator,
     openPrivateChallenges: () => { void run(privateChallengesScreen); },
     openNearby: () => { void run(nearbyScreen); },
-    retireNearby: () => { if (conversation?.surface === 'nearby') retireConversation(); },
+    retireNearby: () => { if (['nearby', 'nearby-publication'].includes(conversation?.surface)) retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },

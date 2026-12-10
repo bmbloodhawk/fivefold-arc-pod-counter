@@ -18,6 +18,10 @@
 .nearby-view .pod-group-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .nearby-messages article { padding-block: 12px; border-bottom: 1px solid var(--muted); }
 .nearby-request-status { font-weight: 700; }
+.nearby-check, .nearby-publication fieldset label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.nearby-check input[type=checkbox], .nearby-publication fieldset input[type=checkbox] { width: 20px; height: 20px; flex: 0 0 20px; }
+.nearby-publication fieldset { min-width: 0; margin-block: 12px; border: 1px solid var(--muted); }
+.nearby-publication button { margin-block: 6px; }
 .competition-dialog[open] { display: flex; flex-direction: column; }
 .competition-header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: max(12px, env(safe-area-inset-top)) 12px 8px; border-bottom: 1px solid color-mix(in srgb, var(--muted) 30%, transparent); }
 .competition-header h2 { margin: 0; font-size: 1.25rem; line-height: 1.3; overflow-wrap: anywhere; }
