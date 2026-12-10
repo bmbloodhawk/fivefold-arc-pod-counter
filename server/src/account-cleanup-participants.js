@@ -29,6 +29,7 @@ export function createAccountDeletionWithCleanup({ accountHistory, competitionEr
       confirmReceipt(await registry.erasePrivateFollows(fixed.targetAccountId), { erased: true });
       return { participant: 'privateFollows', ...fixed, erased: true };
     },
+    retainedFollowPending: fixed => registry.hasPendingPrivateFollows(fixed.targetAccountId),
     cleanupParticipants: {
       async authorContent(fixed) {
         // One bounded batch. An incomplete result leaves the journal pending for explicit resume.

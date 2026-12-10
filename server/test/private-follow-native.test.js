@@ -107,16 +107,34 @@ test('completed producer-off deletion replay drains only fixed-target residual F
   const path = 'account-history/deletions/' + createHash('sha256').update(subject).digest('hex') + '.json';
   const journal = { schemaVersion: 3, operations: { [deletionId]: { ...fixed, step: 5, createdAt: 1, completedAt: 2,
     participants: Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(participant => [participant, { participant, ...fixed, erased: true }])) } } };
+  const otherId = '22345678-1234-1234-1234-123456789abc', other = { deletionId: otherId, targetAccountId: old };
+  journal.operations[otherId] = { ...journal.operations[deletionId], ...other,
+    participants: Object.fromEntries(['authorContent', 'trackerAccount', 'communityInbox'].map(participant => [participant, { participant, ...other, erased: true }])) };
   await personal.update(path, () => journal);
   const blocked = () => assert.fail('Completed replay recaptured B or repeated an ordinary deletion phase.');
-  history.existingAccount = blocked; history.closeDeletionTarget = blocked; history.purgeDeletionTarget = blocked; history.detachDeletionTarget = blocked;
+  const existing = history.existingAccount.bind(history);
+  history.closeDeletionTarget = blocked; history.purgeDeletionTarget = blocked; history.detachDeletionTarget = blocked;
   competitions.eraseAccount = blocked; registry.eraseAuthor = blocked;
   const deletion = createAccountDeletionWithCleanup({ accountHistory: history, competitionEraser: competitions, registry,
     setups: new TrackerSetupStore({ store: raw, authorize: () => false }), inbox: new CommunityInboxStore({ store: raw }) });
+  const points = new PrivateFollows({ store: raw }), replacementPoint = await points.read(replacement, introductionId);
+  const replacementAccountPath = 'account-history/accounts/' + replacement + '.json', replacementAccount = await personal.read(replacementAccountPath);
+  const before = f.database.calls.length, pending = { ...fixed, step: 4, status: 'pending' };
+  assert.deepEqual(await deletion.inspect(subject, fixed), pending);
+  const beforeContext = f.database.calls.length, context = await deletion.context(subject);
+  assert.deepEqual(context, { targetAccountId: replacement, available: true, pendingDeletions: [pending, { ...other, step: 4, status: 'pending' }] });
+  assert.equal(f.database.calls.slice(beforeContext).filter(call => call.path.includes('/author_pf_') && call.path.endsWith('/head.json')).length, 2,
+    'One context must share its two-head observation across intents for the same frozen target.');
+  assert.ok(f.database.calls.slice(before).every(call => call.method === 'GET'), 'Inspection/context must not help cleanup.');
+  assert.deepEqual(await personal.read(path), journal);
+  history.existingAccount = blocked;
   assert.deepEqual(await deletion.delete(subject, fixed), { ...fixed, step: 5, status: 'complete' });
-  const points = new PrivateFollows({ store: raw });
+  history.existingAccount = existing;
+  assert.deepEqual(await deletion.inspect(subject, fixed), { ...fixed, step: 5, status: 'complete' });
+  assert.deepEqual((await deletion.context(subject)).pendingDeletions, []);
   assert.deepEqual(await points.read(old, introductionId), { state: 'closed' });
-  assert.equal((await points.read(replacement, introductionId)).following, true);
+  assert.deepEqual(await points.read(replacement, introductionId), replacementPoint);
+  assert.deepEqual(await personal.read(replacementAccountPath), replacementAccount);
   assert.deepEqual(await personal.read(path), journal, 'The already complete response/journal must stay unchanged.');
 });
 

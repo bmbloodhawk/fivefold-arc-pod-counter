@@ -28,6 +28,9 @@ class PrivateFollowService {
     this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.introductions = new PublicIntroductions({ store: history.store });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  async #assertFollower(owner) {
+    if (await this.history.isAccountAvailable(owner) !== true) throw fail('ACCOUNT_TARGET_CHANGED', 409);
+  }
   async #run(subject, frozenTarget, action) {
     if (!this.allowsSubject(subject)) throw fail('FOLLOW_FORBIDDEN', 403);
     const checks = [], result = await this.authority.run(subject, frozenTarget, {}, account => {
@@ -40,6 +43,7 @@ class PrivateFollowService {
     if (point?.state !== 'active' || !point.following || !this.manifest.accounts.has(point.publisherId)) return null;
     try { await this.registry.assertPrivateFollowPair(point); }
     catch (cause) { if (cause?.code === 'GROUP_REGISTRY_CLOSED') return null; throw cause; }
+    await this.#assertFollower(point.followerId);
     if (await this.history.isAccountAvailable(point.publisherId) !== true) return null;
     const publication = await this.introductions.read(point.introductionId);
     if (!publication || publication.state !== 'active' || !publication.published || publication.ownerId !== point.publisherId
@@ -48,13 +52,17 @@ class PrivateFollowService {
   }
   async #state(owner, id, point, checks) {
     if (point?.state !== 'active') {
-      checks.push(async () => { if (!isDeepStrictEqual(await this.registry.readPrivateFollow(owner, id), point)) throw conflict(); });
+      checks.push(async () => {
+        if (!isDeepStrictEqual(await this.registry.readPrivateFollow(owner, id), point)) throw conflict();
+        await this.#assertFollower(owner);
+      });
       return { introductionId: id, revision: 0, following: false };
     }
     const publication = await this.#current(point), state = { introductionId: id, revision: point.revision, following: Boolean(publication) };
     checks.push(async () => {
       if (!await this.registry.privateFollowRetained(point)) throw conflict();
       if (publication && !isDeepStrictEqual(await this.#current(point), publication)) throw conflict();
+      if (!publication) await this.#assertFollower(owner);
     });
     return state;
   }
@@ -101,6 +109,7 @@ class PrivateFollowService {
       }
       checks.push(async () => {
         await this.registry.assertPrivateFollowOwner(owner);
+        await this.#assertFollower(owner);
         const completed = await Promise.allSettled(candidates.map(async captured => await this.registry.privateFollowRetained(captured.point)
           && isDeepStrictEqual(await this.#current(captured.point), captured.publication) ? captured.card : null));
         const failed = completed.find(item => item.status === 'rejected'); if (failed) throw failed.reason;

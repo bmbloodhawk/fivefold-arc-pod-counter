@@ -93,14 +93,17 @@ export class AccountDeletion {
   #requireCleanup;
   #participants;
   #retainedFollowCleanup;
+  #retainedFollowPending;
 
-  constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants, retainedFollowCleanup } = {}) {
+  constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants, retainedFollowCleanup, retainedFollowPending } = {}) {
     if (!accountHistory?.store?.read || !accountHistory.store.update || typeof now !== 'function'
       || ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget'].some(name => typeof accountHistory?.[name] !== 'function')) throw new TypeError('Deletion requires fixed-target history and conditional storage.');
     this.#requireCleanup = requireCleanupParticipants === true;
     this.#participants = cleanupParticipants;
     if (retainedFollowCleanup !== undefined && typeof retainedFollowCleanup !== 'function') throw new TypeError('Retained Follow cleanup must be a fixed-target callback.');
     this.#retainedFollowCleanup = retainedFollowCleanup;
+    if (retainedFollowPending !== undefined && typeof retainedFollowPending !== 'function') throw new TypeError('Retained Follow observation must be a fixed-target callback.');
+    this.#retainedFollowPending = retainedFollowPending;
     this.history = accountHistory; this.store = accountHistory.store; this.eraser = competitionEraser; this.now = now;
   }
 
@@ -109,14 +112,29 @@ export class AccountDeletion {
     const [accountId, value] = await storage(() => Promise.all([this.history.existingAccount(providerSubject), this.store.read(path)]));
     const records = journal(value, this.#requireCleanup);
     if (accountId !== null && !target(accountId)) throw unavailable();
+    const pendingByTarget = new Map();
+    const observed = [];
+    for (const row of Object.values(records.operations)) observed.push(await this.#observedReceipt(row, pendingByTarget));
     return { targetAccountId: accountId, available: accountId !== null && await storage(() => this.history.isAccountAvailable(accountId)),
-      pendingDeletions: Object.values(records.operations).map(row => receipt(row, this.#requireCleanup)).filter(item => item.status === 'pending') };
+      pendingDeletions: observed.filter(item => item.status === 'pending') };
   }
 
   async inspect(providerSubject, value) {
     const intent = input(value), records = await this.#read(journalPath(providerSubject));
     const row = bound(records, intent);
-    return row ? receipt(row, this.#requireCleanup) : null;
+    return row ? this.#observedReceipt(row) : null;
+  }
+
+  async #observedReceipt(row, pendingByTarget = new Map()) {
+    const current = receipt(row, this.#requireCleanup);
+    if (current.status !== 'complete' || !this.#retainedFollowPending) return current;
+    if (!pendingByTarget.has(row.targetAccountId)) {
+      const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
+      pendingByTarget.set(row.targetAccountId, storage(() => this.#retainedFollowPending(fixed)).then(pending => {
+        if (typeof pending !== 'boolean') throw unavailable(); return pending;
+      }));
+    }
+    return await pendingByTarget.get(row.targetAccountId) ? { ...current, step: 4, status: 'pending' } : current;
   }
 
   async #read(path) {

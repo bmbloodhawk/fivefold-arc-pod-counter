@@ -124,3 +124,20 @@ test('Follow cannot widen the ready introduction producer or its exact admitted 
     assert.equal(f.verifications(), verifications); assert.equal(f.database.calls.length, before);
   }
 });
+
+for (const operation of ['saved', 'state']) test(`a follower closed during the final ${operation} pair wait receives no retained state or public text`, { timeout: 15_000 }, async t => {
+  const f = await fixture(t), { call } = await f.open(), introductionId = f.published.introductionId;
+  ok(await call('follow', { body: { introductionId, publicationRevision: 1, expectedRevision: 0, requestId: 'actor_close_follow' } }));
+  const entered = deferred(), gate = deferred(), original = f.registry.assertPrivateFollowPair.bind(f.registry); let calls = 0;
+  t.after(() => gate.release());
+  f.registry.assertPrivateFollowPair = async (...args) => {
+    const result = await original(...args);
+    if (++calls === 2) { entered.release(); await gate.promise; }
+    return result;
+  };
+  const pending = call(operation, { body: operation === 'saved' ? { limit: 12, cursor: null } : { introductionId } });
+  await entered.promise; await f.history.closeDeletionTarget(f.accounts.follower); gate.release();
+  const result = await pending;
+  assert.equal(result.status, 409, result.text); assert.equal(result.data.error.code, 'ACCOUNT_TARGET_CHANGED');
+  assert.ok(!result.text.includes(profile.displayName)); assert.ok(!result.text.includes(profile.introduction));
+});

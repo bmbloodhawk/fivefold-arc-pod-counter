@@ -2422,6 +2422,10 @@ export class PodGroupRegistry {
     await this.#close(outgoing); await this.#close(incoming);
     const first = await this.#erase(outgoing, input); return first.erased ? this.#erase(incoming, input) : first;
   }
+  async hasPendingPrivateFollows(owner) {
+    const roots = await Promise.all([this.#head(privateFollowRoot(owner)), this.#head(privateFollowRoot(owner, 'incoming'))]);
+    return roots.some(row => row !== null && row.state !== 'closed');
+  }
   async erasePod(id, input = {}) {
     const key = pod(id);
     options(input, ['limit']);
