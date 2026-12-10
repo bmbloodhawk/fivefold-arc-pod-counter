@@ -649,7 +649,7 @@ test('email autofill remains in the dialog and can complete sign-in after Face I
 test('a saved account session checks recovery before loading personal preferences', () => {
   assert.match(accountAuth, /export async function restoredAccountToken\(\)[\s\S]*onAuthStateChanged/);
   assert.match(app, /async function restoreSavedAccountSession\(\) \{[\s\S]*await personalAccountLease\(\{ restore: true \}\);[\s\S]*renderHomeAccount\(true\);/);
-  assert.match(app, /if \(!appearancePreviewMode\) void restoreSavedAccountSession\(\);/);
+  assert.match(app, /if \(!appearancePreviewMode\) void restoreSavedAccountSession\(\)\.finally\(\(\) => \{/);
   assert.match(app, /if \(!accountLease \|\| profileEpoch !== awardProfileEpoch\) return;\s*renderHomeAccount\(true\);\s*const response = await personalFetch\(accountLease, '\/api\/account\/preferences'/);
 });
 

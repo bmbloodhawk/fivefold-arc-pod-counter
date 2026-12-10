@@ -4,6 +4,7 @@ import test from 'node:test';
 import { setImmediate } from 'node:timers/promises';
 import { createContext, runInContext } from 'node:vm';
 import { parseCompetitionFragment } from './competition-model.mjs';
+import { parseIntroductionFragment } from './public-introduction-request.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
@@ -61,7 +62,9 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
     hasStoredReclaimToken: credentials,
   };
   const context = createContext({
-    URLSearchParams, parseCompetitionFragment, location: { search, hash }, transport, state: null,
+    URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, location: { search, hash, pathname: '/' }, transport, state: null,
+    pendingIntroductionLink: null, startupIntroductionPending: false,
+    history: { replaceState() {} }, openPendingIntroduction() {},
     activeTableRecoveryEpoch: null, awaitingConfirmedResync: false, appearancePreviewMode: false,
     pendingTableCreation: null, backgroundTableEpoch: null, joinSetupRevision: 0, joinSubmitAttempt: null,
     dom: { landing, create, join, game, views: [landing, create, join, game, registrationView], gameMenu: {}, moreButton: { setAttribute() {} } }, registrationView,
