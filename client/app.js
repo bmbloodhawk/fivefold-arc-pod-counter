@@ -21,7 +21,7 @@ import { createNearbyRequest } from './nearby-request.mjs?v=6';
 import { mountNearbyView } from './nearby-view.mjs?v=14';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=3';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=7';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=8';
 import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
   createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=7';
@@ -29,8 +29,8 @@ import { mountIntroductionReport } from './public-introduction-report-view.mjs?v
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=3';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=2';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=7';
-import { mountPublicComePlay } from './public-come-play-view.mjs?v=6';
-import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=2';
+import { mountPublicComePlay } from './public-come-play-view.mjs?v=7';
+import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=3';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=4';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=26';

@@ -6,6 +6,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
   let closed = false, base, draft, busy = false, uncertain, review = false, allowClose = false;
   let mode = introductionId ? 'public' : 'owner', selectedId = introductionId, ownId, followsEnabled = false, readEpoch = 0, writing = false;
   let followingOrigin, pageCursor = null, fromSaved = false, followNeedsRefresh = false;
+  let viewerHasCards = false, refreshOnReturn = false;
   let reportHandle, reporting;
   const node = (tag, value) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -32,7 +33,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
     status.textContent = error.message;
   }
   function heading(title) { body.replaceChildren(); const el = node('h3', title); el.tabIndex = -1; body.append(el); if (!doc.hidden) el.focus({ preventScroll: true }); }
-  async function addReportAction(row, epoch) {
+  async function addReportAction(row, epoch, restoreFocus) {
     if (!openReport || row.introductionId === ownId) return;
     const reportingCurrent = () => current() && epoch === readEpoch && mode === 'public';
     try {
@@ -47,7 +48,9 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
           const returnToIntroduction = () => {
             reporting?.close(); reporting = undefined; reportHandle = undefined;
             panel.hidden = false; controls();
-            if (reportingCurrent() && !doc.hidden) action.focus({ preventScroll: true });
+            if (!reportingCurrent()) return;
+            if (refreshOnReturn) void loadPublic(row.introductionId, fromSaved, true);
+            else if (!doc.hidden) action.focus({ preventScroll: true });
           };
           panel.hidden = true;
           reporting = mountIntroductionReport({ root, handle: reportHandle, source: row, isCurrent: reportingCurrent,
@@ -57,6 +60,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
         }
       });
       body.append(action); controls();
+      if (restoreFocus && !doc.hidden && doc.activeElement === body.querySelector('h3')) action.focus({ preventScroll: true });
     } catch { /* Keep public introduction and Follow available if reporting is unavailable. */ }
   }
   function field(form, label, key, max, multiline = false) {
@@ -73,23 +77,31 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
     } catch (error) { if (epoch === readEpoch) failed(error); }
     finally { if (epoch === readEpoch) { busy = false; if (current()) controls(); } }
   }
-  async function loadPublic(id = selectedId, origin = fromSaved) {
+  function finishViewerRead(epoch, refresh) {
+    if (epoch !== readEpoch) return;
+    busy = false;
+    if (!current()) return;
+    if (refreshOnReturn && !doc.hidden) void refresh();
+    else controls();
+  }
+  async function loadPublic(id = selectedId, origin = fromSaved, restoreReportFocus = false) {
     if (!current() || busy || uncertain) return;
     const epoch = ++readEpoch; selectedId = id; fromSaved = origin; mode = 'public'; followNeedsRefresh = false;
-    busy = true; heading('Public introduction'); controls(); status.textContent = 'Opening introduction…';
+    busy = true; refreshOnReturn = false; heading('Public introduction'); controls(); status.textContent = 'Opening introduction…';
     try {
       let unavailable, row, state, followError, offered;
       if (followsEnabled && id !== ownId) {
         try { offered = (await handle.read(id)).introduction; }
         catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followError = error; }
-        if (!current() || epoch !== readEpoch) return;
+        if (!current() || epoch !== readEpoch || refreshOnReturn) return;
         try { state = (await handle.followState(id)).state; }
         catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followError = error; }
       }
-      if (!current() || epoch !== readEpoch) return;
+      if (!current() || epoch !== readEpoch || refreshOnReturn) return;
       try { row = (await handle.read(id)).introduction; }
       catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; unavailable = error; }
-      if (!current() || epoch !== readEpoch) return;
+      if (!current() || epoch !== readEpoch || refreshOnReturn) return;
+      viewerHasCards = !!row;
       const changed = row && offered && row.publicationRevision !== offered.publicationRevision;
       if (row && (!offered || changed)) state = null;
       if (unavailable) { status.textContent = unavailable.message; body.append(node('p', followsEnabled ? 'This introduction is unavailable. Any earlier Follow is inactive; republishing requires a new Follow.' : 'This introduction is unavailable.')); }
@@ -104,17 +116,20 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
         }); action.dataset.followAction = 'true'; body.append(action);
       }
       body.append(button('Refresh introduction', () => void loadPublic(id, origin)));
-      if (row) void addReportAction(row, epoch);
-    } catch (error) { if (epoch === readEpoch) failed(error); }
-    finally { if (epoch === readEpoch) { busy = false; if (current()) controls(); } }
+      if (row) void addReportAction(row, epoch, restoreReportFocus);
+    } catch (error) { if (epoch === readEpoch) { viewerHasCards = false; failed(error); } }
+    finally { finishViewerRead(epoch, () => loadPublic(id, origin, restoreReportFocus)); }
   }
   async function loadFollowing(cursor = null, returning = false, focusId) {
     if (!current() || busy || uncertain) return;
     if (mode !== 'following' && !returning && !fromSaved) followingOrigin = { mode, id: selectedId };
-    const epoch = ++readEpoch; mode = 'following'; pageCursor = cursor; busy = true; heading('Following'); controls(); status.textContent = 'Opening saved introductions…';
+    const epoch = ++readEpoch; mode = 'following'; pageCursor = cursor; busy = true; refreshOnReturn = false;
+    heading('Following'); controls(); status.textContent = 'Opening saved introductions…';
     body.append(node('p', 'Only you can see this list. Withdrawn publications disappear; republishing requires a new Follow.'));
     try {
-      const data = await handle.following(cursor); if (!current() || epoch !== readEpoch) return;
+      const data = await handle.following(cursor);
+      if (!current() || epoch !== readEpoch || refreshOnReturn) return;
+      viewerHasCards = data.cards.length > 0;
       for (const card of data.cards) {
         const item = node('article'); item.className = 'nearby-card'; item.dataset.introductionId = card.introductionId;
         item.append(node('h4', card.introduction.displayName), node('p', card.introduction.introduction), button('Open introduction', () => void loadPublic(card.introductionId, true))); body.append(item);
@@ -124,8 +139,8 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
       body.append(button('Refresh following', () => void loadFollowing(null, true)));
       status.textContent = '';
       if (focusId && !doc.hidden) [...body.querySelectorAll('article')].find(el => el.dataset.introductionId === focusId)?.querySelector('button')?.focus({ preventScroll: true });
-    } catch (error) { if (epoch === readEpoch) failed(error); }
-    finally { if (epoch === readEpoch) { busy = false; if (current()) controls(); } }
+    } catch (error) { if (epoch === readEpoch) { viewerHasCards = false; failed(error); } }
+    finally { finishViewerRead(epoch, () => loadFollowing(cursor, true, focusId)); }
   }
   async function changeFollow(job, retrying = false) {
     if (!current() || busy || !job) return; const epoch = ++readEpoch; busy = true; writing = true; controls(); status.textContent = 'Saving your private choice…';
@@ -191,7 +206,21 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
       : uncertain ? 'This change may have worked. Retry it, or discard this device’s draft and close.' : 'Your draft is still here. Use Back to keep editing, or discard it.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; reporting?.close(); reportHandle?.close(); base = null; draft = null; uncertain = null; handle.close(); panel.remove(); }
+  function onVisibility() {
+    if (doc.hidden || mode === 'owner' || writing || uncertain || !current()) return;
+    if (busy || reporting) { refreshOnReturn = true; return; }
+    if (!viewerHasCards && !refreshOnReturn) return;
+    if (mode === 'following') {
+      const focusId = doc.activeElement?.closest('article')?.dataset.introductionId;
+      void loadFollowing(pageCursor, true, focusId);
+    } else void loadPublic();
+  }
+  doc.addEventListener('visibilitychange', onVisibility);
+  function close() {
+    if (closed) return; closed = true; readEpoch++;
+    doc.removeEventListener('visibilitychange', onVisibility);
+    reporting?.close(); reportHandle?.close(); base = null; draft = null; uncertain = null; handle.close(); panel.remove();
+  }
   const ready = (async () => { try {
     const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.(); return; }
     try { followsEnabled = !!(await handle.followCapability())?.syntheticOnly; }

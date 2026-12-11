@@ -32,13 +32,21 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
     status.textContent = 'Could not open upcoming events. Try again.';
   }
   function clear() { results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
-  function open(card, trigger) {
+  function open(card, trigger, article) {
     if (!current() || opened || busy) return;
     const scrollTop = scroller?.scrollTop;
-    const restore = () => {
+    const restore = (unavailable = false) => {
       opened?.close(); opened = undefined; panel.hidden = false;
       if (scroller) scroller.scrollTop = scrollTop;
-      if (current()) focus(trigger);
+      if (!current()) return;
+      if (!unavailable) { focus(trigger); return; }
+      const sibling = article.nextElementSibling ?? article.previousElementSibling;
+      article.remove();
+      if (!sibling) {
+        status.textContent = 'No upcoming events in this area.';
+        if (scroller) scroller.scrollTop = 0;
+      }
+      focus(sibling?.querySelector('button') ?? area);
     };
     panel.hidden = true;
     if (scroller) scroller.scrollTop = 0;
@@ -54,7 +62,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
     const date = node('time', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: card.timeZone }).format(card.startsAt)
       + ' · ' + card.timeZone);
     article.className = 'nearby-card'; date.dateTime = new Date(card.startsAt).toISOString(); openButton.type = 'button';
-    openButton.addEventListener('click', () => open(card, openButton));
+    openButton.addEventListener('click', () => open(card, openButton, article));
     if (card.kind === 'tournament') article.append(node('p', 'Tournament'));
     article.append(title, date);
     if (card.venueCaption) {

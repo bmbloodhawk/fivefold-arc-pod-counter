@@ -5,7 +5,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
   const fixedSource = source && Object.freeze(structuredClone(source));
   let closed = false, epoch = 0, busy = false, writing = false, uncertain, preview, revision, published = false, allowClose = false;
   let reportProbe, reportView;
-  let viewerOpen = false, refreshOnReturn = false;
+  let viewerOpen = false, refreshOnReturn = false, cardUnavailable = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
@@ -102,12 +102,16 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
         const data = await handle.read(id);
         if (!current() || visit !== epoch || refreshOnReturn) return;
         showCard(data.card); body.append(button('Refresh card', () => void load()));
-        viewerOpen = true;
+        viewerOpen = true; cardUnavailable = false;
         void offerReport(data.card, visit, restoreReportFocus);
       }
       status.textContent = '';
     } catch (error) {
-      if (visit === epoch) { viewerOpen = false; fail(error); }
+      if (visit === epoch) {
+        viewerOpen = false;
+        if (!fixedSource && !refreshOnReturn && error?.status === 404) cardUnavailable = true;
+        fail(error);
+      }
     } finally {
       if (visit === epoch) {
         busy = false;
@@ -149,5 +153,5 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
   }
   const ready = (async () => { try { const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.('COME_PLAY_UNAVAILABLE'); return; } await load(); } catch (error) { fail(error); } })();
   return { ready, close, canClose, hasDrafts: () => writing || !!uncertain, focusDraft: () => { canClose(); },
-    back() { if (reportView) return reportView.back(); if (canClose()) onBack?.(); return true; } };
+    back() { if (reportView) return reportView.back(); if (canClose()) onBack?.(cardUnavailable); return true; } };
 }
