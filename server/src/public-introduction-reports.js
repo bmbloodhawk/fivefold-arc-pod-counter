@@ -59,9 +59,9 @@ function decodeReferences(raw) {
   if (!exact(raw, ['state', 'generation', ...(hasRows ? ['reports'] : [])]) || !['active', 'closing'].includes(raw.state)
     || !positive(raw.generation) || hasRows && !plain(raw.reports)) throw corrupt();
   const rows = Object.entries(records(raw));
-  if (rows.length > maxReferences || !rows.every(([id, ref]) => introductionReportId(id) && introductionAccount(ref?.peerId)
-    && (exact(ref, ['role', 'peerId']) && ref.role === 'author'
-      || exact(ref, ['role', 'peerId', 'requestKey']) && ref.role === 'reporter' && hex(ref.requestKey)))) throw corrupt();
+  if (rows.length > maxReferences || !rows.every(([id, ref]) => introductionReportId(id)
+    && (exact(ref, ['role']) && ref.role === 'author'
+      || exact(ref, ['role', 'requestKey', 'intentKey']) && ref.role === 'reporter' && hex(ref.requestKey) && hex(ref.intentKey)))) throw corrupt();
   return raw;
 }
 function nextReferences(current, state, reports) {
@@ -71,9 +71,9 @@ function nextReferences(current, state, reports) {
 }
 export const reportExport = (id, point) => ({ reportId: id, introductionId: point.introductionId, publicationRevision: point.publicationRevision,
   reason: point.reason, submittedAt: point.submittedAt, state: point.state === 'hiding' ? 'open' : point.state });
-const reportRefs = (id, point) => [[point.reporterId, id, { role: 'reporter', peerId: point.authorId, requestKey: point.requestKey }],
-  [point.authorId, id, { role: 'author', peerId: point.reporterId }]];
-const keyOf = role => role === 'reporter' ? 'reporterId' : 'authorId';
+const reporterRef = (requestKey, reason) => ({ role: 'reporter', requestKey, intentKey: hash([requestKey, reason]) });
+const authorRef = { role: 'author' };
+const reportRefs = (id, point) => [[point.reporterId, id, reporterRef(point.requestKey, point.reason)], [point.authorId, id, authorRef]];
 
 export class PublicIntroductionReports {
   constructor(store) { this.store = store; this.introductions = new PublicIntroductions({ store }); }
@@ -85,7 +85,7 @@ export class PublicIntroductionReports {
   async read(id) { return decodePoint(await this.store.read(reportPath(id)), id); }
   async #refs(account) { return decodeReferences(await this.store.read(accountPath(account, 'refs'))); }
   async #register(account, id, ref, beforeWrite) {
-    await this.store.update(accountPath(account, 'refs'), raw => {
+    const add = () => this.store.update(accountPath(account, 'refs'), raw => {
       const current = decodeReferences(raw);
       if (current && current.state !== 'active') throw unavailable();
       const reports = records(current), old = reports[id];
@@ -97,6 +97,27 @@ export class PublicIntroductionReports {
       if (Object.keys(reports).length >= maxReferences) throw reportFailure('LIMIT', 409);
       return nextReferences(current, 'active', { ...reports, [id]: ref });
     }, { beforeWrite });
+    try { await add(); } catch (error) {
+      if (error?.code !== 'INTRODUCTION_REPORT_LIMIT' || !await this.#reclaimClosed(account)) throw error;
+      await add();
+    }
+  }
+  async #reclaimClosed(account) {
+    const root = await this.#refs(account);
+    if (root?.state !== 'active') return false;
+    // Only consult these unique indexes when their fixed cap is reached. An
+    // absent point could still belong to a recoverable in-flight submission.
+    const closed = (await Promise.all(Object.entries(records(root)).map(async ([id, ref]) =>
+      (await this.read(id))?.state === 'closed' ? [id, ref] : null))).filter(Boolean);
+    if (!closed.length) return false;
+    await this.store.update(accountPath(account, 'refs'), raw => {
+      const current = decodeReferences(raw);
+      if (current?.state !== 'active') return raw;
+      const reports = { ...records(current) };
+      for (const [id, ref] of closed) if (isDeepStrictEqual(reports[id], ref)) delete reports[id];
+      return nextReferences(current, 'active', reports);
+    });
+    return true;
   }
   async #hasRef(account, id, ref) {
     const root = await this.#refs(account);
@@ -113,6 +134,18 @@ export class PublicIntroductionReports {
   matchesSubmission(point, input) {
     return active(point) && point.introductionId === input.introductionId && point.publicationRevision === input.publicationRevision
       && point.reason === input.reason && point.requestKey === hash(input.requestId);
+  }
+  async retireSubmission(id, reporter, author, input) {
+    const ref = reporterRef(hash(input.requestId), input.reason);
+    if (await this.#hasRef(reporter, id, ref)) await this.#retireUnaccepted(id, [reporter, id, ref], author && [author, id, authorRef]);
+  }
+  async #retireUnaccepted(id, reporter, author) {
+    const saved = await this.store.update(reportPath(id), raw => decodePoint(raw, id) ? raw : empty);
+    // The CAS either fences the absent point or sees a legitimate concurrent
+    // submission. Only the former can release its reservations.
+    if (!isDeepStrictEqual(saved, empty)) return;
+    await this.#forget(...reporter);
+    if (author) await this.#forget(...author);
   }
   async create(id, point, confirm) {
     const [reporter, author] = reportRefs(id, point);
@@ -133,13 +166,8 @@ export class PublicIntroductionReports {
     } catch (error) {
       // A definitive failure to enroll the pair must not fill a surviving
       // account's cap. Keep reservations after an uncertain native write.
-      if (['INTRODUCTION_REPORT_UNAVAILABLE', 'INTRODUCTION_REPORT_LIMIT'].includes(error?.code)) {
-        const tombstone = await this.store.update(reportPath(id), raw => decodePoint(raw, id) ? raw : empty);
-        if (isDeepStrictEqual(tombstone, empty)) {
-          await this.#forgetPeer(point.reporterId, id, 'reporter', point.authorId);
-          await this.#forgetPeer(point.authorId, id, 'author', point.reporterId);
-        }
-      }
+      if (['INTRODUCTION_REPORT_UNAVAILABLE', 'INTRODUCTION_REPORT_LIMIT', 'INTRODUCTION_REPORT_SOURCE_CHANGED'].includes(error?.code))
+        await this.#retireUnaccepted(id, reporter, author);
       throw error;
     }
   }
@@ -161,7 +189,7 @@ export class PublicIntroductionReports {
     const entries = await Promise.all(owned.map(async ([id, ref]) => {
       const point = await this.read(id);
       if (!active(point)) return null;
-      if (point.reporterId !== account || point.authorId !== ref.peerId || point.requestKey !== ref.requestKey) throw corrupt();
+      if (point.reporterId !== account || !isDeepStrictEqual(ref, reporterRef(point.requestKey, point.reason))) throw corrupt();
       return reportExport(id, point);
     }));
     return isDeepStrictEqual(await this.#refs(account), root) ? entries.filter(Boolean) : [];
@@ -170,14 +198,17 @@ export class PublicIntroductionReports {
     const root = await this.#refs(account);
     return Boolean(root && root.state !== 'closed' || await this.store.read(accountPath(account, 'grants')) !== null);
   }
-  async #forgetPeer(account, id, role, peerId, fence = false) {
+  async #forget(account, id, wanted, fence = false) {
     let expected;
     const saved = await this.store.update(accountPath(account, 'refs'), raw => {
       expected = raw;
       const current = decodeReferences(raw);
       if (current && current.state !== 'active') return raw;
       const ref = records(current)[id];
-      if (ref && (ref.role !== role || ref.peerId !== peerId)) throw corrupt();
+      if (ref && !(typeof wanted === 'string' ? ref.role === wanted : isDeepStrictEqual(ref, wanted))) {
+        if (fence) throw corrupt();
+        return raw;
+      }
       if (!ref && !fence) return raw;
       const reports = { ...records(current) }; delete reports[id];
       // A durable generation change makes a held peer CAS with an old tag
@@ -198,18 +229,22 @@ export class PublicIntroductionReports {
     if (root.state === 'closed') return;
     for (const [id, ref] of Object.entries(records(root))) {
       const key = reportPath(id);
-      const peer = ref.role === 'reporter' ? 'author' : 'reporter';
+      const reporter = ref.role === 'reporter';
       const point = decodePoint(await this.store.update(key, raw => {
         const current = decodePoint(raw, id);
         if (!current) return empty; // Defeat a held first report write even when absent.
         if (current.state === 'closed') return raw;
-        if (current[keyOf(ref.role)] !== account || current[keyOf(peer)] !== ref.peerId) throw corrupt();
+        if ((reporter ? current.reporterId : current.authorId) !== account) throw corrupt();
+        if (reporter && active(current) && !isDeepStrictEqual(ref, reporterRef(current.requestKey, current.reason))) throw corrupt();
         if (current.state === 'erasing') return raw;
         return { state: 'erasing', ...Object.fromEntries(actorFields.map(field => [field, current[field]])), pendingHide: current.state === 'hiding' };
       }), id);
-      const authorId = ref.role === 'author' ? account : ref.peerId;
-      await this.introductions.clearModerationReceipt(introductionIdFor(authorId), id, point.pendingHide ? point.publicationRevision : undefined);
-      await this.#forgetPeer(ref.peerId, id, peer, account, true);
+      if (!point || point.state !== 'closed' && point.state !== 'erasing') throw corrupt();
+      // An unlinked reservation has no counterpart identity to erase. Its
+      // tombstone prevents creation; a resumed writer retires its own refs.
+      if (point.state === 'closed') continue;
+      await this.introductions.clearModerationReceipt(point.introductionId, id, point.pendingHide ? point.publicationRevision : undefined);
+      await this.#forget(reporter ? point.authorId : point.reporterId, id, reporter ? 'author' : 'reporter', true);
       if (!isDeepStrictEqual(await this.store.update(key, raw => isDeepStrictEqual(raw, empty) ? raw : empty), empty)) throw corrupt();
     }
     if (!isDeepStrictEqual(await this.store.update(path, () => empty), empty)) throw corrupt();

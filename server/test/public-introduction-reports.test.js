@@ -9,6 +9,7 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { introductionPath } from '../src/public-introductions.js';
+import { reportIdFor } from '../src/public-introduction-reports.js';
 
 const base = '/api/community/introduction-reports', intro = '/api/community/introductions', follows = '/api/community/follows';
 const profile = { published: true, displayName: 'Mira', introduction: 'Fictional precon player.', locationLabel: '' };
@@ -103,6 +104,32 @@ test('exact submission and mutable scoped grant; stale source may be declined bu
   await f.grant({ ...activeGrant, revision: 3, active: false });
   readStatus(await detail(app, receipt.reportId), 403);
   readStatus(await decide(app, receipt.reportId, 'decline'), 403);
+});
+
+test('retiring a stale submission preserves a concurrent accepted report for the same intent', { timeout: 20_000 }, async t => {
+  const f = await fixture(t), app = await f.mount(), source = await publish(app), input = submission(source);
+  const id = reportIdFor(f.accounts.reporter, source.introductionId, source.revision);
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), fetchRest = f.store.fetch;
+  t.after(() => release.resolve());
+  let held = false;
+  f.store.fetch = async (url, options) => {
+    const response = await fetchRest(url, options);
+    if (!held && new URL(url).pathname === '/' + path(id) && options.headers['x-firebase-etag']) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return response;
+  };
+  const sending = submit(app, input);
+  try {
+    await Promise.race([entered.promise, sending.then(() => assert.fail('Expected the first conditional read to wait'))]);
+    assert.deepEqual(readStatus(await submit(app, input)).report, { reportId: id });
+    await publish(app, 1, { introduction: 'A later revision.' });
+  } finally { release.resolve(); }
+  readStatus(await sending, 409);
+  assert.deepEqual(readStatus(await submit(app, input)).report, { reportId: id });
+  assert.equal(readStatus(await detail(app, id)).report.introduction, null);
 });
 
 test('lost Hide acknowledgement proves attribution across republish and ends only the old Follow lifetime', async t => {

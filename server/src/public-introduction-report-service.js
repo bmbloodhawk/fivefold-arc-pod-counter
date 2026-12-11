@@ -62,23 +62,39 @@ class PublicIntroductionReportService {
       const id = reportIdFor(reporter, input.introductionId, input.publicationRevision);
       let point = await this.reports.read(id);
       if (point) {
-        if (!isReport(point)) throw missing();
+        if (!isReport(point)) {
+          if (point.state === 'closed') await this.reports.retireSubmission(id, reporter, undefined, input);
+          throw missing();
+        }
         if (!this.reports.matchesSubmission(point, input)) throw conflict();
         return { data: { report: { reportId: id } }, release: async () => {
           await this.#participants(id, point);
           await this.#source(point.introductionId, point.authorId);
         } };
       }
-      const source = await this.#source(input.introductionId);
-      if (![...this.subjects.values()].includes(source.ownerId) || !source.published || await this.history.isAccountAvailable(source.ownerId) !== true) throw missing();
+      const source = await this.introductions.read(input.introductionId);
+      if (source?.state !== 'active' || !source.published || await this.history.isAccountAvailable(source.ownerId) !== true) {
+        await this.reports.retireSubmission(id, reporter, source?.ownerId, input);
+        throw missing();
+      }
+      if (![...this.subjects.values()].includes(source.ownerId)) throw missing();
       if (source.ownerId === reporter) throw forbidden();
-      if (!inReview({ authorId: source.ownerId, publicationRevision: input.publicationRevision }, source)) throw conflict();
+      if (source.revision !== input.publicationRevision) {
+        await this.reports.retireSubmission(id, reporter, source.ownerId, input);
+        throw conflict();
+      }
       point = this.reports.submission(id, input, reporter, source.ownerId, this.now());
       const confirm = async retained => {
         await this.#participants(id, point, retained);
-        if (!isDeepStrictEqual(await this.#source(input.introductionId, source.ownerId), source)) throw conflict();
+        if (!inReview(point, await this.#source(input.introductionId, source.ownerId))) {
+          if (retained) throw conflict();
+          throw fail('SOURCE_CHANGED', 409);
+        }
       };
-      point = await this.reports.create(id, point, () => confirm(false));
+      try { point = await this.reports.create(id, point, () => confirm(false)); } catch (error) {
+        if (error?.code === 'INTRODUCTION_REPORT_SOURCE_CHANGED') throw conflict();
+        throw error;
+      }
       return { data: { report: { reportId: id } }, release: () => confirm(true) };
     });
   }
@@ -90,7 +106,13 @@ class PublicIntroductionReportService {
       const report = reportExport(reportId, point);
       if (point.state === 'hiding' && source.moderationReceipt === reportId) report.state = 'hidden';
       report.introduction = inReview(point, source) ? publicRow(point.introductionId, source) : null;
-      return { data: { report }, release: () => this.#review(reportId, point, account, grant, source) };
+      return { data: { report }, release: async () => {
+        await this.#review(reportId, point, account, grant, source);
+        // The observed grant can outlast withdrawal or account erasure.
+        // Reconfirm the report and exact source after that independent read.
+        await this.#participants(reportId, point);
+        if (!isDeepStrictEqual(await this.#source(point.introductionId, point.authorId), source)) throw conflict();
+      } };
     });
   }
   decide(subject, target, value) {
