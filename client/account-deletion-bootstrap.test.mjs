@@ -101,6 +101,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
     introductionReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
+    comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
     playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
     createPlayingNowRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),

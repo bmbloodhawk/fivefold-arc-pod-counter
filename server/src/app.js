@@ -2372,7 +2372,8 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
-    podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady, accountHistory, competitions, registry });
+    browseManifest: options.publicComePlayBrowseTestManifest, podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady,
+    accountHistory, competitions, registry, now: options.now });
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
   const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);

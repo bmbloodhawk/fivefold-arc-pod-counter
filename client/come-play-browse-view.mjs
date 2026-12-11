@@ -1,0 +1,89 @@
+import { nearbyFixtureAreas } from './nearby-areas.mjs?v=1';
+
+export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
+  const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
+  const panel = node('section'), form = node('form'), field = node('div'), label = node('label', 'Area'), area = node('select');
+  const status = node('p'), results = node('div'), submit = node('button', 'Find meetups'), child = node('div');
+  const scroller = root.closest('#competitionContent');
+  panel.className = 'nearby-view';
+  form.action = '/api/community/come-play/browse/list'; form.method = 'post'; form.hidden = true;
+  field.className = 'select-field'; area.id = 'comePlayBrowseArea'; label.htmlFor = area.id;
+  area.name = 'areaId'; area.required = true;
+  const prompt = node('option', 'Choose an area'); prompt.value = ''; prompt.disabled = true; prompt.selected = true;
+  area.append(prompt);
+  for (const choice of nearbyFixtureAreas) {
+    const option = node('option', choice.label); option.value = choice.id; area.append(option);
+  }
+  field.append(label, area); form.append(field, submit);
+  status.setAttribute('role', 'status'); status.textContent = 'Opening Come Play…';
+  results.className = 'nearby-cards';
+  child.id = 'comePlaySurface';
+  panel.append(form, status, results); root.append(panel, child);
+  let closed = false, available = false, busy = false, shownArea, opened;
+  const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
+  const focus = element => { if (!doc.hidden) element.focus({ preventScroll: true }); };
+  function close() {
+    if (closed) return;
+    closed = true; opened?.close(); handle.close(); panel.remove(); child.remove();
+  }
+  function fail(error) {
+    if (!attached()) return;
+    if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return; }
+    status.textContent = 'Could not open upcoming meetups. Try again.';
+  }
+  function clear() { results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
+  function open(card, trigger) {
+    if (!current() || opened || busy) return;
+    const scrollTop = scroller?.scrollTop;
+    const restore = () => {
+      opened?.close(); opened = undefined; panel.hidden = false;
+      if (scroller) scroller.scrollTop = scrollTop;
+      if (current()) focus(trigger);
+    };
+    panel.hidden = true;
+    if (scroller) scroller.scrollTop = 0;
+    try {
+      opened = mountCard({ root: child, id: card.id, isCurrent: current, onBack: restore, onUnavailable: code => {
+        if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(code)) { close(); onUnavailable?.(); }
+        else restore();
+      } });
+    } catch (error) { restore(); fail(error); }
+  }
+  function add(card) {
+    const article = node('article'), title = node('h4', card.title), openButton = node('button', 'Open ' + card.title);
+    const date = node('time', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: card.timeZone }).format(card.startsAt)
+      + ' · ' + card.timeZone);
+    article.className = 'nearby-card'; date.dateTime = new Date(card.startsAt).toISOString(); openButton.type = 'button';
+    openButton.addEventListener('click', () => open(card, openButton));
+    article.append(title, date);
+    if (card.venueCaption) {
+      const caption = node('p', card.venueCaption); caption.className = 'pod-group-text'; article.append(caption);
+    }
+    article.append(openButton); results.append(article);
+  }
+  area.addEventListener('change', () => { if (area.value !== shownArea) clear(); });
+  form.addEventListener('submit', async event => {
+    event.preventDefault();
+    if (!current() || !available || busy || !area.value) return;
+    const selected = area.value;
+    busy = area.disabled = submit.disabled = true; clear(); status.textContent = 'Finding upcoming meetups…';
+    try {
+      const data = await handle.list(selected);
+      if (!current()) return;
+      shownArea = selected;
+      data.cards.forEach(add);
+      status.textContent = data.cards.length ? '' : 'No upcoming meetups in this area.';
+    } catch (error) { fail(error); }
+    finally { busy = area.disabled = submit.disabled = false; }
+  });
+  const ready = (async () => {
+    try {
+      available = !!await handle.opened;
+      if (!current()) return;
+      form.hidden = !available;
+      status.textContent = available ? '' : 'Upcoming meetup browsing is unavailable.';
+    } catch (error) { fail(error); }
+  })();
+  return { ready, close, canClose: () => opened?.canClose?.() !== false,
+    back() { if (opened) return opened.back(); onBack?.(); return true; } };
+}

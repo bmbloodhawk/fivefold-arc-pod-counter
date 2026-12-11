@@ -11,10 +11,12 @@ const statusByCode = {
 };
 export async function publicComePlayRoute({ req, url, service, verifySubject, readBody, admit }) {
   if (!url.pathname.startsWith(base) && !req.url.startsWith(base)) return null;
-  if (!service) return invalid(404, 'COME_PLAY_DISABLED');
-  const operation = url.pathname.slice(base.length + 1);
-  const capability = req.method === 'GET' && url.pathname === base + '/capability';
-  if (req.url !== url.pathname || !capability && (req.method !== 'POST' || url.pathname !== base + '/' + operation || !actions.includes(operation))) {
+  const browsing = url.pathname.startsWith(base + '/browse') || req.url.startsWith(base + '/browse');
+  if (!service || browsing && service.allowsBrowse() !== true) return invalid(404, 'COME_PLAY_DISABLED');
+  const prefix = browsing ? base + '/browse' : base, operation = url.pathname.slice(prefix.length + 1);
+  const capability = req.method === 'GET' && url.pathname === prefix + '/capability';
+  if (req.url !== url.pathname || !capability && (req.method !== 'POST' || url.pathname !== prefix + '/' + operation
+    || !(browsing ? operation === 'list' : actions.includes(operation)))) {
     return invalid(404, 'COME_PLAY_DISABLED');
   }
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return invalid(403, 'COME_PLAY_FORBIDDEN');

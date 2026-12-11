@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { challengeMembershipEpoch } from './pod-scoped-challenge-values.js';
+import { nearbyFixtureAreas } from '../../client/nearby-areas.mjs';
 import {
   captureComePlayReference, comePlayAccount, comePlayCaption, comePlayDigest, comePlayError, comePlayId, comePlayIdFor,
   comePlayPlan, comePlayPod, comePlayRevision, comePlayShape, comePlaySourceRevision, publicComePlayKind,
@@ -15,6 +16,7 @@ const missing = () => comePlayError('UNAVAILABLE', 404);
 const conflict = () => comePlayError('CONFLICT', 409);
 const concealed = new Set(['GROUP_REGISTRY_CLOSED', 'GROUP_CONTENT_UNAVAILABLE', 'COMPETITION_ACCESS',
   'COMPETITION_NOT_FOUND', 'POD_DELETED', 'IDENTITY_CLOSED']);
+const listingUnavailable = cause => concealed.has(cause?.code) || ['COME_PLAY_UNAVAILABLE', 'GROUP_CONTENT_ERASED'].includes(cause?.code);
 
 function captureManifest(input) {
   if (!comePlayShape(input, ['accounts', 'plans']) || !Array.isArray(input.accounts) || input.accounts.length < 1 || input.accounts.length > 50
@@ -35,6 +37,22 @@ function captureManifest(input) {
   }
   return { subjects, accounts, plans };
 }
+function captureBrowseManifest(input, publishingPlans) {
+  if (!comePlayShape(input, ['areas']) || !Array.isArray(input.areas) || input.areas.length !== nearbyFixtureAreas.length) return null;
+  const areas = new Map(), mapped = new Set();
+  for (const area of input.areas) {
+    if (!comePlayShape(area, ['areaId', 'plans']) || !nearbyFixtureAreas.some(row => row.id === area.areaId) || areas.has(area.areaId)
+      || !Array.isArray(area.plans) || area.plans.length > 8) return null;
+    const plans = [];
+    for (const plan of area.plans) {
+      if (!comePlayShape(plan, ['podId', 'planId']) || !comePlayPod(plan.podId) || !comePlayPlan(plan.planId)
+        || !publishingPlans.has(planKey(plan)) || mapped.has(planKey(plan))) return null;
+      mapped.add(planKey(plan)); plans.push({ ...plan });
+    }
+    areas.set(area.areaId, plans);
+  }
+  return areas;
+}
 function capturePlan(input, publish = false) {
   if (!comePlayShape(input, [...planFields, ...(publish ? ['expectedRevision', 'previewDigest'] : [])]) || !comePlayPod(input.podId)
     || !comePlayPlan(input.planId) || !comePlaySourceRevision(input.planRevision)
@@ -45,14 +63,17 @@ function capturePlan(input, publish = false) {
 
 class PublicComePlayService {
   #previewKey = randomBytes(32);
-  constructor({ manifest, accountHistory, competitions, registry }) {
+  constructor({ manifest, browseAreas, accountHistory, competitions, registry, now }) {
     this.manifest = manifest;
     this.history = accountHistory;
     this.competitions = competitions;
     this.registry = registry;
+    this.browseAreas = browseAreas;
+    this.now = now;
     this.authority = new ExistingAccountAuthority({ accountHistory });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsBrowse() { return this.browseAreas !== null; }
   async #run(subject, target, action) {
     if (!this.allowsSubject(subject)) throw comePlayError('FORBIDDEN', 403);
     const checks = [];
@@ -80,10 +101,10 @@ class PublicComePlayService {
       || directory.accounts[key] !== identityId || directory.identities[identityId]?.accountKey !== key) throw missing();
     return pod.version;
   }
-  async #source(owner, input) {
+  async #source(owner, input, observed) {
     const key = planKey(input);
     if (!this.manifest.accounts.has(owner) || !this.manifest.plans.has(key)) throw missing();
-    const plan = await this.registry.resolvePublished(input.podId, input.planId, undefined, true);
+    const plan = observed ?? await this.registry.resolvePublished(input.podId, input.planId, undefined, true);
     if (!plan || plan.scope.kind !== 'meetup' || plan.scope.ownerId !== owner || plan.entry.revision !== input.planRevision
       || plan.entry.content.status !== 'scheduled' || !plan.attendanceHost) throw missing();
     const reference = captureComePlayReference({
@@ -158,6 +179,37 @@ class PublicComePlayService {
     await this.#confirmPlan(source);
     if (!isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw missing();
   }
+  #isPublished(source, point) {
+    return point?.state === 'active' && point.published && isDeepStrictEqual(point.reference, source.reference)
+      && digest(source.card) === point.projectionDigest;
+  }
+  list(subject, target, input) {
+    if (!comePlayShape(input, ['areaId']) || !this.browseAreas?.has(input.areaId)) throw inputError();
+    const { areaId } = input;
+    return this.#run(subject, target, async (viewer, checks) => {
+      const cutoff = this.now();
+      const candidates = await Promise.all(this.browseAreas.get(areaId).map(async plan => {
+        try {
+          const observed = await this.registry.resolvePublished(plan.podId, plan.planId, undefined, true);
+          if (!observed || observed.entry.content.status !== 'scheduled' || observed.entry.content.startsAt <= cutoff) return null;
+          const source = await this.#source(observed.scope.ownerId, { ...plan, planRevision: observed.entry.revision }, observed);
+          const point = await this.registry.readPublicComePlay(source.card.id);
+          return this.#isPublished(source, point) ? { source, point } : null;
+        } catch (cause) { if (listingUnavailable(cause)) return null; throw cause; }
+      }));
+      const result = { areaId, cards: [] };
+      checks.push(async () => {
+        const current = await Promise.all(candidates.filter(Boolean).map(async ({ source, point }) => {
+          try { await this.#confirmPublic(viewer, source, point); return source.card; }
+          catch (cause) { if (listingUnavailable(cause)) return null; throw cause; }
+        }));
+        const now = this.now();
+        result.cards = current.filter(card => card && card.startsAt > now)
+          .sort((a, b) => a.startsAt - b.startsAt || a.id.localeCompare(b.id));
+      });
+      return result;
+    });
+  }
   open(subject, target, input) {
     if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();
     const { id } = input;
@@ -165,7 +217,7 @@ class PublicComePlayService {
       const point = await this.registry.readPublicComePlay(id);
       if (point?.state !== 'active' || !point.published) throw missing();
       const source = await this.#source(point.reference.ownerId, point.reference);
-      if (!isDeepStrictEqual(point.reference, source.reference) || digest(source.card) !== point.projectionDigest) throw missing();
+      if (!this.#isPublished(source, point)) throw missing();
       checks.push(() => this.#confirmPublic(viewer, source, point));
       return { card: source.card };
     });
@@ -192,8 +244,9 @@ class PublicComePlayService {
   }
 }
 
-export function createPublicComePlayService({ appEnv, manifest, podPrivacyReady, accountHistory, competitions, registry } = {}) {
+export function createPublicComePlayService({ appEnv, manifest, browseManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
   if (appEnv !== 'test' || podPrivacyReady !== true || !accountHistory || !competitions || !registry) return null;
   const captured = captureManifest(manifest);
-  return captured ? new PublicComePlayService({ manifest: captured, accountHistory, competitions, registry }) : null;
+  return captured ? new PublicComePlayService({ manifest: captured, browseAreas: captureBrowseManifest(browseManifest, captured.plans),
+    accountHistory, competitions, registry, now }) : null;
 }

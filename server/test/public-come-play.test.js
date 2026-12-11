@@ -138,6 +138,46 @@ test('mounted disabled and malformed Come play paths are refused before authenti
   assert.equal(f.db.calls.length, before);
 });
 
+test('mounted Come Play browse uses configured areas and only current published future cards', async t => {
+  const f = await fixture(t), disabled = await f.mount(), north = 'fixture-salem', south = 'fixture-salem-south';
+  const browse = base + '/browse', before = f.db.calls.length;
+  expectStatus(await disabled.request(browse + '/list', { subject: 'guest', body: { areaId: north } }), 404);
+  assert.equal(disabled.verificationCount(), 0);
+  assert.equal(f.db.calls.length, before);
+
+  const hostId = (await f.competitions.observeScope('pod', f.pod.id)).ownerId;
+  async function stage(suffix, startsAt) {
+    const scope = { ...f.scope, createRequestId: 'come_play_browse_' + suffix };
+    const staged = await f.registry.stage(scope, { ...content, title: 'Fictional meetup ' + suffix, startsAt }, { id: hostId, epoch: 0 });
+    await f.registry.publish(scope, staged.revision);
+    return { podId: scope.podId, planId: staged.id, planRevision: staged.revision };
+  }
+  const early = await stage('early', 15_000), past = await stage('past', 500), unpublished = await stage('unpublished', 25_000),
+    southern = await stage('south', 30_000);
+  const point = ({ podId, planId }) => ({ podId, planId });
+  const server = await f.mount({
+    publicComePlayTestManifest: { ...f.manifest, plans: [...f.manifest.plans, ...[early, past, unpublished, southern].map(point)] },
+    publicComePlayBrowseTestManifest: { areas: [
+      { areaId: north, plans: [f.plan, early, past, unpublished].map(point) }, { areaId: south, plans: [point(southern)] },
+    ] },
+  });
+  assert.equal((await server.request(browse + '/capability', { subject: 'guest' })).data.enabled, true);
+  for (const body of [{ areaId: 'not-configured' }, { areaId: north, latitude: 0 }]) {
+    expectStatus(await server.request(browse + '/list', { subject: 'guest', body }), 400);
+  }
+  const cards = [];
+  for (const plan of [f.plan, early, past, southern]) cards.push((await publish(server, plan, await preview(server, plan))).card);
+  const [first, sooner, , elsewhere] = cards;
+  const list = async areaId => expectStatus(await server.request(browse + '/list', { subject: 'guest', body: { areaId } }));
+  const writes = f.db.calls.filter(row => row.method === 'PUT').length;
+  assert.deepEqual(await list(north), { areaId: north, cards: [sooner, first] });
+  assert.deepEqual(await list(south), { areaId: south, cards: [elsewhere] });
+  assert.equal(f.db.calls.filter(row => row.method === 'PUT').length, writes);
+  expectStatus(await server.request(base + '/withdraw', { body: { id: first.id, expectedRevision: 1 } }));
+  assert.deepEqual(await list(north), { areaId: north, cards: [sooner] });
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: first.id } }), 404);
+});
+
 test('a disabled Come play manifest leaves existing competition and account routes available', async t => {
   const f = await fixture(t);
   for (const options of [

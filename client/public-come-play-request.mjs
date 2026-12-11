@@ -1,4 +1,5 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
+import { nearbyFixtureAreas } from './nearby-areas.mjs?v=1';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh the meetup before continuing.',
@@ -49,5 +50,20 @@ export function createPublicComePlayRequest(options) {
         return call('withdraw', body, data => { if (!exact(data, ['id', 'revision']) || data.id !== body.id || data.revision !== body.expectedRevision + 1) throw fail('UNAVAILABLE'); }, true);
       },
     };
+  } };
+}
+
+export function createComePlayBrowseRequest(options) {
+  const request = createPublicCardRequest(options, { route: '/api/community/come-play/browse', prefix: 'COME_PLAY', messages });
+  return { close: request.close, open() {
+    const { call, ...handle } = request.open();
+    return { ...handle, list(areaId) {
+      if (!nearbyFixtureAreas.some(row => row.id === areaId)) throw fail('INPUT');
+      return call('list', { areaId }, data => {
+        if (!exact(data, ['areaId', 'cards']) || data.areaId !== areaId || !Array.isArray(data.cards) || data.cards.length > 8) throw fail('UNAVAILABLE');
+        data.cards.forEach(item => card(item));
+        if (new Set(data.cards.map(item => item.id)).size !== data.cards.length) throw fail('UNAVAILABLE');
+      });
+    } };
   } };
 }

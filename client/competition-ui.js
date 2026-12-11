@@ -167,6 +167,11 @@ export function createCompetitionHub(adapter) {
     const navigation = navigationEpoch; const signedIn = await token();
     if (navigation !== navigationEpoch) return false;
     if (signedIn) return true;
+    if (kind === 'come-play-browse') {
+      draw('Sign in for Come Play', '<p>Sign in with your saved profile to see upcoming meetups.</p>' + button('hubSignIn', 'Sign in', true));
+      bind('#hubSignIn', () => signInThen(resume));
+      return false;
+    }
     if (kind === 'external-attendance') {
       draw('Sign in for your meetup invitation', '<p>Sign in with your saved profile to open this invitation.</p>' + button('hubSignIn', 'Sign in', true));
       bind('#hubSignIn', () => { beforeSignIn?.(); signInThen(resume); });
@@ -344,6 +349,7 @@ export function createCompetitionHub(adapter) {
       'introduction-report': ['Report review', 'introductionReportSurface', adapter.mountIntroductionReport, adapter.queueIntroductionReportForSignIn],
       'playing-now': ['Playing Now', 'playingNowSurface', adapter.mountPlayingNow, adapter.queuePlayingNowForSignIn],
       'come-play': ['Come-play card', 'comePlaySurface', adapter.mountPublicComePlay, adapter.queuePublicComePlayForSignIn],
+      'come-play-browse': ['Come Play', 'comePlayBrowseSurface', adapter.mountComePlayBrowse],
       'external-attendance': ['Meetup invitation', 'externalAttendanceSurface', adapter.mountExternalAttendance, adapter.queueExternalAttendanceForSignIn],
     }[surface];
     if (typeof mount !== 'function') return;
@@ -1342,7 +1348,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'playing-now', 'introduction-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1408,6 +1414,11 @@ export function createCompetitionHub(adapter) {
       const opener = !dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null;
       void run(() => publicLinkScreen('come-play', id, opener));
     },
+    openComePlayBrowse: opener => {
+      if (conversation?.canClose?.() === false) return;
+      if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen Come Play.'); return; }
+      void run(() => publicLinkScreen('come-play-browse', undefined, opener));
+    },
     openPlayingNow: (reference, opener) => {
       if (conversation?.canClose?.() === false) return;
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen Playing Now.'); return; }
@@ -1423,7 +1434,7 @@ export function createCompetitionHub(adapter) {
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the meetup invitation.'); return; }
       void run(() => publicLinkScreen('external-attendance', reference));
     },
-    retireComePlay: () => { if (conversation?.surface === 'come-play' || conversation?.hasComePlay?.()) retireConversation(); },
+    retireComePlay: () => { if (['come-play', 'come-play-browse'].includes(conversation?.surface) || conversation?.hasComePlay?.()) retireConversation(); },
     retirePlayingNow: () => { if (conversation?.surface === 'playing-now') retireConversation(); },
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireIntroductionReport: () => { if (conversation?.surface === 'introduction-report') retireConversation(); },
