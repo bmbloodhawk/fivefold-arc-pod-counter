@@ -26,7 +26,8 @@ const probe = `
         const response = await fetch(origin + '/api/community/updates/list', {
           method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
         });
-        const result = JSON.stringify({ enabled: config.communityUpdatesEnabled, inboxStatus: response.status });
+        const result = JSON.stringify({ enabled: config.communityUpdatesEnabled, inboxStatus: response.status,
+          mentions: config.podMentionsEnabled === true });
         console.log('UPDATES_PROBE ' + result);
       } catch (error) { console.error(error); process.exitCode = 1; } finally { this.close(); this.closeAllConnections(); }
     });
@@ -43,7 +44,7 @@ test('Community Updates executable opts in to staging on/read and fails closed b
     ['staging', 'on', false, false],
   ]) {
     const env = { ...process.env, NODE_OPTIONS: '', APP_ENV: appEnv, PORT: '0',
-      COMPETITIONS_ENABLED: 'true', POD_CONVERSATION_MODE: 'off', POD_FEED_MODE: 'off',
+      COMPETITIONS_ENABLED: 'true', POD_CONVERSATION_MODE: 'off', POD_FEED_MODE: 'off', POD_COMMUNITY_MENTIONS_MODE: '',
       FIREBASE_PROJECT_ID: 'fixture-local', FIREBASE_DATABASE_URL: configured ? database.url : '',
       FIREBASE_SERVICE_ACCOUNT_FILE: '', FIREBASE_SERVICE_ACCOUNT_EMAIL: 'fixture',
       FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: 'fixture', DURABLE_ROOM_RECOVERY_ENABLED: 'false',
@@ -56,6 +57,41 @@ test('Community Updates executable opts in to staging on/read and fails closed b
     }).catch(cause => { throw new Error('Updates startup probe failed for ' + scenario, { cause }); });
     const value = /^UPDATES_PROBE (.+)$/m.exec(stdout)?.[1];
     assert.ok(value, 'Missing Updates startup probe result for ' + scenario + '\n' + stdout);
-    assert.deepEqual(JSON.parse(value), { enabled, inboxStatus: enabled ? 401 : 404 }, scenario);
+    assert.deepEqual(JSON.parse(value), { enabled, inboxStatus: enabled ? 401 : 404, mentions: false }, scenario);
+  }
+});
+
+test('The executable exposes quiet Mentions only when explicitly enabled with all staging prerequisites', { timeout: 120_000 }, async t => {
+  const database = await startCompetitionRestFixture();
+  t.after(() => database.close());
+  const env = { ...process.env, NODE_OPTIONS: '', APP_ENV: 'staging', PORT: '0',
+    COMPETITIONS_ENABLED: 'true', POD_CONVERSATION_MODE: 'on', POD_FEED_MODE: 'on',
+    POD_COMMUNITY_UPDATES_MODE: 'on', POD_COMMUNITY_MENTIONS_MODE: 'on',
+    FIREBASE_PROJECT_ID: 'fixture-local', FIREBASE_DATABASE_URL: database.url,
+    FIREBASE_SERVICE_ACCOUNT_FILE: '', FIREBASE_SERVICE_ACCOUNT_EMAIL: 'fixture',
+    FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: 'fixture', DURABLE_ROOM_RECOVERY_ENABLED: 'false',
+  };
+  for (const [scenario, overrides, expected] of [
+    ['explicit staging opt-in', {}, true],
+    ['unset', { POD_COMMUNITY_MENTIONS_MODE: undefined }, false],
+    ['off', { POD_COMMUNITY_MENTIONS_MODE: 'off' }, false],
+    ['invalid mode', { POD_COMMUNITY_MENTIONS_MODE: 'ON' }, false],
+    ['delivery paused', { POD_COMMUNITY_UPDATES_MODE: 'read' }, false],
+    ['Updates off', { POD_COMMUNITY_UPDATES_MODE: 'off' }, false],
+    ['Conversation hidden', { POD_CONVERSATION_MODE: 'privacy' }, false],
+    ['Feed hidden', { POD_FEED_MODE: 'privacy' }, false],
+    ['Competitions off', { COMPETITIONS_ENABLED: 'false' }, false],
+    ['unconfigured storage', { FIREBASE_DATABASE_URL: '' }, false],
+    ['production', { APP_ENV: 'production' }, false],
+  ]) {
+    const before = database.calls.length;
+    const { stdout } = await run(process.execPath, ['--input-type=module', '--eval', probe], {
+      env: { ...env, ...overrides }, windowsHide: true, timeout: 15_000, signal: t.signal,
+    }).catch(cause => { throw new Error('Mentions startup probe failed for ' + scenario, { cause }); });
+    const value = /^UPDATES_PROBE (.+)$/m.exec(stdout)?.[1];
+    assert.ok(value, 'Missing Mentions startup probe result for ' + scenario + '\n' + stdout);
+    assert.equal(JSON.parse(value).mentions, expected, scenario);
+    const mentionCalls = database.calls.slice(before).filter(call => call.path.includes('/community-mention-work-v1/'));
+    assert.equal(mentionCalls.length > 0, expected, scenario + ' Mention worker');
   }
 });

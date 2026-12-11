@@ -97,6 +97,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   ...podToPlayerConfiguration,
   podFeedEnabled: podPrivacyRequired && podFeedMode === 'on',
   communityUpdatesEnabled, communityUpdatesDeliveryEnabled: communityUpdatesMode === 'on',
+  communityMentionsEnabled: appEnv === 'staging' && process.env.POD_COMMUNITY_MENTIONS_MODE === 'on',
   // Entry stays default-off; retained copies remain readable/exportable/erasable.
   podGameStoriesEnabled: podPrivacyRequired && process.env.POD_GAME_STORY_MODE === 'on',
 });

@@ -2450,7 +2450,9 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
-  const mentionDelivery = appEnv === 'test' && options.communityMentionsTestEnabled === true && communityUpdatesDeliveryEnabled
+  const mentionsConfigured = appEnv === 'staging' && options.communityMentionsEnabled === true
+    || appEnv === 'test' && options.communityMentionsTestEnabled === true;
+  const mentionDelivery = mentionsConfigured && communityUpdatesDeliveryEnabled
     && conversationEnabled && feedEnabled && nearbyPodDependenciesReady
     ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
   const readNearbyAttendanceInvite = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests
