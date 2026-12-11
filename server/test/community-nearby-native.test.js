@@ -65,10 +65,12 @@ test('native Nearby location is confined to explicitly opted-in loopback TEST ap
       assert.equal(await check('/', deny, { method: 'OPTIONS' }), 204);
       assert.equal(await check('/', deny, { headers: { host: 'outside.example', 'x-forwarded-host': new URL(origin).host } }), 200);
       assert.equal(await check('/', deny, { headers: { forwarded: 'for=203.0.113.1' } }), 200);
+      assert.equal(await check('/index.html', deny, { headers: { via: '1.1 fixture-proxy' } }), 200);
       assert.equal(await check('/index.html', deny, { headers: { 'x-forwarded-proto': 'https' } }), 200);
       const capability = '/api/community/nearby/capability', authorization = 'Bearer fixture';
       await check(capability, deny, { navigation: false, headers: { authorization }, ...(policy === allow ? { hint: '1' } : {}) });
       await check(capability, deny, { navigation: false, headers: { authorization, 'x-forwarded-for': '203.0.113.1' } });
+      await check(capability, deny, { navigation: false, headers: { authorization, via: '1.1 fixture-proxy' } });
     } finally {
       app.closePrivateChallengeLive();
       app.server.closeAllConnections();

@@ -2615,7 +2615,7 @@ export function createRealtimeServer(options = {}) {
       const localNearbyLocationFixture = nativeNearbyLocationTest
         && req.socket.localAddress === '127.0.0.1' && req.socket.remoteAddress === '127.0.0.1'
         && req.headers.host === '127.0.0.1:' + req.socket.localPort
-        && !Object.keys(req.headers).some(key => key === 'forwarded' || key.startsWith('x-forwarded-') || key === 'x-real-ip');
+        && !Object.keys(req.headers).some(key => key === 'via' || key === 'forwarded' || key.startsWith('x-forwarded-') || key === 'x-real-ip');
       // Studio embeds only this read-only, local-fixture document. Normal game
       // pages, developer pages, API responses and preflights remain unframeable.
       if (req.method === "GET" && url.pathname === "/index.html" && url.searchParams.get("appearance-preview") === "1") {
