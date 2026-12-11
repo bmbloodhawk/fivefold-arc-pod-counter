@@ -301,8 +301,10 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       for (const request of data.requests) {
         const card = node('article', undefined, 'nearby-card'), peer = request.role === 'sender' ? request.recipientLabel : request.senderLabel;
         card.dataset.requestId = request.id;
-        card.append(node('h4', peer ?? 'Unavailable participant'), node('p', (request.role === 'sender' ? 'Outgoing · ' : 'Incoming · ') + statuses[request.status]),
-          button('Open request', () => void run({ send: () => handle.openRequest(request.id), done: result => showRequest(result.request) }))); content.append(card);
+        card.append(node('h4', peer ?? 'Unavailable participant'), node('p', (request.role === 'sender' ? 'Outgoing · ' : 'Incoming · ') + statuses[request.status]));
+        if (request.role === 'recipient' && request.recipientLabel) card.append(node('p', 'To: ' + request.recipientLabel));
+        card.append(button('Open request', () => void run({ send: () => handle.openRequest(request.id), done: result => showRequest(result.request) })));
+        content.append(card);
       }
       if (!data.requests.length) content.append(node('p', 'No requests on this page.'));
       pageCursor = cursor;
@@ -313,7 +315,9 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   }
   function showRequest(request) {
     const view = draw('Private request', () => showRequests(pageCursor ?? null, request.id));
-    content.append(node('p', (request.role === 'sender' ? 'To: ' + (request.recipientLabel ?? 'Unavailable participant') : 'From: ' + (request.senderLabel ?? 'Unavailable participant'))), node('p', statuses[request.status], 'nearby-request-status'));
+    content.append(node('p', request.role === 'sender' ? 'To: ' + (request.recipientLabel ?? 'Unavailable participant') : 'From: ' + (request.senderLabel ?? 'Unavailable participant')));
+    if (request.role === 'recipient' && request.recipientLabel) content.append(node('p', 'To: ' + request.recipientLabel));
+    content.append(node('p', statuses[request.status], 'nearby-request-status'));
     if (request.plan) showTime(content, request.plan);
     else if (request.mode === 'planned') content.append(node('p', 'The planned game is no longer available. Your own history is kept.'));
     const history = node('div', undefined, 'nearby-messages');
