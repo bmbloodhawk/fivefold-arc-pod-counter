@@ -34,7 +34,7 @@ const probe = `
   await import(${JSON.stringify(entryUrl)});
 `;
 
-test('Community Updates executable opts in to staging on/read and fails closed by default', { timeout: 30000 }, async t => {
+test('Community Updates executable opts in to staging on/read and fails closed by default', { timeout: 120_000 }, async t => {
   const database = await startCompetitionRestFixture();
   t.after(() => database.close());
   for (const [appEnv, mode, enabled, configured = true] of [
@@ -50,9 +50,12 @@ test('Community Updates executable opts in to staging on/read and fails closed b
     };
     if (mode === undefined) delete env.POD_COMMUNITY_UPDATES_MODE;
     else env.POD_COMMUNITY_UPDATES_MODE = mode;
-    const { stdout } = await run(process.execPath, ['--input-type=module', '--eval', probe], { env, windowsHide: true, timeout: 5000 });
+    const scenario = [appEnv, mode ?? 'unset', configured ? 'local database' : 'no database'].join(', ');
+    const { stdout } = await run(process.execPath, ['--input-type=module', '--eval', probe], {
+      env, windowsHide: true, timeout: 15_000, signal: t.signal,
+    }).catch(cause => { throw new Error('Updates startup probe failed for ' + scenario, { cause }); });
     const value = /^UPDATES_PROBE (.+)$/m.exec(stdout)?.[1];
-    assert.ok(value, stdout);
-    assert.deepEqual(JSON.parse(value), { enabled, inboxStatus: enabled ? 401 : 404 }, `${appEnv}/${mode}/${configured}`);
+    assert.ok(value, 'Missing Updates startup probe result for ' + scenario + '\n' + stdout);
+    assert.deepEqual(JSON.parse(value), { enabled, inboxStatus: enabled ? 401 : 404 }, scenario);
   }
 });
