@@ -75,7 +75,11 @@ class ExternalAttendance {
       const withdrawing = change?.operation === 'withdraw' && (pendingSeat(before) || before?.state === 'withdrawn');
       const canRecover = grant => !fixture && storedInvite && (storedInvite === id || currentInvite(grant));
       const recover = (pendingSeat(before) || withdrawing) && canRecover(invite) && (!currentInvite(invite) || storedInvite !== id);
-      if (recover && change && change.operation !== 'withdraw') throw missing();
+      if (recover && change) {
+        if (change.operation !== 'withdraw') throw missing();
+        const observedVersion = before.state === 'withdrawn' ? before.version - 1 : before.version;
+        if (change.expectedVersion !== observedVersion) throw conflict();
+      }
       const permits = (grant, seat) => recover ? canRecover(grant)
         : currentInvite(grant) || change?.operation !== 'request' && (retainedSeat(seat) || fixture && withdrawing);
       if (!permits(invite, before)) throw missing();

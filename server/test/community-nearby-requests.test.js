@@ -498,8 +498,13 @@ test('accepted individual planned invitations share canonical seat capacity and 
     seat: { state: 'requested', version: second.version } });
   const attempt = { termsRevision: recovery.termsRevision, expectedVersion: recovery.seat.version };
   assert.equal((await guest('change', waiting.subject, sent.id, { ...attempt, operation: 'request', requestId: 'bridge_early_request' })).status, 404);
-  const cleared = success(await guest('change', waiting.subject, sent.id, { ...attempt, operation: 'withdraw', requestId: 'bridge_clear_earlier' }));
+  const withdraw = { ...attempt, operation: 'withdraw', requestId: 'bridge_clear_earlier' };
+  const stale = await guest('change', waiting.subject, sent.id, { ...withdraw, expectedVersion: recovery.seat.version + 1 });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.data.error?.code, 'EXTERNAL_ATTENDANCE_CONFLICT');
+  const cleared = success(await guest('change', waiting.subject, sent.id, withdraw));
   assert.deepEqual(cleared, { ...recovery, seat: { state: 'withdrawn', version: second.version + 1 } });
+  assert.deepEqual(success(await guest('change', waiting.subject, sent.id, withdraw)), cleared);
   const fresh = success(await guest('open', waiting.subject, sent.id));
   assert.equal(fresh.meetup.title, 'Updated title, same seat terms');
   assert.equal(fresh.logistics, null);
