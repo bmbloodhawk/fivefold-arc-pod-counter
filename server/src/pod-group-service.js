@@ -74,10 +74,10 @@ export class PodGroupService {
     this.publishRemoval = publishRemoval;
   }
 
-  async #member(accountId, podId, literalOwner, adminOnly = false) {
+  async #member(accountId, podId, literalOwner, adminOnly = false, readOnly = false) {
     const identityId = await this.competitions.identity(accountId);
     // Canonical readScope can complete existing deleted-Pod directory repair.
-    const scope = await this.competitions.readScope('pod', podId);
+    const scope = readOnly ? await this.competitions.observeScope('pod', podId) : await this.competitions.readScope('pod', podId);
     // Scope I/O can outlive closure or replacement of the canonical identity.
     if (await this.competitions.identity(accountId) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
     const member = this.competitions.member(scope, identityId, { admin: adminOnly || literalOwner !== undefined && literalOwner !== accountId });
@@ -153,7 +153,7 @@ export class PodGroupService {
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     let viewerIdentity;
     const observe = controls.observe ?? (async current => {
-      const checked = await this.#member(current, podId);
+      const checked = await this.#member(current, podId, undefined, false, controls.readOnly === true);
       viewerIdentity ??= checked.member.identityId;
       if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       return checked;
@@ -476,13 +476,17 @@ export class PodGroupService {
       accountId => this.registry.prepareMemberLiveAuthorization(accountId, value), () => ({ podId: value.podId }),
       { parentId: value.parentId, liveBinding: JSON.stringify(value) });
   }
-  async liveEntry(subject, target, input) {
+  async liveEntry(subject, target, input, { readOnly = false, verifyAccess } = {}) {
     const value = captureMemberLive(input, true);
     return this.#run(subject, target, value.podId, false, 'live-entry',
-      accountId => this.registry.prepareMemberLiveEntry(accountId, value),
+      async accountId => {
+        const prepared = await this.registry.prepareMemberLiveEntry(accountId, value);
+        if (verifyAccess && await verifyAccess() !== true) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+        return prepared;
+      },
       (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
         ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+      { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly });
   }
   async selectedReply(subject, target, input) {
     fields(input, ['podId', 'parentId', 'replyId']);

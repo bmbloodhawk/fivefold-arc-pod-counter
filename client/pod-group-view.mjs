@@ -72,6 +72,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
+  let selectedMeetupOnly = Boolean(selectedMeetup);
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
   let invitation = null, seating = null, friendlyView, friendlyTrigger, podChallengeTrigger;
   let reportForm;
@@ -264,7 +265,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     older.hidden = !nextCursor;
     continuation.hidden = !nextCursor || !rollingPaused;
     if (rollingPaused && nextCursor && !physicalRead && !historyStatus.textContent) drawRows({ historyNotice: rollingPause });
-    newer.hidden = trail.length === 1; historyEnd.hidden = !ready || nextCursor !== null;
+    newer.hidden = trail.length === 1; historyEnd.hidden = !ready || selectedMeetupOnly || nextCursor !== null;
     if (focused === older && older.hidden) (continuation.hidden ? historyEnd : continuation).focus({ preventScroll: true });
     else if (focused === continuation && continuation.hidden) (older.hidden ? historyEnd : older).focus({ preventScroll: true });
     else if (focused === newer && newer.hidden) refresh.focus({ preventScroll: true });
@@ -1020,6 +1021,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         physicalPages = [{ cursor, ids }];
       }
       nextCursor = result.data.nextCursor;
+      selectedMeetupOnly = false;
       if (mode === 'latest' && observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
       delivery.hidden = true; delivery.textContent = ''; drawRows({ historyNotice: '' });
       if (mode !== 'older' && !uncertain && live()) status.textContent = '';

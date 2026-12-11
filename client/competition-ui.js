@@ -4,7 +4,7 @@ import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTabl
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
 import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=1';
-import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=1';
+import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=2';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;
@@ -281,7 +281,7 @@ export function createCompetitionHub(adapter) {
       <label class="select-field" for="venueEventReference">Venue event reference</label>
       <textarea id="venueEventReference" name="reference" rows="4" maxlength="4096" required aria-describedby="venueEventHelp"
         autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
-      <p id="venueEventHelp" class="competition-help">Paste the reference from your test venue. A meetup must be the latest item in its Pod’s Discussions.</p>
+      <p id="venueEventHelp" class="competition-help">Paste the reference from your test venue.</p>
       <button type="submit" class="primary-action">Open</button></form>`, returnHome);
     const field = content.querySelector('#venueEventReference');
     field.value = value;
@@ -296,8 +296,8 @@ export function createCompetitionHub(adapter) {
         message('Paste the complete test venue reference.');
         return;
       }
-      const navigation = navigationEpoch;
-      const isCurrent = () => leaseCurrent() && dialog.open && !document.hidden && navigation === navigationEpoch;
+      const navigation = navigationEpoch, stamp = viewStamp;
+      const isCurrent = () => leaseCurrent() && dialog.open && !document.hidden && navigation === navigationEpoch && stamp === viewStamp;
       const check = () => { if (!isCurrent()) throw new Error(storeReferenceUnavailable); };
       try {
         check();
@@ -314,7 +314,9 @@ export function createCompetitionHub(adapter) {
         const pod = await request(route('pod', reference.podId), { isCurrent });
         check();
         if (pod.id !== reference.podId) throw new Error(storeReferenceUnavailable);
-        conversationScreen(pod, undefined, source);
+        const selection = await resolveStoreReference(link, { accountToken, targetAccountId: lease.targetAccountId, expectedRevision: reference.revision });
+        check();
+        conversationScreen(pod, undefined, { ...source, lease, selection });
       } catch {
         if (isCurrent()) { message(storeReferenceUnavailable); field.focus(); }
       }
@@ -632,7 +634,10 @@ export function createCompetitionHub(adapter) {
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;
-        if (venueSource) options.selectedMeetup = venueSource.reference;
+        if (venueSource) {
+          options.selectedMeetup = venueSource.reference;
+          options.venueMeetup = { lease: venueSource.lease, selection: venueSource.selection };
+        }
         if (podFriendlyChallengesEnabled) options.friendlyChallengeMembers = otherMembers;
         if (podFriendlyChallengesEnabled && podPlayerToPodHandoffEnabled) options.playerToPodContext = { podId: pod.id, canApprove: pod.ownerId === pod.me };
         if (podFriendlyChallengesEnabled && podToPodHandoffEnabled && pod.ownerId === pod.me) options.podToPodContext = { podId: pod.id, podName: pod.name };

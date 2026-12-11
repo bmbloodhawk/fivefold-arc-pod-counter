@@ -547,6 +547,13 @@ export function validateSelectedMeetupAnnouncement(value, target) {
     || entry.kind !== 'meetup' || entry.content.status !== 'scheduled' || entry.isMine) throw invalid();
   return { targetAccountId: target, data: { ...data, entry } };
 }
+function validateVenueMeetup(value, target) {
+  if (!fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== target || !fields(value.data, ['reference', 'entry'])) throw invalid();
+  const { reference } = value.data, entry = memberRow(structuredClone(value.data.entry));
+  if (!fields(reference, ['podId', 'planId', 'revision']) || !podKey(reference.podId) || entry.kind !== 'meetup'
+    || entry.id !== reference.planId || entry.revision !== reference.revision || entry.content.status !== 'scheduled') throw invalid();
+  return { targetAccountId: target, data: { podId: reference.podId, entry } };
+}
 export function validateSelectedReplyWindow(value, target) {
   if (!fields(value, ['targetAccountId', 'data']) || !targetKey(target) || value.targetAccountId !== target
     || !fields(value.data, ['podId', 'parentId', 'selectedReplyId', 'root', 'parentRemoved', 'entries', 'nextCursor'])) throw invalid();
@@ -879,7 +886,8 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
         requireCurrent(state);
         const validate = state.selected === 'invitation' ? validateSelectedInvitation
           : state.selected === 'meetup-announcement' ? validateSelectedMeetupAnnouncement
-            : state.selected === 'friendly-challenge' ? validateSelectedFriendlyChallenge : validateSelectedReplyWindow;
+            : state.selected === 'venue-meetup' ? validateVenueMeetup
+              : state.selected === 'friendly-challenge' ? validateSelectedFriendlyChallenge : validateSelectedReplyWindow;
         const saved = validate(selection, state.target);
         requireCurrent(state); state.podId = saved.data.podId; state.ready = true;
         const entries = state.selected === 'friendly-challenge' ? [] : [saved.data.entry ?? saved.data.root];
@@ -986,6 +994,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
     ...(discussions ? {
       fromSelection: (lease, selection) => makeView(undefined, {}, lease, selection, true),
       fromMeetupAnnouncement: (lease, selection) => makeView(undefined, {}, lease, selection, 'meetup-announcement'),
+      fromVenueMeetup: (lease, selection) => makeView(undefined, {}, lease, selection, 'venue-meetup'),
       fromFriendlyChallenge: (lease, selection) => makeView(undefined, {}, lease, selection, 'friendly-challenge'),
     } : {}),
     ...(!feed ? { fromInvitation: (lease, selection) => makeView(undefined, {}, lease, selection, 'invitation') } : {}) };

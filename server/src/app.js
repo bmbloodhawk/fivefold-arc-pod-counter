@@ -2356,8 +2356,6 @@ export function createRealtimeServer(options = {}) {
     manifest: options.playingNowTestManifest, accountHistory, now: options.now }) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
-  const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
-    manifest: options.storeReferenceTestManifest, authority: options.storeReferenceAuthority, accountHistory, competitions, registry }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
   const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
@@ -2450,6 +2448,9 @@ export function createRealtimeServer(options = {}) {
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
     invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), readNearbyAttendanceInvite,
     publishRemoval: event => podLive.publish(event) }) : null;
+  const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
+    manifest: options.storeReferenceTestManifest, authority: options.storeReferenceAuthority, accountHistory, competitions, registry,
+    groups: feedEnabled && conversationEnabled ? podConversation : null }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
     groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
   const communityPush = createCommunityPushFixture({ appEnv, enabled: communityUpdatesDeliveryEnabled, manifest: options.communityPushTestManifest,

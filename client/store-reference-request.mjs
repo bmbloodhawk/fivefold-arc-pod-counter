@@ -2,6 +2,7 @@ import { exactPublicObject as exact } from './public-card-request.mjs?v=2';
 
 export const storeReferenceRoute = '/api/community/store-references';
 export const storeReferenceUnavailable = 'That venue event link is unavailable.';
+const meetupEntryRepresentation = 'meetup-entry-v1';
 const fixtureId = value => typeof value === 'string' && /^fixture-[A-Za-z0-9_-]{1,80}$/.test(value);
 const podId = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
 const planId = value => typeof value === 'string' && /^plan_[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -20,21 +21,29 @@ export function parseStoreReference(text) {
   return null;
 }
 
-export async function resolveStoreReference(link, { accountToken, targetAccountId, fetchImpl = fetch }) {
+export async function resolveStoreReference(link, { accountToken, targetAccountId, expectedRevision, fetchImpl = fetch }) {
   const unavailable = () => new Error(storeReferenceUnavailable);
+  const { source } = link, exactMeetup = expectedRevision !== undefined;
+  if (exactMeetup && (source.kind !== 'meetup' || !revision(expectedRevision) || expectedRevision > 128)) throw unavailable();
   const response = await fetchImpl(storeReferenceRoute, {
     method: 'POST', cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error',
-    headers: { authorization: 'Bearer ' + accountToken, 'x-account-target': targetAccountId, 'content-type': 'application/json' },
-    body: JSON.stringify(link)
+    headers: { authorization: 'Bearer ' + accountToken, 'x-account-target': targetAccountId, 'content-type': 'application/json',
+      ...(exactMeetup ? { 'x-store-reference-representation': meetupEntryRepresentation } : {}) },
+    body: JSON.stringify(exactMeetup ? { ...link, expectedRevision } : link)
   });
   if (response.status !== 200) throw unavailable();
   const text = await response.text();
   if (text.length > 4096) throw unavailable();
   const value = JSON.parse(text);
-  if (!exact(value, ['targetAccountId', 'data']) || value.targetAccountId !== targetAccountId || !exact(value.data, ['reference'])) throw unavailable();
-  const { reference } = value.data, { source } = link;
+  if (!exact(value, ['targetAccountId', 'data']) || value.targetAccountId !== targetAccountId
+    || !exact(value.data, ['reference', ...(exactMeetup ? ['entry'] : [])])) throw unavailable();
+  const { reference, entry } = value.data;
   if (source.kind === 'meetup' && exact(reference, ['podId', 'planId', 'revision'])
-    && reference.podId === source.podId && reference.planId === source.planId && revision(reference.revision)) return reference;
+    && reference.podId === source.podId && reference.planId === source.planId && revision(reference.revision)) {
+    if (!exactMeetup) return reference;
+    if (reference.revision === expectedRevision && entry?.id === reference.planId && entry.kind === 'meetup'
+      && entry.revision === expectedRevision && entry.content?.status === 'scheduled') return value;
+  }
   if (source.kind === 'tournament' && exact(reference, ['eventId', 'version'])
     && reference.eventId === source.eventId && revision(reference.version)) return reference;
   throw unavailable();

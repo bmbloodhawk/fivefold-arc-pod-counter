@@ -1,4 +1,5 @@
 const path = '/api/community/store-references';
+const meetupEntryRepresentation = 'meetup-entry-v1';
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
 const error = (status, code) => reply(status, { error: { code, message: 'That store reference is unavailable.' } });
 
@@ -7,13 +8,15 @@ export async function storeReferenceRoute({ req, url, service, verifySubject, re
   if (!service || req.method !== 'POST' || url.pathname !== path || req.url !== path) return error(404, 'STORE_REFERENCE_UNAVAILABLE');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return error(403, 'STORE_REFERENCE_DENIED');
   if (!/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(String(req.headers['content-type'] ?? ''))) return error(415, 'STORE_REFERENCE_INPUT');
+  const representation = req.headers['x-store-reference-representation'];
+  if (representation !== undefined && representation !== meetupEntryRepresentation) return error(400, 'STORE_REFERENCE_INPUT');
   const target = req.headers['x-account-target'];
   try {
     const subject = await verifySubject(req);
     if (typeof subject !== 'string' || !subject) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     if (!service.allowsSubject(subject)) return error(403, 'STORE_REFERENCE_DENIED');
     if (!admit({ subject, operation: 'open' })) return error(429, 'STORE_REFERENCE_RATE_LIMIT');
-    const result = await service.resolve(subject, target, await readBody(4096));
+    const result = await service.resolve(subject, target, await readBody(4096), representation === meetupEntryRepresentation);
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');

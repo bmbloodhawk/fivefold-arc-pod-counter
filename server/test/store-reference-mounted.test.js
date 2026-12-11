@@ -7,6 +7,7 @@ import { CompetitionTables } from '../src/competition-tables.js';
 import { Tournaments } from '../src/tournaments.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupService } from '../src/pod-group-service.js';
+import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 
@@ -87,6 +88,47 @@ test('mounted fixture resolves only canonical tournament and Pod meetup referenc
   for (const path of ['/api/competitions/tournament/' + f.event.id, '/api/competitions/pod/' + f.pod.id]) {
     const denied = await call(path, { method: 'GET' }); assert.equal(denied.status, 403, denied.text);
   }
+});
+
+test('mounted exact venue meetup requires ordinary membership and keeps the retained row current through release', { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const { call } = await f.open({ podConversationEnabled: true, podFeedEnabled: true,
+    podContentPrivacy: { registry: f.registry, setups: new TrackerSetupStore({ store: f.history.store, authorize: () => false }) } });
+  const body = { ...f.inputs.meetup, expectedRevision: f.plan.revision };
+  const headers = { 'x-store-reference-representation': 'meetup-entry-v1' };
+  const start = f.database.calls.length;
+  const outsider = await call(route, { body, headers });
+  assert.equal(outsider.status, 403, outsider.text);
+  assert.ok(!outsider.text.includes(f.plan.content.title));
+  const grant = f.grants.get('fixture-grant');
+  f.grants.set(grant.id, { ...grant, accountId: f.accounts.host });
+  const open = selected => call(route, { subject: 'host', body: selected, headers });
+  const expected = await f.groups.liveEntry('host', f.accounts.host,
+    { podId: f.pod.id, id: f.plan.id, kind: 'meetup', surface: 'discussions' });
+  const selected = await open(body);
+  assert.equal(selected.status, 200, selected.text);
+  assert.deepEqual(selected.data, { targetAccountId: f.accounts.host, data: {
+    reference: { podId: f.pod.id, planId: f.plan.id, revision: f.plan.revision }, entry: expected.data.entry,
+  } });
+  assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
+  assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'), 'The selected meetup read must not write.');
+
+  const entered = deferred(), gate = deferred(), readGrant = f.authority.readGrant.bind(f.authority);
+  t.after(() => gate.release());
+  let reads = 0;
+  f.authority.readGrant = async id => {
+    if (++reads === 2) { entered.release(); await gate.promise; }
+    return readGrant(id);
+  };
+  const pending = open(body);
+  await entered.promise;
+  await f.registry.revise({ podId: f.pod.id, ownerId: f.accounts.host, kind: 'meetup', createRequestId: 'store_fixture_meetup' },
+    { expectedRevision: f.plan.revision, requestId: 'cancel_venue_meetup', content: { ...f.plan.content, status: 'cancelled' } });
+  gate.release();
+  const stale = await pending;
+  assert.equal(stale.status, 403, stale.text);
+  assert.ok(!stale.text.includes(f.plan.content.title));
+  assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
 });
 
 test('mounted default, invalid and non-test gates deny before account, authority or storage work and config reflects the same gate', { timeout: 20_000 }, async t => {
