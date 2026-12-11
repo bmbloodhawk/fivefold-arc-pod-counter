@@ -53,6 +53,8 @@ import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
 import { createPublicComePlayService } from './public-come-play-service.js';
 import { publicComePlayRoute } from './public-come-play-http.js';
+import { createPlayingNowService } from './playing-now-service.js';
+import { playingNowRoute } from './playing-now-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2343,6 +2345,8 @@ export function createRealtimeServer(options = {}) {
   const accountVerifier = options.accountVerifier ?? null;
   const publicIntroductions = typeof accountVerifier?.verify === 'function' ? createPublicIntroductionService({ appEnv,
     manifest: options.publicIntroductionTestManifest, accountHistory }) : null;
+  const playingNow = typeof accountVerifier?.verify === 'function' ? createPlayingNowService({ appEnv,
+    manifest: options.playingNowTestManifest, accountHistory, now: options.now }) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
   const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
@@ -2429,6 +2433,7 @@ export function createRealtimeServer(options = {}) {
   const admitStoreReferences = createPodConversationAdmission(options.now);
   const admitPrivateFollows = createPodConversationAdmission(options.now);
   const admitPublicComePlay = createPodConversationAdmission(options.now);
+  const admitPlayingNow = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2550,6 +2555,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/playing-now') || req.url.startsWith('/api/community/playing-now')) {
+        const declaration = await playingNowRoute({ req, url, service: playingNow, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitPlayingNow });
+        if (declaration) return json(res, declaration.status, declaration.data, declaration.headers);
+      }
       if (url.pathname.startsWith('/api/community/come-play') || req.url.startsWith('/api/community/come-play')) {
         const announcement = await publicComePlayRoute({ req, url, service: publicComePlay, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPublicComePlay });

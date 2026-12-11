@@ -15,6 +15,7 @@ import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby-query.js';
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PublicIntroductions } from './public-introductions.js';
+import { PlayingNow } from './playing-now.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
@@ -1120,7 +1121,9 @@ export class AccountHistory {
     const exportedAt = this.now(), history = await this.summary(accountId), decks = await this.#listDecks(accountId, true, false), preferences = await this.preferences(accountId);
     const nearby = await new NearbyProfiles({ store: this.store }).export(accountId);
     const publicIntroduction = await new PublicIntroductions({ store: this.store }).export(accountId);
-    return { schemaVersion: 1, exportedAt, history, decks, preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}) } };
+    const playingNow = await new PlayingNow(this.store).export(accountId, exportedAt);
+    return { schemaVersion: 1, exportedAt, history, decks,
+      preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}), ...(playingNow ? { playingNow } : {}) } };
   }
 
   // Fixed-target primitives for the unexposed deletion coordinator. They never
@@ -1131,6 +1134,7 @@ export class AccountHistory {
     // Keep existing read-only deletion preflight; Nearby closure is the first mutation.
     await new NearbyProfiles({ store: this.store }).close(accountId);
     await new PublicIntroductions({ store: this.store }).close(accountId);
+    await new PlayingNow(this.store).close(accountId);
     for (const path of [progressPath(accountId), explorationEnrollmentPath(accountId)]) {
       const result = await this.store.update(path, () => ({ closed: true }));
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
@@ -1144,6 +1148,7 @@ export class AccountHistory {
     if (this.#versionedDecks) await this.#legacyDeletionRows(accountId);
     await this.#legacyDeckChange(accountId, () => null);
     await new PublicIntroductions({ store: this.store }).close(accountId);
+    await new PlayingNow(this.store).close(accountId);
     await Promise.all([gamesPath(accountId), accountPath(accountId)].map(path => this.store.write(path, null)));
     return { targetAccountId: accountId, purged: true };
   }
@@ -1175,6 +1180,7 @@ export class AccountHistory {
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
     await new MeetupInvitationBlocks(this.store).erase(accountId);
     await this.#legacyDeckChange(accountId, () => null);
+    await new PlayingNow(this.store).close(accountId);
     await Promise.all([
       this.store.write(gamesPath(accountId), null),
       this.store.write(accountPath(accountId), null),
