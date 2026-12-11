@@ -11,6 +11,7 @@ import { NearbyProfiles } from '../src/community-nearby-profiles.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { createNearbyPodDiscovery } from '../src/community-nearby-pod-service.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { externalAttendanceId } from '../src/pod-plan-participation.js';
 import { capturePodStoryExportEntries } from '../../client/pod-game-story.mjs';
 import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
 import { createNearbyRequestPoint, decodeNearbyRequest, captureNearbyHost, nearbyRequestPath, nearbyRequestIdFor, nearbyRequestReferences, nearbyRequestView, nearbyRequestAuthorRoot, nearbyRequestPodRoot } from '../src/community-nearby-request-values.js';
@@ -406,7 +407,7 @@ test('mounted request capability, preview, send, pending, accept, reply, decline
   assert.equal(JSON.stringify(replied.data.data).includes('Secret home address'), false);
 });
 
-test('accepted individual planned invitations share canonical seat capacity and revoke only pending admission', async t => {
+test('personal and Pod-host invitations to individual guests share capacity and revoke only pending admission', async t => {
   const f = await appFixture(t), nearby = '/api/community/nearby/requests', seats = '/api/community/external-attendance';
   const options = { podConversationEnabled: true, externalAttendanceTestManifest: { accounts: f.manifest.accounts } };
   const disabled = await mounted(t, f, options);
@@ -422,10 +423,20 @@ test('accepted individual planned invitations share canonical seat capacity and 
   const guest = (path, subject, inviteId, body) => post(seats + '/' + path, subject, { inviteId, ...body });
   const logistics = 'Private room directions';
   success(await host('change', { operation: 'configure', termsRevision: 0, expectedVersion: 0, requestId: 'bridge_configure', capacity: 1, logistics }));
+  const representingPod = { sender: { kind: 'pod', podId: plan.podId }, representationLabel: 'Alice as Pod' };
+  const targetPod = await f.pod.listings.read(f.pods.bob.id);
+  const podInvite = success(await post(nearby + '/send', 'alice', { ...input, ...representingPod, requestId: 'bridge_send_to_pod',
+    mode: 'planned', plan, target: { ...input.target, kind: 'pod', listingId: targetPod.listingId, publicationRevision: targetPod.revision } })).request;
+  const podAccept = success(await post(nearby + '/accept', 'bob', {
+    id: podInvite.id, expectedRevision: podInvite.revision, operationId: 'bridge_accept_target_pod',
+  })).request;
+  assert.equal(podAccept.status, 'accepted');
+  assert.equal(podAccept.canCheckGameSeats, undefined);
+  assert.equal((await guest('open', 'bob', podInvite.id)).status, 404);
   const recipients = [];
   for (const subject of ['bob', 'carol']) {
     const profile = await f.profiles.read(f.accounts[subject]);
-    const sent = success(await post(nearby + '/send', 'alice', { ...input, requestId: 'bridge_send_' + subject,
+    const sent = success(await post(nearby + '/send', 'alice', { ...input, ...(subject === 'carol' ? representingPod : {}), requestId: 'bridge_send_' + subject,
       mode: 'planned', plan, target: { ...input.target, listingId: profile.listingId, publicationRevision: profile.revision } })).request;
     assert.equal(sent.canCheckGameSeats, undefined);
     assert.equal((await guest('open', subject, sent.id)).status, 404);
@@ -445,11 +456,15 @@ test('accepted individual planned invitations share canonical seat capacity and 
   }
   const hostState = success(await host('state', {}));
   assert.equal(hostState.occupied, 0);
-  const [first, second] = hostState.requests;
+  assert.equal(hostState.requests.length, 2);
+  const first = hostState.requests.find(seat => seat.externalId === externalAttendanceId(f.accounts.carol, plan.planId));
+  const second = hostState.requests.find(seat => seat.externalId === externalAttendanceId(f.accounts.bob, plan.planId));
+  assert.ok(first && second);
   const confirm = seat => host('change', { operation: 'confirm', termsRevision: hostState.termsRevision,
     expectedVersion: seat.version, externalId: seat.externalId, requestId: 'bridge_confirm_' + seat.externalId.slice(-12) });
   const confirmed = success(await confirm(first));
   assert.equal(confirmed.occupied, 1);
+  assert.deepEqual(success(await confirm(first)), confirmed);
   const full = await confirm(second);
   assert.equal(full.data.error?.code, 'GROUP_CONTENT_ATTENDANCE_FULL', full.text);
   const state = await Promise.all(recipients.map((request, index) => guest('open', ['bob', 'carol'][index], request.id).then(success)));

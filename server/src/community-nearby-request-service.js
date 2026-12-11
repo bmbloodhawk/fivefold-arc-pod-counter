@@ -48,11 +48,13 @@ class NearbyRequestService {
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
   enablePlannedAttendance(allowsAccount) { this.plannedAttendanceAccount = allowsAccount; }
   #acceptedIndividualPlan(point) {
-    return point.state === 'active' && point.mode === 'planned' && !point.planRetired && point.plan && point.decisions.accept
-      && point.actors.sender.kind === 'self' && point.actors.recipient.kind === 'self' && point.target.kind === 'player'
-      && point.actors.sender.accountId === point.plan.hostBinding.accountId
-      && (!this.cohortOnly || this.manifest.accounts.has(point.actors.sender.accountId)
-        && this.manifest.plans.has(point.plan.podId + '/' + point.plan.planId));
+    const { plan } = point, sender = point.actors?.sender;
+    return point.state === 'active' && point.mode === 'planned' && !point.planRetired && plan && point.decisions.accept
+      && (sender?.kind === 'self' || sender?.kind === 'pod' && sender.podId === plan.podId)
+      && point.actors.recipient?.kind === 'self' && point.target.kind === 'player'
+      && sender.accountId === plan.hostBinding.accountId
+      && (!this.cohortOnly || this.manifest.accounts.has(sender.accountId)
+        && this.manifest.plans.has(plan.podId + '/' + plan.planId));
   }
   async readPlannedAttendanceInvite(id, accountId) {
     if (!this.plannedAttendanceAccount?.(accountId) || !this.manifest.accounts.has(accountId)) return null;
