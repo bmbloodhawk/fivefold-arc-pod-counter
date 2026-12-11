@@ -1,6 +1,6 @@
 import { captureInboxExportRequest, captureInboxStateRequest, validateInboxExportReceipt, validateInboxStateReceipt } from './community-inbox-owned-export-service.js';
 
-import { communityUpdatesOptions } from '../../client/account-export-contract.mjs';
+import { COMMUNITY_POD_REPLIES_HEADER, communityUpdatesOptions } from '../../client/account-export-contract.mjs';
 
 const path = '/api/account/export/community-inbox';
 const bodyLimit = 32 * 1024;
@@ -67,10 +67,11 @@ export async function communityInboxExportRoute({ req, url, verifySubject, readB
   let saved;
   const representation = communityUpdatesOptions(req.headers?.['x-community-updates-representation']);
   const { includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions } = representation;
+  const includePodReplies = state && req.headers?.[COMMUNITY_POD_REPLIES_HEADER] === '1';
   try {
-    saved = await service[state ? 'exportStatePage' : 'exportPage'](subject, target, { ...page }, { ...representation, requireComplete: true });
+    saved = await service[state ? 'exportStatePage' : 'exportPage'](subject, target, { ...page }, { ...representation, requireComplete: true, ...(includePodReplies ? { includePodReplies } : {}) });
   } catch (cause) { return serviceFailure(cause); }
-  try { return response(200, state ? validateInboxStateReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions)
+  try { return response(200, state ? validateInboxStateReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions, includePodReplies)
     : validateInboxExportReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions)); }
   catch { return unavailable(); }
 }

@@ -343,6 +343,156 @@ test('Natural quiet Updates: actual reply publishes once and creates one owned e
   assert.deepEqual((await list(f.alice)).data.data.items.map(item => [item.id, item.read]), [[id, true]]);
 });
 
+test('Pod reply preferences keep existing history and publish a reply whose older delivery stopped before reservation', { timeout: 45000 }, async t => {
+  const f = await fixture(t), options = { podFeedEnabled: true, communityUpdatesEnabled: true }, request = await f.open(options);
+  const other = await f.competitionEraser.createPod(f.alice, { name: 'Sunday Pod', displayName: 'Alice' });
+  const invite = await f.competitionEraser.invite(f.alice, 'pod', other.id);
+  await f.competitionEraser.joinPod(f.bob, invite.token, { displayName: 'Bob' });
+  f.carol = await f.accountHistory.ensureAccount('carol');
+  const posts = podId => '/api/competitions/pods/' + podId + '/feed/posts';
+  const currentHeaders = { 'x-community-updates-representation': '5', 'x-community-updates-pod-replies': '1' };
+  const legacyHeaders = { 'x-community-updates-representation': '5' };
+  const update = (action, input = {}, headers = currentHeaders, token = 'alice') => request('/api/community/updates/' + action,
+    { method: 'POST', token, headers, input: { targetAccountId: f[token], ...input } });
+  const set = (ownPostReplies, headers, token) => update('preferences/set', { change: { podId: f.pod, ownPostReplies } }, headers, token);
+  const parent = async podId => {
+    const saved = await request(posts(podId), { method: 'POST', input: { targetAccountId: f.alice,
+      createRequestId: randomUUID(), content: { text: 'Fixture parent' } } });
+    assert.equal(saved.status, 201);
+    return saved.data.data.entry.id;
+  };
+  const first = await parent(f.pod), second = await parent(other.id);
+  const reply = (podId, parentId, createRequestId = randomUUID()) => request(posts(podId) + '/' + parentId + '/comments', {
+    method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId, content: { text: 'Fixture reply' } },
+  });
+  const delivered = await reply(f.pod, first);
+  assert.equal(delivered.status, 201);
+  const original = (await update('list')).data.data.items[0];
+  assert.equal(original.replyId, delivered.data.data.entry.id);
+  assert.equal((await update('read', { noticeId: original.id })).status, 204);
+  assert.equal((await set(false, legacyHeaders)).status, 400);
+  assert.equal((await set(false, currentHeaders, 'carol')).status, 403);
+
+  const fetchBefore = f.ledger.fetch, recipientHead = '/' + inboxRoot(f.alice) + '/head.json';
+  let interrupted;
+  f.ledger.fetch = async (url, body) => {
+    if (body?.method === 'PUT' && new URL(url).pathname.endsWith(recipientHead)) {
+      interrupted = Object.values(JSON.parse(body.body).notices ?? {}).find(slot => slot.phase === 'pending');
+      if (interrupted) throw new Error('Stopped before writing the reserved reply slot.');
+    }
+    return fetchBefore(url, body);
+  };
+  const replay = randomUUID();
+  try { assert.equal((await reply(f.pod, first, replay)).status, 503); }
+  finally { f.ledger.fetch = fetchBefore; }
+  assert.ok(interrupted);
+  const workPath = 'community-reply-work-v1/jobs/' + interrupted.workId + '.json';
+  assert.equal((await f.competitionStore.read(workPath)).reservationDigest, interrupted.reservationDigest);
+  const head = await f.competitionStore.read(recipientHead.slice(1));
+  assert.equal(Object.values(head.notices).some(slot => slot.workId === interrupted.workId), false);
+
+  assert.equal((await set(false)).status, 204);
+  const current = (await update('preferences')).data.data;
+  assert.equal(current.podRepliesAvailable, true);
+  assert.deepEqual(current.preferences.pods[f.pod], { muted: false, epoch: 0, ownPostReplies: false });
+  assert.equal(current.preferences.ownPostReplies, true);
+  const legacy = (await update('preferences', {}, legacyHeaders)).data.data;
+  assert.deepEqual(legacy, { preferences: { mode: 'quiet', ownPostReplies: true, globalEpoch: 0, replyEpoch: 0, pods: {} },
+    meetupAnnouncementsAvailable: true });
+  assert.equal((await reply(f.pod, first)).status, 201);
+  const deliveredOther = await reply(other.id, second);
+  assert.equal(deliveredOther.status, 201);
+  assert.equal((await set(true)).status, 204);
+
+  const resumed = await reply(f.pod, first, replay);
+  assert.equal(resumed.status, 201);
+  assert.equal(resumed.data.data.entry.id, interrupted.replyId);
+  assert.deepEqual(await f.competitionStore.read(workPath), { schemaVersion: 1, state: 'closed' });
+  const fresh = await reply(f.pod, first);
+  assert.equal(fresh.status, 201);
+  const rows = (await update('list')).data.data.items;
+  assert.deepEqual(rows.map(row => [row.replyId, row.read]).sort(), [[original.replyId, true],
+    [deliveredOther.data.data.entry.id, false], [fresh.data.data.entry.id, false]].sort());
+
+  const start = f.databaseCalls.length;
+  assert.equal((await request('/api/account/export', { headers: { ...legacyHeaders, accept: WHOLE_EXPORT_V2, 'x-account-target': f.alice } })).status, 200);
+  assert.equal(f.databaseCalls.slice(start).some(call => call.path.includes('community-inbox-v1')), false);
+  const paused = await f.open({ ...options, communityUpdatesEnabled: false });
+  const state = headers => paused('/api/account/export/community-inbox', { method: 'POST', headers,
+    input: { targetAccountId: f.alice, section: 'state' } });
+  const oldExport = await state(legacyHeaders);
+  assert.equal(oldExport.status, 406);
+  assert.equal(oldExport.data.error.code, 'ACCOUNT_EXPORT_CLIENT_UPDATE_REQUIRED');
+  const ownExport = await state(currentHeaders);
+  assert.equal(ownExport.status, 200);
+  assert.equal(ownExport.data.data.preferences.pods[f.pod].ownPostReplies, true);
+});
+
+test('a reply preference change does not erase a concurrently published and visible Update', { timeout: 45000 }, async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true, communityUpdatesEnabled: true });
+  const posts = '/api/competitions/pods/' + f.pod + '/feed/posts';
+  const parent = await request(posts, { method: 'POST', input: { targetAccountId: f.alice,
+    createRequestId: randomUUID(), content: { text: 'Fixture parent' } } });
+  assert.equal(parent.status, 201);
+  const path = posts + '/' + parent.data.data.entry.id + '/comments';
+  const input = { targetAccountId: f.bob, createRequestId: randomUUID(), content: { text: 'Fixture reply' } };
+
+  const context = new AsyncLocalStorage(), emit = request.server.emit;
+  request.server.emit = function (event, ...args) {
+    if (event !== 'request') return emit.call(this, event, ...args);
+    return context.run(args[0].headers['x-fixture-replay'], () => emit.call(this, event, ...args));
+  };
+  const reply = phase => request(path, { method: 'POST', token: 'bob', input, headers: { 'x-fixture-replay': phase } });
+  const fetchBefore = f.ledger.fetch, recipientHead = '/' + inboxRoot(f.alice) + '/head.json';
+  const reading = Promise.withResolvers(), close = Promise.withResolvers();
+  const resumeRead = Promise.withResolvers(), resumeClose = Promise.withResolvers();
+  t.after(() => {
+    resumeRead.resolve(); resumeClose.resolve();
+    f.ledger.fetch = fetchBefore;
+    request.server.emit = emit;
+    context.disable();
+  });
+  const wait = (gate, description) => {
+    const timer = AbortSignal.timeout(10000);
+    return Promise.race([gate.promise, new Promise((_, reject) => timer.addEventListener('abort', () => reject(new Error(description)), { once: true }))]);
+  };
+  let workId, heldRead = false, heldClose = false;
+  f.ledger.fetch = async (url, body) => {
+    const phase = context.getStore(), path = new URL(url).pathname;
+    if (phase === 'original' && body?.method === 'PUT' && path.endsWith(recipientHead)) {
+      workId = Object.values(JSON.parse(body.body).notices ?? {}).find(slot => slot.phase === 'pending')?.workId;
+      if (workId) throw new Error('Stopped before reserving the Update.');
+    }
+    if (phase === 'earlier' && body?.method !== 'PUT' && !heldRead && path.endsWith(recipientHead)) {
+      heldRead = true; reading.resolve(); await resumeRead.promise;
+    }
+    if (phase === 'winner' && body?.method === 'PUT' && !heldClose
+      && path.endsWith('/community-reply-work-v1/jobs/' + workId + '.json') && JSON.parse(body.body).state === 'closed') {
+      heldClose = true; close.resolve(); await resumeClose.promise;
+    }
+    return fetchBefore(url, body);
+  };
+  assert.equal((await reply('original')).status, 503);
+  assert.ok(workId);
+  const earlier = reply('earlier');
+  let winner;
+  try {
+    await wait(reading, 'Earlier replay did not reach its preference read.');
+    winner = reply('winner');
+    await wait(close, 'Winning replay did not make the Update visible before closing work.');
+    const list = () => request('/api/community/updates/list', { method: 'POST', input: { targetAccountId: f.alice } });
+    const visible = (await list()).data.data.items;
+    assert.equal(visible.length, 1);
+    const turnedOff = await request('/api/community/updates/preferences/set', { method: 'POST',
+      headers: { 'x-community-updates-pod-replies': '1' }, input: { targetAccountId: f.alice, change: { podId: f.pod, ownPostReplies: false } } });
+    assert.equal(turnedOff.status, 204);
+    resumeRead.resolve();
+    assert.equal((await wait({ promise: earlier }, 'Earlier replay did not finish.')).status, 201);
+    assert.deepEqual((await list()).data.data.items, visible);
+  } finally { resumeRead.resolve(); resumeClose.resolve(); await Promise.allSettled([earlier, winner]); }
+  assert.equal((await winner).status, 201);
+});
+
 test('Quiet Pod mentions freeze the opt-in and reopen the exact private post after a lost delivery acknowledgement', { timeout: 45000 }, async t => {
   const f = await fixture(t);
   const options = { appEnv: 'test', competitions: f.competitionEraser, podFeedEnabled: true, communityUpdatesEnabled: true };

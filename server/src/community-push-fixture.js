@@ -1,5 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { allowsPodReply } from './community-inbox-store.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -132,7 +133,8 @@ export function createCommunityPushFixture({ appEnv, enabled, manifest, fixture,
         const route = { podId: notice.podId, parentId: notice.postId, replyId: notice.replyId };
         const eligible = async () => {
           const settings = await inbox.preferences(owner);
-          return settings.mode === 'quiet' && settings.ownPostReplies === true && !settings.pods[notice.podId]?.muted;
+          const pod = settings.pods[notice.podId];
+          return settings.mode === 'quiet' && settings.ownPostReplies === true && !pod?.muted && allowsPodReply(pod, notice.createdAt);
         };
         if (!await eligible()) return false;
         const sourceCurrent = async () => {

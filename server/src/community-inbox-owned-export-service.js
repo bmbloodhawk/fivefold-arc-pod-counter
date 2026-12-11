@@ -128,7 +128,7 @@ export function captureInboxStateRequest(input) {
   const { targetAccountId, ...page } = input, saved = captureInboxStateOptions(targetAccountId, page);
   return { targetAccountId, limit: saved.limit, cursor: saved.cursor };
 }
-export function validateInboxStateReceipt(value, target, page = {}, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
+export function validateInboxStateReceipt(value, target, page = {}, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false) {
   const options = captureInboxStateOptions(target, page);
   if (!targetId(target) || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== target
     || !fields(value.data, ['preferences', 'deliveryOperations', 'nextCursor'])
@@ -143,7 +143,7 @@ export function validateInboxStateReceipt(value, target, page = {}, includeInvit
   });
   const next = captureInboxStateOptions(target, { limit: options.limit, cursor: value.data.nextCursor });
   if (next.after !== null && (operations.length !== options.limit || next.after !== previous)) throw badReceipt();
-  return { targetAccountId: target, data: { preferences: captureCommunityInboxPreferences(value.data.preferences, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions), deliveryOperations: operations, nextCursor: value.data.nextCursor } };
+  return { targetAccountId: target, data: { preferences: captureCommunityInboxPreferences(value.data.preferences, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions, includePodReplies), deliveryOperations: operations, nextCursor: value.data.nextCursor } };
 }
 function sourceFailure(cause) {
   let code;
@@ -200,7 +200,7 @@ export class CommunityInboxOwnedExportService {
         }).filter(Boolean), nextCursor: saved.nextCursor } }, completed.accountId, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions);
     } catch (cause) { throw sourceFailure(cause); }
   }
-  async exportStatePage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, requireComplete = false } = {}) {
+  async exportStatePage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false, requireComplete = false } = {}) {
     const saved = captureInboxStateOptions(target, input), page = Object.freeze({ limit: saved.limit, cursor: saved.cursor }); let proof, failure, failed = false;
     const completed = await this.#authority.run(subject, target, { capture: false }, async owner => {
       try { proof = await this.#inbox.prepareExportState(owner, { ...page }); }
@@ -209,10 +209,11 @@ export class CommunityInboxOwnedExportService {
     if (failed) throw failure;
     try {
       const state = await this.#inbox.finalizeExportState(completed.accountId, proof, {
-        rejectChallengeData: requireComplete && !includeFriendlyChallenges, rejectMentionData: requireComplete && !includeMentions });
-      const preferences = publicInboxPreferences(state.preferences, includeInvitations, undefined, includeAnnouncements, includeFriendlyChallenges, includeMentions);
+        rejectChallengeData: requireComplete && !includeFriendlyChallenges, rejectMentionData: requireComplete && !includeMentions,
+        rejectPodReplyData: requireComplete && !includePodReplies });
+      const preferences = publicInboxPreferences(state.preferences, includeInvitations, undefined, includeAnnouncements, includeFriendlyChallenges, includeMentions, includePodReplies);
       return validateInboxStateReceipt({ targetAccountId: completed.accountId, data: { ...state, preferences } }, completed.accountId, page,
-        includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions);
+        includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions, includePodReplies);
     } catch (cause) { throw sourceFailure(cause); }
   }
 }

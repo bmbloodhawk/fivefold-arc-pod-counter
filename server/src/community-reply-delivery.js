@@ -1,3 +1,4 @@
+import { allowsPodReply, podReplyEpoch } from './community-inbox-store.js';
 import { groupIdForScope } from './pod-group-store.js';
 import { deliveryHash, deliveryRoute, deliveryChange, deliveryFailure, replyWorkId, replyWorkPath, workRecord, closeReplyWork } from './community-reply-state.js';
 
@@ -79,7 +80,8 @@ export class CommunityReplyDelivery {
     const recipient = await this.#recipient(route);
     if (!recipient) return undefined;
     const prefs = await this.inbox.preferences(recipient.accountId);
-    if (prefs.mode !== 'quiet' || !prefs.ownPostReplies || prefs.pods[scope.podId]?.muted) return undefined;
+    const pod = prefs.pods[scope.podId];
+    if (prefs.mode !== 'quiet' || !prefs.ownPostReplies || pod?.muted || !allowsPodReply(pod, Number(route.replyKey.slice(2, 18)))) return undefined;
     source = await this.registry.prepareReplyDelivery(scope, this.now() + 300000);
     if (source.state === 'published' || source.decision?.decision !== 'preparing') return undefined;
     return this.#reserve(route, source, recipient, prefs);
@@ -92,8 +94,15 @@ export class CommunityReplyDelivery {
     if (!recipient) recipient = await this.#recipient(route, job.recipientKey);
     if (!recipient) { await this.registry.cancelReplyDelivery(source.scope, route.workId); await this.#close(job, source); return undefined; }
     prefs ??= await this.inbox.preferences(recipient.accountId);
+    const pod = prefs.pods[route.podId];
+    // An interrupted job may be bound before an inbox slot exists. If a
+    // concurrent replay already published, its normal resume owns delivery.
+    if (!allowsPodReply(pod, Number(route.replyKey.slice(2, 18)))) {
+      if (await this.registry.cancelReplyDelivery(source.scope, route.workId)) await this.#close(job, source);
+      return undefined;
+    }
     const reservation = await this.inbox.reserveDelivery(recipient.accountId, { ...route, admission: {
-      globalEpoch: prefs.globalEpoch, replyEpoch: prefs.replyEpoch, podEpoch: prefs.pods[route.podId]?.epoch ?? 0,
+      globalEpoch: prefs.globalEpoch, replyEpoch: prefs.replyEpoch, podEpoch: podReplyEpoch(pod),
       recipientIdentityId: recipient.identityId, recipientMemberId: recipient.memberId, recipientMembershipRevision: recipient.revision,
     } }, async binding => {
       await deliveryChange(this.store, replyWorkPath(route.workId), raw => {

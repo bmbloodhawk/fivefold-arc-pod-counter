@@ -5,7 +5,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, suspended = false, busy = false, items = [], nextCursor = null, trail = [null];
   const controls = [], preferenceControls = []; let preferences, privateInvitationsAvailable = false, meetupAnnouncementsAvailable = false, friendlyChallengesAvailable = false;
-  let pushDevice, mentionsAvailable = false;
+  let pushDevice, mentionsAvailable = false, podRepliesAvailable = false;
   const section = doc.createElement('section'), status = doc.createElement('p'); status.setAttribute('role', 'status');
   const toolbar = doc.createElement('div'), list = doc.createElement('ol'), pagination = doc.createElement('div');
   toolbar.className = pagination.className = 'competition-actions'; list.className = 'community-updates-list'; list.setAttribute('role', 'list');
@@ -53,6 +53,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     meetupAnnouncementsAvailable = saved.data.meetupAnnouncementsAvailable === true;
     friendlyChallengesAvailable = saved.data.friendlyChallengesAvailable === true;
     mentionsAvailable = saved.data.mentionsAvailable === true;
+    podRepliesAvailable = saved.data.podRepliesAvailable === true;
     drawPreferences();
     if (context) {
       context.restore = () => preferenceControls[0];
@@ -99,17 +100,18 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
         const index = preferenceControls.length;
         group.append(button((preferences.pods[podId]?.muted ? 'Unmute ' : 'Mute ') + name,
           context => changePreferences({ podId, muted: !preferences.pods[podId]?.muted }, index, context), preferenceControls));
-        function addPreferenceCheckbox(key, text) {
+        function addPreferenceCheckbox(key, text, defaultValue = false) {
           const label = node('label'), check = node('input'), position = preferenceControls.length;
-          check.type = 'checkbox'; check.checked = preferences.pods[podId]?.[key] === true; check.disabled = busy;
+          check.type = 'checkbox'; check.checked = preferences.pods[podId]?.[key] ?? defaultValue; check.disabled = busy;
           label.append(check, node('span', text + ' from ' + name)); group.append(label); preferenceControls.push(check);
           check.addEventListener('change', () => {
             if (!live() || busy) return;
             const enabled = check.checked;
-            check.checked = preferences.pods[podId]?.[key] === true;
+            check.checked = preferences.pods[podId]?.[key] ?? defaultValue;
             void run(context => changePreferences({ podId, [key]: enabled }, position, context), { element: check, focused: doc.activeElement === check });
           });
         }
+        if (podRepliesAvailable) addPreferenceCheckbox('ownPostReplies', 'Replies to my posts', true);
         if (privateInvitationsAvailable) addPreferenceCheckbox('privateInvitations', 'Private invitation updates');
         if (meetupAnnouncementsAvailable) addPreferenceCheckbox('meetupAnnouncements', 'Meetup announcement updates');
         if (friendlyChallengesAvailable) addPreferenceCheckbox('friendlyChallenges', 'Friendly challenge updates');

@@ -57,7 +57,7 @@ export class CommunityInboxService {
     // Do not add outer account awaits after that private page is finalized.
     return this.#pages.exportPage(subject, target, input, representation);
   }
-  async preferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
+  async preferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false } = {}) {
     const enabled = includeInvitations && Boolean(this.#invitations), announcementsEnabled = includeAnnouncements && Boolean(this.#announcements);
     const challengesEnabled = includeFriendlyChallenges && Boolean(this.#challengeDelivery && this.#friendlyChallenges);
     const mentionsEnabled = includeMentions && Boolean(this.#mentions);
@@ -86,19 +86,21 @@ export class CommunityInboxService {
         const member = current.get(podId);
         return member?.id === invitation.memberId && member.revision === invitation.membershipRevision
           && (!Object.hasOwn(invitation, 'changedAt') || confirmedAnnouncements.get(podId) === invitation.epoch);
-      }, announcementsEnabled, challengesEnabled, mentionsEnabled);
+      }, announcementsEnabled, challengesEnabled, mentionsEnabled, includePodReplies);
       return { targetAccountId: completed.accountId, data: { preferences, ...(enabled ? { privateInvitationsAvailable: true } : {}),
         ...(announcementsEnabled ? { meetupAnnouncementsAvailable: true } : {}),
-        ...(challengesEnabled ? { friendlyChallengesAvailable: true } : {}), ...(mentionsEnabled ? { mentionsAvailable: true } : {}) } };
+        ...(challengesEnabled ? { friendlyChallengesAvailable: true } : {}), ...(mentionsEnabled ? { mentionsAvailable: true } : {}),
+        ...(includePodReplies ? { podRepliesAvailable: true } : {}) } };
     } catch (cause) { throw sourceFailure(cause); }
   }
-  async setPreferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
+  async setPreferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false } = {}) {
     let patch; try { patch = captureInboxPreferenceChange(input); } catch { throw invalid(); }
     const announcement = Object.hasOwn(patch, 'meetupAnnouncements'), challenge = Object.hasOwn(patch, 'friendlyChallenges');
     if (Object.hasOwn(patch, 'privateInvitations') && (!includeInvitations || !this.#invitations)
       || announcement && (!includeAnnouncements || !this.#announcements)
       || challenge && (!includeFriendlyChallenges || !this.#challengeDelivery)
-      || Object.hasOwn(patch, 'mentions') && (!includeMentions || !this.#mentions)) throw invalid();
+      || Object.hasOwn(patch, 'mentions') && (!includeMentions || !this.#mentions)
+      || patch.podId && Object.hasOwn(patch, 'ownPostReplies') && !includePodReplies) throw invalid();
     let owner, witness, failure, failed = false;
     try {
       await this.#authority.run(subject, target, { capture: false }, async current => {

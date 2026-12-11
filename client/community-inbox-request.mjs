@@ -1,4 +1,4 @@
-import { COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=6';
+import { COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=7';
 import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge, validateSelectedMention } from './pod-group-request.mjs?v=26';
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
@@ -41,7 +41,8 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       const response = await fetchImpl('/api/community/updates/' + operation, { method: 'POST', cache: 'no-store', credentials: 'omit',
         mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-pod-story-representation': '3',
-          'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION },
+          'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+          ...(operation === 'preferences' || operation === 'preferences/set' ? { [COMMUNITY_POD_REPLIES_HEADER]: '1' } : {}) },
         body: JSON.stringify({ targetAccountId: state.target, ...input }) });
       check(state); const raw = await response.text(); check(state);
       if (typeof raw !== 'string' || raw.length > 256 * 1024) throw invalid();
@@ -72,13 +73,15 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         const announcementsAvailable = receipt?.data?.meetupAnnouncementsAvailable === true;
         const challengesAvailable = receipt?.data?.friendlyChallengesAvailable === true;
         const mentionsAvailable = receipt?.data?.mentionsAvailable === true;
+        const podRepliesAvailable = receipt?.data?.podRepliesAvailable === true;
         if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2
-          || Object.keys(receipt.data ?? {}).length !== 1 + Number(available) + Number(announcementsAvailable) + Number(challengesAvailable) + Number(mentionsAvailable)
+          || Object.keys(receipt.data ?? {}).length !== 1 + Number(available) + Number(announcementsAvailable) + Number(challengesAvailable) + Number(mentionsAvailable) + Number(podRepliesAvailable)
           || !Object.hasOwn(receipt.data, 'preferences')) throw invalid();
-        const preferences = captureCommunityInboxPreferences(receipt.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable); check(state);
+        const preferences = captureCommunityInboxPreferences(receipt.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable, podRepliesAvailable); check(state);
         return { targetAccountId: state.target, data: { preferences, ...(available ? { privateInvitationsAvailable: true } : {}),
           ...(announcementsAvailable ? { meetupAnnouncementsAvailable: true } : {}),
-          ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}) } };
+          ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}),
+          ...(podRepliesAvailable ? { podRepliesAvailable: true } : {}) } };
       }
       if (operation === 'open') {
         const notice = state.notices.get(input.noticeId);

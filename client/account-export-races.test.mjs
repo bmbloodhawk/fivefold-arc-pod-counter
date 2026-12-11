@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { createHash } from 'node:crypto';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
 import { capturePodStoryExportEntries } from './pod-game-story.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
@@ -132,7 +132,7 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
       } };
     },
     Blob: class extends Blob { constructor(...args) { super(...args); blobCreations.push({ afterRetirement: retired }); } }, Date: { now: () => EXPORTED_AT }, AbortController,
-    ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION,
+    ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION,
     captureAccountExportManifest,
     capturePodStoryExportEntries: value => capturePodStoryExportEntries(structuredClone(value)),
     // VM literals live in a different realm; bridge DTOs as real response JSON,
@@ -146,7 +146,7 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
         } });
     },
     validateCommunityInboxStatePage(value, page, options) {
-      return validateCommunityInboxStatePage(structuredClone(value), structuredClone(page), { assertCurrent: options.assertCurrent,
+      return validateCommunityInboxStatePage(structuredClone(value), structuredClone(page), { ...options,
         async digestHex(value) { digestCalls.push({ afterRetirement: retired }); await pause(value === target ? 'target-digest' : 'row-digest'); return hash(value); } });
     },
     URL: {
@@ -384,7 +384,9 @@ test('a required section control disappearing during the manifest request preven
 
 test('a delayed Settings export stays hidden on Overview and retains its session and page progress on return', async () => {
   const items = inboxRows(21), next = inboxCursor(items[19]);
-  const f = fixture({ stage: 'account-json', inboxPages: [inboxReceipt(items.slice(0, 20), next)] });
+  const state = stateReceipt(items);
+  state.data.preferences.pods.pod_synthetic = { muted: false, epoch: 0, ownPostReplies: false };
+  const f = fixture({ stage: 'account-json', inboxPages: [inboxReceipt(items.slice(0, 20), next)], inboxStatePages: [state] });
   f.selectProfileTab('settings');
   const pending = f.start('account'); await f.entered.promise;
   const session = f.context.accountExportSession;
@@ -411,6 +413,8 @@ test('a delayed Settings export stays hidden on Overview and retains its session
   assert.equal(f.context.$('#accountExportSections').hidden, false);
   assert.deepEqual(f.requests.map(call => call.path), ['/api/account/export', '/api/account/export/community-inbox', '/api/account/export/community-inbox']);
   assert.ok(f.requests.every(call => call.headers['x-community-updates-representation'] === COMMUNITY_UPDATES_REPRESENTATION));
+  assert.deepEqual(f.requests.map(call => call.headers[COMMUNITY_POD_REPLIES_HEADER]), [undefined, '1', undefined]);
+  assert.deepEqual(JSON.parse(await f.blobs[1].blob.text()).preferences.pods, state.data.preferences.pods);
 });
 
 test('an unversioned response media type is rejected without reading personal JSON', async () => {

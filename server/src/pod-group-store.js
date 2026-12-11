@@ -683,13 +683,15 @@ export class PodGroupStore {
   async cancelReplyDelivery(input, workId, abort = false) {
     const scope = checkedScope(input), found = await this.#open(scope);
     if (scope.kind !== 'comment' || workId !== replyWorkId({ podId: scope.podId, replyId: idFor(scope) }) || typeof abort !== 'boolean') throw invalid();
-    await this.#change(bodyPath(scope.podId, found.key), raw => {
+    const saved = await this.#change(bodyPath(scope.podId, found.key), raw => {
       const current = record(raw, scope.podId, found.key), decision = current.replyDelivery;
       if (current.state === 'erased') throw erased();
       if (current.state === 'published' || !decision || decision.workId !== workId || decision.decision !== 'preparing') return current;
       return { ...current, replyDelivery: { v: 1, decision: abort ? 'aborted' : 'cancelled', workId } };
     }, value => record(value, scope.podId, found.key));
     await this.#stillOpen(scope, found.key);
+    return saved.state !== 'published' && saved.replyDelivery?.workId === workId
+      && saved.replyDelivery.decision === (abort ? 'aborted' : 'cancelled');
   }
   async publish(input, expectedRevision, authorizeParent, delivery, announceMeetup = false) {
     if (typeof announceMeetup !== 'boolean') throw invalid();

@@ -8,13 +8,13 @@ import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=2';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=6';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=7';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
 import { createCompetitionHub } from './competition-ui.js?v=47';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=20';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=21';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=6';
@@ -33,7 +33,7 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=7';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=3';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=4';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=26';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=27';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=26';
 import { mountPodGroupView } from './pod-group-view.mjs?v=37';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
@@ -1894,6 +1894,7 @@ function offerAccountExportSection(session, kind) {
       const response = await personalFetch(lease, '/api/account/export/' + (inbox ? 'community-inbox' : 'pod-content'), { method: 'POST',
         headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json',
           'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+          ...(statePage ? { [COMMUNITY_POD_REPLIES_HEADER]: '1' } : {}),
           ...(!inbox ? { 'x-pod-story-representation': '3', 'x-pod-report-representation': '1' } : {}) },
         body: JSON.stringify({ targetAccountId: lease.targetAccountId, ...(inbox ? { limit: 20 } : {}), ...(statePage ? { section: 'state' } : {}), cursor: section.cursor }),
         signal: session.controller.signal,
@@ -1905,7 +1906,8 @@ function offerAccountExportSection(session, kind) {
       let file, nextCursor;
       if (inbox) {
         const saved = await (statePage ? validateCommunityInboxStatePage : validateCommunityInboxExportPage)(receipt,
-          { targetAccountId: lease.targetAccountId, limit: 20, cursor: section.cursor }, { assertCurrent, includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true });
+          { targetAccountId: lease.targetAccountId, limit: 20, cursor: section.cursor }, { assertCurrent, includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true,
+            ...(statePage ? { includePodReplies: true } : {}) });
         if (!current()) return;
         nextCursor = saved.data.nextCursor;
         file = { schemaVersion: 1, exportedAt: Date.now(), part: section.part,

@@ -54,6 +54,31 @@ test('Updates controls confirm absolute Off/category/Pod settings while preservi
   assert.match(f.root.textContent, /Reply to your post/); assert.match(f.root.textContent, /past updates stay/); view.close();
 });
 
+test('Pod reply setting toggles only the chosen Pod and restores checkbox focus', async () => {
+  const f = fixture(), changes = [], pods = {};
+  f.handle.preferences = async () => ({ data: { podRepliesAvailable: true,
+    preferences: { mode: 'quiet', ownPostReplies: true, pods: structuredClone(pods) } } });
+  f.handle.setPreferences = async change => {
+    changes.push(change);
+    pods[change.podId] = { muted: false, ownPostReplies: change.ownPostReplies };
+  };
+  const { mountCommunityInboxView } = await import('./community-inbox-view.mjs');
+  const view = mountCommunityInboxView({ root: f.root, handle: f.handle,
+    podNames: new Map([['pod_friday', 'Friday Pod'], ['pod_sunday', 'Sunday Pod']]) });
+  await view.ready;
+  button(f, 'Load update settings').emit('click'); await flush();
+  const checkbox = name => all(f.root).find(node => node.tagName === 'label' && node.textContent === 'Replies to my posts from ' + name).children[0];
+  const friday = checkbox('Friday Pod');
+  assert.equal(friday.checked, true); assert.equal(checkbox('Sunday Pod').checked, true);
+  friday.focus(); friday.checked = false; friday.emit('change'); await flush();
+  assert.deepEqual(changes, [{ podId: 'pod_friday', ownPostReplies: false }]);
+  assert.equal(checkbox('Friday Pod').checked, false); assert.equal(checkbox('Sunday Pod').checked, true);
+  assert.equal(f.document.activeElement, checkbox('Friday Pod'));
+  assert.ok(button(f, 'Stop replies to my posts'));
+  assert.match(f.root.textContent, /Reply to your post/);
+  view.close();
+});
+
 test('Updates view replaces pages with bounded older/newer history rather than accumulating a feed', async () => {
   const f = fixture(); f.handle.opened = Promise.resolve(f.page([f.item], 'cursor_next'));
   const view = await mount(f); await view.ready; button(f, 'Older updates').emit('click'); await flush();

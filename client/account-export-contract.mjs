@@ -8,6 +8,7 @@ const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_64
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const order = row => `i_${String(row.createdAt).padStart(16, '0')}_${row.id}`;
 export const COMMUNITY_UPDATES_REPRESENTATION = '5';
+export const COMMUNITY_POD_REPLIES_HEADER = 'x-community-updates-pod-replies';
 export function communityUpdatesOptions(value) {
   const includeMentions = value === COMMUNITY_UPDATES_REPRESENTATION;
   const includeFriendlyChallenges = includeMentions || value === '4';
@@ -131,7 +132,7 @@ async function nativeDigestHex(value) {
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 const epoch = value => Number.isSafeInteger(value) && value >= 0;
-export function captureCommunityInboxPreferences(input, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
+export function captureCommunityInboxPreferences(input, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false) {
   const value = fields(input, ['mode', 'ownPostReplies', 'globalEpoch', 'replyEpoch', 'pods']);
   if (!['quiet', 'off'].includes(value.mode) || typeof value.ownPostReplies !== 'boolean' || !epoch(value.globalEpoch) || !epoch(value.replyEpoch)
     || !plain(value.pods) || Reflect.ownKeys(value.pods).length > 256) throw invalid();
@@ -141,12 +142,13 @@ export function captureCommunityInboxPreferences(input, includeInvitations = fal
     const field = Object.getOwnPropertyDescriptor(value.pods, key); if (!field?.enumerable || !Object.hasOwn(field, 'value')) throw invalid();
     const pod = fields(field.value, ['muted', 'epoch'], [...(includeInvitations ? ['privateInvitations'] : []),
       ...(includeAnnouncements ? ['meetupAnnouncements'] : []), ...(includeFriendlyChallenges ? ['friendlyChallenges'] : []),
-      ...(includeMentions ? ['mentions'] : [])]);
+      ...(includeMentions ? ['mentions'] : []), ...(includePodReplies ? ['ownPostReplies'] : [])]);
     if (typeof pod.muted !== 'boolean' || !epoch(pod.epoch)
       || Object.hasOwn(pod, 'privateInvitations') && typeof pod.privateInvitations !== 'boolean'
       || Object.hasOwn(pod, 'meetupAnnouncements') && typeof pod.meetupAnnouncements !== 'boolean'
       || Object.hasOwn(pod, 'friendlyChallenges') && typeof pod.friendlyChallenges !== 'boolean'
-      || Object.hasOwn(pod, 'mentions') && typeof pod.mentions !== 'boolean') throw invalid();
+      || Object.hasOwn(pod, 'mentions') && typeof pod.mentions !== 'boolean'
+      || Object.hasOwn(pod, 'ownPostReplies') && typeof pod.ownPostReplies !== 'boolean') throw invalid();
     pods[key] = pod;
   }
   return { ...value, pods };
@@ -157,6 +159,7 @@ export function captureCommunityInboxPreferenceChange(input) {
   if (keys.length === 1 && typeof value.ownPostReplies === 'boolean') return { ownPostReplies: value.ownPostReplies };
   if (keys.length === 2 && typeof value.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)) {
     if (typeof value.muted === 'boolean') return { podId: value.podId, muted: value.muted };
+    if (typeof value.ownPostReplies === 'boolean') return { podId: value.podId, ownPostReplies: value.ownPostReplies };
     if (typeof value.privateInvitations === 'boolean') return { podId: value.podId, privateInvitations: value.privateInvitations };
     if (typeof value.meetupAnnouncements === 'boolean') return { podId: value.podId, meetupAnnouncements: value.meetupAnnouncements };
     if (typeof value.friendlyChallenges === 'boolean') return { podId: value.podId, friendlyChallenges: value.friendlyChallenges };
@@ -173,14 +176,14 @@ function statePosition(cursor) {
   if (cursor !== 'cio1.' + canonical) throw invalid(); return value;
 }
 export async function validateCommunityInboxStatePage(value, request, options) {
-  const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges', 'includeMentions']), assertCurrent = callbacks.assertCurrent, digestHex = callbacks.digestHex ?? nativeDigestHex;
+  const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges', 'includeMentions', 'includePodReplies']), assertCurrent = callbacks.assertCurrent, digestHex = callbacks.digestHex ?? nativeDigestHex;
   if (typeof assertCurrent !== 'function' || typeof digestHex !== 'function') throw invalid();
   const page = fields(request, ['targetAccountId', 'limit', 'cursor']), receipt = fields(value, ['targetAccountId', 'data']);
   const data = fields(receipt.data, ['preferences', 'deliveryOperations', 'nextCursor']);
   if (!targetId(page.targetAccountId) || receipt.targetAccountId !== page.targetAccountId || !Number.isInteger(page.limit) || page.limit < 1 || page.limit > 20) throw invalid();
   if (!Array.isArray(data.deliveryOperations) || Object.getOwnPropertyDescriptor(data.deliveryOperations, 'length')?.value > page.limit) throw invalid();
   const preferences = captureCommunityInboxPreferences(data.preferences, callbacks.includeInvitations === true, callbacks.includeAnnouncements === true,
-    callbacks.includeFriendlyChallenges === true, callbacks.includeMentions === true), before = statePosition(page.cursor), after = statePosition(data.nextCursor);
+    callbacks.includeFriendlyChallenges === true, callbacks.includeMentions === true, callbacks.includePodReplies === true), before = statePosition(page.cursor), after = statePosition(data.nextCursor);
   let previous = before?.after ?? null;
   const operations = indexed(data.deliveryOperations, input => {
     const saved = fields(input, ['id', 'kind', 'podId', 'postId', 'replyId', 'createdAt', 'attention', 'state', 'preferenceEpochs']);

@@ -83,7 +83,7 @@ function removeAnnouncementPreference(prefs, podId) {
   delete pod.announcements;
   delete pod.challenges;
   delete pod.mentions;
-  if (!pod.invitations && !pod.muted && pod.epoch === 0) delete prefs.pods[podId];
+  if (!pod.invitations && !pod.replies && !pod.muted && pod.epoch === 0) delete prefs.pods[podId];
 }
 function hasFriendlyChallengeExportData(current) {
   return Boolean(current && (Object.values(current.notices).some(slot => slot.challengePhase === 'visible'
@@ -147,11 +147,14 @@ function preferences(value) {
     if (!validPodId(id) || !field?.enumerable || !Object.hasOwn(field, 'value')) throw corrupt();
     const value = field.value, hasInvitations = Object.hasOwn(value ?? {}, 'invitations');
     const hasAnnouncements = Object.hasOwn(value ?? {}, 'announcements'), hasChallenges = Object.hasOwn(value ?? {}, 'challenges');
-    const hasMentions = Object.hasOwn(value ?? {}, 'mentions');
+    const hasMentions = Object.hasOwn(value ?? {}, 'mentions'), hasReplies = Object.hasOwn(value ?? {}, 'replies');
     const hasMuteTime = Object.hasOwn(value ?? {}, 'muteChangedAt');
     if (!exact(value, ['muted', 'epoch', ...(hasInvitations ? ['invitations'] : []), ...(hasAnnouncements ? ['announcements'] : []),
-      ...(hasChallenges ? ['challenges'] : []), ...(hasMentions ? ['mentions'] : []), ...(hasMuteTime ? ['muteChangedAt'] : [])])
+      ...(hasChallenges ? ['challenges'] : []), ...(hasMentions ? ['mentions'] : []), ...(hasReplies ? ['replies'] : []), ...(hasMuteTime ? ['muteChangedAt'] : [])])
       || typeof value.muted !== 'boolean' || !epoch(value.epoch) || hasMuteTime && !time(value.muteChangedAt)) throw corrupt();
+    const replies = value.replies;
+    if (hasReplies && (!exact(replies, ['enabled', 'epoch', 'changedAt']) || typeof replies.enabled !== 'boolean'
+      || !epoch(replies.epoch) || replies.epoch <= value.epoch || !time(replies.changedAt))) throw corrupt();
     for (const key of ['invitations', 'challenges', 'mentions']) {
       if (!Object.hasOwn(value, key)) continue;
       const setting = value[key];
@@ -165,7 +168,8 @@ function preferences(value) {
       || !/^member_[A-Za-z0-9_-]{1,100}$/.test(setting.memberId) || !epoch(setting.membershipRevision) || !time(setting.changedAt))) throw corrupt();
     pods[id] = { muted: value.muted, epoch: value.epoch, ...(hasInvitations ? { invitations: { ...value.invitations } } : {}),
       ...(hasAnnouncements ? { announcements: { ...setting } } : {}), ...(hasChallenges ? { challenges: { ...value.challenges } } : {}),
-      ...(hasMentions ? { mentions: { ...value.mentions } } : {}), ...(hasMuteTime ? { muteChangedAt: value.muteChangedAt } : {}) };
+      ...(hasMentions ? { mentions: { ...value.mentions } } : {}), ...(hasReplies ? { replies: { ...replies } } : {}),
+      ...(hasMuteTime ? { muteChangedAt: value.muteChangedAt } : {}) };
   }
   return { mode: value.mode, ownPostReplies: value.ownPostReplies, globalEpoch: value.globalEpoch, replyEpoch: value.replyEpoch, pods,
     ...(hasModeTime ? { modeChangedAt: value.modeChangedAt } : {}) };
@@ -175,26 +179,33 @@ export function captureInboxPreferences(value, includeInvitations = true) {
   if (!includeInvitations) for (const pod of Object.values(saved.pods)) delete pod.invitations;
   return saved;
 }
-export function publicInboxPreferences(input, includeInvitations, isCurrent = () => true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
+export function publicInboxPreferences(input, includeInvitations, isCurrent = () => true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false) {
   const saved = preferences(input);
   delete saved.modeChangedAt;
   for (const [id, pod] of Object.entries(saved.pods)) {
-    const { invitations, announcements, challenges, mentions } = pod;
+    const { invitations, announcements, challenges, mentions, replies } = pod;
     delete pod.invitations;
     delete pod.announcements;
     delete pod.challenges;
     delete pod.mentions;
     delete pod.muteChangedAt;
+    delete pod.replies;
     if (includeInvitations && invitations) pod.privateInvitations = invitations.enabled && isCurrent(id, invitations);
     if (includeAnnouncements && announcements) pod.meetupAnnouncements = announcements.enabled && isCurrent(id, announcements);
     if (includeFriendlyChallenges && challenges) pod.friendlyChallenges = challenges.enabled && isCurrent(id, challenges);
     if (includeMentions && mentions) pod.mentions = mentions.enabled && isCurrent(id, mentions);
-    if ((invitations || announcements || challenges || mentions) && !pod.muted && pod.epoch === 0
+    if (includePodReplies && replies) pod.ownPostReplies = replies.enabled;
+    if ((invitations || announcements || challenges || mentions || replies) && !pod.muted && pod.epoch === 0
       && !Object.hasOwn(pod, 'privateInvitations') && !Object.hasOwn(pod, 'meetupAnnouncements')
-      && !Object.hasOwn(pod, 'friendlyChallenges') && !Object.hasOwn(pod, 'mentions')) delete saved.pods[id];
+      && !Object.hasOwn(pod, 'friendlyChallenges') && !Object.hasOwn(pod, 'mentions')
+      && !Object.hasOwn(pod, 'ownPostReplies')) delete saved.pods[id];
   }
   return saved;
 }
+// The existing reply reservation's Pod epoch advances on both mute and reply changes.
+export const podReplyEpoch = pod => pod?.replies?.epoch ?? pod?.epoch ?? 0;
+export const allowsPodReply = (pod, placedAt) => !pod?.replies || pod.replies.enabled && pod.replies.changedAt < placedAt;
+
 export function meetupAnnouncementPreference(value, podId, memberId, membershipRevision, publishedAt) {
   const pod = value.pods[podId], setting = pod?.announcements;
   if (value.mode !== 'quiet' || pod?.muted || !setting?.enabled || setting.memberId !== memberId
@@ -220,6 +231,8 @@ export function invitationPreference(value, podId, memberId, membershipRevision)
 function preferencePatch(input) {
   if (exact(input, ['mode']) && ['quiet', 'off'].includes(input.mode)) return { mode: input.mode };
   if (exact(input, ['ownPostReplies']) && typeof input.ownPostReplies === 'boolean') return { ownPostReplies: input.ownPostReplies };
+  if (exact(input, ['podId', 'ownPostReplies']) && validPodId(input.podId) && typeof input.ownPostReplies === 'boolean')
+    return { podId: input.podId, ownPostReplies: input.ownPostReplies };
   if (exact(input, ['podId', 'muted']) && typeof input.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId)
     && typeof input.muted === 'boolean') return { podId: input.podId, muted: input.muted };
   if (exact(input, ['podId', 'privateInvitations']) && validPodId(input.podId) && typeof input.privateInvitations === 'boolean')
@@ -403,12 +416,20 @@ export class CommunityInboxStore {
       if (Object.hasOwn(patch, 'mode') && saved.mode !== patch.mode) {
         saved.mode = patch.mode; saved.globalEpoch = advance(saved.globalEpoch); saved.modeChangedAt = Math.max(saved.modeChangedAt ?? 0, now);
       }
-      if (Object.hasOwn(patch, 'ownPostReplies') && saved.ownPostReplies !== patch.ownPostReplies) { saved.ownPostReplies = patch.ownPostReplies; saved.replyEpoch = advance(saved.replyEpoch); }
+      if (!patch.podId && Object.hasOwn(patch, 'ownPostReplies') && saved.ownPostReplies !== patch.ownPostReplies) {
+        saved.ownPostReplies = patch.ownPostReplies; saved.replyEpoch = advance(saved.replyEpoch);
+      }
       if (patch.podId) {
         const before = saved.pods[patch.podId] ?? { muted: false, epoch: 0 };
         let next;
-        if (Object.hasOwn(patch, 'muted') && before.muted !== patch.muted)
+        if (Object.hasOwn(patch, 'muted') && before.muted !== patch.muted) {
           next = { ...before, muted: patch.muted, epoch: advance(before.epoch), muteChangedAt: Math.max(before.muteChangedAt ?? 0, now) };
+          if (before.replies) next.replies = { ...before.replies, epoch: advance(before.replies.epoch) };
+        }
+        if (Object.hasOwn(patch, 'ownPostReplies') && (before.replies?.enabled ?? true) !== patch.ownPostReplies) {
+          next = { ...before, replies: { enabled: patch.ownPostReplies, epoch: advance(podReplyEpoch(before)),
+            changedAt: Math.max(before.replies?.changedAt ?? 0, now) } };
+        }
         if (Object.hasOwn(patch, 'privateInvitations')) {
           if (!membership || typeof membership.id !== 'string' || !/^member_[A-Za-z0-9_-]{1,100}$/.test(membership.id) || !epoch(membership.revision)) throw invalid();
           const current = before.invitations;
@@ -489,8 +510,9 @@ export class CommunityInboxStore {
           if (current.notices[id].reservationDigest !== digest) throw corrupt(); return current;
         }
         const prefs = current?.preferences ?? defaults();
-        if (prefs.mode !== 'quiet' || !prefs.ownPostReplies || prefs.pods[route.podId]?.muted
-          || witness.globalEpoch !== prefs.globalEpoch || witness.replyEpoch !== prefs.replyEpoch || witness.podEpoch !== (prefs.pods[route.podId]?.epoch ?? 0)) return current;
+        const pod = prefs.pods[route.podId];
+        if (prefs.mode !== 'quiet' || !prefs.ownPostReplies || pod?.muted || !allowsPodReply(pod, createdAt)
+          || witness.globalEpoch !== prefs.globalEpoch || witness.replyEpoch !== prefs.replyEpoch || witness.podEpoch !== podReplyEpoch(pod)) return current;
         if (Object.keys(current?.notices ?? {}).length >= 256) throw full();
         return { ...current, schemaVersion: 2, state: 'active', preferences: prefs, reservationGeneration: capturedGeneration, notices: { ...current?.notices,
           [id]: { createdAt, attention: 'quiet', phase: 'pending', ...route, reservationDigest: digest, admission: witness } } };
@@ -523,8 +545,9 @@ export class CommunityInboxStore {
       const current = head(raw); if (current && current.state !== 'active') throw closed();
       const slot = this.#deliverySlot(key, current, id, workId, digest); if (slot.phase === 'visible') return current;
       const prefs = current.preferences ?? defaults(), witness = slot.admission;
-      const allowed = prefs.mode === 'quiet' && prefs.ownPostReplies && !prefs.pods[slot.podId]?.muted && prefs.globalEpoch === witness.globalEpoch
-        && prefs.replyEpoch === witness.replyEpoch && (prefs.pods[slot.podId]?.epoch ?? 0) === witness.podEpoch;
+      const pod = prefs.pods[slot.podId];
+      const allowed = prefs.mode === 'quiet' && prefs.ownPostReplies && !pod?.muted && allowsPodReply(pod, slot.createdAt)
+        && prefs.globalEpoch === witness.globalEpoch && prefs.replyEpoch === witness.replyEpoch && podReplyEpoch(pod) === witness.podEpoch;
       return { ...current, notices: { ...current.notices, [id]: { ...slot, phase: allowed ? 'visible' : 'cancelled' } } };
     }, head));
     return saved.notices[id].phase === 'visible';
@@ -802,12 +825,13 @@ export class CommunityInboxStore {
         nextCursor: available.length > selected.length ? 'cio1.' + Buffer.from(JSON.stringify({ recipientKey: key, after: selected.at(-1)[0] })).toString('base64url') : null } });
     return handle;
   }
-  async finalizeExportState(accountId, handle, { rejectChallengeData = false, rejectMentionData = false } = {}) {
+  async finalizeExportState(accountId, handle, { rejectChallengeData = false, rejectMentionData = false, rejectPodReplyData = false } = {}) {
     const key = recipient(accountId), prepared = this.#preparedExports.get(handle);
     if (!prepared || prepared.kind !== 'state' || prepared.key !== key) throw invalid();
     this.#preparedExports.delete(handle); const current = await this.#active(key, prepared.observed);
     if (prepared.state.deliveryOperations.some(operation => !current?.notices[operation.id])) throw closed();
-    if (rejectChallengeData && hasFriendlyChallengeExportData(current) || rejectMentionData && hasMentionExportData(current)) throw clientUpdate();
+    if (rejectChallengeData && hasFriendlyChallengeExportData(current) || rejectMentionData && hasMentionExportData(current)
+      || rejectPodReplyData && Object.values(current?.preferences?.pods ?? {}).some(pod => pod.replies)) throw clientUpdate();
     const state = structuredClone(prepared.state);
     for (const podId of Object.keys(state.preferences.pods)) {
       if (current?.retiredAnnouncementPods?.[hash(podId)]) removeAnnouncementPreference(state.preferences, podId);

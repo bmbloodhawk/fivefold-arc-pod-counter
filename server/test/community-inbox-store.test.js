@@ -7,8 +7,8 @@ import { ExistingAccountAuthority } from '../src/existing-account-authority.js';
 const event = (n = 1, extra = {}) => ({ kind: 'pod-reply', podId: 'pod_private', postId: 'post_' + 'a'.repeat(64),
   replyId: 'comment_' + n.toString(16).padStart(64, '0'), attention: 'quiet', ...extra });
 const root = account => 'community-inbox-v1/recipient_' + createHash('sha256').update(account).digest('hex');
-function deliveryInput(n = 1) {
-  const postId = 'post_' + 'a'.repeat(64), replyId = 'comment_' + n.toString(16).padStart(64, '0'), podId = 'pod_private';
+function deliveryInput(n = 1, podId = 'pod_private') {
+  const postId = 'post_' + 'a'.repeat(64), replyId = 'comment_' + n.toString(16).padStart(64, '0');
   return { workId: 'reply_' + createHash('sha256').update(JSON.stringify({ podId, replyId })).digest('hex'), podId, postId, replyId,
     parentKey: 'i_0000000000001000_' + postId, replyKey: 'i_' + String(1000 + n).padStart(16, '0') + '_' + replyId,
     admission: { globalEpoch: 0, replyEpoch: 0, podEpoch: 0, recipientIdentityId: 'identity_alice', recipientMemberId: 'member_alice', recipientMembershipRevision: 0 } };
@@ -129,6 +129,39 @@ test('Off and per-Pod epoch changes suppress pending visibility without altering
   await inbox.setPreferences('acct_A', { mode: 'off' }); await inbox.setPreferences('acct_A', { mode: 'quiet' });
   assert.equal(await inbox.makeDeliveryVisible(pending.recipientKey, pending.id, deliveryInput().workId, pending.reservationDigest), false);
   assert.equal(await inbox.get('acct_A', pending.id), null); assert.equal((await inbox.get('acct_A', old.id)).read, true);
+});
+
+test('per-Pod replies suppress old work without changing another Pod or retained items', async () => {
+  let now = 1002;
+  const memory = new MemoryStore(), inbox = await load(memory, () => now), account = 'acct_A';
+  const previous = await inbox.append(account, event(99)); await inbox.markRead(account, previous.id);
+  const input = deliveryInput(), pending = await inbox.reserveDelivery(account, input);
+  await inbox.materializeDelivery(pending.recipientKey, pending.id, input.workId, pending.reservationDigest);
+
+  await inbox.setPreferences(account, { podId: input.podId, ownPostReplies: false });
+  assert.deepEqual(await inbox.reserveDelivery(account, deliveryInput(3)), { accepted: false });
+  assert.equal((await inbox.reserveDelivery(account, deliveryInput(3, 'pod_other'))).accepted, true);
+  now = 1004;
+  const enabled = await inbox.setPreferences(account, { podId: input.podId, ownPostReplies: true });
+  assert.equal(enabled.pods[input.podId].epoch, 0);
+  assert.equal(await inbox.makeDeliveryVisible(pending.recipientKey, pending.id, input.workId, pending.reservationDigest), false);
+
+  const beforeChange = deliveryInput(4), fresh = deliveryInput(5);
+  for (const request of [beforeChange, fresh]) request.admission.podEpoch = 2;
+  assert.deepEqual(await inbox.reserveDelivery(account, beforeChange), { accepted: false });
+  const freshSlot = await inbox.reserveDelivery(account, fresh);
+  assert.equal(freshSlot.accepted, true);
+
+  await inbox.setPreferences(account, { podId: input.podId, muted: true });
+  await inbox.setPreferences(account, { podId: input.podId, muted: false });
+  assert.equal(await inbox.makeDeliveryVisible(freshSlot.recipientKey, freshSlot.id, fresh.workId, freshSlot.reservationDigest), false);
+
+  await inbox.setPreferences(account, { ownPostReplies: false });
+  const globallyStopped = deliveryInput(6);
+  globallyStopped.admission.replyEpoch = 1; globallyStopped.admission.podEpoch = 4;
+  assert.deepEqual(await inbox.reserveDelivery(account, globallyStopped), { accepted: false });
+  assert.equal((await inbox.get(account, previous.id)).read, true);
+  assert.equal(await inbox.get(account, pending.id), null);
 });
 
 test('delivery state export describes registered pending work without raw routing or identity metadata', async () => {

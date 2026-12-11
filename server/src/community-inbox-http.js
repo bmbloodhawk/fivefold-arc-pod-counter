@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { memberRow } from './pod-group-http.js';
 import { captureGroupComments } from './pod-group-store.js';
 import { inboxNoticeId, captureInboxPreferenceChange } from './community-inbox-store.js';
-import { captureCommunityInboxPreferences, communityUpdatesOptions } from '../../client/account-export-contract.mjs';
+import { COMMUNITY_POD_REPLIES_HEADER, captureCommunityInboxPreferences, communityUpdatesOptions } from '../../client/account-export-contract.mjs';
 import { wantsStoryRepresentation, storyEntryRepresentation } from './pod-game-story.js';
 
 const prefix = '/api/community/updates', bodyLimit = 32 * 1024;
@@ -122,6 +122,7 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
   const method = url.pathname === prefix + '/list' ? 'list' : url.pathname === prefix + '/read' ? 'markRead' : url.pathname === prefix + '/open' ? 'openNotice'
     : url.pathname === prefix + '/preferences' ? 'preferences' : url.pathname === prefix + '/preferences/set' ? 'setPreferences' : url.pathname === prefix + '/read-all' ? 'markAllRead' : null;
   if (!method) return missing();
+  const includePodReplies = ['preferences', 'setPreferences'].includes(method) && req.headers?.[COMMUNITY_POD_REPLIES_HEADER] === '1';
   if (req.method !== 'POST') return error(405, 'INBOX_HTTP_METHOD', 'Use POST for updates requests.');
   if ([verifySubject, admit, readBody, service?.[method]].some(value => typeof value !== 'function')) return unavailable();
   if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) return error(415, 'INBOX_HTTP_MEDIA_TYPE', 'Send the updates request as JSON.');
@@ -152,10 +153,11 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
     } else { const captured = readInput(body); target = captured.target; input = Object.freeze(captured.input); }
     if (!includeInvitations && Object.hasOwn(input, 'privateInvitations')
       || !includeAnnouncements && Object.hasOwn(input, 'meetupAnnouncements')
-      || !includeFriendlyChallenges && Object.hasOwn(input, 'friendlyChallenges') || !includeMentions && Object.hasOwn(input, 'mentions')) throw invalid();
+      || !includeFriendlyChallenges && Object.hasOwn(input, 'friendlyChallenges') || !includeMentions && Object.hasOwn(input, 'mentions')
+      || !includePodReplies && input.podId && Object.hasOwn(input, 'ownPostReplies')) throw invalid();
   } catch { return invalid(); }
   let saved;
-  const representation = includeInvitations ? [era] : [];
+  const representation = includePodReplies ? [{ ...era, includePodReplies }] : includeInvitations ? [era] : [];
   try { saved = await service[method](subject, target, { ...input }, ...representation); }
   catch (cause) { return serviceFailure(cause, includeInvitations); }
   try {
@@ -176,13 +178,15 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
       const announcementsAvailable = includeAnnouncements && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'meetupAnnouncementsAvailable')?.value === true;
       const challengesAvailable = includeFriendlyChallenges && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'friendlyChallengesAvailable')?.value === true;
       const mentionsAvailable = includeMentions && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'mentionsAvailable')?.value === true;
+      const podRepliesAvailable = includePodReplies && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'podRepliesAvailable')?.value === true;
       if (!exact(saved.data, ['preferences', ...(available ? ['privateInvitationsAvailable'] : []),
         ...(announcementsAvailable ? ['meetupAnnouncementsAvailable'] : []), ...(challengesAvailable ? ['friendlyChallengesAvailable'] : []),
-        ...(mentionsAvailable ? ['mentionsAvailable'] : [])])) throw invalid();
+        ...(mentionsAvailable ? ['mentionsAvailable'] : []), ...(podRepliesAvailable ? ['podRepliesAvailable'] : [])])) throw invalid();
       return response(200, { targetAccountId: target, data: {
-        preferences: captureCommunityInboxPreferences(saved.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable),
+        preferences: captureCommunityInboxPreferences(saved.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable, podRepliesAvailable),
         ...(available ? { privateInvitationsAvailable: true } : {}), ...(announcementsAvailable ? { meetupAnnouncementsAvailable: true } : {}),
-        ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}) } });
+        ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}),
+        ...(podRepliesAvailable ? { podRepliesAvailable: true } : {}) } });
     }
     return saved === undefined ? response(204, undefined) : unavailable();
   } catch { return unavailable(); }
