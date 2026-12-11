@@ -30,7 +30,7 @@ const projectReport = (sourceField, id, point) => ({ reportId: id, [sourceField]
   reason: point.reason, submittedAt: point.submittedAt, state: point.state === 'hiding' ? 'open' : point.state });
 export const reportExport = (id, point) => projectReport('introductionId', id, point);
 
-export function createBoundedPublicReportRepository({ base, scope, sourceField, idFor, validId, validSource, fail, bindReservations = false }) {
+export function createBoundedPublicReportRepository({ base, scope, sourceField, idFor, validId, validSource, fail }) {
   const invalid = () => fail('INPUT', 400), conflict = () => fail('CONFLICT', 409);
   const unavailable = () => fail('UNAVAILABLE', 404), corrupt = () => fail('STORAGE');
   const reportPath = id => {
@@ -60,17 +60,15 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
   const active = point => point && !['erasing', 'closed'].includes(point.state);
   const plain = value => value && [Object.prototype, null].includes(Object.getPrototypeOf(value));
   const records = row => row?.reports ?? {};
-  const peerFields = bindReservations ? ['peerId'] : [];
-  const validPeer = ref => !bindReservations || introductionAccount(ref?.peerId);
   function decodeReferences(raw) {
     if (raw === null || isDeepStrictEqual(raw, empty)) return raw;
     const hasRows = Object.hasOwn(raw ?? {}, 'reports');
     if (!exact(raw, ['state', 'generation', ...(hasRows ? ['reports'] : [])]) || !['active', 'closing'].includes(raw.state)
       || !positive(raw.generation) || hasRows && !plain(raw.reports)) throw corrupt();
     const rows = Object.entries(records(raw));
-    if (rows.length > maxReferences || !rows.every(([id, ref]) => validId(id) && validPeer(ref)
-      && (exact(ref, ['role', ...peerFields]) && ref.role === 'author'
-        || exact(ref, ['role', 'requestKey', 'intentKey', ...peerFields]) && ref.role === 'reporter' && hex(ref.requestKey) && hex(ref.intentKey)))) throw corrupt();
+    if (rows.length > maxReferences || !rows.every(([id, ref]) => validId(id)
+      && (exact(ref, ['role']) && ref.role === 'author'
+        || exact(ref, ['role', 'requestKey', 'intentKey']) && ref.role === 'reporter' && hex(ref.requestKey) && hex(ref.intentKey)))) throw corrupt();
     return raw;
   }
   function nextReferences(current, state, reports) {
@@ -78,11 +76,9 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
     if (!positive(generation)) throw corrupt();
     return { state, generation, ...(Object.keys(reports).length ? { reports } : {}) };
   }
-  const peerFieldsFor = peerId => bindReservations ? { peerId } : {};
-  const reporterRef = (requestKey, reason, author) => ({ role: 'reporter', requestKey, intentKey: hash([requestKey, reason]), ...peerFieldsFor(author) });
-  const authorRef = reporter => ({ role: 'author', ...peerFieldsFor(reporter) });
-  const reportRefs = (id, point) => [[point.reporterId, id, reporterRef(point.requestKey, point.reason, point.authorId)],
-    [point.authorId, id, authorRef(point.reporterId)]];
+  const reporterRef = (requestKey, reason) => ({ role: 'reporter', requestKey, intentKey: hash([requestKey, reason]) });
+  const authorRef = { role: 'author' };
+  const reportRefs = (id, point) => [[point.reporterId, id, reporterRef(point.requestKey, point.reason)], [point.authorId, id, authorRef]];
 
   return class {
     constructor(store, clearReceipt) { this.store = store; this.clearReceipt = clearReceipt; }
@@ -145,14 +141,8 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
         && point.reason === input.reason && point.requestKey === hash(input.requestId);
     }
     async retireSubmission(id, reporter, author, input) {
-      if (bindReservations) {
-        const root = await this.#refs(reporter);
-        const existing = records(root)[id];
-        if (root?.state !== 'active' || existing?.role !== 'reporter' || author && author !== existing.peerId) return;
-        author = existing.peerId;
-      }
-      const ref = reporterRef(hash(input.requestId), input.reason, author);
-      if (await this.#hasRef(reporter, id, ref)) await this.#retireUnaccepted(id, [reporter, id, ref], author && [author, id, authorRef(reporter)]);
+      const ref = reporterRef(hash(input.requestId), input.reason);
+      if (await this.#hasRef(reporter, id, ref)) await this.#retireUnaccepted(id, [reporter, id, ref], author && [author, id, authorRef]);
     }
     async #retireUnaccepted(id, reporter, author) {
       const saved = await this.store.update(reportPath(id), raw => decodePoint(raw, id) ? raw : empty);
@@ -160,7 +150,7 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
       // submission. Only the former can release its reservations.
       if (!isDeepStrictEqual(saved, empty)) return;
       await this.#forget(...reporter);
-      if (author) await this.#forget(...author, bindReservations);
+      if (author) await this.#forget(...author);
     }
     async create(id, point, confirm) {
       const [reporter, author] = reportRefs(id, point);
@@ -204,7 +194,7 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
       const entries = await Promise.all(owned.map(async ([id, ref]) => {
         const point = await this.read(id);
         if (!active(point)) return null;
-        if (point.reporterId !== account || !isDeepStrictEqual(ref, reporterRef(point.requestKey, point.reason, point.authorId))) throw corrupt();
+        if (point.reporterId !== account || !isDeepStrictEqual(ref, reporterRef(point.requestKey, point.reason))) throw corrupt();
         return projectReport(sourceField, id, point);
       }));
       return isDeepStrictEqual(await this.#refs(account), root) ? entries.filter(Boolean) : [];
@@ -250,22 +240,14 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
           if (!current) return empty; // Defeat a held first report write even when absent.
           if (current.state === 'closed') return raw;
           if ((reporter ? current.reporterId : current.authorId) !== account) throw corrupt();
-          if (bindReservations && ref.peerId !== (reporter ? current.authorId : current.reporterId)) throw corrupt();
-          if (reporter && active(current) && !isDeepStrictEqual(ref, reporterRef(current.requestKey, current.reason, current.authorId))) throw corrupt();
+          if (reporter && active(current) && !isDeepStrictEqual(ref, reporterRef(current.requestKey, current.reason))) throw corrupt();
           if (current.state === 'erasing') return raw;
           return { state: 'erasing', ...Object.fromEntries(actorFields.map(field => [field, current[field]])), pendingHide: current.state === 'hiding' };
         }), id);
         if (!point || point.state !== 'closed' && point.state !== 'erasing') throw corrupt();
-        if (point.state === 'closed') {
-          // Bound reservations can retire both references even if the report PUT never arrived.
-          if (bindReservations) {
-            const peer = await this.#refs(ref.peerId);
-            const peerRef = records(peer)[id];
-            if (peerRef && peerRef.peerId !== account) throw corrupt();
-            await this.#forget(ref.peerId, id, reporter ? 'author' : 'reporter', true);
-          }
-          continue;
-        }
+        // An unlinked reservation has no counterpart identity to erase. Its
+        // tombstone prevents creation; a resumed writer retires its own refs.
+        if (point.state === 'closed') continue;
         await this.clearReceipt(point, id);
         await this.#forget(reporter ? point.authorId : point.reporterId, id, reporter ? 'author' : 'reporter', true);
         if (!isDeepStrictEqual(await this.store.update(key, raw => isDeepStrictEqual(raw, empty) ? raw : empty), empty)) throw corrupt();

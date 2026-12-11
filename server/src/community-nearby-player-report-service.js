@@ -184,7 +184,11 @@ class NearbyPlayerReportService {
       } else {
         if (!marked) {
           if (!exactPublication || source.moderationReceipt || point.state === 'hiding' && point.decisionKey !== key) throw conflict();
-          const confirmVisible = async () => { await confirm(); await this.#visible(account, point, source); };
+          const confirmVisible = async () => {
+            await confirm();
+            await this.#visible(account, point, source);
+            await this.#grant(account, grant);
+          };
           await confirmVisible();
           if (point.state === 'open') point = await this.reports.transition(reportId, point, 'hiding', key, confirmVisible);
           try {

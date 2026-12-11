@@ -11,7 +11,7 @@ export const nearbyPlayerReportFailure = (suffix, status = 503) => Object.assign
 
 const Repository = createBoundedPublicReportRepository({
   base: 'account-history/nearby-player-report', scope: 'nearby-player-listing', sourceField: 'listingId',
-  idFor: nearbyPlayerReportIdFor, validId: nearbyPlayerReportId, validSource: nearbyPlayerListingId, fail: nearbyPlayerReportFailure, bindReservations: true,
+  idFor: nearbyPlayerReportIdFor, validId: nearbyPlayerReportId, validSource: nearbyPlayerListingId, fail: nearbyPlayerReportFailure,
 });
 
 export class NearbyPlayerReports extends Repository {

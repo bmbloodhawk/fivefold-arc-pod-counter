@@ -181,7 +181,7 @@ test('native mounted exact report, lost Hide acknowledgement, republish, Finish 
   assert.equal(await f.store.read(grantPath(f.accounts.reviewer)), null);
 });
 
-test('native private report recovery distinguishes committed receipt and abandoned paired reservation', { timeout: 15000 }, async t => {
+test('native private report recovery distinguishes a committed receipt from an opaque orphan', { timeout: 15000 }, async t => {
   const f = await fixture(t), app = await f.mount();
   await publish(app, 0);
   const [first] = await browse(app, profile.areaId);
@@ -222,11 +222,13 @@ test('native private report recovery distinguishes committed receipt and abandon
   }
   await publish(app, 2, { discoverable: false });
   result(await report(app, profile.areaId, second, 'abandoned_report_fixture'), 409);
-  for (const account of [f.accounts.reporter, f.accounts.author]) {
-    const retained = (await f.store.read(refsPath(account))).reports;
-    assert.deepEqual(Object.keys(retained), [firstId]);
-  }
+  assert.deepEqual(Object.keys((await f.store.read(refsPath(f.accounts.reporter))).reports), [firstId]);
+  const orphan = (await f.store.read(refsPath(f.accounts.author))).reports[secondId];
+  assert.deepEqual(orphan, { role: 'author' });
   assert.deepEqual(await f.store.read(reportPath(secondId)), { state: 'closed' });
+  const off = await f.mount({ enabled: false });
+  assert.equal((await erase(off, 'author', f.accounts.author)).status, 204);
+  assert.deepEqual(await f.store.read(refsPath(f.accounts.author)), { state: 'closed' });
 });
 
 test('review detail stays private and Context and Hide use current block and publication visibility', { timeout: 15000 }, async t => {
@@ -268,6 +270,86 @@ test('review detail stays private and Context and Hide use current block and pub
   assert.equal(metadata.report.state, 'open');
   assert.equal(Object.hasOwn(metadata, 'card'), false);
   assert.equal((await browse(app, profile.areaId, 'observer'))[0].publicationRevision, fresh.publicationRevision);
+});
+
+test('an uncertain first reservation cannot retain the erased author identity', { timeout: 15000 }, async t => {
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  let reservationPath, held = false;
+  t.after(() => release.resolve());
+  const f = await fixture(t, { beforeConditionalPut: async ({ path }) => {
+    if (held || path !== reservationPath) return;
+    held = true;
+    entered.resolve();
+    await release.promise;
+  } });
+  const app = await f.mount(), off = await f.mount({ enabled: false });
+  await publish(app, 0);
+  const [card] = await browse(app, profile.areaId);
+  const reportId = nearbyPlayerReportIdFor(f.accounts.reporter, card.listingId, card.publicationRevision);
+  reservationPath = '/' + refsPath(f.accounts.reporter);
+  const nativeFetch = f.store.fetch;
+  let lost = false;
+  f.store.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (!lost && init?.method === 'PUT' && new URL(url).pathname === reservationPath && response.ok) {
+      lost = true;
+      await response.arrayBuffer();
+      throw new Error('Fixture lost reporter reservation acknowledgement.');
+    }
+    return response;
+  };
+  const sending = report(app, profile.areaId, card, 'late_reservation_fixture');
+  try {
+    await Promise.race([entered.promise, sending.then(response => assert.fail('No reporter reservation held: ' + response.text))]);
+    assert.equal((await erase(off, 'author', f.accounts.author)).status, 204);
+  } finally { release.resolve(); }
+  try { result(await sending, 503); } finally { f.store.fetch = nativeFetch; }
+  assert.equal(lost, true);
+  const retained = await f.store.read(refsPath(f.accounts.reporter));
+  const reservation = retained.reports[reportId];
+  assert.deepEqual(Object.keys(reservation).sort(), ['intentKey', 'requestKey', 'role']);
+  assert.equal(reservation.role, 'reporter');
+  assert.equal(JSON.stringify(retained).includes(f.accounts.author), false);
+  assert.equal(await f.store.read(reportPath(reportId)), null);
+  assert.deepEqual(await f.store.read(refsPath(f.accounts.author)), { state: 'closed' });
+  result(await report(app, profile.areaId, card, 'late_reservation_fixture'), 409);
+  assert.equal(Object.hasOwn(await f.store.read(refsPath(f.accounts.reporter)), 'reports'), false);
+});
+
+test('native Hide rechecks the reviewer grant after its last visibility read', { timeout: 15000 }, async t => {
+  const f = await fixture(t), app = await f.mount();
+  const first = await publish(app, 0);
+  const [card] = await browse(app, profile.areaId);
+  const { reportId } = result(await report(app, profile.areaId, card, 'revoked_reviewer_fixture')).report;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const sourcePath = '/' + nearbyProfilePath(f.accounts.author), nativeFetch = f.store.fetch;
+  let checking = false, profileReads = 0;
+  t.after(() => release.resolve());
+  f.store.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (new URL(url).pathname === sourcePath && init?.method !== 'PUT') {
+      if (init.headers['x-firebase-etag']) checking = true;
+      else if (checking && ++profileReads === 2) {
+        entered.resolve();
+        await release.promise;
+      }
+    }
+    return response;
+  };
+  const hiding = decide(app, reportId);
+  try {
+    await Promise.race([entered.promise, hiding.then(response => assert.fail('No final Hide visibility read held: ' + response.text))]);
+    await f.store.write(grantPath(f.accounts.reviewer), { ...grant, revision: 2, active: false });
+  } finally {
+    release.resolve();
+    f.store.fetch = nativeFetch;
+  }
+  result(await hiding, 403);
+  assert.deepEqual(result(await app.call(nearby + '/profile', 'author')).profile, first);
+  assert.equal((await f.store.read(reportPath(reportId))).state, 'hiding');
+  await f.store.write(grantPath(f.accounts.reviewer), { ...grant, revision: 3 });
+  assert.equal(result(await detail(app, reportId)).report.canFinishHide, true);
+  assert.equal(result(await decide(app, reportId, 'finish-hide')).report.state, 'hidden');
 });
 
 test('reporter erasure fences a dispatched native Hide before touching a surviving listing', { timeout: 15000 }, async t => {
