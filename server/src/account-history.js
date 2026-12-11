@@ -462,7 +462,7 @@ export function accountHistoryStoreForEnvironment(store, appEnv) {
     queryNearbyArea: (path, areaId) => store.queryNearbyArea("staging/" + path, areaId),
     page: (path, options) => store.page("staging/" + path, options),
     write: (path, value) => store.write("staging/" + path, value),
-    update: (path, change) => store.update("staging/" + path, change),
+    update: (path, change, options) => store.update("staging/" + path, change, options),
   };
 }
 

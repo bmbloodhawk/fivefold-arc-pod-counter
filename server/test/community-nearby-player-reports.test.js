@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest } from '../../client/account-export-contract.mjs';
-import { AccountHistory } from '../src/account-history.js';
+import { AccountHistory, accountHistoryStoreForEnvironment } from '../src/account-history.js';
 import { createRealtimeServer } from '../src/app.js';
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
@@ -25,24 +25,25 @@ const result = (response, status = 200) => {
   return response.data?.data;
 };
 
-async function fixture(t, hooks) {
+async function fixture(t, hooks, storeEnvironment = 'test') {
   const db = await startCompetitionRestFixture(hooks);
   t.after(() => db.close());
   const store = new FirebasePlaytestLedger({ databaseUrl: db.url, clientEmail: 'fixture', privateKey: 'fixture',
     fetchImpl: (url, init) => { assert.equal(new URL(url).origin, db.url); return fetch(url, init); } });
   store.accessToken = async () => 'local-fixture-only';
-  const now = () => 1000, history = new AccountHistory({ store, now }), accounts = {};
+  const personal = accountHistoryStoreForEnvironment(store, storeEnvironment);
+  const now = () => 1000, history = new AccountHistory({ store: personal, now }), accounts = {};
   for (const subject of ['author', 'reporter', 'reviewer', 'observer']) accounts[subject] = await history.ensureAccount(subject);
   const manifest = { accounts: Object.entries(accounts).map(([providerSubject, accountId]) => ({ providerSubject, accountId })),
     areas: ['fixture-salem', 'fixture-other'] };
   const registry = new PodGroupRegistry({ store, now }), competitions = new Competitions({ store, now, podContentEraser: registry });
-  await store.write(grantPath(accounts.reviewer), grant);
+  await personal.write(grantPath(accounts.reviewer), grant);
   async function mount({ enabled = true, ...options } = {}) {
     let verifications = 0;
     const app = createRealtimeServer({ appEnv: 'test', now, accountHistory: history, autoRecoverRooms: false,
       accountVerifier: { verify: async providerSubject => { verifications++; return { providerSubject }; } },
       competitions, competitionEraser: competitions,
-      podContentPrivacy: { registry, setups: new TrackerSetupStore({ store, authorize: () => false }) },
+      podContentPrivacy: { registry, setups: new TrackerSetupStore({ store: personal, authorize: () => false }) },
       nearbyTestManifest: manifest, nearbyRequestTestManifest: { ...manifest, pods: [], plans: [] },
       ...(enabled ? { nearbyPlayerReportTestManifest: { accounts: manifest.accounts } } : {}), ...options });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
@@ -314,6 +315,43 @@ test('an uncertain first reservation cannot retain the erased author identity', 
   assert.deepEqual(await f.store.read(refsPath(f.accounts.author)), { state: 'closed' });
   result(await report(app, profile.areaId, card, 'late_reservation_fixture'), 409);
   assert.equal(Object.hasOwn(await f.store.read(refsPath(f.accounts.reporter)), 'reports'), false);
+});
+
+test('staging account namespace preserves the native listing Hide guard after grant revocation', { timeout: 15000 }, async t => {
+  const f = await fixture(t, undefined, 'staging'), app = await f.mount();
+  const first = await publish(app, 0);
+  const [card] = await browse(app, profile.areaId);
+  const { reportId } = result(await report(app, profile.areaId, card, 'staging_namespace_revoke')).report;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const listing = nearbyProfilePath(f.accounts.author), path = '/staging/' + listing;
+  const nativeFetch = f.store.fetch;
+  let held = false;
+  t.after(() => release.resolve());
+  f.store.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (!held && new URL(url).pathname === path && init?.headers?.['x-firebase-etag']) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return response;
+  };
+
+  const hiding = decide(app, reportId);
+  let sinceRevocation;
+  try {
+    await Promise.race([entered.promise, hiding.then(response => assert.fail('No staging listing CAS held: ' + response.text))]);
+    await f.store.write('staging/' + grantPath(f.accounts.reviewer), { ...grant, revision: 2, active: false });
+    sinceRevocation = f.db.calls.length;
+  } finally { release.resolve(); }
+  try { result(await hiding, 403); }
+  finally { f.store.fetch = nativeFetch; }
+
+  assert.ok(f.db.calls.slice(sinceRevocation).every(call => call.path !== path || call.method !== 'PUT'),
+    'The revoked grant must stop the listing write, even when the HTTP response ultimately denies access.');
+  assert.deepEqual(result(await app.call(nearby + '/profile', 'author')).profile, first);
+  assert.equal(f.db.read('staging/' + reportPath(reportId)).state, 'hiding');
+  assert.equal(f.db.read(listing), null);
 });
 
 test('native Hide rechecks the reviewer grant after its last visibility read', { timeout: 15000 }, async t => {
