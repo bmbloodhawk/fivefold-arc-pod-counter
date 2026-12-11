@@ -75,7 +75,7 @@ function createReportRequest(options, kind) {
     }
     return { ...handle,
       ...(nearby ? { context(id) {
-        if (!nearbyReportId(id)) throw fail('INPUT');
+        if (!reportId(id)) throw fail('INPUT');
         return call('context', { reportId: id }, data => {
           if (!exact(data, ['card', 'publicationRevision']) || !revision(data.publicationRevision)
             || !exact(data.card, ['displayName', 'introduction'])

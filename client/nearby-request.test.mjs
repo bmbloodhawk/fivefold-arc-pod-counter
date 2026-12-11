@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createNearbyRequest } from './nearby-request.mjs';
+import { createNearbyPodReportRequest } from './public-introduction-report-request.mjs';
 
 const lease = () => ({ status: 'authorized', uid: 'fixture', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
 const target = { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_peer', publicationRevision: 1 };
@@ -8,12 +9,24 @@ const input = () => ({ requestId: 'frozen_request_1', sender: { kind: 'self' }, 
 const row = { id: 'nearby_request_' + 'a'.repeat(64), revision: 1, role: 'sender', status: 'pending', mode: 'arrange', senderLabel: 'Alex', recipientLabel: 'Nico',
   initial: { id: 'initial_' + 'a'.repeat(64), text: 'Play a game?', createdAt: 1000, isMine: true }, replies: [], plan: null,
   canAccept: false, canDecline: false, canReply: false, canBlock: true, replyLimitReached: false };
-function fixture() {
+function fixture(create = createNearbyRequest) {
   let current = lease(), respond = () => new Response(JSON.stringify({ enabled: true, syntheticOnly: true })); const calls = [];
-  const requests = createNearbyRequest({ getAccountAccess: () => current, isAccountAccessCurrent: value => value === current,
+  const requests = create({ getAccountAccess: () => current, isAccountAccessCurrent: value => value === current,
     getAccountToken: async () => 'fixture-token', fetchImpl: async (path, init) => { calls.push({ path, init }); return respond(path, init); } });
   return { requests, calls, retire() { current = lease(); }, respond(fn) { respond = fn; } };
 }
+test('Nearby Pod report Context sends only the exact Pod report ID', async () => {
+  const f = fixture(createNearbyPodReportRequest), handle = f.requests.open();
+  await handle.opened;
+  const data = { card: { displayName: 'Fixture Pod', introduction: 'A public listing.' }, publicationRevision: 2 };
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  const digest = 'a'.repeat(64), reportId = 'nearby_pod_report_' + digest;
+  assert.deepEqual(await handle.context(reportId), data);
+  assert.equal(f.calls[1].path, '/api/community/nearby/pod-reports/context');
+  assert.deepEqual(JSON.parse(f.calls[1].init.body), { reportId });
+  assert.throws(() => handle.context('nearby_player_report_' + digest), { code: 'NEARBY_POD_REPORT_INPUT' });
+  assert.equal(f.calls.length, 2);
+});
 test('Nearby pins the actual lease, sends captured target header, and retirement aborts its handle', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   assert.equal(f.calls[0].init.headers['x-account-target'], 'acct_viewer');
