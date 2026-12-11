@@ -67,7 +67,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -1158,12 +1158,21 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const page = await handle.opened;
       if (!live()) return;
+      if (selectedMeetup && (page.data.podId !== selectedMeetup.podId || !page.data.entries.some(row =>
+        !row.removed && row.kind === 'meetup' && row.content.status === 'scheduled'
+        && row.id === selectedMeetup.planId && row.revision === selectedMeetup.revision))) {
+        unavailable(); return;
+      }
       entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
       if (!live()) return;
       ready = true;
       if (selectedReply) replies.get(selectedReply.parentId)?.revealSelection();
+      if (selectedMeetup) {
+        const title = articles.get(selectedMeetup.planId)?.item.querySelector('h3');
+        if (title) { title.tabIndex = -1; title.focus(); }
+      }
       if (!selectedInvitation) startStream();
-    } catch { readError(); }
+    } catch { if (selectedMeetup) unavailable(); else readError(); }
     finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
     if (selectedInvitation && live() && ready) rowControls.find(el => el.dataset.entryId === selectedInvitation.planId)?.click();
   }

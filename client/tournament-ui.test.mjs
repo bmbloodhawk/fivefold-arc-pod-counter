@@ -720,6 +720,18 @@ test('only an active private Discussions child keeps hub ownership while hidden'
   active = false; f.hidden(true); assert.equal(closes, 2); assert.equal(owned.isForeground(), false);
 });
 
+test('Venue event links only appear in signed-in My Pods with their literal capability', async () => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_alice' };
+  for (const [flag, access, expected] of [[undefined, lease, false], ['true', lease, false], [true, { status: 'guest' }, false], [true, lease, true]]) {
+    const f = privateViewerHarness({ accountAccess: access, tokenProvider: async () => 'fixture',
+      responseFor: url => url.endsWith('/config') ? recoveryResponse({ enabled: true, storeReferencesEnabled: flag })
+        : url.endsWith('/mine') ? recoveryResponse({ pods: [], tournaments: [] }) : null });
+    await f.hub.init(); f.elements.get('#myPodsButton').click(); await f.settle();
+    assert.equal(Boolean(f.content.querySelector('#hubVenueEventLinks')), expected);
+    assert.equal(f.requests.some(call => call.url === '/api/community/store-references'), false);
+  }
+});
+
 for (const flag of [undefined, false, true, 'true']) test(`actual Updates entry requires literal capability ${String(flag)} and retires with its screen`, async () => {
   const lease = { status: 'authorized', targetAccountId: 'acct_alice' }, mounts = [];
   const f = privateViewerHarness({ accountAccess: lease, tokenProvider: async () => 'fixture', currentSession: { code: null },

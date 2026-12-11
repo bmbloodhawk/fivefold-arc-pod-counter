@@ -113,6 +113,27 @@ function viewFixture(entries = [], { nextCursor = null, root: suppliedRoot, open
   return { document, root, handle, calls, behavior, timer, mount, setCurrent: value => { current = value; }, get backs() { return backs; } };
 }
 
+test('a venue meetup opens and focuses only the exact scheduled meetup in the authorized first page', async () => {
+  const row = viewEntry('a', 'Venue Commander', { kind: 'meetup', isMine: false });
+  const reference = { podId: 'pod_view', planId: row.id, revision: row.revision };
+  const exact = viewFixture([row]);
+  const mounted = exact.mount({ discussions: true, selectedMeetup: reference });
+  await mounted.ready;
+  assert.equal(exact.document.activeElement.textContent, 'Venue Commander');
+  mounted.close();
+
+  const cancelled = { ...row, content: { ...row.content, status: 'cancelled' } };
+  for (const initialPage of [[{ ...row, revision: 2 }], [cancelled], [viewEntry('b', 'Other discussion')]]) {
+    const fixture = viewFixture(initialPage);
+    let unavailable = 0;
+    const view = fixture.mount({ discussions: true, selectedMeetup: reference, onUnavailable: () => unavailable++ });
+    await view.ready;
+    assert.equal(fixture.root.textContent, '');
+    assert.equal(unavailable, 1);
+    assert.deepEqual(fixture.calls.history, []);
+  }
+});
+
 test('Pod handoff is separately gated and a host reviews the destination before explicit send', async () => {
   const own = viewEntry('a', 'Private date', { kind: 'meetup' }), peer = viewEntry('b', 'Peer date', { kind: 'meetup', isMine: false });
   const f = viewFixture([own, peer]), calls = [], approvalCode = 'pa1.pod_receiver.' + 'b'.repeat(64);

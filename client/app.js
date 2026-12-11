@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=40';
+import { createCompetitionHub } from './competition-ui.js?v=41';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=17';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -31,9 +31,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=2';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=1';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=2';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=21';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=22';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=24';
-import { mountPodGroupView } from './pod-group-view.mjs?v=34';
+import { mountPodGroupView } from './pod-group-view.mjs?v=35';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -177,9 +177,9 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext }) => mountPodGroupView({
+  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup }) => mountPodGroupView({
     root, handle: podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack,
-    challengeContext, attendanceMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext,
+    challengeContext, attendanceMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
       sourcePodId: podId,
       probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),

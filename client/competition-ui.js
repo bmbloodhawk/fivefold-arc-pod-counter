@@ -4,6 +4,7 @@ import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTabl
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
 import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=1';
+import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=1';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;
@@ -29,6 +30,7 @@ export function createCompetitionHub(adapter) {
   let guests = readLocal(guestsKey) || {}, pending = readLocal(pendingKey, sessionStorage);
   let pendingRevision = 0;
   let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podChallengesEnabled = false, podFriendlyChallengesEnabled = false, podFeedEnabled = false, communityUpdatesEnabled = false, podGameStoriesEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let storeReferencesEnabled = false, storeConfigRevision = 0;
   let podPlayerToPodHandoffEnabled = false, podToPodHandoffEnabled = false;
   let inviteScanner = null, inviteScanVideo = null, inviteScanEpoch = 0;
   const stopInviteScanner = () => {
@@ -230,12 +232,12 @@ export function createCompetitionHub(adapter) {
     const age = Math.max(0, Math.floor((Date.now() - receivedAt) / 1000));
     content.querySelector('#eventFreshness').textContent = `${age > interval / 1000 * 3 ? 'Stale · ' : ''}Updated ${age ? `${age} seconds ago` : 'just now'} · Refreshes every ${interval / 1000} seconds while visible.`;
   };
-  function watchEvent(id, render) {
+  function watchEvent(id, render, requestOptions = { scopeId: id }) {
     if (refreshDrawing) return;
     freshness();
     const stamp = viewStamp, navigation = navigationEpoch;
     refresh.start(async () => {
-      const latest = await request(route('tournament', id), { scopeId: id });
+      const latest = await request(route('tournament', id), requestOptions);
       if (stamp !== viewStamp || navigation !== navigationEpoch || !dialog.open || document.hidden) return;
       refreshDrawing = true;
       try { render(latest); freshness(); } finally { refreshDrawing = false; }
@@ -255,12 +257,68 @@ export function createCompetitionHub(adapter) {
       ...Object.values(guests).filter(row => !mine.tournaments.some(event => event.id === row.id))];
     draw(kind === 'pod' ? 'My Pods' : 'Tournaments', `
       <p>${kind === 'pod' ? 'Your recurring groups. Each Pod has its own rating.' : 'Standalone events. Results never change Pod ratings.'}</p>
-      <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}</div>
+      <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}${kind === 'pod' && signedIn && storeAccountCurrent(lease) ? button('hubVenueEventLinks', 'Venue event links') : ''}</div>
       ${!signedIn && kind === 'pod' ? `<p>Sign in to create or join a private Pod.</p>${button('hubAccount', 'Sign in')}` : ''}
       <div class="competition-list">${entries.map(row => `<button class="competition-row" data-open="${escape(row.id)}" type="button"><strong>${escape(row.name)}</strong><span>${escape(row.status || 'Guest access on this phone')} <b aria-hidden="true">›</b></span></button>`).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>`);
     bind('#hubCreate', () => createForm(kind)); bind('#hubJoin', () => inviteForm(kind)); bind('#hubAccount', () => signInThen(() => home(kind)));
     bind('#hubUpdates', updatesScreen);
+    bind('#hubVenueEventLinks', () => venueLinksScreen(lease));
     content.querySelectorAll('[data-open]').forEach(node => node.addEventListener('click', () => void run(() => scopeScreen(kind, node.dataset.open), node)));
+  }
+  function storeAccountCurrent(lease) {
+    return enabled && storeReferencesEnabled && lease?.status === 'authorized' && adapter.isAccountAccessCurrent?.(lease) === true;
+  }
+  function venueLinksScreen(lease, value = '', notice = '') {
+    if (!storeAccountCurrent(lease)) return;
+    const configRevision = storeConfigRevision;
+    const leaseCurrent = () => configRevision === storeConfigRevision && storeAccountCurrent(lease);
+    const returnHome = async () => {
+      const navigation = navigationEpoch;
+      await home('pod');
+      if (navigation === navigationEpoch && storeAccountCurrent(lease)) content.querySelector('#hubVenueEventLinks')?.focus();
+    };
+    draw('Venue event links', `<form id="venueEventLinkForm" method="post" action="${storeReferenceRoute}">
+      <label class="select-field" for="venueEventReference">Venue event reference</label>
+      <textarea id="venueEventReference" name="reference" rows="4" maxlength="4096" required aria-describedby="venueEventHelp"
+        autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false"></textarea>
+      <p id="venueEventHelp" class="competition-help">Paste the reference from your test venue. A meetup must be the latest item in its Pod’s Discussions.</p>
+      <button type="submit" class="primary-action">Open</button></form>`, returnHome);
+    const field = content.querySelector('#venueEventReference');
+    field.value = value;
+    field.addEventListener('input', () => field.removeAttribute('aria-invalid'));
+    if (value) field.focus();
+    if (notice) message(notice);
+    submit('#venueEventLinkForm', async form => {
+      const raw = form.get('reference'), link = parseStoreReference(raw);
+      if (!link) {
+        field.setAttribute('aria-invalid', 'true');
+        field.focus();
+        message('Paste the complete test venue reference.');
+        return;
+      }
+      const navigation = navigationEpoch;
+      const isCurrent = () => leaseCurrent() && dialog.open && !document.hidden && navigation === navigationEpoch;
+      const check = () => { if (!isCurrent()) throw new Error(storeReferenceUnavailable); };
+      try {
+        check();
+        const accountToken = await token(lease);
+        check();
+        const reference = await resolveStoreReference(link, { accountToken, targetAccountId: lease.targetAccountId });
+        check();
+        const source = { reference, isCurrent: leaseCurrent, back: text => venueLinksScreen(lease, raw, text) };
+        if (link.source.kind === 'tournament') {
+          await eventScreen(reference.eventId, source, true);
+          return;
+        }
+        if (!podFeedEnabled || !podConversationEnabled || typeof adapter.mountPodDiscussions !== 'function') throw new Error(storeReferenceUnavailable);
+        const pod = await request(route('pod', reference.podId), { isCurrent });
+        check();
+        if (pod.id !== reference.podId) throw new Error(storeReferenceUnavailable);
+        conversationScreen(pod, undefined, source);
+      } catch {
+        if (isCurrent()) { message(storeReferenceUnavailable); field.focus(); }
+      }
+    });
   }
   function updatesScreen() {
     if (!communityUpdatesEnabled || typeof adapter.mountCommunityUpdates !== 'function') return;
@@ -513,13 +571,13 @@ export function createCompetitionHub(adapter) {
     bind('#podActivity', () => activityScreen(pod));
     bind('#podHistory', () => historyScreen('pod', id)); bind('#podPending', () => pendingScreen('pod', id)); bind('#podManage', () => podMenu(pod));
   }
-  function conversationScreen(pod, selection) {
+  function conversationScreen(pod, selection, venueSource) {
     const feedAvailable = podFeedEnabled && typeof adapter.mountPodFeed === 'function';
     const messagesAvailable = podConversationEnabled && typeof adapter.mountPodConversation === 'function';
     const discussionsAvailable = feedAvailable && messagesAvailable && typeof adapter.mountPodDiscussions === 'function';
     if (!feedAvailable && !messagesAvailable) return;
     const selected = discussionsAvailable ? 'discussions' : selection === 'messages' && messagesAvailable ? 'messages' : feedAvailable ? 'feed' : 'messages';
-    const returnToPod = async () => {
+    const returnToPod = venueSource ? () => venueSource.back() : async () => {
       const navigation = navigationEpoch;
       await podScreen(pod.id);
       if (navigation === navigationEpoch && dialog.open && !document.hidden) content.querySelector('#podConversation')?.focus();
@@ -548,12 +606,14 @@ export function createCompetitionHub(adapter) {
       hasComePlay: () => mounted?.hasComePlay?.() === true, canClose: () => mounted?.canClose?.() !== false,
       hasDrafts: () => Boolean(mounted?.hasDrafts?.()), focusDraft: () => mounted?.focusDraft?.(),
       handleBack: () => current() && mounted?.blocksBack?.() === true };
-    const current = () => !retired && conversation === owner && isScreenCurrent() && (!document.hidden || owner.hasPrivateChallenge() || owner.hasComePlay())
+    const current = () => !retired && conversation === owner && isScreenCurrent() && (!venueSource || venueSource.isCurrent())
+      && (!document.hidden || owner.hasPrivateChallenge() || owner.hasComePlay())
       && content.querySelector('#podConversationSurface') === root;
     const onBack = () => { if (current()) void run(returnToPod); };
     const onUnavailable = () => {
       if (!retired && conversation === owner && isScreenCurrent()) {
         retireConversation();
+        if (venueSource?.isCurrent()) { venueSource.back(storeReferenceUnavailable); return; }
         if (isScreenCurrent() && conversation === null) message('Conversation is unavailable. Use Back to open it again.');
       }
     };
@@ -571,6 +631,7 @@ export function createCompetitionHub(adapter) {
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;
+        if (venueSource) options.selectedMeetup = venueSource.reference;
         if (podFriendlyChallengesEnabled) options.friendlyChallengeMembers = otherMembers;
         if (podFriendlyChallengesEnabled && podPlayerToPodHandoffEnabled) options.playerToPodContext = { podId: pod.id, canApprove: pod.ownerId === pod.me };
         if (podFriendlyChallengesEnabled && podToPodHandoffEnabled && pod.ownerId === pod.me) options.podToPodContext = { podId: pod.id, podName: pod.name };
@@ -910,11 +971,17 @@ export function createCompetitionHub(adapter) {
     });
   }
 
-  async function eventScreen(id) {
-    const event = await request(route('tournament', id), { scopeId: id });
-    drawEvent(event);
+  async function eventScreen(id, venueSource, exactReference = false) {
+    // Supplying a scopeId can select a remembered guest token. Venue links use the account.
+    const access = venueSource ? { isCurrent: venueSource.isCurrent } : { scopeId: id };
+    const event = await request(route('tournament', id), access);
+    if (venueSource && (!venueSource.isCurrent() || !dialog.open || document.hidden
+      || event.id !== id || exactReference && event.version !== venueSource.reference.version)) {
+      throw new Error(storeReferenceUnavailable);
+    }
+    drawEvent(event, venueSource);
   }
-  function drawEvent(event) {
+  function drawEvent(event, venueSource) {
     const id = event.id;
     const round = event.rounds.at(-1); const me = event.members.find(row => row.id === event.me);
     const attendance = tournamentAttendance(event);
@@ -928,8 +995,8 @@ export function createCompetitionHub(adapter) {
       ${!me.participating && event.status !== 'completed' ? button('eventEnter', 'Play in this tournament') : ''}
       ${event.role === 'admin' ? `<div class="competition-host-bar">${!round || round.status === 'complete' ? (event.status !== 'completed' ? button('prepareRound', `Prepare round ${(round?.number || 0) + 1}`) : '') : round.status === 'draft' ? `${round.seatingStale ? '<p>Attendance or points changed. Review the seating again.</p>' : ''}${button('editSeating', 'Review seating')}${button('startRound', 'Start this round', true)}` : '<p>Confirm every Table result before the next round.</p>'}</div>` : ''}
       ${me.participating && me.status === 'active' && event.status !== 'completed' ? button('eventLeave', 'Leave play early') : ''}
-      <details><summary>Scoring and round rules</summary><p>${escape(event.rules)}</p><p>Rounds: ${event.settings.rounds}. Preferred Table size: ${event.settings.preferredSize}. ${event.settings.minutes ? `${event.settings.minutes} minutes per round.` : 'Untimed.'} Later seating: ${event.settings.priority === 'new_opponents' ? 'New opponents first' : 'Standings first'}.</p></details>`, () => home('tournament'));
-    bind('#eventStandings', () => eventStandings(event)); bind('#eventTables', () => eventTables(event)); bind('#eventHistory', () => historyScreen('tournament', id)); bind('#eventRefresh', () => eventScreen(id));
+      <details><summary>Scoring and round rules</summary><p>${escape(event.rules)}</p><p>Rounds: ${event.settings.rounds}. Preferred Table size: ${event.settings.preferredSize}. ${event.settings.minutes ? `${event.settings.minutes} minutes per round.` : 'Untimed.'} Later seating: ${event.settings.priority === 'new_opponents' ? 'New opponents first' : 'Standings first'}.</p></details>`, venueSource ? () => venueSource.back() : () => home('tournament'));
+    bind('#eventStandings', () => eventStandings(event)); bind('#eventTables', () => eventTables(event)); bind('#eventHistory', () => historyScreen('tournament', id)); bind('#eventRefresh', () => eventScreen(id, venueSource));
     bind('#eventManage', () => eventMenu(event)); bind('#eventInviteMain', () => inviteScreen('tournament', id)); bind('#eventSpectatorMain', () => spectatorLinks(event));
     bind('#prepareRound', async () => { await request(route('tournament', id, 'rounds/prepare'), { scopeId: id, body: {} }); await eventScreen(id); });
     bind('#editSeating', () => seatingScreen(event)); bind('#startRound', () => confirmScreen('Start this round?', 'Players will use the reviewed assignments. A timed round’s clock starts now.', async () => {
@@ -943,7 +1010,11 @@ export function createCompetitionHub(adapter) {
       await request('join', { body: { token: invite.token, displayName: me.name } }); await eventScreen(id);
     });
     bindAssignments(event);
-    watchEvent(id, drawEvent);
+    if (venueSource) {
+      watchEvent(id, latest => {
+        if (venueSource.isCurrent() && latest.id === id) drawEvent(latest, venueSource);
+      }, { isCurrent: venueSource.isCurrent });
+    } else watchEvent(id, drawEvent);
   }
   function assignmentHtml(event, assignment) {
     const round = event.rounds.find(row => row.assignments.some(item => item.id === assignment.id));
@@ -1360,12 +1431,17 @@ export function createCompetitionHub(adapter) {
   lobbyButton.addEventListener('click', () => void run(tableScreen));
   async function init() {
     const navigation = navigationEpoch;
+    const configRevision = ++storeConfigRevision;
+    storeReferencesEnabled = false;
+    const venueEntry = content.querySelector('#hubVenueEventLinks');
+    if (venueEntry) venueEntry.hidden = true;
     const fragment = parseCompetitionFragment(location.hash) || retryFragment;
     // Capabilities leave the address bar before any network request.
     if (fragment) { retryFragment = fragment; history.replaceState(null, '', location.pathname + location.search); }
     if (fragment?.viewerToken) draw('Private event board', '<p>Opening this private read-only view…</p>');
     try {
       const config = await request('config', { noAccount: true, viewAware: false });
+      if (configRevision === storeConfigRevision) storeReferencesEnabled = config.storeReferencesEnabled === true;
       enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true; communityUpdatesEnabled = config.communityUpdatesEnabled === true;
       podReportsEnabled = config.podReportsEnabled === true;
       podFriendlyChallengesEnabled = config.podFriendlyChallengesEnabled === true;
