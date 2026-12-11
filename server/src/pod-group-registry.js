@@ -483,6 +483,13 @@ export class PodGroupRegistry {
       return this.#comePlay.commit(value, expectedRevision, desired);
     });
   }
+  async hidePublicComePlay(id, point, reportId, confirm) {
+    const value = captureComePlayReference(point.reference);
+    return this.#withBoth(value, () => this.#comePlay.hide(id, point, reportId, confirm));
+  }
+  async settlePublicComePlayReport(id, owner, reportId, revision, fence) {
+    return io(() => this.#comePlay.settleReport(id, owner, reportId, revision, fence));
+  }
   async readPrivateFollow(owner, introductionId) {
     await this.#available(author(owner)); await this.#available(privateFollowRoot(owner));
     const point = await io(() => this.#follows.read(owner, introductionId));

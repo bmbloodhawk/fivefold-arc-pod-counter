@@ -1,10 +1,13 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=1';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=2';
 
-const unavailable = 'This introduction report is unavailable.';
-const stateMessage = { hidden: 'Introduction hidden.', declined: 'Report declined.' };
-const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error?.code);
+const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
+  'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE'].includes(error?.code);
 
-export function mountIntroductionReport({ root, handle, source, reference, openIntroduction, isCurrent = () => true, onBack, onUnavailable }) {
+export function mountIntroductionReport({ root, handle, source, reference, openIntroduction, comePlay = false, isCurrent = () => true, onBack, onUnavailable }) {
+  const kind = comePlay ? 'announcement' : 'introduction';
+  const sourceField = comePlay ? 'comePlayId' : 'introductionId';
+  const unavailable = 'This ' + kind + ' report is unavailable.';
+  const stateMessage = { hidden: comePlay ? 'Announcement hidden.' : 'Introduction hidden.', declined: 'Report declined.' };
   const doc = root.ownerDocument, win = doc.defaultView;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -14,7 +17,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
   status.setAttribute('role', 'status');
   status.tabIndex = -1;
   if (source) {
-    const heading = node('h3', 'Report introduction');
+    const heading = node('h3', 'Report ' + kind);
     heading.tabIndex = -1;
     panel.append(heading);
   }
@@ -44,7 +47,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
   }
   function submissionForm() {
     const form = node('form'), group = node('fieldset');
-    form.method = 'post'; form.action = '/api/community/introduction-reports/submit';
+    form.method = 'post'; form.action = '/api/community/' + (comePlay ? 'come-play-reports' : 'introduction-reports') + '/submit';
     group.append(node('legend', 'Reason (required)'));
     for (const [reason, title] of Object.entries(introductionReportReasons)) {
       const choice = node('input'), label = node('label');
@@ -61,7 +64,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     form.addEventListener('submit', event => {
       event.preventDefault();
       if (!Object.hasOwn(introductionReportReasons, selectedReason)) return;
-      void write('submit', Object.freeze({ introductionId: source.introductionId, publicationRevision: source.publicationRevision,
+      void write('submit', Object.freeze({ [sourceField]: source[sourceField], publicationRevision: source.publicationRevision,
         reason: selectedReason, requestId: win.crypto.randomUUID() }));
     });
     return form;
@@ -79,7 +82,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     } else if (receipt && source) {
       const label = node('label', 'Report review link'), link = node('input');
       label.className = 'select-field'; link.type = 'url'; link.readOnly = true;
-      link.value = win.location.origin + win.location.pathname + '#introduction-report=' + receipt.reportId;
+      link.value = win.location.origin + win.location.pathname + (comePlay ? '#come-play-report=' : '#introduction-report=') + receipt.reportId;
       label.append(link); body.append(label);
     } else if (available && source) {
       body.append(submissionForm());
@@ -88,25 +91,32 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       if (!stateMessage[report.state] && !loading) {
         if (publication) {
           const card = node('article'); card.className = 'nearby-card';
-          const text = node('p', publication.introduction); text.className = 'pod-group-text';
-          card.append(node('h4', publication.displayName), text);
-          if (publication.locationLabel) {
-            const location = node('p', publication.locationLabel); location.className = 'pod-group-text'; card.append(location);
+          if (comePlay) {
+            if (publication.kind === 'tournament') card.append(node('p', 'Tournament'));
+            const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: publication.timeZone }).format(publication.startsAt);
+            card.append(node('h4', publication.title), node('p', date + ' · ' + publication.timeZone));
+            if (publication.venueCaption) card.append(node('p', publication.venueCaption));
+          } else {
+            const text = node('p', publication.introduction); text.className = 'pod-group-text';
+            card.append(node('h4', publication.displayName), text);
+            if (publication.locationLabel) {
+              const location = node('p', publication.locationLabel); location.className = 'pod-group-text'; card.append(location);
+            }
           }
           body.append(card);
-        } else body.append(node('p', 'The reported introduction is unavailable.'));
+        } else body.append(node('p', 'The reported ' + kind + ' is unavailable.'));
         if (confirming) {
-          body.append(node('p', 'Hiding ends the reported publication and its current Follow links.'));
+          body.append(node('p', comePlay ? 'Hiding closes this public announcement.' : 'Hiding ends the reported publication and its current Follow links.'));
           const cancel = button('Cancel', back);
           actions.append(cancel, button('Confirm hide', () => decision('hide')));
         } else {
-          if (publication) actions.append(button('Hide introduction', () => { confirming = true; render(); focus(body.querySelector('button')); }));
+          if (publication) actions.append(button('Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
           actions.append(button('Decline report', () => decision('decline')));
         }
       }
     }
     if (!pending) {
-      if (source) actions.append(button('Back to introduction', back));
+      if (source) actions.append(button('Back to ' + kind, back));
       else if (available && !loading && !confirming && !receipt) actions.append(button('Refresh report', () => void load()));
     }
     if (actions.childElementCount) body.append(actions);
@@ -119,13 +129,18 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       const data = await handle.detail(reference.reportId);
       if (!current()) return;
       report = data.report;
-      status.textContent = stateMessage[report.state] ?? 'Checking the reported introduction…';
+      status.textContent = stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
       render();
       if (report.state !== 'open') return;
-      reader = openIntroduction();
-      if (!await reader.opened || !current()) return;
-      const { introduction } = await reader.read(report.introductionId);
-      if (current() && reader.isCurrent() && introduction.publicationRevision === report.publicationRevision) publication = introduction;
+      if (comePlay) {
+        const context = await handle.context(report.comePlayId);
+        if (current() && context.publicationRevision === report.publicationRevision) publication = context.card;
+      } else {
+        reader = openIntroduction();
+        if (!await reader.opened || !current()) return;
+        const { introduction } = await reader.read(report.introductionId);
+        if (current() && reader.isCurrent() && introduction.publicationRevision === report.publicationRevision) publication = introduction;
+      }
     } catch (error) {
       if (!attached()) return;
       if (retired(error)) { close(); onUnavailable?.(); return; }
@@ -151,7 +166,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     } catch (error) {
       if (!attached()) return;
       if (retired(error)) { close(); onUnavailable?.(); return; }
-      pending = error.code === 'INTRODUCTION_REPORT_UNKNOWN' ? { operation, input } : null;
+      pending = error.code === (comePlay ? 'COME_PLAY_REPORT_UNKNOWN' : 'INTRODUCTION_REPORT_UNKNOWN') ? { operation, input } : null;
       report = publication = undefined;
       if (source && !pending) available = false;
       status.textContent = error.message || unavailable;

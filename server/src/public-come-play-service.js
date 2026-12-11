@@ -85,6 +85,7 @@ class PublicComePlayService {
     this.authority = new ExistingAccountAuthority({ accountHistory });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsPair(subject, account) { return this.manifest.subjects.get(subject) === account; }
   allowsBrowse() { return this.browseAreas !== null; }
   async #run(subject, target, action) {
     if (!this.allowsSubject(subject)) throw comePlayError('FORBIDDEN', 403);
@@ -224,6 +225,13 @@ class PublicComePlayService {
   #isPublished(source, point) {
     return point?.state === 'active' && point.published && isDeepStrictEqual(point.reference, source.reference)
       && projectionDigest(source) === point.projectionDigest;
+  }
+  async reportableCard(viewer, point) {
+    if (point?.state !== 'active' || !point.published) throw missing();
+    const source = await this.#source(point.reference.ownerId, point.reference);
+    if (!this.#isPublished(source, point)) throw missing();
+    await this.#confirmPublic(viewer, source, point);
+    return source.card;
   }
   list(subject, target, input) {
     if (!comePlayShape(input, ['areaId']) || !this.browseAreas?.has(input.areaId)) throw inputError();

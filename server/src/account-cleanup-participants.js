@@ -17,14 +17,14 @@ function confirmReceipt(value, expected) {
 
 // Only the coordinator gets the callbacks. It supplies the frozen journal binding after
 // acknowledging lease closure, including when resuming an older operation past that phase.
-export function createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox, now } = {}) {
+export function createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox, now, comePlayReports } = {}) {
   if (!(registry instanceof PodGroupRegistry) || typeof registry.eraseAuthor !== 'function'
     || !(setups instanceof TrackerSetupStore) || typeof setups.eraseAccount !== 'function'
     || !(inbox instanceof CommunityInboxStore) || typeof inbox.eraseAccount !== 'function' || inbox.store !== registry.store) {
     throw new TypeError('Account cleanup requires the author registry, tracker store and same-scope inbox.');
   }
   return new AccountDeletion({
-    accountHistory, competitionEraser, now, requireCleanupParticipants: true,
+    accountHistory, competitionEraser, now, requireCleanupParticipants: true, comePlayReports,
     async retainedFollowCleanup(fixed) {
       confirmReceipt(await registry.erasePrivateFollows(fixed.targetAccountId), { erased: true });
       return { participant: 'privateFollows', ...fixed, erased: true };
@@ -32,6 +32,7 @@ export function createAccountDeletionWithCleanup({ accountHistory, competitionEr
     retainedFollowPending: fixed => registry.hasPendingPrivateFollows(fixed.targetAccountId),
     cleanupParticipants: {
       async authorContent(fixed) {
+        if (comePlayReports) await comePlayReports.erase(fixed.targetAccountId);
         // One bounded batch. An incomplete result leaves the journal pending for explicit resume.
         confirmReceipt(await registry.eraseAuthor(fixed.targetAccountId), { erased: true });
         return { participant: 'authorContent', ...fixed, erased: true };

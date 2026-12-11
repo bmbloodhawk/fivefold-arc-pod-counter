@@ -51,7 +51,8 @@ import { nearbyRequestRoute } from './community-nearby-request-http.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
-import { publicIntroductionReportRoute } from './public-introduction-report-http.js';
+import { publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
+import { createComePlayReportRepository, createComePlayReportService } from './public-come-play-report-service.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
 import { createPublicComePlayService } from './public-come-play-service.js';
@@ -2375,6 +2376,14 @@ export function createRealtimeServer(options = {}) {
     browseManifest: options.publicComePlayBrowseTestManifest, tournamentManifest: options.publicComePlayTournamentTestManifest,
     podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady,
     accountHistory, competitions, registry, now: options.now });
+  const comePlayReportRepository = appEnv === 'test' && podPrivacyReady ? createComePlayReportRepository(accountHistory.store, registry) : null;
+  const comePlayReports = createComePlayReportService({ appEnv, manifest: options.publicComePlayReportTestManifest, accountHistory,
+    registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
+  const exportPersonal = async accountId => {
+    const personal = await accountHistory.export(accountId);
+    const reports = comePlayReportRepository ? await comePlayReportRepository.export(accountId) : [];
+    return reports.length ? { ...personal, preferences: { ...personal.preferences, publicComePlayReports: reports } } : personal;
+  };
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
   const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);
@@ -2585,6 +2594,11 @@ export function createRealtimeServer(options = {}) {
           readBody: limit => readJson(req, limit), admit: admitPlayingNow });
         if (declaration) return json(res, declaration.status, declaration.data, declaration.headers);
       }
+      if (url.pathname.startsWith('/api/community/come-play-reports') || req.url.startsWith('/api/community/come-play-reports')) {
+        const report = await publicComePlayReportRoute({ req, url, service: comePlayReports, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitPublicComePlay });
+        return json(res, report.status, report.data, report.headers);
+      }
       if (url.pathname.startsWith('/api/community/come-play') || req.url.startsWith('/api/community/come-play')) {
         const announcement = await publicComePlayRoute({ req, url, service: publicComePlay, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPublicComePlay });
@@ -2779,7 +2793,7 @@ export function createRealtimeServer(options = {}) {
         try {
           if (!ready) {
             const accountId = await account(req);
-            try { return respond(200, { export: await accountHistory.export(accountId) }); }
+            try { return respond(200, { export: await exportPersonal(accountId) }); }
             catch { throw sourceUnavailable(); }
           }
           let providerSubject;
@@ -2797,7 +2811,7 @@ export function createRealtimeServer(options = {}) {
           }
           const completed = await personalExportAuthority.run(providerSubject, target, { capture: false }, async id => {
             try {
-              const personal = await accountHistory.export(id);
+              const personal = await exportPersonal(id);
               if (!personal || typeof personal !== 'object' || personal.schemaVersion !== 1) throw sourceUnavailable();
               const blockedMeetupInvitations = await invitationBlocks.list(id);
               if (blockedMeetupInvitations.length) return { ...personal, preferences: { ...personal.preferences, blockedMeetupInvitations } };
@@ -2875,7 +2889,8 @@ export function createRealtimeServer(options = {}) {
             } catch { throw invalid(); }
           }
           accountDeletion ??= podPrivacyReady
-            ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now })
+            ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now,
+              comePlayReports: comePlayReportRepository })
             : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }

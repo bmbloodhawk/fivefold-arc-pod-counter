@@ -1,19 +1,15 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
+import { validateComePlayCard } from './public-come-play-request.mjs?v=7';
 
 export const introductionReportReasons = Object.freeze({ spam: 'Spam', harassment: 'Harassment', other: 'Something else' });
 const introductionId = value => typeof value === 'string' && /^introduction_[a-f0-9]{64}$/.test(value);
-const reportId = value => typeof value === 'string' && /^introduction_report_[a-f0-9]{64}$/.test(value);
+const introductionReportId = value => typeof value === 'string' && /^introduction_report_[a-f0-9]{64}$/.test(value);
+const comePlayId = value => typeof value === 'string' && /^come_play_[a-f0-9]{64}$/.test(value);
+const comePlayReportId = value => typeof value === 'string' && /^come_play_report_[a-f0-9]{64}$/.test(value);
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value > 0;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const reason = value => typeof value === 'string' && Object.hasOwn(introductionReportReasons, value);
-const prefix = 'INTRODUCTION_REPORT';
-const messages = { AUTH: 'Sign in to use introduction reports.', STALE: 'Your account changed. Reopen the report.',
-  BUSY: 'Finish or retry the current action first.', INPUT: 'Check the report and try again.',
-  CONFLICT: 'The introduction or report changed. Refresh before retrying.',
-  UNKNOWN: 'The action may have worked. Retry the same action to check.',
-  UNAVAILABLE: 'This introduction report is unavailable.' };
-const fail = name => Object.assign(new Error(messages[name]), { code: prefix + '_' + name });
 
 export function parseIntroductionReportFragment(hash) {
   if (typeof hash !== 'string') return null;
@@ -21,9 +17,24 @@ export function parseIntroductionReportFragment(hash) {
   return match ? Object.freeze({ reportId: match[1] }) : null;
 }
 
-export function createIntroductionReportRequest(options) {
-  const request = createPublicCardRequest(options, { route: '/api/community/introduction-reports', prefix, messages, resolveRetryConflict: true,
-    otherDefinitive: ['INTRODUCTION_REPORT_LIMIT', 'INTRODUCTION_REPORT_TARGET_CHANGED'] });
+export function parseComePlayReportFragment(hash) {
+  const match = typeof hash === 'string' && /^#come-play-report=(come_play_report_[a-f0-9]{64})$/.exec(hash);
+  return match ? Object.freeze({ reportId: match[1], kind: 'come-play-report' }) : null;
+}
+
+function createReportRequest(options, comePlay) {
+  const prefix = comePlay ? 'COME_PLAY_REPORT' : 'INTRODUCTION_REPORT';
+  const content = comePlay ? 'announcement' : 'introduction';
+  const sourceField = comePlay ? 'comePlayId' : 'introductionId', sourceId = comePlay ? comePlayId : introductionId;
+  const reportId = comePlay ? comePlayReportId : introductionReportId;
+  const messages = { AUTH: 'Sign in to use ' + content + ' reports.', STALE: 'Your account changed. Reopen the report.',
+    BUSY: 'Finish or retry the current action first.', INPUT: 'Check the report and try again.',
+    CONFLICT: 'The ' + content + ' or report changed. Refresh before retrying.',
+    UNKNOWN: 'The action may have worked. Retry the same action to check.',
+    UNAVAILABLE: 'This ' + content + ' report is unavailable.' };
+  const fail = name => Object.assign(new Error(messages[name]), { code: prefix + '_' + name });
+  const request = createPublicCardRequest(options, { route: '/api/community/' + (comePlay ? 'come-play-reports' : 'introduction-reports'), prefix, messages,
+    resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'] });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     function read(data, fields, expectedId) {
@@ -33,16 +44,24 @@ export function createIntroductionReportRequest(options) {
       return report;
     }
     return { ...handle,
+      ...(comePlay ? { context(id) {
+        if (!comePlayId(id)) throw fail('INPUT');
+        return call('context', { comePlayId: id }, data => {
+          if (!exact(data, ['card', 'publicationRevision', 'canReport']) || !revision(data.publicationRevision)
+            || typeof data.canReport !== 'boolean') throw fail('UNAVAILABLE');
+          validateComePlayCard(data.card, id);
+        });
+      } } : {}),
       submit(body) {
-        if (!exact(body, ['introductionId', 'publicationRevision', 'reason', 'requestId']) || !introductionId(body.introductionId)
+        if (!exact(body, [sourceField, 'publicationRevision', 'reason', 'requestId']) || !sourceId(body[sourceField])
           || !revision(body.publicationRevision) || !reason(body.reason) || !requestId(body.requestId)) throw fail('INPUT');
         return call('submit', body, data => read(data, ['reportId']), true);
       },
       detail(id) {
         if (!reportId(id)) throw fail('INPUT');
         return call('detail', { reportId: id }, data => {
-          const report = read(data, ['reportId', 'introductionId', 'publicationRevision', 'reason', 'submittedAt', 'state'], id);
-          if (!introductionId(report.introductionId) || !revision(report.publicationRevision) || !reason(report.reason)
+          const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state'], id);
+          if (!sourceId(report[sourceField]) || !revision(report.publicationRevision) || !reason(report.reason)
             || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)) throw fail('UNAVAILABLE');
         });
       },
@@ -57,3 +76,5 @@ export function createIntroductionReportRequest(options) {
     };
   } };
 }
+export const createIntroductionReportRequest = options => createReportRequest(options, false);
+export const createComePlayReportRequest = options => createReportRequest(options, true);

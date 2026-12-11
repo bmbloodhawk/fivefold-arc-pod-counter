@@ -6,7 +6,9 @@ import { createRealtimeServer } from '../src/app.js';
 import { Competitions } from '../src/competitions.js';
 import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { comePlayHiddenBy, comePlayPath } from '../src/public-come-play.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
 
 const base = '/api/community/come-play';
 const title = 'Fictional Saturday Commander';
@@ -221,6 +223,91 @@ test('a linked tournament uses its exact published announcement and keeps ordina
   assert.deepEqual(await list(), [meetup]);
   assert.deepEqual(expectStatus(await server.request(base + '/withdraw', { body: { id, expectedRevision: 1 } })), { id, revision: 2 });
   assert.deepEqual(expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: meetup.id } })), { card: meetup });
+});
+
+test('mounted announcement reports authorize exact Hide and retain reporter-only cleanup while off', async t => {
+  const f = await fixture(t), reports = '/api/community/come-play-reports';
+  const disabled = await f.mount();
+  const off = await disabled.request(reports + '/submit', { subject: 'guest', body: {} });
+  expectStatus(off, 404);
+  assert.equal(disabled.verificationCount(), 0);
+  const server = await f.mount({ publicComePlayReportTestManifest: { accounts: f.manifest.accounts } });
+  const grantPath = 'account-history/come-play-report-grants-v1/' + f.accounts.admin + '.json';
+  const grant = { scope: 'public-come-play', revision: 1, active: true };
+  await f.store.update(grantPath, () => grant);
+  const observations = () => f.registry.resolvePublished(f.plan.podId, f.plan.planId, undefined, true);
+  const source = await observations();
+  const published = await publish(server, f.plan, await preview(server, f.plan));
+  const comePlayId = published.card.id;
+  const post = (operation, subject, body) => server.request(reports + '/' + operation, { subject, body });
+  const context = expectStatus(await post('context', 'guest', { comePlayId }));
+  assert.deepEqual(context, { card: published.card, publicationRevision: published.revision, canReport: true });
+  assert.deepEqual(expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: comePlayId } })), { card: published.card });
+  const report = { comePlayId, publicationRevision: context.publicationRevision, reason: 'spam', requestId: 'fixture_report_old_card' };
+  expectStatus(await post('submit', 'host', report), 403);
+  expectStatus(await post('submit', 'guest', { ...report, publicationRevision: 2 }), 409);
+  const first = expectStatus(await post('submit', 'guest', report)).report.reportId;
+  expectStatus(await post('detail', 'host', { reportId: first }), 403);
+  expectStatus(await server.request(base + '/withdraw', { body: { id: comePlayId, expectedRevision: published.revision } }));
+  expectStatus(await post('decide', 'admin', { reportId: first, action: 'hide', requestId: 'fixture_never_hide_old' }), 409);
+  expectStatus(await post('decide', 'admin', { reportId: first, action: 'decline', requestId: 'fixture_decline_old' }));
+
+  const republished = await publish(server, f.plan, await preview(server, f.plan));
+  const next = { ...report, publicationRevision: republished.revision, requestId: 'fixture_report_live_card' };
+  const { reportId } = expectStatus(await post('submit', 'guest', next)).report;
+  assert.deepEqual(expectStatus(await post('submit', 'guest', next)), { report: { reportId } });
+  const detail = expectStatus(await post('detail', 'admin', { reportId })).report;
+  assert.deepEqual(detail, { reportId, comePlayId, publicationRevision: republished.revision, reason: 'spam', submittedAt: now(), state: 'open' });
+  await f.store.update(grantPath, () => ({ ...grant, revision: 2, active: false }));
+  expectStatus(await post('decide', 'admin', { reportId, action: 'hide', requestId: 'fixture_report_hide' }), 403);
+  await f.store.update(grantPath, () => ({ ...grant, revision: 3 }));
+  const hide = { reportId, action: 'hide', requestId: 'fixture_report_hide' };
+  const update = f.store.update.bind(f.store);
+  let lost = false;
+  f.store.update = async (key, ...args) => {
+    const saved = await update(key, ...args);
+    if (!lost && key === comePlayPath(comePlayId) && comePlayHiddenBy(saved, reportId, republished.revision)) {
+      lost = true;
+      throw new Error('lost announcement Hide acknowledgement');
+    }
+    return saved;
+  };
+  expectStatus(await post('decide', 'admin', hide), 503);
+  assert.equal(lost, true);
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: comePlayId } }), 404);
+  const pendingPreview = await preview(server, f.plan);
+  expectStatus(await server.request(base + '/publish', { body: {
+    ...f.plan, expectedRevision: pendingPreview.expectedRevision, previewDigest: pendingPreview.previewDigest,
+  } }), 409);
+  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(expectStatus(await post('decide', 'admin', hide)), { report: { reportId, state: 'hidden' } });
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: comePlayId } }), 404);
+  expectStatus(await server.request(base + '/withdraw', { body: { id: comePlayId, expectedRevision: republished.revision } }), 409);
+  assert.deepEqual((await observations()).entry, source.entry);
+
+  const exportHeaders = { accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION };
+  const personal = async subject => {
+    const result = await disabled.request('/api/account/export', { subject, headers: exportHeaders });
+    assert.equal(result.status, 200, result.raw);
+    return result.data.export.preferences.publicComePlayReports;
+  };
+  assert.deepEqual((await personal('guest')).find(row => row.reportId === reportId), { ...detail, state: 'hidden' });
+  assert.equal(await personal('host'), undefined);
+  const later = await publish(server, f.plan, await preview(server, f.plan));
+  const different = expectStatus(await post('submit', 'admin', { ...report, publicationRevision: later.revision, requestId: 'fixture_report_later_card' })).report.reportId;
+  const erase = async (subject, deletionId) => {
+    const body = { targetAccountId: f.accounts[subject], deletionId };
+    for (let attempt = 0; attempt < 24; attempt++) {
+      const deleted = await disabled.request('/api/account', { subject, method: 'DELETE', body });
+      if (deleted.status === 204) return;
+      expectStatus(deleted, 503);
+    }
+    assert.fail('account erasure did not finish within the fixture bound');
+  };
+  await erase('guest', 'a745d33b-c250-4ecd-a1de-fdca23e0d488');
+  expectStatus(await post('detail', 'admin', { reportId }), 404);
+  assert.deepEqual((await personal('admin')).map(entry => entry.reportId), [different]);
+  await erase('host', '7aecc789-a6aa-4db5-a1de-ddcd50fbb881');
+  assert.equal(await personal('admin'), undefined);
 });
 
 test('a disabled Come play manifest leaves existing competition and account routes available', async t => {

@@ -68,7 +68,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
-    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'playing-now', 'introduction-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) return;
+    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -179,8 +179,8 @@ export function createCompetitionHub(adapter) {
       bind('#hubSignIn', () => { beforeSignIn?.(); signInThen(resume); });
       return false;
     }
-    if (kind === 'playing-now' || kind === 'introduction-report') {
-      const report = kind === 'introduction-report';
+    if (['playing-now', 'introduction-report', 'come-play-report'].includes(kind)) {
+      const report = kind !== 'playing-now';
       draw(report ? 'Sign in to review a report' : 'Sign in for Playing Now',
         (report ? '<p>Sign in with your saved profile to open this report.</p>' : '<p>Sign in with your saved profile to open this status.</p>') + button('hubSignIn', 'Sign in', true));
       bind('#hubSignIn', () => { beforeSignIn?.(); signInThen(resume); });
@@ -405,6 +405,7 @@ export function createCompetitionHub(adapter) {
   async function publicLinkScreen(surface, reference, opener) {
     const [title, rootId, mount, queueLink] = {
       'introduction-report': ['Report review', 'introductionReportSurface', adapter.mountIntroductionReport, adapter.queueIntroductionReportForSignIn],
+      'come-play-report': ['Report review', 'comePlayReportSurface', adapter.mountComePlayReport, adapter.queueComePlayReportForSignIn],
       'playing-now': ['Playing Now', 'playingNowSurface', adapter.mountPlayingNow, adapter.queuePlayingNowForSignIn],
       'come-play': ['Come-play card', 'comePlaySurface', adapter.mountPublicComePlay, adapter.queuePublicComePlayForSignIn],
       'come-play-browse': ['Come Play', 'comePlayBrowseSurface', adapter.mountComePlayBrowse],
@@ -1406,7 +1407,7 @@ export function createCompetitionHub(adapter) {
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
   dialog.addEventListener('cancel', event => {
-    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'playing-now', 'introduction-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) { event.preventDefault(); return; }
+    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) { event.preventDefault(); return; }
     retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
   });
   dialog.addEventListener('close', () => {
@@ -1419,7 +1420,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1505,12 +1506,17 @@ export function createCompetitionHub(adapter) {
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the report link.'); return; }
       void run(() => publicLinkScreen('introduction-report', reference));
     },
+    openComePlayReport: reference => {
+      if (conversation?.canClose?.() === false) return;
+      if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the report link.'); return; }
+      void run(() => publicLinkScreen('come-play-report', reference));
+    },
     openExternalAttendance: reference => {
       if (conversation?.canClose?.() === false) return;
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the meetup invitation.'); return; }
       void run(() => publicLinkScreen('external-attendance', reference));
     },
-    retireComePlay: () => { if (['come-play', 'come-play-browse'].includes(conversation?.surface) || conversation?.hasComePlay?.()) retireConversation(); },
+    retireComePlay: () => { if (['come-play', 'come-play-browse', 'come-play-report'].includes(conversation?.surface) || conversation?.hasComePlay?.()) retireConversation(); },
     retirePlayingNow: () => { if (conversation?.surface === 'playing-now') retireConversation(); },
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireIntroductionReport: () => { if (conversation?.surface === 'introduction-report') retireConversation(); },

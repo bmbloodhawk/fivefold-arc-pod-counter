@@ -7,6 +7,7 @@ export const comePlayShape = (value, fields) => value && typeof value === 'objec
   && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
 export const comePlayDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export const comePlayId = value => typeof value === 'string' && /^come_play_[a-f0-9]{64}$/.test(value);
+export const comePlayReportId = value => typeof value === 'string' && /^come_play_report_[a-f0-9]{64}$/.test(value);
 export const comePlayPod = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
 export const comePlayPlan = value => typeof value === 'string' && /^plan_[a-f0-9]{64}$/.test(value);
 export const comePlayAccount = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -19,6 +20,12 @@ const closed = Object.freeze({ schemaVersion: 1, state: 'closed' });
 const referenceFields = ['kind', 'podId', 'ownerId', 'planId', 'planRevision', 'memberId', 'identityId', 'membershipEpoch'];
 const metadataFields = ['schemaVersion', 'state', 'reference', 'revision', 'published', 'lastIntent', 'projectionDigest'];
 const ownedFields = ['kind', 'id', 'podId', 'planId', 'planRevision', 'revision', 'published'];
+const hiddenIntent = (reportId, revision) => digest(['come-play-report-hide', reportId, revision]);
+const settledHide = (id, revision) => digest(['come-play-report-settled', id, revision]);
+export const comePlayHiddenBy = (point, reportId, revision) => point?.state === 'active' && !point.published
+  && point.revision === revision + 1 && point.lastIntent === hiddenIntent(reportId, revision);
+const pendingHide = (point, id) => point?.state === 'active' && !point.published
+  && point.lastIntent !== digest(['withdraw', id, point.revision - 1]) && point.lastIntent !== settledHide(id, point.revision);
 
 export function comePlayCaption(value) {
   try { return cleanText(value, 'Public venue caption', 80) === value && !/[\p{Cc}\p{Cf}]/u.test(value); }
@@ -71,7 +78,7 @@ export class PublicComePlay {
       const saved = await this.store.update(path, raw => {
         const current = decode(raw, id);
         if (isDeepStrictEqual(current, next)) return raw;
-        if (current?.state === 'closed' || (current?.revision ?? 0) !== expectedRevision) throw comePlayError('CONFLICT', 409);
+        if (current?.state === 'closed' || (current?.revision ?? 0) !== expectedRevision || pendingHide(current, id)) throw comePlayError('CONFLICT', 409);
         return next;
       });
       if (!isDeepStrictEqual(decode(saved, id), next)) throw comePlayError('SAVE_UNKNOWN');
@@ -80,6 +87,33 @@ export class PublicComePlay {
       if (cause?.code?.startsWith('COME_PLAY_')) throw cause;
       throw comePlayError('SAVE_UNKNOWN');
     }
+  }
+  async hide(id, previous, reportId, beforeWrite) {
+    if (!comePlayReportId(reportId) || previous?.state !== 'active' || !previous.published || previous.revision >= Number.MAX_SAFE_INTEGER) {
+      throw comePlayError('CONFLICT', 409);
+    }
+    const next = { ...previous, published: false, revision: previous.revision + 1, lastIntent: hiddenIntent(reportId, previous.revision) };
+    const saved = await this.store.update(comePlayPath(id), raw => {
+      const current = decode(raw, id);
+      if (isDeepStrictEqual(current, next)) return raw;
+      if (!isDeepStrictEqual(current, previous)) throw comePlayError('CONFLICT', 409);
+      return next;
+    }, { beforeWrite });
+    if (!isDeepStrictEqual(decode(saved, id), next)) throw comePlayError('SAVE_UNKNOWN');
+  }
+  async settleReport(id, owner, reportId, revision, fence = false) {
+    if (!comePlayReportId(reportId) || !comePlayAccount(owner) || !comePlayRevision(revision) || revision < 1) throw comePlayError();
+    const canFence = current => fence && current?.state === 'active' && current.published && current.revision === revision;
+    const saved = await this.store.update(comePlayPath(id), raw => {
+      const current = decode(raw, id);
+      if (current?.state !== 'active') return raw;
+      if (current.reference.ownerId !== owner) throw comePlayError();
+      if (comePlayHiddenBy(current, reportId, revision)) return { ...raw, lastIntent: settledHide(id, current.revision) };
+      if (canFence(current) && current.revision < Number.MAX_SAFE_INTEGER) return { ...raw, revision: current.revision + 1 };
+      return raw;
+    });
+    const current = decode(saved, id);
+    if (comePlayHiddenBy(current, reportId, revision) || canFence(current) && current.revision < Number.MAX_SAFE_INTEGER) throw comePlayError('SAVE_UNKNOWN');
   }
   async erase(reference) {
     const id = comePlayIdFor(reference);

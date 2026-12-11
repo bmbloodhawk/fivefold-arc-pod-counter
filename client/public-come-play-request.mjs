@@ -15,7 +15,7 @@ const caption = value => typeof value === 'string' && value.length > 0 && Array.
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function source(value) { return typeof value.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)
   && typeof value.planId === 'string' && /^plan_[a-f0-9]{64}$/.test(value.planId) && Number.isInteger(value.planRevision) && value.planRevision >= 1 && value.planRevision <= 128; }
-function card(value, expectedId) {
+export function validateComePlayCard(value, expectedId) {
   const tournament = Object.hasOwn(value ?? {}, 'kind');
   if (!exact(value, ['id', 'title', 'startsAt', 'timeZone', ...(Object.hasOwn(value ?? {}, 'venueCaption') ? ['venueCaption'] : []),
     ...(tournament ? ['kind'] : [])])
@@ -42,12 +42,12 @@ export function createPublicComePlayRequest(options) {
       return call(operation, body, data => {
         if (!exact(data, publish ? ['card', 'revision'] : ['card', 'expectedRevision', 'previewDigest'])
           || publish && data.revision !== body.expectedRevision + 1 || !publish && (!revision(data.expectedRevision) || !digest(data.previewDigest))) throw fail('UNAVAILABLE');
-        card(data.card);
+        validateComePlayCard(data.card);
       }, publish);
     };
     return { ...handle,
       preview: input => planCall('preview', input), publish: input => planCall('publish', input),
-      read: identifier => { if (!id(identifier)) return Promise.reject(fail('INPUT')); return call('open', { id: identifier }, data => { if (!exact(data, ['card'])) throw fail('UNAVAILABLE'); card(data.card, identifier); }); },
+      read: identifier => { if (!id(identifier)) return Promise.reject(fail('INPUT')); return call('open', { id: identifier }, data => { if (!exact(data, ['card'])) throw fail('UNAVAILABLE'); validateComePlayCard(data.card, identifier); }); },
       withdraw: input => {
         const body = structuredClone(input); if (!exact(body, ['id', 'expectedRevision']) || !id(body.id) || !revision(body.expectedRevision) || body.expectedRevision < 1) return Promise.reject(fail('INPUT'));
         return call('withdraw', body, data => { if (!exact(data, ['id', 'revision']) || data.id !== body.id || data.revision !== body.expectedRevision + 1) throw fail('UNAVAILABLE'); }, true);
@@ -64,7 +64,7 @@ export function createComePlayBrowseRequest(options) {
       if (!nearbyFixtureAreas.some(row => row.id === areaId)) throw fail('INPUT');
       return call('list', { areaId }, data => {
         if (!exact(data, ['areaId', 'cards']) || data.areaId !== areaId || !Array.isArray(data.cards) || data.cards.length > 8) throw fail('UNAVAILABLE');
-        data.cards.forEach(item => card(item));
+        data.cards.forEach(item => validateComePlayCard(item));
         if (new Set(data.cards.map(item => item.id)).size !== data.cards.length) throw fail('UNAVAILABLE');
       });
     } };
