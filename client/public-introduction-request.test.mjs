@@ -28,3 +28,35 @@ test('public read rejects private/extra fields and account-target errors retire 
   f.respond(() => new Response(JSON.stringify({ error: { code: 'ACCOUNT_TARGET_CHANGED', message: 'Changed' } }), { status: 409 }));
   await assert.rejects(handle.profile(), { code: 'INTRODUCTION_STALE' }); assert.equal(handle.isCurrent(), false);
 });
+
+test('Follow POST freezes the exact target, publication, revision and request ID across unknown retry', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  await handle.followCapability(); assert.equal(f.calls.at(-1).path, '/api/community/follows/capability');
+  const body = { introductionId: id, expectedRevision: 0, publicationRevision: 3, requestId: 'follow_fixture_1' }; let lose = true;
+  f.respond(() => { if (lose) { lose = false; throw new Error('lost ACK'); } return new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { state: { introductionId: id, revision: 1, following: false } } })); });
+  await assert.rejects(handle.follow(body), { code: 'INTRODUCTION_UNKNOWN' }); body.publicationRevision = 4; body.requestId = 'different_fixture_1';
+  assert.equal((await handle.retry()).state.following, false);
+  assert.equal(f.calls.at(-1).path, '/api/community/follows/follow'); assert.equal(f.calls.at(-1).init.method, 'POST');
+  assert.equal(f.calls.at(-1).init.body, f.calls.at(-2).init.body); assert.equal(JSON.parse(f.calls.at(-1).init.body).publicationRevision, 3);
+});
+test('Following accepts a bounded empty page with a cursor and rejects private or duplicate card fields', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { cards: [], nextCursor: 'fixture_opaque_cursor' } })));
+  assert.deepEqual(await handle.following(), { cards: [], nextCursor: 'fixture_opaque_cursor' });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { limit: 12, cursor: null });
+  const introduction = { introductionId: id, publicationRevision: 1, displayName: 'Mira', introduction: '', locationLabel: '' };
+  for (const cards of [[{ introductionId: id, revision: 1, following: true, introduction, publisherId: 'acct_private' }],
+    Array(2).fill({ introductionId: id, revision: 1, following: true, introduction })]) {
+    f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { cards, nextCursor: null } })));
+    await assert.rejects(handle.following(), { code: 'INTRODUCTION_UNAVAILABLE' });
+  }
+});
+test('Follow conflict is definitive and Unfollow sends no publication revision', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  f.respond(() => new Response(JSON.stringify({ error: { code: 'FOLLOW_CONFLICT', message: 'Changed' } }), { status: 409 }));
+  await assert.rejects(handle.follow({ introductionId: id, expectedRevision: 0, publicationRevision: 1, requestId: 'follow_fixture_1' }), { code: 'INTRODUCTION_CONFLICT' });
+  assert.equal(handle.hasUncertain(), false);
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { state: { introductionId: id, revision: 2, following: false } } })));
+  await handle.unfollow({ introductionId: id, expectedRevision: 1, requestId: 'unfollow_fixture_1' });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { introductionId: id, expectedRevision: 1, requestId: 'unfollow_fixture_1' });
+});

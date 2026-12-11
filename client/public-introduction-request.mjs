@@ -14,6 +14,14 @@ function profile(value) {
   if (!exact(value, ['introductionId', 'revision', ...desiredFields]) || !id(value.introductionId) || !integer(value.revision)
     || typeof value.published !== 'boolean' || !fields(value) || value.published && !value.displayName) throw fail('INTRODUCTION_UNAVAILABLE');
 }
+function publicIntroduction(row, expectedId) {
+  if (!exact(row, ['introductionId', 'publicationRevision', 'displayName', 'introduction', 'locationLabel']) || !id(row.introductionId)
+    || expectedId && row.introductionId !== expectedId || !integer(row.publicationRevision) || row.publicationRevision < 1 || !fields(row) || !row.displayName) throw fail('INTRODUCTION_UNAVAILABLE');
+}
+function followState(row, expectedId) {
+  if (!exact(row, ['introductionId', 'revision', 'following']) || row.introductionId !== expectedId || !integer(row.revision)
+    || typeof row.following !== 'boolean' || row.following && row.revision < 1) throw fail('INTRODUCTION_UNAVAILABLE');
+}
 export function parseIntroductionFragment(hash) {
   if (typeof hash !== 'string' || hash.length > 150) return null;
   const params = new URLSearchParams(hash.replace(/^#/, '')), value = params.get('introduction');
@@ -32,15 +40,16 @@ export function createPublicIntroductionRequest({ getAccountAccess, isAccountAcc
     try {
       const token = await getAccountToken(state.lease); check(state); if (typeof token !== 'string' || !token.trim()) { close(state); throw fail('INTRODUCTION_AUTH'); }
       sent = true;
-      const response = await fetchImpl('/api/community/introductions/' + call.operation, { method: call.method, signal: state.controller.signal,
+      const response = await fetchImpl('/api/community/' + (call.follow ? 'follows/' : 'introductions/') + call.operation, { method: call.method, signal: state.controller.signal,
         cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', headers: { authorization: 'Bearer ' + token,
           'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}) }, ...(call.body ? { body: call.body } : {}) });
       check(state); const raw = await response.text(); check(state); if (raw.length > 16384) throw fail('INTRODUCTION_UNAVAILABLE'); const value = JSON.parse(raw);
       if (!response.ok) {
         const code = exact(value, ['error']) && exact(value.error, ['code', 'message']) ? value.error.code : null;
-        const known = new Set(['INTRODUCTION_INPUT', 'INTRODUCTION_FORBIDDEN', 'INTRODUCTION_CONFLICT', 'INTRODUCTION_UNAVAILABLE', 'INTRODUCTION_STORAGE', 'INTRODUCTION_SAVE_UNKNOWN', 'INTRODUCTION_RATE_LIMIT', 'ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_UNAVAILABLE', 'ACCOUNT_INPUT', 'INVALID_JSON', 'BODY_TOO_LARGE']);
+        const known = new Set(['INTRODUCTION_INPUT', 'INTRODUCTION_FORBIDDEN', 'INTRODUCTION_CONFLICT', 'INTRODUCTION_UNAVAILABLE', 'INTRODUCTION_STORAGE', 'INTRODUCTION_SAVE_UNKNOWN', 'INTRODUCTION_RATE_LIMIT', 'ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_UNAVAILABLE', 'ACCOUNT_INPUT', 'INVALID_JSON', 'BODY_TOO_LARGE',
+          'FOLLOW_INPUT', 'FOLLOW_FORBIDDEN', 'FOLLOW_CONFLICT', 'FOLLOW_UNAVAILABLE', 'FOLLOW_STORAGE', 'FOLLOW_SAVE_UNKNOWN', 'FOLLOW_RATE_LIMIT', 'GROUP_REGISTRY_INPUT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT', 'GROUP_REGISTRY_STORAGE']);
         definitive = known.has(code) && response.status >= 400 && response.status < 500;
-        if (call.operation === 'capability' && response.status === 404 && code === 'INTRODUCTION_UNAVAILABLE') return null;
+        if (call.operation === 'capability' && response.status === 404 && ['INTRODUCTION_UNAVAILABLE', 'FOLLOW_UNAVAILABLE'].includes(code)) return null;
         if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED'].includes(code)) { close(state); throw fail(code === 'ACCOUNT_AUTH_REQUIRED' ? 'INTRODUCTION_AUTH' : 'INTRODUCTION_STALE'); }
         throw fail(response.status === 409 ? 'INTRODUCTION_CONFLICT' : 'INTRODUCTION_UNAVAILABLE');
       }
@@ -60,15 +69,36 @@ export function createPublicIntroductionRequest({ getAccountAccess, isAccountAcc
     if (lease?.status !== 'authorized' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(lease.targetAccountId) || !lease.sessionKey
       || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(integer)) throw fail('INTRODUCTION_AUTH');
     const state = { lease, pinned: Object.fromEntries(leaseFields.map(key => [key, lease[key]])), controller: new AbortController(), attempt: null, busy: false }; active = state;
-    const call = (operation, method = 'GET', body, validate) => dispatch(state, Object.freeze({ operation, method, ...(body ? { body: JSON.stringify(structuredClone(body)) } : {}), mutation: method === 'PUT', validate }));
+    const call = (operation, method = 'GET', body, validate, follow = false) => dispatch(state, Object.freeze({ operation, method, ...(body ? { body: JSON.stringify(structuredClone(body)) } : {}), mutation: method === 'PUT' || follow && ['follow', 'unfollow'].includes(operation), validate, follow }));
     const own = data => { if (!exact(data, ['profile'])) throw fail('INTRODUCTION_UNAVAILABLE'); profile(data.profile); };
+    const changeFollow = (operation, input) => {
+      const body = structuredClone(input);
+      if (!exact(body, ['introductionId', 'requestId', 'expectedRevision', ...(operation === 'follow' ? ['publicationRevision'] : [])]) || !id(body.introductionId)
+        || !integer(body.expectedRevision) || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.requestId)
+        || operation === 'follow' && (!integer(body.publicationRevision) || body.publicationRevision < 1)) return Promise.reject(fail('INTRODUCTION_INPUT'));
+      return call(operation, 'POST', body, data => { if (!exact(data, ['state'])) throw fail('INTRODUCTION_UNAVAILABLE'); followState(data.state, body.introductionId); }, true);
+    };
     return { opened: call('capability'), isCurrent: () => current(state), close: () => close(state), hasUncertain: () => !!state.attempt,
       profile: () => call('profile', 'GET', undefined, own),
+      followCapability: () => call('capability', 'GET', undefined, undefined, true),
+      followState: introductionId => { if (!id(introductionId)) return Promise.reject(fail('INTRODUCTION_INPUT')); return call('state', 'POST', { introductionId }, data => { if (!exact(data, ['state'])) throw fail('INTRODUCTION_UNAVAILABLE'); followState(data.state, introductionId); }, true); },
+      follow: input => changeFollow('follow', input), unfollow: input => changeFollow('unfollow', input),
+      following: (cursor = null) => {
+        if (cursor !== null && (typeof cursor !== 'string' || cursor.length > 512)) return Promise.reject(fail('INTRODUCTION_INPUT'));
+        return call('saved', 'POST', { limit: 12, cursor }, data => {
+          if (!exact(data, ['cards', 'nextCursor']) || !Array.isArray(data.cards) || data.cards.length > 12 || data.nextCursor !== null && (typeof data.nextCursor !== 'string' || data.nextCursor.length > 512)) throw fail('INTRODUCTION_UNAVAILABLE');
+          const seen = new Set();
+          for (const card of data.cards) {
+            if (!exact(card, ['introductionId', 'revision', 'following', 'introduction']) || !id(card.introductionId) || seen.has(card.introductionId)
+              || !integer(card.revision) || card.revision < 1 || card.following !== true) throw fail('INTRODUCTION_UNAVAILABLE');
+            publicIntroduction(card.introduction, card.introductionId); seen.add(card.introductionId);
+          }
+        }, true);
+      },
       save: input => { const body = structuredClone(input); if (!exact(body, ['expectedRevision', ...desiredFields]) || !integer(body.expectedRevision) || typeof body.published !== 'boolean' || !fields(body)) return Promise.reject(fail('INTRODUCTION_INPUT'));
         return call('profile', 'PUT', body, data => { own(data); if (![body.expectedRevision, body.expectedRevision + 1].includes(data.profile.revision) || desiredFields.some(key => data.profile[key] !== body[key])) throw fail('INTRODUCTION_UNAVAILABLE'); }); },
       read: introductionId => { if (!id(introductionId)) return Promise.reject(fail('INTRODUCTION_INPUT')); return call('open', 'POST', { introductionId }, data => {
-        const row = data?.introduction; if (!exact(data, ['introduction']) || !exact(row, ['introductionId', 'publicationRevision', 'displayName', 'introduction', 'locationLabel'])
-          || row.introductionId !== introductionId || !integer(row.publicationRevision) || row.publicationRevision < 1 || !fields(row) || !row.displayName) throw fail('INTRODUCTION_UNAVAILABLE');
+        if (!exact(data, ['introduction'])) throw fail('INTRODUCTION_UNAVAILABLE'); publicIntroduction(data.introduction, introductionId);
       }); },
       retry: () => { check(state); if (!state.attempt) throw fail('INTRODUCTION_INPUT'); return dispatch(state, state.attempt, true); },
     };
