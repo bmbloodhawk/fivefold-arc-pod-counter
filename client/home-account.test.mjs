@@ -39,7 +39,7 @@ function accountFixture(t, providerSignOut = async () => {}) {
     privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
     nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
     introductionProbeEpoch: 0, introductionHomeProbe: null, pendingIntroductionLink: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
-    introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} },
+    introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} }, nearbyPodReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
     comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
     playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},

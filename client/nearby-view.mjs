@@ -6,12 +6,14 @@ const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Satur
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
+export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
+  isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
-  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView, reportProbe;
-  let filtersExpanded = false, reportEnabled = false;
+  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
+  let filtersExpanded = false;
+  const reportProbes = new Set(), reportEnabled = new Set();
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -144,11 +146,12 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
               actions.append(challenge, block);
             } else actions.append(challenge);
           }
-          if (type === 'player' && mountPlayerReport) {
+          const mountReport = type === 'player' ? mountPlayerReport : mountPodReport;
+          if (mountReport) {
             const source = { areaId, listingId: row.listingId, publicationRevision: row.publicationRevision };
-            const report = button('Report', () => showChild(view, report, options => mountPlayerReport({ ...options, source })), 'secondary-action');
-            report.dataset.nearbyReport = 'true';
-            report.hidden = !reportEnabled;
+            const report = button('Report', () => showChild(view, report, options => mountReport({ ...options, source })), 'secondary-action');
+            report.dataset.nearbyReport = type;
+            report.hidden = !reportEnabled.has(type);
             actions.append(report);
           }
           if (actions.children.length) card.append(actions);
@@ -398,24 +401,34 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     status.textContent = uncertain ? 'A request may already have worked. Retry it, or discard this device’s draft and close.' : 'Your unsent draft is still here. Use Back to keep it, or discard it and close.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; release(); closeChild(); reportProbe?.close(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
+  function close() {
+    if (closed) return;
+    closed = true; readEpoch++; release(); closeChild();
+    for (const probe of reportProbes) probe.close();
+    publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove();
+  }
   async function revealPods() {
     try {
       const capability = await handle.podCapability();
-      if (current() && capability?.enabled === true) pods.hidden = false;
+      if (current() && capability?.enabled === true) {
+        pods.hidden = false;
+        void revealReports('pod', probePodReport);
+      }
     } catch { /* Keep Pods hidden when their capability check fails. */ }
   }
-  async function revealReports() {
-    if (!probePlayerReport) return;
+  async function revealReports(type, openProbe) {
+    if (!openProbe) return;
+    let probe;
     try {
-      reportProbe = probePlayerReport();
-      const capability = await reportProbe.opened;
+      probe = openProbe();
+      reportProbes.add(probe);
+      const capability = await probe.opened;
       if (current() && capability?.enabled === true) {
-        reportEnabled = true;
-        for (const button of content.querySelectorAll('[data-nearby-report]')) button.hidden = false;
+        reportEnabled.add(type);
+        for (const button of content.querySelectorAll('[data-nearby-report="' + type + '"]')) button.hidden = false;
       }
     } catch { /* Keep reporting hidden when its capability check fails. */ }
-    finally { reportProbe?.close(); reportProbe = undefined; }
+    finally { probe?.close(); reportProbes.delete(probe); }
   }
   const ready = (async () => {
     try {
@@ -426,7 +439,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled;
       const initialList = showList();
       void revealPods();
-      void revealReports();
+      void revealReports('player', probePlayerReport);
       await initialList;
       if (current()) nav.hidden = false;
     } catch (error) { if (current()) { status.textContent = error.message; onUnavailable?.(error.code); } }

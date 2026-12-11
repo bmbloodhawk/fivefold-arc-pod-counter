@@ -7,7 +7,7 @@ import { parseCompetitionFragment } from './competition-model.mjs';
 import { parseIntroductionFragment } from './public-introduction-request.mjs';
 import { parseComePlayFragment } from './public-come-play-request.mjs';
 import { parsePlayingNowFragment } from './playing-now-request.mjs';
-import { parseComePlayReportFragment, parseIntroductionReportFragment, parseNearbyPlayerReportFragment } from './public-introduction-report-request.mjs';
+import { parseComePlayReportFragment, parseIntroductionReportFragment, parseNearbyPlayerReportFragment, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs';
 import { parseExternalAttendanceFragment } from './external-attendance-request.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
@@ -67,7 +67,7 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
   };
   const context = createContext({
     URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, parseComePlayFragment, parsePlayingNowFragment,
-    parseIntroductionReportFragment, parseComePlayReportFragment, parseNearbyPlayerReportFragment, parseExternalAttendanceFragment,
+    parseIntroductionReportFragment, parseComePlayReportFragment, parseNearbyPlayerReportFragment, parseNearbyPodReportFragment, parseExternalAttendanceFragment,
     location: { search, hash, pathname: '/' }, transport, state: null,
     pendingIntroductionLink: null, startupIntroductionPending: false,
     history: { replaceState() {} }, openPendingIntroduction() {},

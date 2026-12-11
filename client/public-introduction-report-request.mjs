@@ -8,6 +8,7 @@ const comePlayId = value => typeof value === 'string' && /^come_play_[a-f0-9]{64
 const comePlayReportId = value => typeof value === 'string' && /^come_play_report_[a-f0-9]{64}$/.test(value);
 const nearbyListingId = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
 const nearbyReportId = value => typeof value === 'string' && /^nearby_player_report_[a-f0-9]{64}$/.test(value);
+const nearbyPodReportId = value => typeof value === 'string' && /^nearby_pod_report_[a-f0-9]{64}$/.test(value);
 const areaId = value => typeof value === 'string' && value.length <= 64 && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value > 0;
@@ -30,6 +31,11 @@ export function parseNearbyPlayerReportFragment(hash) {
   return match ? Object.freeze({ reportId: match[1], kind: 'nearby-player-report' }) : null;
 }
 
+export function parseNearbyPodReportFragment(hash) {
+  const match = typeof hash === 'string' && /^#nearby-pod-report=(nearby_pod_report_[a-f0-9]{64})$/.exec(hash);
+  return match ? Object.freeze({ reportId: match[1], kind: 'nearby-pod-report' }) : null;
+}
+
 function projectIntroductionRecovery(data, response) {
   // The JSON stays compatible with clients using the earlier exact decoder.
   if (data.report?.introductionId && response.headers.get('x-introduction-report-can-finish-hide') === 'true') data.report.canFinishHide = true;
@@ -37,9 +43,10 @@ function projectIntroductionRecovery(data, response) {
 }
 
 function createReportRequest(options, kind) {
-  const comePlay = kind === 'come-play', nearby = kind === 'nearby-player';
+  const comePlay = kind === 'come-play', nearbyPod = kind === 'nearby-pod', nearby = nearbyPod || kind === 'nearby-player';
   const [prefix, content, route, sourceField, sourceId, reportId] = nearby
-    ? ['NEARBY_PLAYER_REPORT', 'Nearby listing', 'nearby/player-reports', 'listingId', nearbyListingId, nearbyReportId]
+    ? [nearbyPod ? 'NEARBY_POD_REPORT' : 'NEARBY_PLAYER_REPORT', 'Nearby listing', nearbyPod ? 'nearby/pod-reports' : 'nearby/player-reports',
+      'listingId', nearbyListingId, nearbyPod ? nearbyPodReportId : nearbyReportId]
     : comePlay ? ['COME_PLAY_REPORT', 'announcement', 'come-play-reports', 'comePlayId', comePlayId, comePlayReportId]
       : ['INTRODUCTION_REPORT', 'introduction', 'introduction-reports', 'introductionId', introductionId, introductionReportId];
   const messages = { AUTH: 'Sign in to use ' + content + ' reports.', STALE: 'Your account changed. Reopen the report.',
@@ -52,7 +59,8 @@ function createReportRequest(options, kind) {
   const { fetchImpl } = options;
   const transport = nearby ? { ...options, fetchImpl(path, init) {
     if (path !== base + '/detail') return fetchImpl(path, init);
-    return fetchImpl(path, { ...init, headers: { ...init.headers, 'x-nearby-player-report-representation': '2' } });
+    const representation = nearbyPod ? 'x-nearby-pod-report-representation' : 'x-nearby-player-report-representation';
+    return fetchImpl(path, { ...init, headers: { ...init.headers, [representation]: '2' } });
   } } : options;
   const request = createPublicCardRequest(transport, { route: base, prefix, messages,
     resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'],
@@ -118,3 +126,4 @@ function createReportRequest(options, kind) {
 export const createIntroductionReportRequest = options => createReportRequest(options, 'introduction');
 export const createComePlayReportRequest = options => createReportRequest(options, 'come-play');
 export const createNearbyPlayerReportRequest = options => createReportRequest(options, 'nearby-player');
+export const createNearbyPodReportRequest = options => createReportRequest(options, 'nearby-pod');

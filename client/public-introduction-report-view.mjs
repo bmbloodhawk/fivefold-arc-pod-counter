@@ -1,11 +1,15 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=6';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=7';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
-  'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE'].includes(error?.code);
+  'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE',
+  'NEARBY_POD_REPORT_AUTH', 'NEARBY_POD_REPORT_STALE'].includes(error?.code);
 
-export function mountIntroductionReport({ root, handle, source, reference, openIntroduction, comePlay = false, nearbyPlayer = false, isCurrent = () => true, onBack, onUnavailable }) {
-  const [kind, sourceField, route, fragment, unknown] = nearbyPlayer
-    ? ['listing', 'listingId', 'nearby/player-reports', '#nearby-player-report=', 'NEARBY_PLAYER_REPORT_UNKNOWN']
+export function mountIntroductionReport({ root, handle, source, reference, openIntroduction, comePlay = false, nearbyPlayer = false,
+  nearbyPod = false, isCurrent = () => true, onBack, onUnavailable }) {
+  const nearby = nearbyPlayer || nearbyPod;
+  const [kind, sourceField, route, fragment, unknown] = nearby
+    ? ['listing', 'listingId', nearbyPod ? 'nearby/pod-reports' : 'nearby/player-reports',
+      nearbyPod ? '#nearby-pod-report=' : '#nearby-player-report=', nearbyPod ? 'NEARBY_POD_REPORT_UNKNOWN' : 'NEARBY_PLAYER_REPORT_UNKNOWN']
     : comePlay ? ['announcement', 'comePlayId', 'come-play-reports', '#come-play-report=', 'COME_PLAY_REPORT_UNKNOWN']
       : ['introduction', 'introductionId', 'introduction-reports', '#introduction-report=', 'INTRODUCTION_REPORT_UNKNOWN'];
   const unavailable = 'This ' + kind + ' report is unavailable.';
@@ -67,7 +71,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       event.preventDefault();
       if (!Object.hasOwn(introductionReportReasons, selectedReason)) return;
       void write('submit', Object.freeze({ [sourceField]: source[sourceField], publicationRevision: source.publicationRevision,
-        ...(nearbyPlayer ? { areaId: source.areaId } : {}), reason: selectedReason, requestId: win.crypto.randomUUID() }));
+        ...(nearby ? { areaId: source.areaId } : {}), reason: selectedReason, requestId: win.crypto.randomUUID() }));
     });
     return form;
   }
@@ -111,18 +115,18 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
           body.append(card);
         } else body.append(node('p', 'The reported ' + kind + ' is unavailable.'));
         if (confirming) {
-          body.append(node('p', nearbyPlayer ? 'Hiding removes this listing from Nearby.' : comePlay
+          body.append(node('p', nearby ? 'Hiding removes this listing from Nearby.' : comePlay
             ? 'Hiding closes this public announcement.' : 'Hiding ends the reported publication and its current Follow links.'));
           const cancel = button('Cancel', back);
           actions.append(cancel, button('Confirm hide', () => decision('hide')));
         } else {
-          if (publication && (!nearbyPlayer || report.canHide)) actions.append(button('Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
+          if (publication && (!nearby || report.canHide)) actions.append(button('Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
           actions.append(button('Decline report', () => decision('decline')));
         }
       }
     }
     if (!pending) {
-      if (source) actions.append(button(nearbyPlayer ? 'Back to Nearby' : 'Back to ' + kind, back));
+      if (source) actions.append(button(nearby ? 'Back to Nearby' : 'Back to ' + kind, back));
       else if (available && !loading && !confirming && !receipt) actions.append(button('Refresh report', () => void load()));
     }
     if (actions.childElementCount) body.append(actions);
@@ -139,8 +143,8 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
         : report.canFinishHide ? 'A previous hide is pending.' : stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
       render();
       if (report.state !== 'open' || report.canFinishHide || report.hidePending) return;
-      if (nearbyPlayer || comePlay) {
-        const context = await handle.context(nearbyPlayer ? report.reportId : report.comePlayId);
+      if (nearby || comePlay) {
+        const context = await handle.context(nearby ? report.reportId : report.comePlayId);
         if (current() && context.publicationRevision === report.publicationRevision) publication = context.card;
       } else {
         reader = openIntroduction();
