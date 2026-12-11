@@ -127,11 +127,14 @@ export class AccountDeletion {
 
   async #observedReceipt(row, pendingByTarget = new Map()) {
     const current = receipt(row, this.#requireCleanup);
-    if (current.status !== 'complete' || !this.#retainedFollowPending) return current;
+    if (current.status !== 'complete' || !this.#retainedFollowPending && !this.history.hasRetainedIntroductionReports) return current;
     if (!pendingByTarget.has(row.targetAccountId)) {
       const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
-      pendingByTarget.set(row.targetAccountId, storage(() => this.#retainedFollowPending(fixed)).then(pending => {
-        if (typeof pending !== 'boolean') throw unavailable(); return pending;
+      pendingByTarget.set(row.targetAccountId, storage(async () => {
+        const retained = await Promise.all([this.#retainedFollowPending ? this.#retainedFollowPending(fixed) : false,
+          this.history.hasRetainedIntroductionReports ? this.history.hasRetainedIntroductionReports(fixed.targetAccountId) : false]);
+        if (!retained.every(value => typeof value === 'boolean')) throw unavailable();
+        return retained.some(Boolean);
       }));
     }
     return await pendingByTarget.get(row.targetAccountId) ? { ...current, step: 4, status: 'pending' } : current;
@@ -215,6 +218,10 @@ export class AccountDeletion {
     if (row.step >= 1 && this.#retainedFollowCleanup) {
       const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
       confirmCleanup(await storage(() => this.#retainedFollowCleanup(fixed)), cleanupReceipt('privateFollows', fixed));
+    }
+    if (row.step >= 1 && this.history.hasRetainedIntroductionReports
+      && await storage(() => this.history.hasRetainedIntroductionReports(row.targetAccountId))) {
+      await storage(() => this.history.eraseRetainedIntroductionReports(row.targetAccountId));
     }
     const currentReceipt = receipt(row, this.#requireCleanup);
     if (currentReceipt.status === 'complete') return currentReceipt;

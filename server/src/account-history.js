@@ -16,6 +16,7 @@ import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PublicIntroductions } from './public-introductions.js';
 import { PlayingNow } from './playing-now.js';
+import { PublicIntroductionReports } from './public-introduction-reports.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
 const gamesPath = (accountId) => `account-history/games/${encodeURIComponent(accountId)}.json`;
@@ -433,11 +434,18 @@ export class MemoryAccountHistoryStore {
       .sort(([a], [b]) => databaseKeyCompare(a, b)).slice(0, 50);
     return nearbyAreaQueryResult(Object.fromEntries(selected), request);
   }
-  async update(path, change) {
-    const current = this.values.get(path) ?? null;
-    const next = change(current);
-    if (next !== current) this.values.set(path, next);
-    return next;
+  async update(path, change, { beforeWrite } = {}) {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const current = this.values.get(path) ?? null, next = change(current);
+      if (next === current) return current;
+      if (beforeWrite) {
+        await beforeWrite();
+        if ((this.values.get(path) ?? null) !== current) continue;
+      }
+      this.values.set(path, next);
+      return next;
+    }
+    throw Object.assign(new Error("Your history changed while saving. Try again."), { code: 'HISTORY_BUSY' });
   }
 }
 
@@ -1122,10 +1130,18 @@ export class AccountHistory {
     const nearby = await new NearbyProfiles({ store: this.store }).export(accountId);
     const publicIntroduction = await new PublicIntroductions({ store: this.store }).export(accountId);
     const playingNow = await new PlayingNow(this.store).export(accountId, exportedAt);
+    const publicIntroductionReports = await new PublicIntroductionReports(this.store).export(accountId);
     return { schemaVersion: 1, exportedAt, history, decks,
-      preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}), ...(playingNow ? { playingNow } : {}) } };
+      preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}),
+        ...(playingNow ? { playingNow } : {}), ...(publicIntroductionReports.length ? { publicIntroductionReports } : {}) } };
   }
 
+  async hasRetainedIntroductionReports(accountId) {
+    return new PublicIntroductionReports(this.store).pending(accountId);
+  }
+  async eraseRetainedIntroductionReports(accountId) {
+    await new PublicIntroductionReports(this.store).erase(accountId);
+  }
   // Fixed-target primitives for the unexposed deletion coordinator. They never
   // discover/create an account or substitute a replacement provider mapping.
   async closeDeletionTarget(accountId) {
@@ -1140,6 +1156,7 @@ export class AccountHistory {
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
     }
     await new MeetupInvitationBlocks(this.store).erase(accountId);
+    await this.eraseRetainedIntroductionReports(accountId);
     return { targetAccountId: accountId, closed: true };
   }
 
@@ -1179,6 +1196,7 @@ export class AccountHistory {
     await this.store.update(progressPath(accountId), () => ({ closed: true }));
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
     await new MeetupInvitationBlocks(this.store).erase(accountId);
+    await this.eraseRetainedIntroductionReports(accountId);
     await this.#legacyDeckChange(accountId, () => null);
     await new PlayingNow(this.store).close(accountId);
     await Promise.all([

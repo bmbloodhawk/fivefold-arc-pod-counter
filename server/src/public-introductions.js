@@ -6,6 +6,7 @@ export const introductionShape = (value, keys) => value && typeof value === 'obj
   && [Object.prototype, null].includes(Object.getPrototypeOf(value)) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 export const introductionAccount = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 export const introductionId = value => typeof value === 'string' && /^introduction_[a-f0-9]{64}$/.test(value);
+export const introductionReportId = value => typeof value === 'string' && /^introduction_report_[a-f0-9]{64}$/.test(value);
 export function introductionIdFor(account) {
   if (!introductionAccount(account)) throw introductionFailure('INTRODUCTION_STORAGE');
   return 'introduction_' + createHash('sha256').update(account).digest('hex');
@@ -23,7 +24,11 @@ const stateOf = value => Object.fromEntries(fields.map(key => [key, value[key]])
 export function decodeIntroduction(raw, id) {
   if (raw === null || isDeepStrictEqual(raw, { state: 'closed' })) return raw;
   try {
-    if (!introductionShape(raw, ['schemaVersion', 'state', 'revision', 'ownerId', ...fields, ...(Object.hasOwn(raw ?? {}, 'publicationLifetime') ? ['publicationLifetime'] : [])]) || raw.schemaVersion !== 1 || raw.state !== 'active'
+    const optional = ['publicationLifetime', 'moderationReceipt'].filter(key => Object.hasOwn(raw ?? {}, key));
+    // A pending moderation receipt requires this reader during recovery.
+    // Acknowledge applied reports or erase the matching receipt before rollback.
+    if (!introductionShape(raw, ['schemaVersion', 'state', 'revision', 'ownerId', ...fields, ...optional]) || raw.schemaVersion !== 1 || raw.state !== 'active'
+      || optional.includes('moderationReceipt') && !introductionReportId(raw.moderationReceipt)
       || !revision(raw.revision) || raw.revision < 1 || introductionIdFor(raw.ownerId) !== id) throw null;
     const publicationLifetime = raw.publicationLifetime ?? (raw.published ? raw.revision : 0);
     if (!revision(publicationLifetime) || publicationLifetime > raw.revision || raw.published && publicationLifetime < 1) throw null;
@@ -51,7 +56,9 @@ export class PublicIntroductions {
         if (current && isDeepStrictEqual(stateOf(current), fixed) && [expectedRevision, expectedRevision + 1].includes(base)) { expected = current; return raw; }
         if (base !== expectedRevision || base === Number.MAX_SAFE_INTEGER) throw introductionFailure('INTRODUCTION_CONFLICT', 409);
         const publicationLifetime = fixed.published && !current?.published ? base + 1 : current?.publicationLifetime ?? 0;
-        expected = { schemaVersion: 1, state: 'active', revision: base + 1, ownerId: account, ...fixed, publicationLifetime }; return structuredClone(expected);
+        expected = { schemaVersion: 1, state: 'active', revision: base + 1, ownerId: account, ...fixed, publicationLifetime,
+          ...(current?.moderationReceipt ? { moderationReceipt: current.moderationReceipt } : {}) };
+        return structuredClone(expected);
       });
       if (!expected || !isDeepStrictEqual(decodeIntroduction(saved, id), expected)) throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
       return owned(id, expected);
@@ -59,6 +66,34 @@ export class PublicIntroductions {
       if (['ACCOUNT_TARGET_CHANGED', 'INTRODUCTION_CONFLICT', 'INTRODUCTION_STORAGE'].includes(cause?.code)) throw cause;
       throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
     }
+  }
+  async hide(id, source, reportId, beforeWrite) {
+    if (!introductionReportId(reportId)) throw introductionFailure('INTRODUCTION_INPUT', 400);
+    const saved = await this.store.update(introductionPath(id), raw => {
+      const current = decodeIntroduction(raw, id);
+      if (!isDeepStrictEqual(current, source) || current?.state !== 'active' || !current.published
+        || current.moderationReceipt || current.revision === Number.MAX_SAFE_INTEGER) throw introductionFailure('INTRODUCTION_CONFLICT', 409);
+      // The revision closes its current Follow lifetime. This opaque marker is
+      // the same-write proof of moderation, even after an ordinary owner edit.
+      return { ...current, published: false, revision: current.revision + 1, moderationReceipt: reportId };
+    }, { beforeWrite });
+    if (decodeIntroduction(saved, id)?.moderationReceipt !== reportId) throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
+  }
+  async clearModerationReceipt(id, reportId, fenceRevision) {
+    const canFence = current => fenceRevision !== undefined && current?.published === true && !current.moderationReceipt
+      && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER;
+    const saved = await this.store.update(introductionPath(id), raw => {
+      const current = decodeIntroduction(raw, id);
+      if (current?.moderationReceipt === reportId) {
+        const { moderationReceipt, ...retained } = raw;
+        return retained;
+      }
+      // A pending Hide may already have dispatched its old conditional PUT.
+      // Advance that exact public revision while retaining its Follow lifetime.
+      return canFence(current) ? { ...current, revision: current.revision + 1 } : raw;
+    });
+    const retained = decodeIntroduction(saved, id);
+    if (retained?.moderationReceipt === reportId || canFence(retained)) throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
   }
   async close(account) {
     const saved = await this.store.update(introductionPath(introductionIdFor(account)), () => ({ state: 'closed' }));

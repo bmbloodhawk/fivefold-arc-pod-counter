@@ -49,6 +49,8 @@ import { createNearbyRequestService } from './community-nearby-request-service.j
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
+import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
+import { publicIntroductionReportRoute } from './public-introduction-report-http.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
 import { createPublicComePlayService } from './public-come-play-service.js';
@@ -2345,6 +2347,8 @@ export function createRealtimeServer(options = {}) {
   const accountVerifier = options.accountVerifier ?? null;
   const publicIntroductions = typeof accountVerifier?.verify === 'function' ? createPublicIntroductionService({ appEnv,
     manifest: options.publicIntroductionTestManifest, accountHistory }) : null;
+  const introductionReports = createPublicIntroductionReportService({ appEnv, manifest: options.publicIntroductionReportTestManifest,
+    accountHistory, publicIntroductions, now: options.now });
   const playingNow = typeof accountVerifier?.verify === 'function' ? createPlayingNowService({ appEnv,
     manifest: options.playingNowTestManifest, accountHistory, now: options.now }) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
@@ -2434,6 +2438,7 @@ export function createRealtimeServer(options = {}) {
   const admitPrivateFollows = createPodConversationAdmission(options.now);
   const admitPublicComePlay = createPodConversationAdmission(options.now);
   const admitPlayingNow = createPodConversationAdmission(options.now);
+  const admitIntroductionReports = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2555,6 +2560,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/introduction-reports') || req.url.startsWith('/api/community/introduction-reports')) {
+        const report = await publicIntroductionReportRoute({ req, url, service: introductionReports, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitIntroductionReports });
+        return json(res, report.status, report.data, report.headers);
+      }
       if (url.pathname.startsWith('/api/community/playing-now') || req.url.startsWith('/api/community/playing-now')) {
         const declaration = await playingNowRoute({ req, url, service: playingNow, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPlayingNow });

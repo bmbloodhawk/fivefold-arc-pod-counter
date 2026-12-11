@@ -359,7 +359,7 @@ export class FirebasePlaytestLedger {
   }
 
   // Conditional PUT keeps a profile's save and its unlock decisions in one write.
-  async update(path, change) {
+  async update(path, change, { beforeWrite } = {}) {
     const token = await this.accessToken();
     const url = this.databaseUrl + "/" + path;
     for (let attempt = 0; attempt < 8; attempt += 1) {
@@ -373,6 +373,9 @@ export class FirebasePlaytestLedger {
       if (next === current) return current;
       const tag = current == null ? "null_etag" : read.headers.get("etag");
       if (!tag) throw new Error("Firebase did not return a conditional write tag");
+      // External authority can change during the conditional read/retry. A
+      // guard observes it at admission to the PUT; the tag fences this path.
+      if (beforeWrite) await beforeWrite();
       const write = await this.fetch(url, {
         method: "PUT",
         headers: { authorization: "Bearer " + token, "content-type": "application/json", "if-match": tag },
