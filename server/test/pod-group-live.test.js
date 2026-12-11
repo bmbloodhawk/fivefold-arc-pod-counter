@@ -220,7 +220,13 @@ test('live admission denial, malformed body and disconnect cannot start recipien
 
 test('live native localhost POST streams exact SSE frames and abort suppresses later delivery', { timeout: 5000 }, async t => {
   const f = fixture({ readJson: async (req, limit) => { let text = ''; for await (const chunk of req) { text += chunk; assert.ok(Buffer.byteLength(text) <= limit); } return JSON.parse(text); } });
-  const server = createServer((req, res) => { f.live.route(req, res, new URL(req.url, 'http://local')).then(handled => { if (!handled) { res.writeHead(404); res.end(); } }).catch(error => res.destroy(error)); });
+  const streamClosed = deferred();
+  const server = createServer((req, res) => {
+    res.once('close', streamClosed.resolve);
+    f.live.route(req, res, new URL(req.url, 'http://local')).then(handled => {
+      if (!handled) { res.writeHead(404); res.end(); }
+    }).catch(error => res.destroy(error));
+  });
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
   const abort = new AbortController(); t.after(() => abort.abort());
@@ -231,6 +237,6 @@ test('live native localhost POST streams exact SSE frames and abort suppresses l
   const nextFrame = async () => { while (!buffered.includes('\n\n')) { const value = await reader.read(); assert.equal(value.done, false); buffered += decoder.decode(value.value, { stream: true }); }
     const end = buffered.indexOf('\n\n'), text = buffered.slice(0, end); buffered = buffered.slice(end + 2); return JSON.parse(text.replace(/^data: /, '')); };
   assert.deepEqual(await nextFrame(), { type: 'ready' }); f.live.publish({ podId: 'pod_live', kind: 'message', id: entry().id });
-  assert.deepEqual(await nextFrame(), { type: 'entry', entry: entry() }); abort.abort(); await settle();
+  assert.deepEqual(await nextFrame(), { type: 'entry', entry: entry() }); abort.abort(); await streamClosed.promise;
   const count = f.calls.entry.length; f.live.publish({ podId: 'pod_live', kind: 'message', id: entry('message', 'b').id }); await settle(); assert.equal(f.calls.entry.length, count);
 });
