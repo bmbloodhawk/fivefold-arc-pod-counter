@@ -68,8 +68,11 @@ export function createCompetitionHub(adapter) {
   const session = () => adapter.getSession();
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
+  const blocksDismissal = () => (['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now',
+    'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface)
+    || conversation?.hasComePlay?.()) && conversation.canClose?.() === false;
   const close = next => {
-    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) return;
+    if (blocksDismissal()) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -1416,7 +1419,7 @@ export function createCompetitionHub(adapter) {
 
   backButton.addEventListener('click', () => { if (conversation?.handleBack?.() === true) return; if (back) void run(back, backButton); }); closeButton.addEventListener('click', close);
   dialog.addEventListener('cancel', event => {
-    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) { event.preventDefault(); return; }
+    if (blocksDismissal()) { event.preventDefault(); return; }
     retireReportScreen(); stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
   });
   dialog.addEventListener('close', () => {

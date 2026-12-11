@@ -63,7 +63,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -120,6 +120,12 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeAttribute(name) { this.attributes.delete(name); }
     insertAdjacentHTML(position, html) { this.innerHTML += html; }
     showModal() { this.open = true; }
+    cancel() {
+      const event = { defaultPrevented: false, preventDefault() { this.defaultPrevented = true; } };
+      this.listeners.get('cancel')?.(event);
+      if (!event.defaultPrevented) this.close();
+      return event;
+    }
     close() { this.open = false; this.listeners.get('close')?.(); }
   }
   const elements = new Map();
@@ -165,7 +171,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease),
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -809,6 +815,41 @@ for (const departure of ['close', 'cancel', 'hidden', 'pagehide', 'account', 'Po
     f.elements.get('#competitionClose').click();
   });
 }
+
+for (const [kind, adapter] of [
+  ['nearby-player-report', 'mountNearbyPlayerReport'],
+  ['nearby-pod-report', 'mountNearbyPodReport'],
+]) test(kind + ' guards Close and native cancel until the pending decision settles', async () => {
+  let canClose = false, checks = 0, closes = 0, isCurrent;
+  const f = privateViewerHarness({
+    accountAccess: { status: 'authorized', targetAccountId: 'acct_reviewer' },
+    tokenProvider: async () => 'fixture',
+    [adapter](options) {
+      isCurrent = options.isCurrent;
+      return { canClose() { checks++; return canClose; }, close() { closes++; } };
+    },
+  });
+  await f.hub.init();
+  f.hub.openNearbyReport({ kind, reportId: 'fixture_report' });
+  await f.settle();
+  const dialog = f.elements.get('#competitionDialog');
+  assert.equal(dialog.open, true);
+  assert.equal(isCurrent(), true);
+  f.elements.get('#competitionClose').click();
+  assert.equal(checks, 1);
+  assert.equal(dialog.open, true);
+  assert.equal(dialog.cancel().defaultPrevented, true);
+  assert.equal(checks, 2);
+  assert.equal(closes, 0);
+  assert.equal(isCurrent(), true);
+
+  canClose = true;
+  assert.equal(dialog.cancel().defaultPrevented, false);
+  assert.equal(dialog.open, false);
+  assert.equal(checks, 3);
+  assert.equal(closes, 1);
+  assert.equal(isCurrent(), false);
+});
 
 test('actual Pod conversation synchronous Back during mount closes only the stale returned controller', async () => {
   let closes = 0; const f = await conversationHub({ flag: true, mount: args => { args.onBack(); return { close() { closes++; } }; } });
