@@ -8,9 +8,9 @@ export function coordinateCompetitionWrites(store) {
   const coordinated = {
     read: (...args) => store.read(...args),
     ...(typeof store.page === 'function' ? { page: (...args) => store.page(...args) } : {}),
-    update(path, change) {
+    update(path, change, options) {
       const previous = pending.get(path) || Promise.resolve();
-      const result = previous.then(() => store.update(path, change));
+      const result = previous.then(() => store.update(path, change, options));
       // A failed operation must release its place without rejecting the next one.
       const settled = result.then(() => undefined, () => undefined);
       pending.set(path, settled);

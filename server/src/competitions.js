@@ -580,7 +580,7 @@ export function competitionStoreForEnvironment(store, environment) {
   const prefix = environment === 'production' ? '' : `${requiredId(environment)}/`;
   return {
     read: path => store.read(prefix + path),
-    update: (path, change) => store.update(prefix + path, change),
+    update: (path, change, options) => store.update(prefix + path, change, options),
     ...(typeof store.page === 'function' ? { page: (path, options) => store.page(prefix + path, options) } : {}),
   };
 }

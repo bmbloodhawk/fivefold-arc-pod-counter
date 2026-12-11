@@ -4,7 +4,8 @@ import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.m
 import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest } from '../../client/account-export-contract.mjs';
 import { AccountHistory } from '../src/account-history.js';
 import { createRealtimeServer } from '../src/app.js';
-import { Competitions, scopePath } from '../src/competitions.js';
+import { Competitions, competitionStoreForEnvironment, scopePath } from '../src/competitions.js';
+import { coordinateCompetitionWrites } from '../src/competition-write-coordinator.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
@@ -28,16 +29,18 @@ function result(response, status = 200) {
   return response.data?.data;
 }
 
-async function fixture(t, hooks) {
+async function fixture(t, hooks, namespace) {
   const db = await startCompetitionRestFixture(hooks);
   t.after(() => db.close());
-  function connect() {
+  function connectNative() {
     const store = new FirebasePlaytestLedger({ databaseUrl: db.url, clientEmail: 'fixture', privateKey: 'fixture',
       fetchImpl: (url, init) => { assert.equal(new URL(url).origin, db.url); return fetch(url, init); } });
     store.accessToken = async () => 'local-fixture-only';
     return store;
   }
-  const store = connect(), personal = connect(), now = () => 1000;
+  const wrap = native => namespace ? coordinateCompetitionWrites(competitionStoreForEnvironment(native, namespace)) : native;
+  const connect = () => wrap(connectNative());
+  const native = connectNative(), store = wrap(native), personal = connectNative(), now = () => 1000;
   const history = new AccountHistory({ store: personal, now }), accounts = {};
   for (const subject of ['author', 'reporter', 'reviewer', 'successor']) accounts[subject] = await history.ensureAccount(subject);
   const registry = new PodGroupRegistry({ store, now });
@@ -45,7 +48,7 @@ async function fixture(t, hooks) {
   const source = await competitions.createPod(accounts.author, { name: 'Private fixture Pod', displayName: 'Author member' });
   const manifest = { accounts: Object.entries(accounts).map(([providerSubject, accountId]) => ({ providerSubject, accountId })),
     pods: [source.id], areas: ['fixture-salem', 'fixture-other'] };
-  await store.write(grantPath(accounts.reviewer), activeGrant);
+  await store.update(grantPath(accounts.reviewer), () => activeGrant);
 
   async function mount({ enabled = true, ...options } = {}) {
     let verifies = 0;
@@ -78,11 +81,12 @@ async function fixture(t, hooks) {
     await competitions.podMemberAction(accounts.author, source.id, { action: 'admin', targetId: joined.me, enabled: true });
     await competitions.podMemberAction(accounts.author, source.id, { action: 'leave' });
   }
-  async function deletePod(subject = 'author') {
+  async function deletePod(subject = 'author', interruptCleanup = false) {
     // An independently connected ledger represents a second executable while
     // the first producer still holds an actual conditional database write.
     const cleanupStore = connect(), cleanupRegistry = new PodGroupRegistry({ store: cleanupStore, now });
     const cleanup = new Competitions({ store: cleanupStore, now, podContentEraser: cleanupRegistry, podOwnershipEnabled: true });
+    if (interruptCleanup) cleanupRegistry.erasePod = async () => { throw new Error('Fixture interrupted before Pod registry cleanup.'); };
     for (let tries = 0; tries < 5; tries++) {
       try { return await cleanup.deletePod(accounts[subject], source.id, { confirmationName: source.name }); }
       catch (cause) {
@@ -91,7 +95,7 @@ async function fixture(t, hooks) {
     }
     assert.fail('Pod deletion did not finish.');
   }
-  return { db, store, personal, accounts, source, mount, succeed, deletePod, registry, competitions };
+  return { db, native, store, connect, personal, accounts, source, mount, succeed, deletePod, registry, competitions };
 }
 
 const publish = async (app, f, expectedRevision, changes = {}, subject = 'author') => result(await app.call(pods + '/profile', subject,
@@ -276,6 +280,71 @@ for (const heldWrite of ['author reservation', 'first report point']) test(
     assert.equal(Object.hasOwn(await ownExport(off, 'reporter', f.accounts.reporter), 'nearbyPodReports'), false);
     assert.ok(f.db.conflicts > 0);
   });
+
+test('namespaced coordinated Pod Hide forwards the native beforeWrite guard to the exact listing PUT', { timeout: 22000 }, async t => {
+  const f = await fixture(t, undefined, 'staging'), app = await f.mount();
+  await publish(app, f, 0);
+  const [card] = await browse(app);
+  const { reportId } = result(await submit(app, card, 'namespace_grant_revoke')).report;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers();
+  const path = '/staging/' + podListingPath(f.source.id), nativeFetch = f.native.fetch;
+  let held = false;
+  t.after(() => release.resolve());
+  f.native.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (!held && new URL(url).pathname === path && init?.headers?.['x-firebase-etag']) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return response;
+  };
+  const hiding = decide(app, reportId);
+  let marker;
+  try {
+    await Promise.race([entered.promise, hiding.then(response => assert.fail('No listing CAS held: ' + response.text))]);
+    await f.connect().update(grantPath(f.accounts.reviewer), () => ({ ...activeGrant, revision: 2, active: false }));
+    marker = f.db.calls.length;
+  } finally { release.resolve(); }
+  try { result(await hiding, 403); }
+  finally { f.native.fetch = nativeFetch; }
+  assert.equal(f.db.read(path).discoverable, true);
+  assert.ok(f.db.calls.slice(marker).every(call => call.path !== path || call.method !== 'PUT'));
+});
+
+test('Context rechecks canonical Pod tenure after a held visibility read with registry cleanup still pending', { timeout: 22000 }, async t => {
+  const f = await fixture(t, undefined, 'staging'), app = await f.mount();
+  await publish(app, f, 0);
+  const [card] = await browse(app);
+  const { reportId } = result(await submit(app, card, 'pod_hold_context_blocks')).report;
+  const entered = Promise.withResolvers(), release = Promise.withResolvers(), nativeFetch = f.personal.fetch;
+  const path = '/account-history/meetup-invitation-blocks/' + f.accounts.reviewer + '.json';
+  let held = false;
+  t.after(() => release.resolve());
+  f.personal.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (!held && new URL(url).pathname === path) {
+      held = true;
+      entered.resolve();
+      await release.promise;
+    }
+    return response;
+  };
+  const opening = context(app, reportId);
+  try {
+    await Promise.race([entered.promise, opening.then(response => assert.fail('No Context visibility read held: ' + response.text))]);
+    await assert.rejects(f.deletePod('author', true));
+    assert.equal(f.db.read('/staging/' + scopePath('pod', f.source.id)).deleted, true);
+    assert.equal(f.db.read('/staging/' + podListingPath(f.source.id)).discoverable, true);
+    assert.equal(f.db.read('/staging/' + reportPath(reportId)).state, 'open');
+  } finally { release.resolve(); }
+  try {
+    const response = await opening;
+    assert.equal(response.status, 404, response.text);
+    assert.deepEqual(Object.keys(response.data), ['error']);
+    assert.doesNotMatch(response.text, /Original Pod listing/);
+  } finally { f.personal.fetch = nativeFetch; }
+});
 
 test('the canonical Pod terminal marker suppresses report detail, context and decisions before listing cleanup', async t => {
   const f = await fixture(t), app = await f.mount();

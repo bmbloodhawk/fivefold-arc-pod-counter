@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PodPublicListings, podListingKind } from './community-nearby-pod-listings.js';
-import { captureNearbyTarget } from './community-nearby-request-values.js';
+import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
 import { introductionShape as exact } from './public-introductions.js';
 import { reportDecisionKey } from './public-introduction-reports.js';
 import { nearbyPlayerReportFailure, nearbyPlayerReportId, nearbyPlayerReportIdFor } from './community-nearby-player-reports.js';
@@ -11,8 +11,8 @@ import { nearbyPodReportFailure, nearbyPodReportId, nearbyPodReportIdFor } from 
 const validRequest = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const active = point => point && !['closed', 'erasing'].includes(point.state);
 const reportType = {
-  player: { fail: nearbyPlayerReportFailure, validId: nearbyPlayerReportId, idFor: nearbyPlayerReportIdFor },
-  pod: { fail: nearbyPodReportFailure, validId: nearbyPodReportId, idFor: nearbyPodReportIdFor },
+  player: { prefix: 'NEARBY_PLAYER_REPORT_', fail: nearbyPlayerReportFailure, validId: nearbyPlayerReportId, idFor: nearbyPlayerReportIdFor },
+  pod: { prefix: 'NEARBY_POD_REPORT_', fail: nearbyPodReportFailure, validId: nearbyPodReportId, idFor: nearbyPodReportIdFor },
 };
 
 function captureSubmission(input, kind, fail) {
@@ -54,15 +54,39 @@ class NearbyListingReportService {
 
   async #assertPodRetained(point) {
     if (!this.podSource) return;
-    const { competitions, registry } = this.podSource;
     const { podId, ownerBinding } = point.sourceBinding;
     try {
-      await registry.confirmPublicPodListing({ kind: podListingKind, podId, ownerId: point.authorId, ownerBinding });
-      await competitions.observeScope('pod', podId);
+      await this.podSource.registry.confirmPublicPodListing({ kind: podListingKind, podId, ownerId: point.authorId, ownerBinding });
     } catch (cause) {
       if ([403, 404, 409].includes(cause?.status)) throw this.#missing();
       throw cause;
     }
+    await this.#observeOpenPod(point);
+  }
+
+  async #observeOpenPod(point) {
+    try { await this.podSource.competitions.observeScope('pod', point.sourceBinding.podId); }
+    catch (cause) {
+      if ([403, 404, 409].includes(cause?.status)) throw this.#missing();
+      throw cause;
+    }
+  }
+
+  async #confirmPodTenure(witness) {
+    try {
+      const { binding } = await this.discovery.ownerWitness(witness.accountId, witness.id);
+      if (!isDeepStrictEqual(binding, witness.point.ownerBinding)) throw requestConflict();
+    } catch (cause) {
+      if ([403, 404, 409].includes(cause?.status)) throw requestConflict();
+      throw cause;
+    }
+  }
+
+  async #confirmPublicSource(account, witness) {
+    await this.discovery.confirmForRequest(account, witness);
+    // The ordinary discovery reader checks ownership before its final block,
+    // registry and listing reads. Pull the Pod authority current again here.
+    if (this.podSource) await this.#confirmPodTenure(witness);
   }
 
   allowsSubject(subject) { return this.subjects.has(subject); }
@@ -108,13 +132,17 @@ class NearbyListingReportService {
     await this.#participants(id, point);
     const current = await this.#source(point);
     if (source && !isDeepStrictEqual(current, source)) throw this.#conflict();
+    if (this.podSource) await this.#observeOpenPod(point);
     await this.#grant(account, grant);
+  }
+
+  #witness(point, source) {
+    return { accountId: point.authorId, point: source, ...(this.podSource ? { id: point.sourceBinding.podId } : {}) };
   }
 
   async #visible(account, point, source) {
     try {
-      await this.discovery.confirmForRequest(account, { accountId: point.authorId, point: source,
-        ...(this.podSource ? { id: point.sourceBinding.podId } : {}) });
+      await this.#confirmPublicSource(account, this.#witness(point, source));
     } catch (error) {
       if (error?.code === 'NEARBY_REQUEST_CONFLICT') throw this.#missing();
       throw error;
@@ -146,7 +174,7 @@ class NearbyListingReportService {
       const binding = this.podSource ? { podId: captured.id, ownerBinding: captured.point.ownerBinding } : undefined;
       point = this.reports.submission(id, input, reporter, captured.accountId, this.now(), binding);
       const confirmSource = async retained => {
-        try { await this.discovery.confirmForRequest(reporter, captured); }
+        try { await this.#confirmPublicSource(reporter, captured); }
         catch (error) {
           if (error?.code === 'NEARBY_REQUEST_CONFLICT') throw retained ? this.#conflict() : this.type.fail('SOURCE_CHANGED', 409);
           throw error;
@@ -240,7 +268,7 @@ class NearbyListingReportService {
             await this.listings.hide(this.#key(point), source, reportId, confirmVisible);
           } catch (error) {
             if (error?.code === 'NEARBY_CONFLICT') throw this.#conflict();
-            if ([this.#missing().code, this.#conflict().code, this.#forbidden().code].includes(error?.code)) throw error;
+            if (error?.code?.startsWith(this.type.prefix)) throw error;
             throw this.type.fail('SAVE_UNKNOWN');
           }
         } else if (point.state !== 'hiding') throw this.#conflict();
@@ -248,6 +276,7 @@ class NearbyListingReportService {
         const finish = async () => {
           await this.#participants(reportId, point);
           if ((await this.#source(point)).moderationReceipt !== reportId) throw this.#conflict();
+          if (this.podSource) await this.#observeOpenPod(point);
           await this.#grant(account, grant);
         };
         await finish();
