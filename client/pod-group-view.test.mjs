@@ -324,6 +324,7 @@ test('My moment starts with a blank caption and unchecked whole card, then revie
   caption.value = 'My own moment'; caption.dispatchEvent({ type: 'input' }); form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 0); assert.equal(reads, 0);
   const preview = form.querySelectorAll('section').find(section => section.getAttribute('aria-label') === 'My moment preview'); assert.match(preview.textContent, /Posting to Friday Pod/); assert.equal(f.document.activeElement, preview);
   form.requestSubmit(); await settleView(); assert.deepEqual(f.calls.create[0][0].story, { kind: 'personal-moment' }); assert.equal(caption.value, '');
+  assert.equal(form.hidden, true); viewButton(f.root, 'My moment').click();
   attach.checked = true; attach.dispatchEvent({ type: 'change' }); await settleView(); const picker = viewField(form, 'Choose a preserved moment'); picker.value = 'game_owned'; picker.dispatchEvent({ type: 'change' });
   caption.value = 'Another own caption'; caption.dispatchEvent({ type: 'input' }); form.requestSubmit(); await settleView(); assert.match(preview.textContent, /Game finished/); assert.doesNotMatch(preview.textContent, /game_owned|selection/);
   form.requestSubmit(); await settleView(); assert.deepEqual(f.calls.create.at(-1)[0].story, { kind: 'personal-moment', selection: { gameId: 'game_owned' } }); assert.equal(reads, 1); mounted.close();
@@ -1549,6 +1550,100 @@ test('compose screen Back preserves the field draft selection reader and live mo
   assert.equal(f.calls.close, 0); assert.equal(viewField(f.root, 'Post'), field); assert.equal(field.value, 'Keep this draft');
   viewButton(f.root, 'Share a post').click();
   assert.equal(viewField(f.root, 'Post'), field); assert.deepEqual([field.selectionStart, field.selectionEnd], [3, 8]);
+  mounted.close();
+});
+
+for (const [label, field, sources] of [
+  ['Game story', 'Commentary', 'gameStorySources'],
+  ['My moment', 'Caption (required)', 'personalMomentSources'],
+  ['Deck field note', 'Note (required)', 'deckFieldNoteSources'],
+]) test(label + ' shares the dedicated frame, exact Back target and retained draft', async () => {
+  const f = viewFixture([viewEntry('a', 'Current root')]);
+  f.handle[sources] = async () => ({ data: { items: [], nextCursor: null } });
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' });
+  await mounted.ready;
+  const frame = postScreen(f), list = f.root.querySelector('.pod-group-list-panel'), trigger = viewButton(f.root, label);
+  f.root.scrollTop = 170; trigger.click(); await settleView();
+  const input = viewField(frame, field);
+  assert.equal(frame.hidden, false); assert.equal(list.hidden, true); assert.equal(input.form.hidden, false);
+  assert.equal(frame.querySelector('h3').textContent, label); assert.match(frame.textContent, /Only members of this Pod/);
+  assert.equal(f.root.scrollTop, 0); assert.equal(trigger.getAttribute('aria-expanded'), 'true');
+  input.value = 'Retained draft'; input.setSelectionRange(2, 6);
+  screenBack(f).click();
+  assert.equal(frame.hidden, true); assert.equal(list.hidden, false); assert.equal(f.root.scrollTop, 170);
+  assert.equal(trigger.getAttribute('aria-expanded'), 'false'); assert.equal(f.document.activeElement, trigger);
+  assert.equal(mounted.hasDrafts(), true);
+  mounted.focusDraft();
+  assert.equal(frame.hidden, false); assert.equal(f.document.activeElement, input);
+  assert.equal(viewField(frame, field), input); assert.equal(input.value, 'Retained draft');
+  assert.deepEqual([input.selectionStart, input.selectionEnd], [2, 6]);
+  assert.equal(mounted.blocksBack(), true); assert.equal(f.document.activeElement, trigger);
+  assert.equal(mounted.blocksBack(), false); assert.equal(f.calls.close, 0);
+  assert.equal(f.calls.create.length, 0); mounted.close();
+});
+
+for (const edited of [false, true]) test('a My moment acknowledgement from a previous visit ' +
+  (edited ? 'keeps a changed draft and focus' : 'clears only the unchanged sent draft without navigating'), async () => {
+  const held = deferredView(), f = viewFixture();
+  f.handle.personalMomentSources = () => assert.fail('Caption-only read a game');
+  f.behavior.create = () => held.promise;
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' });
+  await mounted.ready;
+  const trigger = viewButton(f.root, 'My moment');
+  trigger.click();
+  const text = viewField(postScreen(f), 'Caption (required)');
+  text.value = 'Retain this caption'; text.form.requestSubmit(); text.form.requestSubmit(); await settleView();
+  screenBack(f).click(); trigger.click(); assert.equal(f.document.activeElement, text);
+  if (edited) { text.value = 'A newer caption'; text.dispatchEvent({ type: 'input' }); }
+  text.setSelectionRange(1, 7);
+  held.resolve(confirmedPost('Retain this caption')); await settleView();
+  assert.equal(postScreen(f).hidden, false); assert.equal(f.document.activeElement, text);
+  assert.equal(text.value, edited ? 'A newer caption' : '');
+  if (edited) assert.deepEqual([text.selectionStart, text.selectionEnd], [1, 7]);
+  assert.equal(f.calls.create.length, 1);
+  assert.equal(f.root.querySelector('.pod-group-history').querySelectorAll('article').length, 1);
+  mounted.close();
+});
+
+test('a held deck source read does not refocus the picker in a different compose visit', async () => {
+  const held = deferredView(), f = viewFixture();
+  f.handle.deckFieldNoteSources = () => held.promise;
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' });
+  await mounted.ready;
+  const trigger = viewButton(f.root, 'Deck field note');
+  trigger.click();
+  const note = viewField(postScreen(f), 'Note (required)'), attach = note.form.querySelector('input[name="deckNoteAttach"]');
+  note.value = 'My current deck note'; attach.checked = true; attach.focus(); attach.dispatchEvent({ type: 'change' });
+  await settleView(); screenBack(f).click(); trigger.click();
+  assert.equal(f.document.activeElement, note);
+  note.setSelectionRange(2, 4);
+  held.resolve({ data: { items: [], nextCursor: null } }); await settleView();
+  assert.equal(f.document.activeElement, note); assert.equal(note.value, 'My current deck note');
+  assert.deepEqual([note.selectionStart, note.selectionEnd], [2, 4]);
+  assert.equal(attach.checked, true); assert.equal(f.calls.create.length, 0);
+  mounted.close();
+});
+
+test('the dedicated deck composer holds Back while posting and retries the same unknown request', async () => {
+  const held = deferredView(), f = viewFixture();
+  f.handle.deckFieldNoteSources = () => assert.fail('Note-only read a deck');
+  f.behavior.create = () => held.promise;
+  f.behavior.retry = async () => confirmedPost('Deck note to retry');
+  const mounted = f.mount({ discussions: true, gameStoriesEnabled: true, podName: 'Friday Pod' });
+  await mounted.ready;
+  viewButton(f.root, 'Deck field note').click();
+  const note = viewField(postScreen(f), 'Note (required)');
+  note.value = 'Deck note to retry';
+  note.form.requestSubmit(); note.form.requestSubmit(); await settleView();
+  screenBack(f).click();
+  assert.equal(mounted.blocksBack(), true); assert.equal(postScreen(f).hidden, false);
+  held.reject(Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' })); await settleView();
+  const retry = viewButton(postScreen(f), 'Retry same request');
+  assert.equal(retry.hidden, false);
+  retry.click(); f.document.activeElement = f.document.body; await settleView();
+  assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 1);
+  assert.equal(postScreen(f).hidden, true); assert.equal(note.value, '');
+  assert.equal(f.root.querySelector('.pod-group-history').querySelectorAll('article').length, 1);
   mounted.close();
 });
 

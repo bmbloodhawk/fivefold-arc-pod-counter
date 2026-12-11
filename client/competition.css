@@ -191,7 +191,7 @@
 .pod-post-compose-context strong, .pod-post-compose-context small { display: block; }
 .pod-post-compose-context strong { color: var(--ink); margin-block-end: 2px; }
 .pod-post-compose-mark { display: grid; place-items: center; flex-shrink: 0; inline-size: 38px; block-size: 38px; border: 1px solid var(--line); border-radius: 50%; color: var(--brass); font: 22px Georgia, serif; }
-.pod-post-compose textarea { min-block-size: 12rem; block-size: clamp(12rem, 38dvh, 24rem); line-height: 1.65; }
+.pod-post-compose .pod-group-composer textarea { min-block-size: 12rem; block-size: clamp(12rem, 38dvh, 24rem); line-height: 1.65; }
 .pod-post-compose-feedback { display: grid; gap: 8px; }
 .pod-group-view [role=status] { min-height: 1.5rem; line-height: 1.5; overflow-wrap: anywhere; }
 

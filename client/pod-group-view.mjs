@@ -1,9 +1,9 @@
 import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
 import { createPodReplies } from './pod-replies-view.mjs?v=3';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
-import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=4';
-import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=1';
-import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=2';
+import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
+import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
+import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=3';
 import { attendanceSlots, attendanceParticipant } from './pod-attendance-values.mjs?v=2';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=5';
@@ -78,7 +78,6 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   let reportForm;
   const canReport = reportsEnabled && discussions && typeof handle.report === 'function';
   let selectedReplies = null;
-  let storyComposer;
   const replies = new Map(), order = new Map();
   const repliesReading = () => [...replies.values()].some(value => value.reading);
   const incoming = new Map(), removedIds = new Set(), articles = new Map();
@@ -103,7 +102,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const postPanel = discussions ? node('section', undefined, 'pod-post-compose') : null;
   const feedbackHome = discussions ? node('div', undefined, 'pod-group-feedback') : null;
   const postFeedback = discussions ? node('div', undefined, 'pod-post-compose-feedback') : null;
-  let postOpen = false, postVisit = 0, postPosition = null, postTrigger;
+  let postOpen = null, postVisit = 0, postPosition = null, postHeader, postContext, postBack, messageTrigger;
+  const postShortcuts = new Map();
   if (postPanel) postPanel.hidden = true;
   const status = node('p'); status.setAttribute('role', 'status');
   const streamNotice = node('p');
@@ -121,7 +121,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function close() {
     if (closed) return;
-    closed = true; selectedReply = selectedInvitation = undefined; uiEpoch++; postVisit++; postOpen = false; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear(); representedPreflights.clear();
+    closed = true; selectedReply = selectedInvitation = undefined; uiEpoch++; postVisit++; postOpen = null; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear(); representedPreflights.clear();
     for (const thread of replies.values()) thread.close(); replies.clear(); order.clear(); selectedReplies = null;
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
@@ -281,7 +281,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (podChallengeTrigger) disable(podChallengeTrigger, busy || Boolean(uncertain));
     for (const el of rowControls) disable(el, busy || Boolean(uncertain));
     for (const form of forms) { disable(form.submit, busy || Boolean(uncertain)); form.controls?.(busy || Boolean(uncertain)); }
-    if (postTrigger) disable(postTrigger, Boolean(action && action.composer !== messageComposer || uncertain && uncertain.composer !== messageComposer));
+    for (const [model, trigger] of postShortcuts) disable(trigger, postBlocked(model));
+    if (!discussions && messageTrigger) disable(messageTrigger, postBlocked(messageComposer));
+    if (postBack) disable(postBack, deckNotePosting());
     for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain) || Boolean(physicalRead));
     stopOlder?.check?.();
   }
@@ -359,6 +361,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       place: { kind: inputs.placeKind.value, label: inputs.placeLabel.value } };
   }
   const signature = model => JSON.stringify(Object.values(model.inputs).map(el => el.value));
+  const ownsPostFocus = model => model.form.contains(doc.activeElement) || doc.activeElement === doc.body || !doc.activeElement;
   function submitForm(model) {
     if (!ready || reading || repliesReading() || action || uncertain) return;
     let body;
@@ -366,15 +369,14 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     catch (error) { if (live()) { uiEpoch++; status.textContent = error.message; } return; }
     const row = model.row, captured = signature(model), version = model.version;
     const visit = discussions && model === messageComposer ? postVisit : null;
-    const currentVisit = () => visit === null || postOpen && postVisit === visit;
+    const currentVisit = () => visit === null || postOpen === model && postVisit === visit;
     const unchanged = () => model.version === version && !model.composing && captured === signature(model);
     const submittedDate = model.inputs.date?.value, submittedTime = model.inputs.time?.value;
     const mentionMemberId = model.inputs.mentionMemberId?.value;
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
       : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body, ...(mentionMemberId ? { mentionMemberId } : {}) });
     run({ send, operation: row ? 'edit' : 'create', composer: model, composeVisit: visit, preview: row ? undefined : (body.text ?? body.title),
-      canReveal: () => currentVisit() && unchanged() && (model.form.contains(doc.activeElement)
-        || visit !== null && (doc.activeElement === doc.body || !doc.activeElement)), done: saved => {
+      canReveal: () => currentVisit() && unchanged() && (visit === null ? model.form.contains(doc.activeElement) : ownsPostFocus(model)), done: saved => {
       if (!forms.has(model)) return;
       if (!currentVisit() || !unchanged()) {
         if (row) {
@@ -1228,8 +1230,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   pagination.append(newer, refresh);
   const messageComposer = makeForm(discussions ? 'post' : 'message'), meetupComposer = makeForm('meetup');
   const composeShortcuts = node('div', undefined, 'pod-group-actions');
-  function enterPostComposer() {
-    if (!live() || postOpen || action && action.composer !== messageComposer || uncertain && uncertain.composer !== messageComposer) return;
+  function postBlocked(model) {
+    return Boolean(model !== messageComposer && (!ready || reading)
+      || action && action.composer !== model || uncertain && uncertain.composer !== model);
+  }
+  function enterPostComposer(model) {
+    if (!live() || postOpen || postBlocked(model)) return false;
+    const trigger = postShortcuts.get(model);
     const host = root.closest?.('.competition-content') ?? root, page = doc.scrollingElement;
     const scrollers = [...new Set([host, page].filter(Boolean))];
     const bounds = host.getBoundingClientRect?.(), top = Math.max(0, bounds?.top ?? 0);
@@ -1238,32 +1245,51 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     postPosition = { scrolls: scrollers.map(el => ({ el, top: el.scrollTop })), listTop: list.scrollTop,
       anchor: anchor ? { id: anchor.row.id, top: anchor.item.getBoundingClientRect().top } : null,
       anchorScroller: host.scrollHeight > host.clientHeight ? host : page ?? host };
-    const input = messageComposer.inputs.text, start = input.selectionStart, end = input.selectionEnd;
-    postVisit++; postOpen = true; listPanel.hidden = true; postPanel.hidden = false; messageComposer.form.hidden = false;
-    postTrigger.setAttribute('aria-expanded', 'true'); postFeedback.append(status, retry, delivery);
+    const input = model.inputs.text, start = input.selectionStart, end = input.selectionEnd;
+    const { heading, submit } = messageComposer;
+    postVisit++; postOpen = model; listPanel.hidden = true; postPanel.hidden = false; model.form.hidden = false;
+    trigger.setAttribute('aria-expanded', 'true'); postFeedback.append(status, retry, delivery);
+    heading.textContent = trigger.textContent;
+    if (model === messageComposer) postHeader.append(submit);
+    else messageComposer.form.append(submit);
+    if (postHeader.parentNode !== model.form) model.form.prepend(postHeader, postContext);
+    if (postFeedback.parentNode !== model.form) model.form.append(postFeedback);
     for (const el of scrollers) el.scrollTop = 0;
-    postPanel.scrollIntoView({ block: 'start' }); input.focus({ preventScroll: true });
+    postPanel.scrollIntoView({ block: 'start' });
+    if (model.reveal) {
+      heading.focus({ preventScroll: true });
+      model.reveal();
+    } else input.focus({ preventScroll: true });
     if (Number.isInteger(start) && Number.isInteger(end)) input.setSelectionRange(start, end);
     controls();
+    return true;
   }
   function leavePostComposer({ restore = true } = {}) {
-    if (!live() || !postOpen) return;
-    const position = postPosition;
-    postVisit++; postOpen = false; postPosition = null; messageComposer.form.hidden = true; postPanel.hidden = true; listPanel.hidden = false;
-    postTrigger.setAttribute('aria-expanded', 'false'); feedbackHome.append(status, retry, delivery);
+    if (!live() || !postOpen || restore && deckNotePosting()) return;
+    const model = postOpen, trigger = postShortcuts.get(model), position = postPosition;
+    postVisit++; postOpen = null; postPosition = null; model.form.hidden = true; postPanel.hidden = true; listPanel.hidden = false;
+    trigger.setAttribute('aria-expanded', 'false'); feedbackHome.append(status, retry, delivery);
     if (restore && position) {
       for (const { el, top } of position.scrolls) el.scrollTop = top;
       list.scrollTop = position.listTop;
       const anchor = position.anchor && articles.get(position.anchor.id)?.item;
       if (anchor?.isConnected) position.anchorScroller.scrollTop += anchor.getBoundingClientRect().top - position.anchor.top;
-      postTrigger.focus({ preventScroll: true });
+      trigger.focus({ preventScroll: true });
     }
     controls();
   }
-  function composerShortcut(model, label) {
+  function submitOwnedPost(job) {
+    const model = job.composer, visit = postVisit;
+    if (postOpen !== model) return;
+    const currentVisit = () => postOpen === model && postVisit === visit;
+    run({ ...job, composeVisit: visit,
+      canReveal: () => currentVisit() && ownsPostFocus(model) && job.canReveal(),
+    });
+  }
+  function composerShortcut(model, label, dedicated = false) {
     const trigger = button(label, () => {
-      if (discussions && model === messageComposer) {
-        if (postOpen) leavePostComposer(); else enterPostComposer();
+      if (dedicated) {
+        if (postOpen === model) leavePostComposer(); else enterPostComposer(model);
         return;
       }
       if (discussions) {
@@ -1278,10 +1304,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       model.form.id = 'pod-group-composer-' + ++composerSequence; model.form.hidden = true;
       trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', model.form.id);
     }
+    if (dedicated) postShortcuts.set(model, trigger);
     return trigger;
   }
-  postTrigger = composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message');
-  composeShortcuts.append(postTrigger,
+  messageTrigger = composerShortcut(messageComposer, discussions ? 'Share a post' : 'Write message', discussions);
+  composeShortcuts.append(messageTrigger,
     composerShortcut(meetupComposer, discussions ? 'Announce a meetup' : 'Announce meetup'));
   if (friendlyView) {
     friendlyTrigger = button('Private challenges', () => {
@@ -1304,56 +1331,43 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       composeShortcuts.append(representedTrigger);
     }
   }
-  if (discussions && gameStoriesEnabled === true && typeof handle.gameStorySources === 'function') {
-    storyComposer = createGameStoryComposer({ doc, handle, podName, live, canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
-    forms.add(storyComposer); storyComposer.form.id = 'pod-game-story-composer-' + ++composerSequence;
-    const trigger = button('Game story', () => {
-      if (!ready || reading || action || uncertain) return; const expanded = storyComposer.form.hidden;
-      storyComposer.form.hidden = !expanded; trigger.setAttribute('aria-expanded', String(expanded)); if (expanded) storyComposer.reveal(); else trigger.focus();
-    }); trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', storyComposer.form.id); composeShortcuts.append(trigger);
-  }
-  if (discussions && gameStoriesEnabled === true && typeof handle.personalMomentSources === 'function') {
-    const model = createPersonalMomentComposer({ doc, handle, podName, live, canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
-    forms.add(model); model.form.id = 'pod-moment-composer-' + ++composerSequence;
-    const trigger = button('My moment', () => { if (!ready || reading || action || uncertain) return; const expanded = model.form.hidden;
-      model.form.hidden = !expanded; trigger.setAttribute('aria-expanded', String(expanded)); if (expanded) model.reveal(); else trigger.focus(); });
-    trigger.setAttribute('aria-expanded', 'false'); trigger.setAttribute('aria-controls', model.form.id); composeShortcuts.append(trigger);
-  }
   let deckNoteComposer;
   const deckNotePosting = () => Boolean(deckNoteComposer && action?.composer === deckNoteComposer);
-  if (discussions && gameStoriesEnabled === true && typeof handle.deckFieldNoteSources === 'function') {
-    deckNoteComposer = createDeckFieldNoteComposer({ doc, handle, podName, live,
-      canSubmit: () => live() && ready && !reading && !repliesReading() && !action && !uncertain, submit: run, createId });
-    forms.add(deckNoteComposer);
-    deckNoteComposer.form.id = 'pod-deck-note-composer-' + ++composerSequence;
-    const trigger = button('Deck field note', () => {
-      if (!ready || reading || action || uncertain) return;
-      const expanded = deckNoteComposer.form.hidden;
-      deckNoteComposer.form.hidden = !expanded;
-      trigger.setAttribute('aria-expanded', String(expanded));
-      if (expanded) deckNoteComposer.reveal();
-      else trigger.focus();
-    });
-    trigger.setAttribute('aria-expanded', 'false');
-    trigger.setAttribute('aria-controls', deckNoteComposer.form.id);
-    composeShortcuts.append(trigger);
+  if (discussions && gameStoriesEnabled === true) {
+    const options = { doc, handle, podName, live, createId, submit: submitOwnedPost,
+      canSubmit: () => live() && Boolean(postOpen?.reveal) && ready && !reading && !repliesReading() && !action && !uncertain };
+    if (typeof handle.gameStorySources === 'function') {
+      const model = createGameStoryComposer(options);
+      forms.add(model); composeShortcuts.append(composerShortcut(model, 'Game story', true));
+    }
+    if (typeof handle.personalMomentSources === 'function') {
+      const model = createPersonalMomentComposer(options);
+      forms.add(model); composeShortcuts.append(composerShortcut(model, 'My moment', true));
+    }
+    if (typeof handle.deckFieldNoteSources === 'function') {
+      deckNoteComposer = createDeckFieldNoteComposer({ ...options, composeVisit: () => postVisit });
+      forms.add(deckNoteComposer); composeShortcuts.append(composerShortcut(deckNoteComposer, 'Deck field note', true));
+    }
   }
   if (showBack) listPanel.append(button('Back', () => { if (!deckNotePosting()) { close(); onBack?.(); } }));
   const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
   if (discussions) {
-    const header = node('header', undefined, 'pod-post-compose-header'), back = button('Back', () => leavePostComposer());
-    back.className = 'pod-post-compose-back'; messageComposer.submit.className = 'primary-action';
-    messageComposer.heading.id = messageComposer.form.id + '-title'; postPanel.setAttribute('aria-labelledby', messageComposer.heading.id);
+    postHeader = node('header', undefined, 'pod-post-compose-header');
+    postBack = button('Back', () => leavePostComposer());
+    postBack.className = 'pod-post-compose-back'; messageComposer.submit.className = 'primary-action';
+    messageComposer.heading.id = messageComposer.form.id + '-title'; messageComposer.heading.tabIndex = -1;
+    postPanel.setAttribute('aria-labelledby', messageComposer.heading.id);
     const fields = [...messageComposer.form.children].filter(el => el !== messageComposer.heading && el !== messageComposer.submit);
-    header.append(back, messageComposer.heading, messageComposer.submit);
-    const context = node('div', undefined, 'pod-post-compose-context'), mark = node('span', 'V', 'pod-post-compose-mark');
+    postHeader.append(postBack, messageComposer.heading, messageComposer.submit);
+    postContext = node('div', undefined, 'pod-post-compose-context');
+    const mark = node('span', 'V', 'pod-post-compose-mark');
     mark.setAttribute('aria-hidden', 'true');
     const audience = node('div'); audience.append(node('strong', typeof podName === 'string' && podName.trim() ? podName : 'Your Pod'), node('small', 'Only members of this Pod'));
-    context.append(mark, audience);
-    messageComposer.form.replaceChildren(header, context, ...fields, postFeedback);
-    postPanel.append(messageComposer.form);
+    postContext.append(mark, audience);
+    messageComposer.form.replaceChildren(postHeader, postContext, ...fields, postFeedback);
+    postPanel.append(...[...postShortcuts.keys()].map(model => model.form));
     feedbackHome.append(status, streamNotice, delivery, retry);
-    listPanel.append(heading, feedbackHome, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor, ...[...forms].filter(model => model !== messageComposer).map(model => model.form));
+    listPanel.append(heading, feedbackHome, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor, meetupComposer.form);
     section.append(listPanel, postPanel);
   } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     ...[...forms].map(model => model.form));
@@ -1375,7 +1389,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (postOpen && live()) { leavePostComposer(); return true; }
     return friendlyView?.back() === true || deckNotePosting();
   }, hasDrafts: () => planChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts),
-    focusDraft() { if (planChild?.view.hasDrafts()) { planChild.view.focusDraft(); return; } const model = [...forms].find(hasRootDraft); if (model?.focusDraft) model.focusDraft();
+    focusDraft() {
+      if (planChild?.view.hasDrafts()) { planChild.view.focusDraft(); return; }
+      const pending = action?.composer ?? uncertain?.composer;
+      const model = [postOpen, pending].find(value => value && hasRootDraft(value)) ?? [...forms].find(hasRootDraft);
+      if (postOpen && postOpen !== model) leavePostComposer();
+      if (postOpen && postOpen !== model) return;
+      if (postShortcuts.has(model) && postOpen !== model && !enterPostComposer(model)) return;
+      if (model?.focusDraft) model.focusDraft();
       else if (model) (model.inputs.text || model.inputs.title)?.focus();
-      else [...replies.values()].find(thread => thread.hasDrafts)?.focusDraft(); } };
+      else [...replies.values()].find(thread => thread.hasDrafts)?.focusDraft();
+    } };
 }

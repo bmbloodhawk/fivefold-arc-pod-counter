@@ -181,7 +181,7 @@ export function createGameStoryComposer({ doc, handle, podName, live, canSubmit,
     }
     const captured = review, version = model.version, input = { kind: 'post', createRequestId: createId(), content: { text: captured.text }, story: captured.selection };
     submit({ operation: 'create', composer: model, preview: captured.text, send: () => handle.create(input),
-      canReveal: () => model.version === version && !model.composing && form.contains(doc.activeElement), done: () => {
+      canReveal: () => model.version === version && !model.composing, done: () => {
         if (!current() || model.version !== version || model.composing || captured.signature !== signature()) return;
         text.value = ''; picker.value = ''; drawChoices(); status.textContent = 'Game story posted.';
       } });

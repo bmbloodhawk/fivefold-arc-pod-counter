@@ -1,8 +1,8 @@
 import { captureDeckNoteIntent, deckNoteFactLabel } from './deck-field-note-values.mjs?v=1';
-import { renderGameStory } from './pod-game-story.mjs?v=4';
+import { renderGameStory } from './pod-game-story.mjs?v=5';
 
 let sequence = 0;
-export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSubmit, submit, createId }) {
+export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSubmit, submit, createId, composeVisit }) {
   const node = (tag, text) => {
     const element = doc.createElement(tag);
     if (text !== undefined) element.textContent = text;
@@ -125,6 +125,7 @@ export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSub
   }
   async function load(nextTrail) {
     if (!canEdit()) return;
+    const visit = composeVisit(), focused = doc.activeElement;
     loading = true;
     updateControls();
     status.textContent = 'Loading your saved decks…';
@@ -155,7 +156,8 @@ export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSub
       loading = false;
       if (current()) {
         updateControls();
-        if (attach.checked && preview.hidden) picker.focus();
+        if (composeVisit() === visit && !form.hidden && attach.checked && preview.hidden
+          && (doc.activeElement === focused || doc.activeElement === doc.body)) picker.focus();
       }
     }
   }
@@ -226,16 +228,16 @@ export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSub
     if (!canEdit() || model.composing) return;
     if (!review) { showReview(); return; }
     if (review.stale) return;
-    const captured = review, { input } = captured;
+    const captured = review, { input } = captured, visit = composeVisit();
     submit({ operation: 'create', composer: model, preview: input.content.text, send: () => handle.create(input),
-      canReveal: () => review === captured && form.contains(doc.activeElement),
+      canReveal: () => review === captured && !model.composing,
       failed(error) {
         if (!current() || review !== captured || !['DECK_NOTE_CONFLICT', 'DECK_NOTE_UNAVAILABLE'].includes(error?.code)) return false;
         captured.stale = true;
         staleRevision = input.story.selection?.revision;
         staleDeckId = input.story.selection?.deckId;
         status.textContent = 'The saved deck changed or is unavailable. Edit note to refresh your facts or post without them.';
-        queueMicrotask(() => { if (current() && review === captured) edit.focus(); });
+        queueMicrotask(() => { if (current() && composeVisit() === visit && !form.hidden && review === captured) edit.focus(); });
         return true;
       },
       done() {

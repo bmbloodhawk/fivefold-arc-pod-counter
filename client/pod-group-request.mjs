@@ -1,4 +1,4 @@
-import { captureGameStory, capturePodStoryIntent, validateGameStorySources, validatePersonalMomentSources } from './pod-game-story.mjs?v=4';
+import { captureGameStory, capturePodStoryIntent, validateGameStorySources, validatePersonalMomentSources } from './pod-game-story.mjs?v=5';
 import { captureDeckNotePage, validateDeckNotePage } from './deck-field-note-values.mjs?v=1';
 import { attendanceFields, captureAttendanceChange, validateAttendanceResult } from './pod-attendance-values.mjs?v=2';
 import { isPodReportReason, validatePodReportResult } from './pod-report-values.mjs?v=1';

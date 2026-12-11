@@ -1,4 +1,4 @@
-import { captureGameStory, renderGameStory } from './pod-game-story.mjs?v=4';
+import { captureGameStory, renderGameStory } from './pod-game-story.mjs?v=5';
 
 let sequence = 0;
 export function createPersonalMomentComposer({ doc, handle, podName, live, canSubmit, submit, createId }) {
@@ -53,7 +53,7 @@ export function createPersonalMomentComposer({ doc, handle, podName, live, canSu
       if (height && preview.getBoundingClientRect().height + post.getBoundingClientRect().height + 32 <= height) post.scrollIntoView({ block: 'nearest' }); return;
     }
     const captured = review, version = model.version, input = { kind: 'post', createRequestId: createId(), content: { text: captured.text }, story: captured.story };
-    submit({ operation: 'create', composer: model, preview: captured.text, send: () => handle.create(input), canReveal: () => model.version === version && !model.composing && form.contains(doc.activeElement),
+    submit({ operation: 'create', composer: model, preview: captured.text, send: () => handle.create(input), canReveal: () => model.version === version && !model.composing,
       done: () => { if (!current() || model.version !== version || model.composing || signature() !== captured.signature) return;
         text.value = ''; attach.checked = false; picker.value = ''; sources.hidden = true; invalidate(); updateControls(); status.textContent = 'My moment posted.'; } });
   });
