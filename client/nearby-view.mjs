@@ -11,6 +11,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
   let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, seatView;
+  let filtersExpanded = false;
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -95,7 +96,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         for (const area of found) choices.append(button(area.label, () => { areaId = area.id; void showList(); }));
       }), choices); content.append(picker);
     if (!areaId) { picker.open = true; content.append(node('p', 'Choose a playing area to browse privately.')); return; }
-    content.append(node('p', 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === areaId)?.label ?? areaId) + ' · Fictional local preview', 'nearby-help'));
+    content.append(node('p', 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === areaId)?.label ?? areaId) + ' · Fictional Nearby playtest', 'nearby-help'));
     const filters = node('div', undefined, 'nearby-filters');
     for (const [key, legend, options] of [['deckExpectations', 'Deck expectations', deckOptions], ['availability', 'Usually free', timeOptions]]) {
       const group = node('fieldset'); group.append(node('legend', legend));
@@ -106,7 +107,11 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       }
       filters.append(group);
     }
-    const list = node('div', undefined, 'nearby-cards'); content.append(filters, list);
+    const disclosure = node('details');
+    disclosure.open = filtersExpanded;
+    disclosure.append(node('summary', 'Match preferences'), filters);
+    disclosure.addEventListener('toggle', () => { if (current(view)) filtersExpanded = disclosure.open; });
+    const list = node('div', undefined, 'nearby-cards'); content.append(disclosure, list);
     async function load() {
       const epoch = ++readEpoch, type = kind; list.setAttribute('aria-busy', 'true');
       try {
