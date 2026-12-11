@@ -7,6 +7,7 @@ import { challengeGeneration, challengeMembershipEpoch, challengeRestricted } fr
 import { createNearbyDiscovery } from './community-nearby-service.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
+import { nearbyStagingCohortLimit } from './community-nearby-staging.js';
 import { exactPodListingShape as exact, podListingId } from './community-nearby-pod-listings.js';
 import { NearbyRequests } from './community-nearby-request-store.js';
 import { captureNearbySend, createNearbyRequestPoint, captureNearbyRequestActor, captureNearbyHost, captureNearbyPlan, nearbyRequestId, nearbyRequestIdFor,
@@ -34,21 +35,24 @@ function manifestOf(value) {
 }
 const denied = cause => [403, 404, 409].includes(cause?.status);
 class NearbyRequestService {
-  constructor({ manifest, accountHistory, competitions, registry, now }) {
+  constructor({ appEnv, manifest, accountHistory, competitions, registry, now, cohortOnly }) {
     this.manifest = manifest; this.history = accountHistory; this.competitions = competitions; this.registry = registry; this.now = now;
+    this.cohortOnly = cohortOnly;
     this.authority = new ExistingAccountAuthority({ accountHistory });
     this.requests = new NearbyRequests({ store: registry.store }); this.blocks = new MeetupInvitationBlocks(accountHistory.store);
     const accounts = [...manifest.subjects].map(([providerSubject, accountId]) => ({ providerSubject, accountId })), areas = [...manifest.areas];
-    this.players = createNearbyDiscovery({ appEnv: 'test', manifest: { accounts, areas }, accountHistory, now });
-    this.pods = manifest.pods.size ? createNearbyPodDiscovery({ appEnv: 'test', manifest: { accounts, areas, pods: [...manifest.pods] },
-      podPrivacyReady: true, accountHistory, competitions, registry, now }) : null;
+    this.players = createNearbyDiscovery({ appEnv, manifest: { accounts, areas }, accountHistory, now, cohortOnly });
+    this.pods = manifest.pods.size ? createNearbyPodDiscovery({ appEnv, manifest: { accounts, areas, pods: [...manifest.pods] },
+      podPrivacyReady: true, accountHistory, competitions, registry, now, cohortOnly }) : null;
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
   enablePlannedAttendance(allowsAccount) { this.plannedAttendanceAccount = allowsAccount; }
   #acceptedIndividualPlan(point) {
     return point.state === 'active' && point.mode === 'planned' && !point.planRetired && point.plan && point.decisions.accept
       && point.actors.sender.kind === 'self' && point.actors.recipient.kind === 'self' && point.target.kind === 'player'
-      && point.actors.sender.accountId === point.plan.hostBinding.accountId;
+      && point.actors.sender.accountId === point.plan.hostBinding.accountId
+      && (!this.cohortOnly || this.manifest.accounts.has(point.actors.sender.accountId)
+        && this.manifest.plans.has(point.plan.podId + '/' + point.plan.planId));
   }
   async readPlannedAttendanceInvite(id, accountId) {
     if (!this.plannedAttendanceAccount?.(accountId) || !this.manifest.accounts.has(accountId)) return null;
@@ -257,11 +261,13 @@ class NearbyRequestService {
     });
   }
 }
-export function createNearbyRequestService({ appEnv, manifest, podPrivacyReady = false, accountHistory, competitions, registry, now = Date.now } = {}) {
-  if (appEnv !== 'test' || !manifest || !podPrivacyReady) return null;
+export function createNearbyRequestService({ appEnv, manifest, podPrivacyReady = false, accountHistory, competitions, registry, now = Date.now, cohortOnly = false } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest || !podPrivacyReady) return null;
+  const cohort = appEnv === 'staging';
   const fixed = manifestOf(manifest);
-  if (!fixed || typeof now !== 'function' || typeof accountHistory?.existingAccount !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
-    || typeof accountHistory?.store?.queryNearbyArea !== 'function' || typeof registry?.saveNearbyRequest !== 'function'
+  if (!fixed || cohort && [fixed.accounts, fixed.pods, fixed.plans].some(values => values.size > nearbyStagingCohortLimit)
+    || typeof now !== 'function' || typeof accountHistory?.existingAccount !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
+    || !cohort && typeof accountHistory?.store?.queryNearbyArea !== 'function' || typeof registry?.saveNearbyRequest !== 'function'
     || typeof competitions?.observeScope !== 'function' || typeof competitions?.identity !== 'function' || typeof competitions?.directory !== 'function') return null;
-  return new NearbyRequestService({ manifest: fixed, accountHistory, competitions, registry, now });
+  return new NearbyRequestService({ appEnv, manifest: fixed, accountHistory, competitions, registry, now, cohortOnly: cohort });
 }

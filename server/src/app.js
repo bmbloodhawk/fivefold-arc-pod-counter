@@ -49,6 +49,7 @@ import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
+import { captureNearbyStagingCohort } from './community-nearby-staging.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
@@ -2354,8 +2355,6 @@ export function createRealtimeServer(options = {}) {
     accountHistory, publicIntroductions, now: options.now });
   const playingNow = typeof accountVerifier?.verify === 'function' ? createPlayingNowService({ appEnv,
     manifest: options.playingNowTestManifest, accountHistory, now: options.now }) : null;
-  const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
-    manifest: options.nearbyTestManifest, accountHistory, now: options.now }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
   const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
@@ -2365,11 +2364,17 @@ export function createRealtimeServer(options = {}) {
     && typeof accountHistory?.store?.update === 'function';
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
     && Boolean(competitionEraser && accountHistory && accountVerifier) && (!registryPrivacyConfigured || nearbyPodDependenciesReady);
+  const stagingNearby = appEnv === 'staging' && options.podConversationEnabled === true && podPrivacyReady && nearbyPodDependenciesReady
+    && competitions.podOwnershipEnabled ? captureNearbyStagingCohort(options.nearbyStagingCohort) : null;
+  const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
+    manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas } : options.nearbyTestManifest,
+    cohortOnly: Boolean(stagingNearby), accountHistory, now: options.now }) : null;
   const privateFollows = createPrivateFollowService({ appEnv, manifest: options.privateFollowTestManifest, podPrivacyReady,
     accountHistory, registry, publicIntroductions });
-  const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, manifest: options.nearbyPodTestManifest,
+  const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, cohortOnly: Boolean(stagingNearby),
+    manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas, pods: stagingNearby.pods } : options.nearbyPodTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
-  const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
+  const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
     browseManifest: options.publicComePlayBrowseTestManifest, tournamentManifest: options.publicComePlayTournamentTestManifest,
@@ -2438,15 +2443,20 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
-  const readNearbyAttendanceInvite = options.nearbyPlannedAttendanceTestEnabled === true && nearbyRequests
+  const readNearbyAttendanceInvite = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests
     ? (id, accountId) => nearbyRequests.readPlannedAttendanceInvite(id, accountId) : undefined;
-  const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, manifest: options.externalAttendanceTestManifest,
+  const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, cohortOnly: Boolean(stagingNearby),
+    manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
     accountHistory, competitions, registry, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && readNearbyAttendanceInvite) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
     replyDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
     invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), readNearbyAttendanceInvite,
+    allowFixtureAttendanceInvites: appEnv === 'test',
+    authorizeExternalAttendance: stagingNearby ? (subject, target, podId, planId) =>
+      stagingNearby.accounts.some(account => account.providerSubject === subject && account.accountId === target)
+      && stagingNearby.plans.some(plan => plan.podId === podId && plan.planId === planId) : undefined,
     publishRemoval: event => podLive.publish(event) }) : null;
   const storeReferences = typeof accountVerifier?.verify === 'function' ? createStoreReferences({ appEnv,
     manifest: options.storeReferenceTestManifest, authority: options.storeReferenceAuthority, accountHistory, competitions, registry,

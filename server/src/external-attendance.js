@@ -28,11 +28,11 @@ export async function readExternalAttendanceInvite(store, id) {
 }
 
 class ExternalAttendance {
-  constructor({ accountHistory, subjects, competitions, registry, readNearbyInvite }) {
+  constructor({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites }) {
     this.history = accountHistory; this.subjects = subjects; this.accounts = new Set(subjects.values());
     this.competitions = competitions; this.registry = registry;
     this.authority = new ExistingAccountAuthority({ accountHistory });
-    this.readNearbyInvite = readNearbyInvite;
+    this.readNearbyInvite = readNearbyInvite; this.allowFixtureInvites = allowFixtureInvites;
   }
   allowsSubject(subject) { return this.subjects.has(subject); }
   allowsAccount(accountId) { return this.accounts.has(accountId); }
@@ -57,6 +57,7 @@ class ExternalAttendance {
     const { inviteId: id, ...intent } = input ?? {};
     if (!externalAttendanceProofId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
     const fixture = externalAttendanceInviteId(id);
+    if (fixture && !this.allowFixtureInvites) throw invalid();
     if (!fixture && !this.readNearbyInvite) throw missing();
     let change;
     try {
@@ -110,8 +111,10 @@ class ExternalAttendance {
   }
 }
 
-export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled, readNearbyInvite }) {
-  if (appEnv !== 'test' || !enabled || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
+export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled, readNearbyInvite, cohortOnly = false }) {
+  const allowFixtureInvites = appEnv === 'test';
+  if (!allowFixtureInvites && (appEnv !== 'staging' || cohortOnly !== true || typeof readNearbyInvite !== 'function')
+    || !enabled || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
     || !manifest.accounts.length || manifest.accounts.length > 50 || typeof accountHistory?.store?.read !== 'function') return null;
   const subjects = new Map(), accounts = new Set();
   for (const row of manifest.accounts) {
@@ -120,7 +123,7 @@ export function createExternalAttendance({ appEnv, manifest, accountHistory, com
       || subjects.has(row.providerSubject) || accounts.has(row.accountId)) return null;
     subjects.set(row.providerSubject, row.accountId); accounts.add(row.accountId);
   }
-  return new ExternalAttendance({ accountHistory, subjects, competitions, registry, readNearbyInvite });
+  return new ExternalAttendance({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites });
 }
 
 export async function externalAttendanceRoute({ req, url, service, verifySubject, readBody, admit }) {

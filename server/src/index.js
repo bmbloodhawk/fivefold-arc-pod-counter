@@ -16,6 +16,7 @@ import { CompetitionRecovery } from './competition-recovery.js';
 import { liveStreamLimitsFromEnv } from './live-stream-limits.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
+import { nearbyStagingCohortFromEnvironment } from './community-nearby-staging.js';
 
 const port = Number(process.env.PORT ?? 8787);
 const appEnv = process.env.APP_ENV ?? "production";
@@ -88,6 +89,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
+  nearbyStagingCohort: nearbyStagingCohortFromEnvironment(process.env),
   podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
   podScopedChallengeAccessEnabled: podFriendlyChallengesEnabled, podFriendlyChallengesEnabled,
   podPlayerToPodHandoffEnabled: podPlayerToPodHandoffFromEnvironment(process.env),

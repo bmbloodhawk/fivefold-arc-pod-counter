@@ -59,7 +59,8 @@ const row = memberGroupRow;
 // These are finite source observations, not an atomic permission/storage commit.
 export class PodGroupService {
   constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, invitationBlocks, gameStories, deckNotes,
-    externalAttendanceEnabled = false, readNearbyAttendanceInvite, publishRemoval = () => {} } = {}) {
+    externalAttendanceEnabled = false, readNearbyAttendanceInvite, allowFixtureAttendanceInvites = true, authorizeExternalAttendance,
+    publishRemoval = () => {} } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     this.accountHistory = accountHistory;
     if (['identity', 'readScope', 'member', 'participantDirectory', 'name'].some(key => typeof competitions?.[key] !== 'function')
@@ -71,6 +72,8 @@ export class PodGroupService {
     this.invitationBlocks = invitationBlocks; this.meetupAnnouncementDelivery = meetupAnnouncementDelivery;
     this.externalAttendanceEnabled = externalAttendanceEnabled;
     this.readNearbyAttendanceInvite = readNearbyAttendanceInvite;
+    this.allowFixtureAttendanceInvites = allowFixtureAttendanceInvites;
+    this.authorizeExternalAttendance = authorizeExternalAttendance;
     this.publishRemoval = publishRemoval;
   }
 
@@ -375,10 +378,11 @@ export class PodGroupService {
       if (mutation) action = captureAttendanceChange(body);
       else if (Object.keys(body).length) throw invalid();
     } catch { throw invalid(); }
-    const externalEnabled = this.externalAttendanceEnabled && externalAttendance === true;
-    if (action?.externalId && !externalEnabled) throw safeFailure({ code: 'COMPETITION_ACCESS' });
-    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
+    const externalEnabled = this.externalAttendanceEnabled && externalAttendance === true
+      && (!this.authorizeExternalAttendance || this.authorizeExternalAttendance(subject, target, podId, planId));
     const denied = () => safeFailure({ code: 'COMPETITION_ACCESS' });
+    if (action?.externalId && !externalEnabled) throw denied();
+    if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const active = member => member?.kind === 'member' && member.status === 'active';
     const epoch = member => {
       const value = member.membershipRevision ?? 0;
@@ -404,6 +408,7 @@ export class PodGroupService {
       && before.hostId === after.hostId && before.hostIdentity === after.hostIdentity;
     const inviteCurrent = async (owner, participant, inviteId, revision) => {
       const fixture = externalAttendanceInviteId(inviteId);
+      if (fixture && !this.allowFixtureAttendanceInvites) return false;
       const grant = fixture ? await readExternalAttendanceInvite(this.accountHistory.store, inviteId)
         : await this.readNearbyAttendanceInvite?.(inviteId, participant);
       return grant?.active === true && grant.accountId === participant && grant.hostAccountId === owner

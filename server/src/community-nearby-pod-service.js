@@ -7,6 +7,7 @@ import { challengeGeneration, challengeMembershipEpoch, challengeRestricted } fr
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
 import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
+import { nearbyStagingCohortLimit, readNearbyStagingArea } from './community-nearby-staging.js';
 import { PodPublicListings, capturePodPublisherBinding, exactPodListingShape as shape, ownedPodListing,
   podListingFailure as failure, podListingId, podListingKind } from './community-nearby-pod-listings.js';
 
@@ -26,8 +27,9 @@ function manifestOf(value) {
   return { subjects, accounts, pods, areas };
 }
 class NearbyPodDiscovery {
-  constructor(history, competitions, registry, manifest, now) {
+  constructor(history, competitions, registry, manifest, now, cohortOnly) {
     this.history = history; this.competitions = competitions; this.registry = registry; this.manifest = manifest; this.now = now;
+    this.cohortOnly = cohortOnly;
     this.authority = new ExistingAccountAuthority({ accountHistory: history });
     this.listings = new PodPublicListings({ store: registry.store }); this.blocks = new MeetupInvitationBlocks(history.store);
   }
@@ -101,10 +103,17 @@ class NearbyPodDiscovery {
     return { id, accountId: account, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
       deckExpectations: current.deckExpectations, availability: current.availability } };
   }
+  async #area(areaId) {
+    if (!this.cohortOnly) return this.listings.area(areaId);
+    try {
+      const points = await readNearbyStagingArea(this.manifest.pods, areaId, id => this.listings.read(id));
+      return points.map(([id, point]) => ({ id, point }));
+    } catch { throw failure(); }
+  }
   async resolveForRequest(viewer, input) {
     const target = captureNearbyTarget(input);
     if (target.kind !== 'pod' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
-    const rows = (await this.listings.area(target.areaId)).filter(row => row.point.listingId === target.listingId);
+    const rows = (await this.#area(target.areaId)).filter(row => row.point.listingId === target.listingId);
     if (rows.length !== 1 || rows[0].point.revision !== target.publicationRevision) throw requestConflict();
     const result = await this.#candidate(viewer, rows[0]);
     if (!result) throw requestConflict(); return result;
@@ -119,7 +128,7 @@ class NearbyPodDiscovery {
     try { preferences = structuredClone(input.preferences); rankNearbyPlayers({ viewer: preferences, candidates: [], rotationDay: 0 }); }
     catch { throw failure('NEARBY_INPUT', 400); }
     return this.#run(subject, target, async viewer => {
-      const rows = await this.listings.area(area), eligible = [];
+      const rows = await this.#area(area), eligible = [];
       for (let offset = 0; offset < rows.length; offset += 8) {
         const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
         if (completed.some(result => result.status === 'rejected')) throw failure();
@@ -131,10 +140,12 @@ class NearbyPodDiscovery {
     });
   }
 }
-export function createNearbyPodDiscovery({ appEnv, manifest, podPrivacyReady = false, accountHistory, competitions, registry, now = Date.now } = {}) {
-  if (appEnv !== 'test' || !manifest) return null;
+export function createNearbyPodDiscovery({ appEnv, manifest, podPrivacyReady = false, accountHistory, competitions, registry, now = Date.now, cohortOnly = false } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
+  const cohort = appEnv === 'staging';
   const fixed = manifestOf(manifest);
-  if (!fixed || !podPrivacyReady || !competitions?.podOwnershipEnabled || typeof now !== 'function'
+  if (!fixed || cohort && (fixed.accounts.size > nearbyStagingCohortLimit || fixed.pods.size > nearbyStagingCohortLimit)
+    || !podPrivacyReady || !competitions?.podOwnershipEnabled || typeof now !== 'function'
     || typeof accountHistory?.existingAccount !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function') return null;
-  return new NearbyPodDiscovery(accountHistory, competitions, registry, fixed, now);
+  return new NearbyPodDiscovery(accountHistory, competitions, registry, fixed, now, cohort);
 }

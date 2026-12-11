@@ -5,6 +5,7 @@ import { NearbyProfiles, decodeNearbyProfile } from './community-nearby-profiles
 import { nearbyAccountId, nearbyAreaId, nearbyCollectionPath } from './database-nearby-query.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
 import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
+import { nearbyStagingCohortLimit, readNearbyStagingArea } from './community-nearby-staging.js';
 
 const failure = (code, status = 503) => Object.assign(new Error('Nearby is unavailable.'), { code, status });
 const shape = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
@@ -25,8 +26,8 @@ function fixtureManifest(value) {
 }
 
 class NearbyDiscovery {
-  constructor(history, manifest, now) {
-    this.history = history; this.manifest = manifest; this.now = now;
+  constructor(history, manifest, now, cohortOnly) {
+    this.history = history; this.manifest = manifest; this.now = now; this.cohortOnly = cohortOnly;
     this.authority = new ExistingAccountAuthority({ accountHistory: history });
     this.profiles = new NearbyProfiles({ store: history.store }); this.blocks = new MeetupInvitationBlocks(history.store);
   }
@@ -46,6 +47,12 @@ class NearbyDiscovery {
     return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed) }));
   }
   async #area(areaId) {
+    if (this.cohortOnly) {
+      try {
+        const points = await readNearbyStagingArea(this.manifest.accounts, areaId, id => this.profiles.read(id));
+        return points.map(([accountId, captured]) => ({ accountId, captured }));
+      } catch { throw failure('NEARBY_STORAGE'); }
+    }
     const rows = await this.history.store.queryNearbyArea(nearbyCollectionPath, areaId);
     if (!Array.isArray(rows) || rows.length > 50) throw failure('NEARBY_STORAGE');
     const seen = new Set();
@@ -103,14 +110,13 @@ class NearbyDiscovery {
   }
 }
 
-// Local synthetic enablement only: no environment variable or index.js option.
-// Reject default/invalid/non-test configurations before touching account storage.
-export function createNearbyDiscovery({ appEnv, manifest, accountHistory, now = Date.now } = {}) {
-  if (appEnv !== 'test' || !manifest) return null;
+export function createNearbyDiscovery({ appEnv, manifest, accountHistory, now = Date.now, cohortOnly = false } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
+  const cohort = appEnv === 'staging';
   const fixed = fixtureManifest(manifest);
-  if (!fixed) return null;
+  if (!fixed || cohort && fixed.accounts.size > nearbyStagingCohortLimit) return null;
   if (typeof accountHistory?.existingAccount !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
     || typeof accountHistory?.store?.read !== 'function' || typeof accountHistory?.store?.update !== 'function'
-    || typeof accountHistory?.store?.queryNearbyArea !== 'function' || typeof now !== 'function') return null;
-  return new NearbyDiscovery(accountHistory, fixed, now);
+    || !cohort && typeof accountHistory?.store?.queryNearbyArea !== 'function' || typeof now !== 'function') return null;
+  return new NearbyDiscovery(accountHistory, fixed, now, cohort);
 }
