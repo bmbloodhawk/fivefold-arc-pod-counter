@@ -2395,7 +2395,9 @@ export function createRealtimeServer(options = {}) {
     browseManifest: options.publicComePlayBrowseTestManifest, tournamentManifest: options.publicComePlayTournamentTestManifest,
     podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady,
     accountHistory, competitions, registry, now: options.now });
-  const comePlayReportRepository = appEnv === 'test' && podPrivacyReady ? createComePlayReportRepository(accountHistory.store, registry) : null;
+  // Retained reports must remain exportable and erasable in staging privacy mode.
+  const comePlayReportRepository = podPrivacyReady && ['test', 'staging'].includes(appEnv)
+    ? createComePlayReportRepository(accountHistory.store, registry) : null;
   const comePlayReports = createComePlayReportService({ appEnv, manifest: options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
   const pushDevices = appEnv === 'test' && podPrivacyReady ? new CommunityPushFixtureDevices(registry.store, options.now) : null;

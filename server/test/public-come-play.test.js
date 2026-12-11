@@ -225,12 +225,21 @@ test('a linked tournament uses its exact published announcement and keeps ordina
   assert.deepEqual(expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: meetup.id } })), { card: meetup });
 });
 
-test('mounted announcement reports authorize exact Hide and retain reporter-only cleanup while off', async t => {
+test('mounted announcement reports authorize exact Hide and retain reporter-only cleanup in staging with producers off', async t => {
   const f = await fixture(t), reports = '/api/community/come-play-reports';
   const disabled = await f.mount();
   const off = await disabled.request(reports + '/submit', { subject: 'guest', body: {} });
   expectStatus(off, 404);
   assert.equal(disabled.verificationCount(), 0);
+  const recovery = await f.mount({ appEnv: 'staging', enabled: false });
+  const beforeClosedRoutes = f.db.calls.length;
+  for (const path of [base + '/capability', base + '/browse/capability', reports + '/capability']) {
+    const unavailable = await recovery.request(path, { subject: 'guest' });
+    expectStatus(unavailable, 404);
+    assert.equal(unavailable.headers.get('cache-control'), 'no-store');
+  }
+  assert.equal(recovery.verificationCount(), 0);
+  assert.equal(f.db.calls.length, beforeClosedRoutes);
   const server = await f.mount({ publicComePlayReportTestManifest: { accounts: f.manifest.accounts } });
   const grantPath = 'account-history/come-play-report-grants-v1/' + f.accounts.admin + '.json';
   const grant = { scope: 'public-come-play', revision: 1, active: true };
@@ -303,11 +312,13 @@ test('mounted announcement reports authorize exact Hide and retain reporter-only
 
   const exportHeaders = { accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION };
   const personal = async subject => {
-    const result = await disabled.request('/api/account/export', { subject, headers: exportHeaders });
+    const result = await recovery.request('/api/account/export', { subject, headers: exportHeaders });
     assert.equal(result.status, 200, result.raw);
     return result.data.export.preferences.publicComePlayReports;
   };
-  assert.deepEqual((await personal('guest')).find(row => row.reportId === reportId), { ...detail, state: 'hidden' });
+  const retained = await personal('guest');
+  assert.ok(Array.isArray(retained), 'The reporter keeps their owned reports when staging producers are off.');
+  assert.deepEqual(retained.find(row => row.reportId === reportId), { ...detail, state: 'hidden' });
   assert.equal(await personal('host'), undefined);
   const later = await publish(server, f.plan, await preview(server, f.plan));
   const different = expectStatus(await post('submit', 'admin', { ...report, publicationRevision: later.revision, requestId: 'fixture_report_later_card' })).report.reportId;
@@ -326,7 +337,7 @@ test('mounted announcement reports authorize exact Hide and retain reporter-only
   const erase = async (subject, deletionId) => {
     const body = { targetAccountId: f.accounts[subject], deletionId };
     for (let attempt = 0; attempt < 24; attempt++) {
-      const deleted = await disabled.request('/api/account', { subject, method: 'DELETE', body });
+      const deleted = await recovery.request('/api/account', { subject, method: 'DELETE', body });
       if (deleted.status === 204) return;
       expectStatus(deleted, 503);
     }
