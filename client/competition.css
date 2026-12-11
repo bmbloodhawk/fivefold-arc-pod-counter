@@ -33,6 +33,8 @@
 .competition-content form, .competition-content .select-field { display: grid; gap: 12px; }
 .competition-content form { margin-block: 12px; }
 .competition-content input:not([type=checkbox]), .competition-content select, .competition-content textarea { min-width: 0; width: 100%; font: inherit; font-size: max(1rem, 1em); color: var(--ink); background: var(--surface); border: 1px solid var(--muted); border-radius: 8px; min-height: 48px; padding: 10px; box-sizing: border-box; }
+.introduction-report-choice { display: flex; gap: 8px; align-items: center; min-height: 48px; }
+.competition-content .introduction-report-choice input[type=radio] { width: 20px; min-height: 20px; flex: 0 0 20px; margin: 0; padding: 0; accent-color: var(--brass); }
 .competition-content button { min-height: 48px; white-space: normal; overflow-wrap: anywhere; font: inherit; }
 .competition-dialog:modal, .competition-dialog::backdrop { overscroll-behavior: contain; }
 .competition-dialog::backdrop { overflow: hidden; }

@@ -1,9 +1,12 @@
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=1';
+
 let fieldId = 0;
-export function mountPublicIntroduction({ root, handle, introductionId, isCurrent = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
+export function mountPublicIntroduction({ root, handle, introductionId, openReport, isCurrent = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, review = false, allowClose = false;
   let mode = introductionId ? 'public' : 'owner', selectedId = introductionId, ownId, followsEnabled = false, readEpoch = 0, writing = false;
   let followingOrigin, pageCursor = null, fromSaved = false, followNeedsRefresh = false;
+  let reportHandle, reporting;
   const node = (tag, value) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
@@ -29,6 +32,33 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
     status.textContent = error.message;
   }
   function heading(title) { body.replaceChildren(); const el = node('h3', title); el.tabIndex = -1; body.append(el); if (!doc.hidden) el.focus({ preventScroll: true }); }
+  async function addReportAction(row, epoch) {
+    if (!openReport || row.introductionId === ownId) return;
+    const reportingCurrent = () => current() && epoch === readEpoch && mode === 'public';
+    try {
+      reportHandle ??= openReport();
+      if (!await reportHandle.opened || !reportingCurrent()) return;
+      ownId ??= (await handle.profile()).profile.introductionId;
+      if (!reportingCurrent() || !ownId || row.introductionId === ownId) return;
+      const action = button('Report introduction', () => {
+        if (!reportingCurrent() || busy || uncertain || reporting) return;
+        try {
+          reportHandle ??= openReport();
+          const returnToIntroduction = () => {
+            reporting?.close(); reporting = undefined; reportHandle = undefined;
+            panel.hidden = false; controls();
+            if (reportingCurrent() && !doc.hidden) action.focus({ preventScroll: true });
+          };
+          panel.hidden = true;
+          reporting = mountIntroductionReport({ root, handle: reportHandle, source: row, isCurrent: reportingCurrent,
+            onBack: returnToIntroduction, onUnavailable: returnToIntroduction });
+        } catch {
+          reportHandle?.close(); reportHandle = undefined; panel.hidden = false;
+        }
+      });
+      body.append(action); controls();
+    } catch { /* Keep public introduction and Follow available if reporting is unavailable. */ }
+  }
   function field(form, label, key, max, multiline = false) {
     const holder = node('label', label), input = node(multiline ? 'textarea' : 'input'); holder.className = 'select-field'; input.id = 'introduction-field-' + ++fieldId; holder.htmlFor = input.id;
     input.value = draft[key]; input.maxLength = max; if (multiline) input.rows = 3;
@@ -74,6 +104,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
         }); action.dataset.followAction = 'true'; body.append(action);
       }
       body.append(button('Refresh introduction', () => void loadPublic(id, origin)));
+      if (row) void addReportAction(row, epoch);
     } catch (error) { if (epoch === readEpoch) failed(error); }
     finally { if (epoch === readEpoch) { busy = false; if (current()) controls(); } }
   }
@@ -152,6 +183,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
     controls();
   }
   function canClose() {
+    if (reporting?.canClose() === false) return false;
     if (allowClose || !dirty() && !writing && !uncertain) return true;
     const followPending = uncertain?.type === 'follow' || writing && mode === 'public';
     discard.textContent = followPending ? 'Discard pending change and close' : 'Discard draft and close';
@@ -159,7 +191,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
       : uncertain ? 'This change may have worked. Retry it, or discard this device’s draft and close.' : 'Your draft is still here. Use Back to keep editing, or discard it.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; base = null; draft = null; uncertain = null; handle.close(); panel.remove(); }
+  function close() { if (closed) return; closed = true; readEpoch++; reporting?.close(); reportHandle?.close(); base = null; draft = null; uncertain = null; handle.close(); panel.remove(); }
   const ready = (async () => { try {
     const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.(); return; }
     try { followsEnabled = !!(await handle.followCapability())?.syntheticOnly; }
@@ -174,6 +206,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
     if (current()) nav.hidden = !followsEnabled;
   } catch (error) { failed(error); } })();
   return { ready, close, canClose, back() {
+    if (reporting) return reporting.back();
     if (writing || uncertain) { canClose(); return true; }
     if (busy) { readEpoch++; busy = false; }
     if (mode === 'following') {

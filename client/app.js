@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=37';
+import { createCompetitionHub } from './competition-ui.js?v=38';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -21,7 +21,9 @@ import { createNearbyRequest } from './nearby-request.mjs?v=2';
 import { mountNearbyView } from './nearby-view.mjs?v=4';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=3';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=4';
+import { createIntroductionReportRequest, parseIntroductionReportFragment } from './public-introduction-report-request.mjs?v=1';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=1';
 import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=4';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=2';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
@@ -118,6 +120,7 @@ const privateChallengeOptions = {
 const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
 const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
+const introductionReportRequests = createIntroductionReportRequest(privateChallengeOptions);
 const comePlayRequests = createPublicComePlayRequest(privateChallengeOptions);
 const playingNowRequests = createPlayingNowRequest(privateChallengeOptions);
 let introductionProbeEpoch = 0, introductionHomeProbe;
@@ -136,7 +139,10 @@ const competitionHub = createCompetitionHub({
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
-  mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open() }),
+  mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open(),
+    openReport: () => introductionReportRequests.open() }),
+  mountIntroductionReport: options => mountIntroductionReport({ ...options, handle: introductionReportRequests.open(),
+    openIntroduction: () => introductionRequests.open() }),
   mountPublicComePlay: options => mountPublicComePlay({ ...options, handle: comePlayRequests.open() }),
   mountPlayingNow: options => mountPlayingNow({ ...options, handle: playingNowRequests.open() }),
   queuePublicIntroductionForSignIn(introductionId) {
@@ -145,6 +151,7 @@ const competitionHub = createCompetitionHub({
   },
   queuePublicComePlayForSignIn(id) { pendingIntroductionLink = id; startupIntroductionPending = false; },
   queuePlayingNowForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
+  queueIntroductionReportForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -421,6 +428,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     privateChallengeRequests.close();
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
     introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
+    introductionReportRequests.close(); competitionHub.retireIntroductionReport?.();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
     playingNowProbeEpoch++; playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; playingNowRequests.close();
     $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
@@ -2085,6 +2093,7 @@ function openPendingIntroduction() {
     if (!['guest', 'authorized'].includes(currentPersonalAccess().status)) return;
     const reference = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false;
     if (typeof reference === 'string') competitionHub.openComePlay(reference);
+    else if (reference.reportId) competitionHub.openIntroductionReport(reference);
     else competitionHub.openPlayingNow(reference);
     return;
   }
@@ -4388,7 +4397,7 @@ transport.addEventListener('protocolerror', () => recordClientDiagnostic('protoc
 if (practiceRelease === null && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
-const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash);
+const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash) || parseIntroductionReportFragment(hash);
 const deepIntroduction = parsePublicLink(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;

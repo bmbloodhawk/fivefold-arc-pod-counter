@@ -93,11 +93,11 @@ test('exact submission and mutable scoped grant; stale source may be declined bu
   await f.grant({ ...activeGrant, revision: 2 });
   const reviewed = readStatus(await detail(app, receipt.reportId)).report;
   assert.deepEqual(reviewed, { ...receipt, introductionId: source.introductionId, publicationRevision: 1,
-    reason: 'spam', state: 'open', submittedAt: 1000,
-    introduction: { introductionId: source.introductionId, publicationRevision: 1, displayName: profile.displayName,
-      introduction: profile.introduction, locationLabel: '' } });
+    reason: 'spam', state: 'open', submittedAt: 1000 });
+  assert.deepEqual(readStatus(await app.call(intro + '/open', 'moderator', { introductionId: source.introductionId })).introduction,
+    { introductionId: source.introductionId, publicationRevision: 1, displayName: profile.displayName, introduction: profile.introduction, locationLabel: '' });
   await publish(app, 1, { introduction: 'Different revision.' });
-  assert.equal(readStatus(await detail(app, receipt.reportId)).report.introduction, null);
+  assert.deepEqual(readStatus(await detail(app, receipt.reportId)).report, reviewed);
   readStatus(await decide(app, receipt.reportId), 409);
   assert.deepEqual(readStatus(await decide(app, receipt.reportId, 'decline')).report, { ...receipt, state: 'declined' });
   assert.equal(readStatus(await app.call(intro + '/open', 'peer', { introductionId: source.introductionId })).introduction.publicationRevision, 2);
@@ -129,7 +129,9 @@ test('retiring a stale submission preserves a concurrent accepted report for the
   } finally { release.resolve(); }
   readStatus(await sending, 409);
   assert.deepEqual(readStatus(await submit(app, input)).report, { reportId: id });
-  assert.equal(readStatus(await detail(app, id)).report.introduction, null);
+  const report = readStatus(await detail(app, id)).report;
+  assert.equal(report.publicationRevision, 1);
+  assert.equal(Object.hasOwn(report, 'introduction'), false);
 });
 
 test('lost Hide acknowledgement proves attribution across republish and ends only the old Follow lifetime', async t => {

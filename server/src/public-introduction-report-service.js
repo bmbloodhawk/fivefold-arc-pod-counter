@@ -8,8 +8,6 @@ import { PublicIntroductionReports, captureReview, captureSubmission, reportDeci
 const missing = () => fail('UNAVAILABLE', 404), forbidden = () => fail('FORBIDDEN', 403), conflict = () => fail('CONFLICT', 409);
 const isReport = point => point && !['closed', 'erasing'].includes(point.state);
 const inReview = (point, source) => source.published && source.ownerId === point.authorId && source.revision === point.publicationRevision;
-const publicRow = (id, point) => ({ introductionId: id, publicationRevision: point.revision, displayName: point.displayName,
-  introduction: point.introduction, locationLabel: point.locationLabel });
 
 class PublicIntroductionReportService {
   constructor(history, subjects, now) {
@@ -105,14 +103,9 @@ class PublicIntroductionReportService {
       const source = await this.#source(point.introductionId, point.authorId);
       const report = reportExport(reportId, point);
       if (point.state === 'hiding' && source.moderationReceipt === reportId) report.state = 'hidden';
-      report.introduction = inReview(point, source) ? publicRow(point.introductionId, source) : null;
-      return { data: { report }, release: async () => {
-        await this.#review(reportId, point, account, grant, source);
-        // The observed grant can outlast withdrawal or account erasure.
-        // Reconfirm the report and exact source after that independent read.
-        await this.#participants(reportId, point);
-        if (!isDeepStrictEqual(await this.#source(point.introductionId, point.authorId), source)) throw conflict();
-      } };
+      // The exact public projection has its own reader. Private report data
+      // must finish with the captured moderator grant on its release path.
+      return { data: { report }, release: () => this.#review(reportId, point, account, grant) };
     });
   }
   decide(subject, target, value) {
