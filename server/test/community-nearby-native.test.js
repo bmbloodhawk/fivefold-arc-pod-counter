@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { request } from 'node:http';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
-import { AccountHistory, accountHistoryStoreForEnvironment } from '../src/account-history.js';
+import { fileURLToPath } from 'node:url';
+import { AccountHistory, MemoryAccountHistoryStore, accountHistoryStoreForEnvironment } from '../src/account-history.js';
 import { AccountDeletion } from '../src/account-deletion.js';
 import { NearbyProfiles, nearbyProfilePath } from '../src/community-nearby-profiles.js';
 import { nearbyCollectionPath } from '../src/database-nearby-query.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
+import { createRealtimeServer } from '../src/app.js';
 
 const publicProfile = { discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'Rowan', introduction: '', deckExpectations: ['precon'], availability: ['sat-afternoon'] };
 const privateProfile = { discoverable: false, acceptChallenges: false, areaId: null, displayName: '', introduction: '', deckExpectations: [], availability: [] };
@@ -15,6 +18,58 @@ function ledger(url, fetchImpl = fetch) {
   const result = new FirebasePlaytestLedger({ databaseUrl: url, clientEmail: 'fixture@example.invalid', privateKey: 'unused-local-fixture', fetchImpl, logger: { error() {} } });
   result.accessToken = async () => 'local-fixture-only'; return result;
 }
+
+test('native Nearby location is confined to explicitly opted-in loopback TEST app documents', async () => {
+  const staticDir = fileURLToPath(new URL('../../client/', import.meta.url));
+  const accountHistory = new AccountHistory({ store: new MemoryAccountHistoryStore() });
+  const nearbyTestManifest = { accounts: [{ providerSubject: 'fixture', accountId: 'acct_fixture' }], areas: ['fixture-salem'] };
+  const deny = 'camera=(self), microphone=(), geolocation=()';
+  const allow = 'camera=(self), microphone=(), geolocation=(self)';
+
+  for (const [options, policy] of [
+    [{ nearbyNativeLocationTestEnabled: true }, allow],
+    [{}, deny],
+    [{ nearbyNativeLocationTestEnabled: true, nearbyTestManifest: null }, deny],
+    [{ nearbyNativeLocationTestEnabled: true, appEnv: 'staging' }, deny],
+    [{ nearbyNativeLocationTestEnabled: true, appEnv: 'production' }, deny],
+  ]) {
+    const app = createRealtimeServer({ appEnv: 'test', staticDir, accountHistory, nearbyTestManifest,
+      accountVerifier: { verify: async () => ({ providerSubject: 'fixture' }) }, autoRecoverRooms: false, ...options });
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    const origin = 'http://127.0.0.1:' + app.server.address().port;
+    const check = async (path, expected, { method = 'GET', navigation = true, headers = {} } = {}) => {
+      const response = await new Promise((resolve, reject) => {
+        const outgoing = request(origin + path, { method, headers: { ...(navigation
+          ? { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } : {}), ...headers } }, incoming => {
+          incoming.on('error', reject);
+          incoming.on('end', () => resolve(incoming));
+          incoming.resume();
+        });
+        outgoing.on('error', reject);
+        outgoing.end();
+      });
+      assert.equal(response.headers['permissions-policy'], expected, path);
+      if (expected === allow) assert.equal(response.headers['cache-control'], 'no-store', path);
+      return response.statusCode;
+    };
+    try {
+      assert.equal(await check('/', policy), 200);
+      assert.equal(await check('/index.html', policy), 200);
+      assert.equal(await check('/index.html', deny, { navigation: false }), 200);
+      assert.equal(await check('/index.html?appearance-preview=1', deny), 200);
+      assert.equal(await check('/index.html?appearance-review=1', deny), 200);
+      assert.equal(await check('/terms.html', deny), 200);
+      assert.equal(await check('/sw.js', deny), 200);
+      assert.equal(await check('/health', deny), 200);
+      assert.equal(await check('/', deny, { method: 'OPTIONS' }), 204);
+      assert.equal(await check('/', deny, { headers: { host: 'outside.example', 'x-forwarded-host': new URL(origin).host } }), 200);
+    } finally {
+      app.closePrivateChallengeLive();
+      app.server.closeAllConnections();
+      await new Promise(resolve => app.server.close(resolve));
+    }
+  }
+});
 
 test('native area query transfers only 50 matching rows, returns deterministic order and preserves namespace', async t => {
   const database = await startCompetitionRestFixture(); t.after(() => database.close());

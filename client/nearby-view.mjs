@@ -1,4 +1,4 @@
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=3';
 import { nearbyFixtureAreas, resolveFixtureArea } from './nearby-areas.mjs?v=1';
 let sequence = 0;
 const deckOptions = [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']];

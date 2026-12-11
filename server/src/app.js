@@ -119,7 +119,9 @@ const STATIC_TYPES = new Map([
   [".webmanifest", "application/manifest+json"],
 ]);
 
-async function serveStatic(res, staticDir, pathname) {
+const permissionsPolicy = 'camera=(self), microphone=(), geolocation=';
+
+async function serveStatic(res, staticDir, pathname, allowNearbyLocation) {
   if (!staticDir) return false;
   const root = resolve(staticDir);
   const requested = pathname === "/" ? "index.html" : decodeURIComponent(pathname).replace(/^\/+/, "");
@@ -130,7 +132,8 @@ async function serveStatic(res, staticDir, pathname) {
     const body = await readFile(filePath);
     res.writeHead(200, {
       "content-type": STATIC_TYPES.get(extname(filePath).toLowerCase()) ?? "application/octet-stream",
-      "cache-control": pathname === "/" || pathname.endsWith(".html") ? "no-cache" : "public, max-age=300",
+      "cache-control": allowNearbyLocation ? "no-store" : pathname === "/" || pathname.endsWith(".html") ? "no-cache" : "public, max-age=300",
+      ...(allowNearbyLocation ? { "permissions-policy": permissionsPolicy + "(self)" } : {}),
     });
     res.end(body);
     return true;
@@ -2374,6 +2377,7 @@ export function createRealtimeServer(options = {}) {
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas } : options.nearbyTestManifest,
     cohortOnly: Boolean(stagingNearby), accountHistory, now: options.now }) : null;
+  const nativeNearbyLocationTest = appEnv === 'test' && options.nearbyNativeLocationTestEnabled === true && Boolean(nearbyDiscovery);
   const nearbyPlayerReports = createNearbyPlayerReportService({ appEnv, manifest: options.nearbyPlayerReportTestManifest,
     accountHistory, discovery: nearbyDiscovery, reports: appEnv === 'test' && podPrivacyReady ? new NearbyPlayerReports(accountHistory.store) : null,
     now: options.now });
@@ -2596,7 +2600,7 @@ export function createRealtimeServer(options = {}) {
       "x-content-type-options": "nosniff",
       "x-frame-options": "DENY",
       "referrer-policy": "no-referrer",
-      "permissions-policy": "camera=(self), microphone=(), geolocation=()",
+      "permissions-policy": permissionsPolicy + "()",
     };
     if (req.method === "OPTIONS") {
       res.writeHead(204, { ...cors, ...securityHeaders });
@@ -3256,7 +3260,15 @@ export function createRealtimeServer(options = {}) {
         }
       }
       if (req.method === "GET" && url.pathname === "/feedback" && await serveStatic(res, staticDir, "/feedback.html")) return;
-      if (req.method === "GET" && !url.pathname.startsWith("/api/") && await serveStatic(res, staticDir, url.pathname)) return;
+      if (req.method === "GET" && !url.pathname.startsWith("/api/")) {
+        // A worker precache fetch must keep the deny policy, including when its
+        // canonical cached shell later serves an offline preview.
+        const allowNearbyLocation = nativeNearbyLocationTest && (req.url === '/' || req.url === '/index.html')
+          && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document'
+          && req.socket.localAddress === '127.0.0.1' && req.socket.remoteAddress === '127.0.0.1'
+          && req.headers.host === '127.0.0.1:' + req.socket.localPort;
+        if (await serveStatic(res, staticDir, url.pathname, allowNearbyLocation)) return;
+      }
       return json(res, 404, errorBody("NOT_FOUND", "Endpoint not found"));
     } catch (error) {
       const status = error.status ?? 500;

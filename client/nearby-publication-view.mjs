@@ -98,15 +98,23 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     const form = node('form'); form.setAttribute('aria-label', 'Public listing settings'); body.append(form);
     const discoverable = checkbox(form, 'Be discoverable', 'discoverable', input => {
       locationEpoch++; locationPending = false;
-      if (!input.checked && base.discoverable) { void save({ expectedRevision: base.revision, ...desired(base), discoverable: false }); return; }
-      if (!podId && input.checked) locationReady = false;
-      updateLocation();
+      if (!input.checked) {
+        if (base.discoverable) void save({ expectedRevision: base.revision, ...desired(base), discoverable: false });
+        else message.textContent = '';
+      } else if (!podId) {
+        locationReady = false;
+        requestLocation();
+      }
     });
-    const areaLabel = node('p'), useLocation = button('Use device location', () => {
-      if (!current() || !draft.discoverable || locationPending || podId) return;
-      const epoch = ++locationEpoch; locationPending = true; useLocation.disabled = true; message.textContent = 'Finding a fictional coarse area…';
-      const valid = () => current() && epoch === locationEpoch && draft.discoverable;
+    const areaLabel = node('p');
+    function requestLocation() {
+      if (!current()) return;
+      const epoch = locationEpoch; locationPending = true; message.textContent = 'Finding a fictional coarse area…';
+      const valid = () => current() && epoch === locationEpoch && locationPending && draft.discoverable;
       const denied = () => { if (!valid()) return; locationPending = false; locationReady = false; draft.discoverable = false; discoverable.checked = false; updateLocation(); message.textContent = 'A usable area was not found. You remain private. Choose a city or ZIP in Nearby to browse privately.'; };
+      const { hostname, pathname, search } = win.location;
+      // Fictional coordinates are for the loopback app only.
+      if (hostname !== '127.0.0.1' || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
       try {
         win.navigator.geolocation.getCurrentPosition(position => {
           if (!valid()) return;
@@ -115,17 +123,16 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
           draft.areaId = areaId; locationPending = false; locationReady = true; updateLocation(); message.textContent = 'Coarse area selected. Preview your public fields before publishing.';
         }, denied, { enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
       } catch { denied(); }
-    });
+    }
     function updateLocation() {
       areaLabel.textContent = 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === draft.areaId)?.label ?? 'Not selected');
-      useLocation.hidden = !!podId || !draft.discoverable || locationReady; useLocation.disabled = locationPending;
     }
     if (podId) {
       const holder = node('label', 'Public playing area'), select = node('select'); holder.className = 'select-field'; select.setAttribute('aria-label', 'Public playing area');
       select.append(new Option('Choose a fictional area', '')); for (const area of nearbyFixtureAreas) select.append(new Option(area.label, area.id)); select.value = draft.areaId ?? '';
       select.addEventListener('change', () => { draft.areaId = select.value || null; }); holder.append(select); form.append(holder);
     } else {
-      form.append(areaLabel, node('p', 'Use one device location reading to choose a broad area on this device. Only its coarse ID is sent; coordinates are not saved. This test uses fictional geography and does not prove native location permission.'), useLocation); updateLocation();
+      form.append(areaLabel, node('p', 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.')); updateLocation();
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
     field(form, 'Public name', 'displayName', 64); field(form, 'Short introduction', 'introduction', 160, true);
