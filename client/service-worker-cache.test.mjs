@@ -121,7 +121,7 @@ test('activation pins the complete current local module graph and essential HTML
   }
   const authFamily = [...seen].filter(path => new URL(path, origin).pathname.endsWith('/account-auth.js'));
   assert.deepEqual(authFamily.map(path => url(path)), [url('account-auth.js?v=8')], 'one exact auth module URL owns the paired reader');
-  assert.ok([...seen].some(path => url(path) === url('account-deletion-recovery.js?v=1')));
+  assert.ok([...seen].some(path => url(path) === url('account-deletion-recovery.js?v=2')));
   const realtimeUrls = paths => [...paths].map(path => url(path)).filter(path => new URL(path).pathname.endsWith('/realtime.js'));
   assert.deepEqual(realtimeUrls(seen), [url('realtime.js?v=97')]);
   assert.deepEqual(realtimeUrls(shell), [url('realtime.js?v=97')]);
