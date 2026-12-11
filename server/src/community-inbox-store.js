@@ -33,8 +33,14 @@ const validPodId = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,1
 const invitationFields = ['kind', 'podId', 'planId', 'planRevision', 'invitationId', 'attention'];
 const announcementFields = ['kind', 'podId', 'planId', 'attention'];
 const challengeFields = ['kind', 'podId', 'challengeId', 'attention'];
+const mentionFields = ['kind', 'podId', 'postId', 'attention'];
 function intent(input) {
   const kindField = Object.getOwnPropertyDescriptor(input ?? {}, 'kind')?.value;
+  if (kindField === 'pod-mention') {
+    if (!exact(input, mentionFields) || !validPodId(input.podId) || typeof input.postId !== 'string'
+      || !/^post_[a-f0-9]{64}$/.test(input.postId) || input.attention !== 'quiet') throw invalid();
+    return Object.fromEntries(mentionFields.map(field => [field, input[field]]));
+  }
   if (kindField === 'pod-friendly-challenge') {
     if (!exact(input, challengeFields) || !validPodId(input.podId) || typeof input.challengeId !== 'string'
       || !/^challenge_[a-f0-9]{64}$/.test(input.challengeId) || input.attention !== 'quiet') throw invalid();
@@ -64,23 +70,28 @@ export const inboxNoticeId = (key, value) => 'notice_' + hash(JSON.stringify({ r
       : value.kind === 'pod-friendly-challenge' ? { challengeId: value.challengeId }
         : { postId: value.postId, replyId: value.replyId }) }));
 const idFor = inboxNoticeId;
-const podQuietKind = kind => ['pod-meetup-announcement', 'pod-friendly-challenge'].includes(kind);
-const podQuietField = slot => Object.hasOwn(slot ?? {}, 'challengePhase') ? 'challengePhase'
-  : Object.hasOwn(slot ?? {}, 'announcementPhase') ? 'announcementPhase' : null;
+const podQuietFields = { 'pod-meetup-announcement': 'announcementPhase', 'pod-friendly-challenge': 'challengePhase', 'pod-mention': 'mentionPhase' };
+const podQuietKind = kind => Object.hasOwn(podQuietFields, kind);
+const podQuietField = slot => Object.values(podQuietFields).find(field => Object.hasOwn(slot ?? {}, field)) ?? null;
 const podQuietPhase = slot => slot?.[podQuietField(slot)];
 const quietPhase = slot => podQuietPhase(slot) ?? slot?.invitationPhase;
 const announcementPodCount = current => Object.keys(current?.retiredAnnouncementPods ?? {}).length
-  + Object.values(current?.preferences?.pods ?? {}).filter(pod => pod.announcements || pod.challenges).length;
+  + Object.values(current?.preferences?.pods ?? {}).filter(pod => pod.announcements || pod.challenges || pod.mentions).length;
 function removeAnnouncementPreference(prefs, podId) {
   const pod = prefs.pods[podId];
-  if (!pod?.announcements && !pod?.challenges) return;
+  if (!pod?.announcements && !pod?.challenges && !pod?.mentions) return;
   delete pod.announcements;
   delete pod.challenges;
+  delete pod.mentions;
   if (!pod.invitations && !pod.muted && pod.epoch === 0) delete prefs.pods[podId];
 }
 function hasFriendlyChallengeExportData(current) {
   return Boolean(current && (Object.values(current.notices).some(slot => slot.challengePhase === 'visible'
     && !current.retiredAnnouncementPods?.[hash(slot.podId)]) || Object.values(current.preferences?.pods ?? {}).some(pod => pod.challenges)));
+}
+function hasMentionExportData(current) {
+  return Boolean(current && (Object.values(current.notices).some(slot => slot.mentionPhase === 'visible'
+    && !current.retiredAnnouncementPods?.[hash(slot.podId)]) || Object.values(current.preferences?.pods ?? {}).some(pod => pod.mentions)));
 }
 function registration(value) {
   const field = podQuietField(value);
@@ -136,11 +147,12 @@ function preferences(value) {
     if (!validPodId(id) || !field?.enumerable || !Object.hasOwn(field, 'value')) throw corrupt();
     const value = field.value, hasInvitations = Object.hasOwn(value ?? {}, 'invitations');
     const hasAnnouncements = Object.hasOwn(value ?? {}, 'announcements'), hasChallenges = Object.hasOwn(value ?? {}, 'challenges');
+    const hasMentions = Object.hasOwn(value ?? {}, 'mentions');
     const hasMuteTime = Object.hasOwn(value ?? {}, 'muteChangedAt');
     if (!exact(value, ['muted', 'epoch', ...(hasInvitations ? ['invitations'] : []), ...(hasAnnouncements ? ['announcements'] : []),
-      ...(hasChallenges ? ['challenges'] : []), ...(hasMuteTime ? ['muteChangedAt'] : [])])
+      ...(hasChallenges ? ['challenges'] : []), ...(hasMentions ? ['mentions'] : []), ...(hasMuteTime ? ['muteChangedAt'] : [])])
       || typeof value.muted !== 'boolean' || !epoch(value.epoch) || hasMuteTime && !time(value.muteChangedAt)) throw corrupt();
-    for (const key of ['invitations', 'challenges']) {
+    for (const key of ['invitations', 'challenges', 'mentions']) {
       if (!Object.hasOwn(value, key)) continue;
       const setting = value[key];
       if (!exact(setting, ['enabled', 'epoch', 'memberId', 'membershipRevision']) || typeof setting.enabled !== 'boolean'
@@ -152,7 +164,8 @@ function preferences(value) {
       || typeof setting.enabled !== 'boolean' || !epoch(setting.epoch) || typeof setting.memberId !== 'string'
       || !/^member_[A-Za-z0-9_-]{1,100}$/.test(setting.memberId) || !epoch(setting.membershipRevision) || !time(setting.changedAt))) throw corrupt();
     pods[id] = { muted: value.muted, epoch: value.epoch, ...(hasInvitations ? { invitations: { ...value.invitations } } : {}),
-      ...(hasAnnouncements ? { announcements: { ...setting } } : {}), ...(hasChallenges ? { challenges: { ...value.challenges } } : {}), ...(hasMuteTime ? { muteChangedAt: value.muteChangedAt } : {}) };
+      ...(hasAnnouncements ? { announcements: { ...setting } } : {}), ...(hasChallenges ? { challenges: { ...value.challenges } } : {}),
+      ...(hasMentions ? { mentions: { ...value.mentions } } : {}), ...(hasMuteTime ? { muteChangedAt: value.muteChangedAt } : {}) };
   }
   return { mode: value.mode, ownPostReplies: value.ownPostReplies, globalEpoch: value.globalEpoch, replyEpoch: value.replyEpoch, pods,
     ...(hasModeTime ? { modeChangedAt: value.modeChangedAt } : {}) };
@@ -162,21 +175,23 @@ export function captureInboxPreferences(value, includeInvitations = true) {
   if (!includeInvitations) for (const pod of Object.values(saved.pods)) delete pod.invitations;
   return saved;
 }
-export function publicInboxPreferences(input, includeInvitations, isCurrent = () => true, includeAnnouncements = false, includeFriendlyChallenges = false) {
+export function publicInboxPreferences(input, includeInvitations, isCurrent = () => true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
   const saved = preferences(input);
   delete saved.modeChangedAt;
   for (const [id, pod] of Object.entries(saved.pods)) {
-    const { invitations, announcements, challenges } = pod;
+    const { invitations, announcements, challenges, mentions } = pod;
     delete pod.invitations;
     delete pod.announcements;
     delete pod.challenges;
+    delete pod.mentions;
     delete pod.muteChangedAt;
     if (includeInvitations && invitations) pod.privateInvitations = invitations.enabled && isCurrent(id, invitations);
     if (includeAnnouncements && announcements) pod.meetupAnnouncements = announcements.enabled && isCurrent(id, announcements);
     if (includeFriendlyChallenges && challenges) pod.friendlyChallenges = challenges.enabled && isCurrent(id, challenges);
-    if ((invitations || announcements || challenges) && !pod.muted && pod.epoch === 0
+    if (includeMentions && mentions) pod.mentions = mentions.enabled && isCurrent(id, mentions);
+    if ((invitations || announcements || challenges || mentions) && !pod.muted && pod.epoch === 0
       && !Object.hasOwn(pod, 'privateInvitations') && !Object.hasOwn(pod, 'meetupAnnouncements')
-      && !Object.hasOwn(pod, 'friendlyChallenges')) delete saved.pods[id];
+      && !Object.hasOwn(pod, 'friendlyChallenges') && !Object.hasOwn(pod, 'mentions')) delete saved.pods[id];
   }
   return saved;
 }
@@ -192,6 +207,11 @@ export function friendlyChallengePreference(value, podId, memberId, membershipRe
   if (value.mode !== 'quiet' || pod?.muted || !setting?.enabled || setting.memberId !== memberId || setting.membershipRevision !== membershipRevision) return null;
   return { globalEpoch: value.globalEpoch, podEpoch: pod.epoch, challengeEpoch: setting.epoch };
 }
+export function mentionPreference(value, podId, memberId, membershipRevision) {
+  const pod = value.pods[podId], setting = pod?.mentions;
+  if (value.mode !== 'quiet' || pod?.muted || !setting?.enabled || setting.memberId !== memberId || setting.membershipRevision !== membershipRevision) return null;
+  return { globalEpoch: value.globalEpoch, podEpoch: pod.epoch, mentionEpoch: setting.epoch };
+}
 export function invitationPreference(value, podId, memberId, membershipRevision) {
   const pod = value.pods[podId], setting = pod?.invitations;
   if (value.mode !== 'quiet' || pod?.muted || !setting?.enabled || setting.memberId !== memberId || setting.membershipRevision !== membershipRevision) return null;
@@ -206,6 +226,7 @@ function preferencePatch(input) {
     return { podId: input.podId, privateInvitations: input.privateInvitations };
   if (exact(input, ['podId', 'friendlyChallenges']) && validPodId(input.podId) && typeof input.friendlyChallenges === 'boolean')
     return { podId: input.podId, friendlyChallenges: input.friendlyChallenges };
+  if (exact(input, ['podId', 'mentions']) && validPodId(input.podId) && typeof input.mentions === 'boolean') return { podId: input.podId, mentions: input.mentions };
   if (exact(input, ['podId', 'meetupAnnouncements']) && validPodId(input.podId) && typeof input.meetupAnnouncements === 'boolean')
     return { podId: input.podId, meetupAnnouncements: input.meetupAnnouncements };
   throw invalid();
@@ -248,7 +269,8 @@ function head(value) {
 function row(value, key, id, registered) {
   const kind = Object.getOwnPropertyDescriptor(value ?? {}, 'kind')?.value;
   const sourceFields = kind === 'pod-invitation' ? invitationFields
-    : kind === 'pod-meetup-announcement' ? announcementFields : kind === 'pod-friendly-challenge' ? challengeFields : ['kind', 'podId', 'postId', 'replyId', 'attention'];
+    : kind === 'pod-meetup-announcement' ? announcementFields : kind === 'pod-friendly-challenge' ? challengeFields
+      : kind === 'pod-mention' ? mentionFields : ['kind', 'podId', 'postId', 'replyId', 'attention'];
   if (!exact(value, ['schemaVersion', 'state', 'id', 'createdAt', 'read', ...sourceFields])
     || value.schemaVersion !== 1 || value.state !== 'active' || !noticeId(value.id)
     || !time(value.createdAt) || typeof value.read !== 'boolean') throw corrupt();
@@ -257,7 +279,7 @@ function row(value, key, id, registered) {
   catch { throw corrupt(); }
   if (idFor(key, source) !== value.id || value.id !== id
     || registered && (registered.createdAt !== value.createdAt || registered.attention !== value.attention
-      || podQuietPhase(registered) && (podQuietField(registered) !== (kind === 'pod-friendly-challenge' ? 'challengePhase' : kind === 'pod-meetup-announcement' ? 'announcementPhase' : null)
+      || podQuietPhase(registered) && (podQuietField(registered) !== podQuietFields[kind]
         || registered.podId !== source.podId))) throw corrupt();
   return { schemaVersion: 1, state: 'active', id, ...source, createdAt: value.createdAt, read: value.read };
 }
@@ -310,6 +332,7 @@ export class CommunityInboxStore {
       const podPhase = podQuietPhase(before);
       if (podPhase && current.retiredAnnouncementPods?.[hash(before.podId)]) continue;
       if (before.challengePhase && (!after || after.challengePhase === 'cancelled')) continue;
+      if (before.mentionPhase && (!after || after.mentionPhase === 'cancelled')) continue;
       if (podPhase) {
         if (!after && podPhase !== 'visible') continue;
         if (!after || podQuietField(after) !== podQuietField(before) || before.createdAt !== after.createdAt || before.podId !== after.podId
@@ -362,6 +385,9 @@ export class CommunityInboxStore {
   async hasFriendlyChallengeExportData(accountId) {
     return this.#run(recipient(accountId), async () => null, (_result, current) => hasFriendlyChallengeExportData(current));
   }
+  async hasMentionExportData(accountId) {
+    return this.#run(recipient(accountId), async () => null, (_result, current) => hasMentionExportData(current));
+  }
   async preferences(accountId) {
     const key = recipient(accountId);
     return this.#run(key, before => before?.preferences ?? defaults());
@@ -394,7 +420,7 @@ export class CommunityInboxStore {
           if (current?.retiredAnnouncementPods?.[hash(patch.podId)]) throw closed();
           if (!membership || !/^member_[A-Za-z0-9_-]{1,100}$/.test(membership.id) || !epoch(membership.revision)) throw invalid();
           const setting = before.challenges;
-          if (!setting && !before.announcements && announcementPodCount(current) >= 256) throw full();
+          if (!setting && !before.announcements && !before.mentions && announcementPodCount(current) >= 256) throw full();
           if (setting?.enabled !== patch.friendlyChallenges || setting.memberId !== membership.id || setting.membershipRevision !== membership.revision)
             next = { ...before, challenges: { enabled: patch.friendlyChallenges, epoch: advance(setting?.epoch ?? 0),
               memberId: membership.id, membershipRevision: membership.revision } };
@@ -403,10 +429,19 @@ export class CommunityInboxStore {
           if (current?.retiredAnnouncementPods?.[hash(patch.podId)]) throw closed();
           if (!membership || typeof membership.id !== 'string' || !/^member_[A-Za-z0-9_-]{1,100}$/.test(membership.id) || !epoch(membership.revision)) throw invalid();
           const setting = before.announcements;
-          if (!setting && !before.challenges && announcementPodCount(current) >= 256) throw full();
+          if (!setting && !before.challenges && !before.mentions && announcementPodCount(current) >= 256) throw full();
           if (setting?.enabled !== patch.meetupAnnouncements || setting.memberId !== membership.id || setting.membershipRevision !== membership.revision)
             next = { ...before, announcements: { enabled: patch.meetupAnnouncements, epoch: advance(setting?.epoch ?? 0),
               memberId: membership.id, membershipRevision: membership.revision, changedAt: Math.max(setting?.changedAt ?? 0, now) } };
+        }
+        if (Object.hasOwn(patch, 'mentions') && (patch.mentions || before.mentions)) {
+          if (current?.retiredAnnouncementPods?.[hash(patch.podId)]) throw closed();
+          if (!membership || !/^member_[A-Za-z0-9_-]{1,100}$/.test(membership.id) || !epoch(membership.revision)) throw invalid();
+          const setting = before.mentions;
+          if (!setting && !before.announcements && !before.challenges && announcementPodCount(current) >= 256) throw full();
+          if (setting?.enabled !== patch.mentions || setting.memberId !== membership.id || setting.membershipRevision !== membership.revision)
+            next = { ...before, mentions: { enabled: patch.mentions, epoch: advance(setting?.epoch ?? 0),
+              memberId: membership.id, membershipRevision: membership.revision } };
         }
         if (next) {
           if (!saved.pods[patch.podId] && Object.keys(saved.pods).length >= 256) throw full();
@@ -533,20 +568,26 @@ export class CommunityInboxStore {
     return this.#deliverQuiet(accountId, value, createdAt, 'challengePhase',
       prefs => witness !== null && isDeepStrictEqual(friendlyChallengePreference(prefs, value.podId, membership.id, membership.revision), witness), observe);
   }
+  async deliverMention(accountId, input, createdAt, membership, witness, observe) {
+    const value = intent(input);
+    if (value.kind !== 'pod-mention') throw invalid();
+    return this.#deliverQuiet(accountId, value, createdAt, 'mentionPhase',
+      prefs => witness !== null && isDeepStrictEqual(mentionPreference(prefs, value.podId, membership.id, membership.revision), witness), observe);
+  }
   async #deliverQuiet(accountId, value, createdAt, phase, eligible, observe) {
     const key = recipient(accountId), id = idFor(key, value), podNotice = podQuietKind(value.kind);
     if (!time(createdAt) || typeof observe !== 'function') throw invalid();
     const retired = current => podNotice && current?.retiredAnnouncementPods?.[hash(value.podId)];
     return this.#run(key, async before => {
       const generation = before?.challengeReservationGeneration ?? 0;
-      const challenge = phase === 'challengePhase';
+      const fenceSource = phase === 'challengePhase' || phase === 'mentionPhase';
       // Exact erasure advances this generation even when no slot exists.
       // Check the source after capturing it and before reserving a new slot.
-      if (challenge && !before?.notices[id] && !await observe()) return;
+      if (fenceSource && !before?.notices[id] && !await observe()) return;
       const saved = await this.#change(headPath(key), raw => {
         const current = head(raw); if (current && current.state !== 'active') throw closed();
         if (retired(current) || current?.notices[id]) return current;
-        if (challenge && (current?.challengeReservationGeneration ?? 0) !== generation) throw conflict();
+        if (fenceSource && (current?.challengeReservationGeneration ?? 0) !== generation) throw conflict();
         const prefs = current?.preferences ?? defaults();
         if (!eligible(prefs)) return current;
         if (Object.keys(current?.notices ?? {}).length >= 256) throw full();
@@ -589,6 +630,7 @@ export class CommunityInboxStore {
   async cancelInvitation(key, id) { return this.#cancelQuiet(key, id, 'invitationPhase'); }
   async cancelFriendlyChallenge(key, id) { return this.#cancelQuiet(key, id, 'challengePhase'); }
   async eraseFriendlyChallenge(key, id) { return this.#cancelQuiet(key, id, 'challengePhase', true); }
+  async eraseMention(key, id) { return this.#cancelQuiet(key, id, 'mentionPhase', true); }
   async #cancelQuiet(key, id, phase, erase = false) {
     if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || !noticeId(id)) throw invalid();
     const saved = await this.#change(headPath(key), raw => {
@@ -631,12 +673,13 @@ export class CommunityInboxStore {
       }, raw => row(raw, key, id, registered));
     }, (saved, current) => this.#registered(saved, key, current, true));
   }
-  async #notice(accountId, id, mark, includeAnnouncements = true, includeFriendlyChallenges = true) {
+  async #notice(accountId, id, mark, includeAnnouncements = true, includeFriendlyChallenges = true, includeMentions = true) {
     const key = recipient(accountId);
     if (!noticeId(id)) throw invalid();
     return this.#run(key, async before => {
       const registered = before?.notices[id];
       if (!registered || registered.announcementPhase && !includeAnnouncements || registered.challengePhase && !includeFriendlyChallenges
+        || registered.mentionPhase && !includeMentions
         || quietPhase(registered) && quietPhase(registered) !== 'visible' || registered.phase !== undefined && registered.phase !== 'visible'
         || podQuietPhase(registered) && before.retiredAnnouncementPods?.[hash(registered.podId)]) return null;
       const path = rowPath(key, id, registered);
@@ -649,20 +692,21 @@ export class CommunityInboxStore {
       }
       const raw = await io(() => this.store.read(path));
       return raw === null ? null : row(raw, key, id, registered);
-    }, (saved, current) => saved === null || saved.kind === 'pod-friendly-challenge'
-      && current.notices[saved.id]?.challengePhase !== 'visible' ? null : this.#registered(saved, key, current, true));
+    }, (saved, current) => saved === null || ['pod-friendly-challenge', 'pod-mention'].includes(saved.kind)
+      && current.notices[saved.id]?.[podQuietFields[saved.kind]] !== 'visible' ? null : this.#registered(saved, key, current, true));
   }
   async get(accountId, id) { return this.#notice(accountId, id, false); }
-  async markRead(accountId, id, includeAnnouncements = true, includeFriendlyChallenges = false) {
-    return this.#notice(accountId, id, true, includeAnnouncements, includeFriendlyChallenges);
+  async markRead(accountId, id, includeAnnouncements = true, includeFriendlyChallenges = false, includeMentions = false) {
+    return this.#notice(accountId, id, true, includeAnnouncements, includeFriendlyChallenges, includeMentions);
   }
-  async markAllRead(accountId, includeInvitations = true, includeAnnouncements = false, includeFriendlyChallenges = false) {
+  async markAllRead(accountId, includeInvitations = true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
     const key = recipient(accountId);
     await this.#run(key, async before => {
       if (!before) return;
       const eligible = new Map(Object.entries(before.notices).filter(([, slot]) => slot.phase === 'visible'
         || includeInvitations && slot.invitationPhase === 'visible'
-        || (includeAnnouncements && slot.announcementPhase === 'visible' || includeFriendlyChallenges && slot.challengePhase === 'visible')
+        || (includeAnnouncements && slot.announcementPhase === 'visible' || includeFriendlyChallenges && slot.challengePhase === 'visible'
+          || includeMentions && slot.mentionPhase === 'visible')
           && !before.retiredAnnouncementPods?.[hash(slot.podId)]));
       const legacy = Object.entries(before.notices).filter(([, slot]) => slot.phase === undefined && !quietPhase(slot) && !slot.readAll);
       // Existing fixture/app rows have no publication phase. Validate their
@@ -711,7 +755,7 @@ export class CommunityInboxStore {
     }, (page, current) => ({ ...page, items: page.items.filter(saved => {
       const slot = current?.notices[saved.id];
       if (saved.kind === 'pod-invitation') return slot?.invitationPhase === 'visible';
-      if (podQuietKind(saved.kind)) return (saved.kind === 'pod-friendly-challenge' ? slot?.challengePhase : slot?.announcementPhase) === 'visible'
+      if (podQuietKind(saved.kind)) return slot?.[podQuietFields[saved.kind]] === 'visible'
         && !current.retiredAnnouncementPods?.[hash(saved.podId)];
       return !slot?.phase || slot.phase === 'visible';
     }).map(saved => this.#registered(saved, key, current, true)) }), observeHead);
@@ -729,7 +773,7 @@ export class CommunityInboxStore {
     this.#preparedExports.set(handle, prepared);
     return handle;
   }
-  async finalizeExportPage(accountId, handle, { rejectChallengeData = false } = {}) {
+  async finalizeExportPage(accountId, handle, { rejectChallengeData = false, rejectMentionData = false } = {}) {
     const key = recipient(accountId), prepared = this.#preparedExports.get(handle);
     if (!prepared || prepared.key !== key || prepared.kind === 'state') throw invalid();
     // Consume before awaiting: a valid proof, including a failed finalization,
@@ -737,12 +781,12 @@ export class CommunityInboxStore {
     this.#preparedExports.delete(handle);
     const current = await this.#active(key, prepared.observed);
     if (prepared.failed) throw prepared.failure;
-    if (rejectChallengeData && hasFriendlyChallengeExportData(current)) throw clientUpdate();
+    if (rejectChallengeData && hasFriendlyChallengeExportData(current) || rejectMentionData && hasMentionExportData(current)) throw clientUpdate();
     // Recheck canonical metadata only. The selected payload remains a finite
     // prepared snapshot; these observations do not form a transaction.
     return structuredClone({ ...prepared.page,
       items: prepared.page.items.filter(saved => (!podQuietKind(saved.kind) || !current.retiredAnnouncementPods?.[hash(saved.podId)])
-        && (saved.kind !== 'pod-friendly-challenge' || current.notices[saved.id]?.challengePhase === 'visible'))
+        && (!['pod-friendly-challenge', 'pod-mention'].includes(saved.kind) || current.notices[saved.id]?.[podQuietFields[saved.kind]] === 'visible'))
         .map(saved => this.#registered(saved, key, current)) });
   }
   async prepareExportState(accountId, input = {}) {
@@ -757,12 +801,12 @@ export class CommunityInboxStore {
         nextCursor: available.length > selected.length ? 'cio1.' + Buffer.from(JSON.stringify({ recipientKey: key, after: selected.at(-1)[0] })).toString('base64url') : null } });
     return handle;
   }
-  async finalizeExportState(accountId, handle, { rejectChallengeData = false } = {}) {
+  async finalizeExportState(accountId, handle, { rejectChallengeData = false, rejectMentionData = false } = {}) {
     const key = recipient(accountId), prepared = this.#preparedExports.get(handle);
     if (!prepared || prepared.kind !== 'state' || prepared.key !== key) throw invalid();
     this.#preparedExports.delete(handle); const current = await this.#active(key, prepared.observed);
     if (prepared.state.deliveryOperations.some(operation => !current?.notices[operation.id])) throw closed();
-    if (rejectChallengeData && hasFriendlyChallengeExportData(current)) throw clientUpdate();
+    if (rejectChallengeData && hasFriendlyChallengeExportData(current) || rejectMentionData && hasMentionExportData(current)) throw clientUpdate();
     const state = structuredClone(prepared.state);
     for (const podId of Object.keys(state.preferences.pods)) {
       if (current?.retiredAnnouncementPods?.[hash(podId)]) removeAnnouncementPreference(state.preferences, podId);
@@ -778,7 +822,7 @@ export class CommunityInboxStore {
       const prefs = current?.preferences ?? defaults(), pod = prefs.pods[podId];
       // The lifetime limit counts active and erased enrollment together.
       // A never-enrolled Pod cannot gain a late registration at that limit.
-      if (!pod?.announcements && !pod?.challenges && announcementPodCount(current) >= 256) return current;
+      if (!pod?.announcements && !pod?.challenges && !pod?.mentions && announcementPodCount(current) >= 256) return current;
       removeAnnouncementPreference(prefs, podId);
       return { ...current, schemaVersion: 2, state: current?.state ?? 'active', preferences: prefs, notices: current?.notices ?? {},
         retiredAnnouncementPods: { ...current?.retiredAnnouncementPods, [podDigest]: true } };

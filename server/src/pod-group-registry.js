@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { retireFriendlyChallengeWork } from './community-friendly-challenge-delivery.js';
 import { CommunityInboxStore } from './community-inbox-store.js';
+import { mentionEnrollmentPath, mentionMemberKey, readMentionEnrollment } from './community-mention-delivery.js';
 import { closeMeetupAnnouncementPod, closeMeetupAnnouncementRecipient, registerMeetupAnnouncementRecipient,
   confirmMeetupAnnouncementRecipient, readMeetupAnnouncementRecipient } from './community-meetup-announcement-index.js';
 import { cleanText, competitionId, digest } from './competition-values.js';
@@ -96,6 +97,11 @@ function scope(input) {
   if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(input?.kind)) {
     if (!exact(input, ['kind', 'podId', 'ownerId']) || !podId(input.podId) || !ownerId(input.ownerId)) throw invalid();
     return { kind: input.kind, podId: input.podId, ownerId: input.ownerId };
+  }
+  if (input?.kind === 'mention-recipient') {
+    if (!exact(input, ['kind', 'podId', 'ownerId', 'memberKey']) || !podId(input.podId) || !ownerId(input.ownerId)
+      || typeof input.memberKey !== 'string' || !/^[a-f0-9]{64}$/.test(input.memberKey)) throw invalid();
+    return { kind: input.kind, podId: input.podId, ownerId: input.ownerId, memberKey: input.memberKey };
   }
   if (input?.kind === 'pod-report') {
     if (!exact(input, ['kind', 'podId', 'ownerId', 'requestId']) || !podId(input.podId) || !ownerId(input.ownerId)
@@ -1100,7 +1106,7 @@ export class PodGroupRegistry {
     if (failed) throw failure;
     return result;
   }
-  async stage(input, content, attendanceHost) {
+  async stage(input, content, attendanceHost, selectedMention) {
     const { scope: value, content: body } = captureGroupStage(input, content);
     if (value.kind === 'comment') {
       await this.#available(author(value.ownerId)); await this.#available(value.podId);
@@ -1110,7 +1116,7 @@ export class PodGroupRegistry {
       if (!exact(observed, ['admitted']) || typeof observed.admitted !== 'boolean') throw corrupt();
     }
     await this.register(value);
-    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost));
+    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention));
   }
   async stageStory(input, content, selection, resolve) {
     const { scope: value, content: body } = captureGroupStage(input, content), selected = captureStoryIntent(selection);
@@ -1129,6 +1135,26 @@ export class PodGroupRegistry {
     const value = scope({ kind: 'meetup-announcement-recipient', podId, ownerId });
     await this.register(value);
     await this.#withBoth(value, () => io(() => registerMeetupAnnouncementRecipient(this.store, podId, ownerId)));
+  }
+  async enrollMentionRecipient(ownerId, podId, memberId) {
+    const value = scope({ kind: 'mention-recipient', podId, ownerId, memberKey: mentionMemberKey(memberId) });
+    await this.register(value);
+    return this.#withBoth(value, async () => {
+      const saved = await this.#change(mentionEnrollmentPath(podId, value.memberKey),
+        raw => raw ?? { accountId: ownerId }, readMentionEnrollment);
+      if (saved?.accountId !== ownerId) throw closed();
+    });
+  }
+  async readMentionRecipient(podId, memberKey) {
+    if (!/^[a-f0-9]{64}$/.test(memberKey)) throw invalid();
+    await this.#available(pod(podId));
+    const saved = readMentionEnrollment(await io(() => this.store.read(mentionEnrollmentPath(podId, memberKey))));
+    if (saved) await this.#assertBoth(scope({ kind: 'mention-recipient', podId, ownerId: saved.accountId, memberKey }));
+    return saved;
+  }
+  async readPostMention(input) {
+    const value = scope(input);
+    return this.#withBoth(value, () => this.#point.readPostMention(value));
   }
   async confirmMeetupAnnouncementRecipient(ownerId, podId, epoch) {
     const value = scope({ kind: 'meetup-announcement-recipient', podId, ownerId });
@@ -2105,7 +2131,7 @@ export class PodGroupRegistry {
           continue;
         }
         if (value.ownerId !== owner || privateChallengeKinds.includes(value.kind)) throw corrupt();
-        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) continue;
+        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient', 'mention-recipient'].includes(value.kind)) continue;
         if (value.kind === publicComePlayKind) {
           try {
             const point = await this.#withBoth(value, () => this.readPublicComePlay(comePlayIdFor(value)));
@@ -2417,9 +2443,14 @@ export class PodGroupRegistry {
         continue;
       }
       if (value.state !== 'erased') {
-        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) {
+        if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient', 'mention-recipient'].includes(value.kind)) {
           if (value.kind === 'meetup-announcement-recipient')
             await io(() => closeMeetupAnnouncementRecipient(this.store, value.podId, value.ownerId));
+          if (value.kind === 'mention-recipient')
+            await this.#change(mentionEnrollmentPath(value.podId, value.memberKey), () => ({ state: 'closed' }), raw => {
+              if (!isDeepStrictEqual(raw, { state: 'closed' })) throw corrupt();
+              return raw;
+            });
           const inbox = new CommunityInboxStore({ store: this.store, now: this.now });
           const result = await io(() => inbox.eraseMeetupAnnouncements(value.ownerId, value.podId, limit));
           if (!result.erased) return { erased: false };

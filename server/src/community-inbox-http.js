@@ -91,6 +91,15 @@ function meetupAnnouncementReceipt(value, target, noticeId) {
     || noticeId !== inboxNoticeId(createHash('sha256').update(target).digest('hex'), data)) throw invalid();
   return structuredClone(value);
 }
+function mentionReceipt(value, target, noticeId, includeStory) {
+  if (!exact(value, ['targetAccountId', 'data']) || value.targetAccountId !== target
+    || !exact(value.data, ['kind', 'podId', 'postId', 'entry'])) throw invalid();
+  const { data } = value;
+  if (data.kind !== 'pod-mention' || typeof data.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(data.podId)
+    || !memberRow(data.podId, data.entry, true) || data.entry.kind !== 'post' || data.entry.id !== data.postId || data.entry.isMine
+    || noticeId !== inboxNoticeId(createHash('sha256').update(target).digest('hex'), data)) throw invalid();
+  return { targetAccountId: target, data: { ...structuredClone(data), entry: storyEntryRepresentation(data.entry, includeStory) } };
+}
 function readInput(body) {
   if (body === null || typeof body !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(body))) throw invalid();
   const keys = Reflect.ownKeys(body), target = Object.getOwnPropertyDescriptor(body, 'targetAccountId'), notice = Object.getOwnPropertyDescriptor(body, 'noticeId');
@@ -107,7 +116,7 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
   if (!url.pathname.startsWith(prefix + '/') && url.pathname !== prefix && !String(req.url ?? '').startsWith(prefix + '/')) return null;
   if (enabled !== true) return missing();
   const era = communityUpdatesOptions(req.headers?.['x-community-updates-representation']);
-  const { includeInvitations, includeAnnouncements, includeFriendlyChallenges } = era;
+  const { includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions } = era;
   let includeStory; try { includeStory = wantsStoryRepresentation(req.headers); } catch { return invalid(); }
   if (url.search || req.url !== undefined && req.url !== url.pathname) return invalid();
   const method = url.pathname === prefix + '/list' ? 'list' : url.pathname === prefix + '/read' ? 'markRead' : url.pathname === prefix + '/open' ? 'openNotice'
@@ -143,14 +152,14 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
     } else { const captured = readInput(body); target = captured.target; input = Object.freeze(captured.input); }
     if (!includeInvitations && Object.hasOwn(input, 'privateInvitations')
       || !includeAnnouncements && Object.hasOwn(input, 'meetupAnnouncements')
-      || !includeFriendlyChallenges && Object.hasOwn(input, 'friendlyChallenges')) throw invalid();
+      || !includeFriendlyChallenges && Object.hasOwn(input, 'friendlyChallenges') || !includeMentions && Object.hasOwn(input, 'mentions')) throw invalid();
   } catch { return invalid(); }
   let saved;
   const representation = includeInvitations ? [era] : [];
   try { saved = await service[method](subject, target, { ...input }, ...representation); }
   catch (cause) { return serviceFailure(cause, includeInvitations); }
   try {
-    if (method === 'list') return response(200, validateInboxExportReceipt(saved, target, input, includeInvitations, includeAnnouncements, includeFriendlyChallenges));
+    if (method === 'list') return response(200, validateInboxExportReceipt(saved, target, input, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions));
     if (method === 'openNotice') {
       if (includeInvitations && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-invitation')
         return response(200, invitationReceipt(saved, target, input.noticeId));
@@ -158,18 +167,22 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
         return response(200, friendlyChallengeReceipt(saved, target, input.noticeId));
       if (includeAnnouncements && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-meetup-announcement')
         return response(200, meetupAnnouncementReceipt(saved, target, input.noticeId));
+      if (includeMentions && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-mention')
+        return response(200, mentionReceipt(saved, target, input.noticeId, includeStory));
       const value = selectedReceipt(saved, target, input.noticeId); value.data.root = storyEntryRepresentation(value.data.root, includeStory); return response(200, value); }
     if (method === 'preferences') {
       if (!exact(saved, ['targetAccountId', 'data']) || saved.targetAccountId !== target) throw invalid();
       const available = includeInvitations && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'privateInvitationsAvailable')?.value === true;
       const announcementsAvailable = includeAnnouncements && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'meetupAnnouncementsAvailable')?.value === true;
       const challengesAvailable = includeFriendlyChallenges && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'friendlyChallengesAvailable')?.value === true;
+      const mentionsAvailable = includeMentions && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'mentionsAvailable')?.value === true;
       if (!exact(saved.data, ['preferences', ...(available ? ['privateInvitationsAvailable'] : []),
-        ...(announcementsAvailable ? ['meetupAnnouncementsAvailable'] : []), ...(challengesAvailable ? ['friendlyChallengesAvailable'] : [])])) throw invalid();
+        ...(announcementsAvailable ? ['meetupAnnouncementsAvailable'] : []), ...(challengesAvailable ? ['friendlyChallengesAvailable'] : []),
+        ...(mentionsAvailable ? ['mentionsAvailable'] : [])])) throw invalid();
       return response(200, { targetAccountId: target, data: {
-        preferences: captureCommunityInboxPreferences(saved.data.preferences, available, announcementsAvailable, challengesAvailable),
+        preferences: captureCommunityInboxPreferences(saved.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable),
         ...(available ? { privateInvitationsAvailable: true } : {}), ...(announcementsAvailable ? { meetupAnnouncementsAvailable: true } : {}),
-        ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}) } });
+        ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}) } });
     }
     return saved === undefined ? response(204, undefined) : unavailable();
   } catch { return unavailable(); }

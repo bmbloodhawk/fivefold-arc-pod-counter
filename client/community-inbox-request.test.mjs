@@ -46,7 +46,7 @@ test('meetup announcement v3 opens only its ordinary selected Discussions entry 
     : { targetAccountId: f.lease.targetAccountId, data: { items: [item], nextCursor: null } }) });
   const updates = (await load(f)).open();
   assert.deepEqual((await updates.opened).data.items, [item]);
-  assert.equal(f.calls[0].init.headers['x-community-updates-representation'], '4');
+  assert.equal(f.calls[0].init.headers['x-community-updates-representation'], '5');
   const opened = await updates.openNotice(id);
   const { createPodDiscussionsRequest } = await import('./pod-group-request.mjs');
   const discussion = createPodDiscussionsRequest({ ...f.options,

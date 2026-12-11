@@ -12,7 +12,8 @@ import { storeReferenceRoute } from './store-reference-http.js';
 import { podGroupRoute } from './pod-group-http.js';
 import { createExternalAttendance, externalAttendanceRoute } from './external-attendance.js';
 import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
-import { COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
+import { COMMUNITY_UPDATES_REPRESENTATION, communityUpdatesOptions } from '../../client/account-export-contract.mjs';
+import { CommunityMentionDelivery } from './community-mention-delivery.js';
 import { CommunityFriendlyChallengeDelivery } from './community-friendly-challenge-delivery.js';
 import { PodFriendlyChallenges } from './pod-friendly-challenge-service.js';
 import { PodPlayerToPodChallenges } from './pod-player-to-pod-challenge-service.js';
@@ -2444,6 +2445,9 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+  const mentionDelivery = appEnv === 'test' && options.communityMentionsTestEnabled === true && communityUpdatesDeliveryEnabled
+    && conversationEnabled && feedEnabled && nearbyPodDependenciesReady
+    ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
   const readNearbyAttendanceInvite = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests
     ? (id, accountId) => nearbyRequests.readPlannedAttendanceInvite(id, accountId) : undefined;
   const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, cohortOnly: Boolean(stagingNearby),
@@ -2451,7 +2455,7 @@ export function createRealtimeServer(options = {}) {
     accountHistory, competitions, registry, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && readNearbyAttendanceInvite) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
-    replyDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
+    replyDelivery, mentionDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
     invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), readNearbyAttendanceInvite,
     allowFixtureAttendanceInvites: appEnv === 'test',
@@ -2463,7 +2467,7 @@ export function createRealtimeServer(options = {}) {
     manifest: options.storeReferenceTestManifest, authority: options.storeReferenceAuthority, accountHistory, competitions, registry,
     groups: feedEnabled && conversationEnabled ? podConversation : null }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
-    groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
+    groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges, mentionDelivery }) : null;
   const communityPush = createCommunityPushFixture({ appEnv, enabled: communityUpdatesDeliveryEnabled, manifest: options.communityPushTestManifest,
     fixture: options.communityPushTestFixture, devices: pushDevices, accountHistory, inbox: communityInbox, groups: podConversation });
   const admitPodConversation = createPodConversationAdmission(options.now);
@@ -2709,7 +2713,7 @@ export function createRealtimeServer(options = {}) {
         }
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
+          return json(res, 200, { ...response.data, storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
         }
         const changedPod = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})(?:\/members)?$/.exec(url.pathname);
         if (changedPod && response.status === 200 && req.method !== 'GET') friendlyLive.podChanged(changedPod[1]);
@@ -2830,7 +2834,7 @@ export function createRealtimeServer(options = {}) {
               ? deny(401, 'ACCOUNT_EXPORT_AUTH_REQUIRED', 'Sign in to export your data.') : unavailable();
           }
           if (req.headers['x-community-updates-representation'] !== COMMUNITY_UPDATES_REPRESENTATION) {
-            await communityInboxExport.requireCurrentRepresentation(providerSubject, target);
+            await communityInboxExport.requireCurrentRepresentation(providerSubject, target, communityUpdatesOptions(req.headers['x-community-updates-representation']));
           }
           const completed = await personalExportAuthority.run(providerSubject, target, { capture: false }, async id => {
             try {

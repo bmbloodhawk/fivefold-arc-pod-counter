@@ -66,11 +66,11 @@ export async function communityInboxExportRoute({ req, url, verifySubject, readB
   } catch { return invalid(); }
   let saved;
   const representation = communityUpdatesOptions(req.headers?.['x-community-updates-representation']);
-  const { includeInvitations, includeAnnouncements, includeFriendlyChallenges } = representation;
+  const { includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions } = representation;
   try {
     saved = await service[state ? 'exportStatePage' : 'exportPage'](subject, target, { ...page }, { ...representation, requireComplete: true });
   } catch (cause) { return serviceFailure(cause); }
-  try { return response(200, state ? validateInboxStateReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges)
-    : validateInboxExportReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges)); }
+  try { return response(200, state ? validateInboxStateReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions)
+    : validateInboxExportReceipt(saved, target, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions)); }
   catch { return unavailable(); }
 }

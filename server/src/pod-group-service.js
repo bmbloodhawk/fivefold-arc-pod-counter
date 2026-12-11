@@ -3,6 +3,7 @@ import { readExternalAttendanceInvite } from './external-attendance.js';
 import { externalAttendanceInviteId } from './pod-plan-participation.js';
 import { captureMemberLive } from './pod-group-registry.js';
 import { closedInvitationUpdate } from './pod-plan-participation.js';
+import { mentionMemberKey } from './community-mention-delivery.js';
 import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
 import { captureStoryIntent, captureStorySourcePage } from './pod-game-story.js';
 import { captureDeckNotePage } from '../../client/deck-field-note-values.mjs';
@@ -58,7 +59,7 @@ const row = memberGroupRow;
 // Unused internal boundary. The caller supplies a VERIFIED provider subject.
 // These are finite source observations, not an atomic permission/storage commit.
 export class PodGroupService {
-  constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, invitationBlocks, gameStories, deckNotes,
+  constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, mentionDelivery, invitationBlocks, gameStories, deckNotes,
     externalAttendanceEnabled = false, readNearbyAttendanceInvite, allowFixtureAttendanceInvites = true, authorizeExternalAttendance,
     publishRemoval = () => {} } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
@@ -70,6 +71,7 @@ export class PodGroupService {
     if (replyDelivery !== undefined && typeof replyDelivery?.publish !== 'function') throw new TypeError('Invalid reply delivery.');
     this.competitions = competitions; this.registry = registry; this.replyDelivery = replyDelivery; this.invitationDelivery = invitationDelivery; this.gameStories = gameStories; this.deckNotes = deckNotes;
     this.invitationBlocks = invitationBlocks; this.meetupAnnouncementDelivery = meetupAnnouncementDelivery;
+    this.mentionDelivery = mentionDelivery;
     this.externalAttendanceEnabled = externalAttendanceEnabled;
     this.readNearbyAttendanceInvite = readNearbyAttendanceInvite;
     this.allowFixtureAttendanceInvites = allowFixtureAttendanceInvites;
@@ -676,22 +678,26 @@ export class PodGroupService {
   }
 
   async #create(subject, target, input, feed) {
-    fields(input, ['podId', 'kind', 'createRequestId', 'content'], feed ? ['parentId', 'story'] : []);
+    fields(input, ['podId', 'kind', 'createRequestId', 'content'], feed ? ['parentId', 'story', 'mentionMemberId'] : []);
     if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(input.kind)) throw invalid();
     if (feed && Object.hasOwn(input, 'parentId') !== (input.kind === 'comment')) throw invalid();
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
-    const { podId, kind, createRequestId, content, parentId } = input;
+    const { podId, kind, createRequestId, content, parentId, mentionMemberId } = input;
     const story = Object.hasOwn(input, 'story') ? captureStoryIntent(input.story) : undefined;
     const sources = story?.kind === 'deck-field-note' ? this.deckNotes : this.gameStories;
     const resolver = story?.kind === 'personal-moment' ? 'resolveMoment' : 'resolve';
     if (story && (kind !== 'post' || !sources)) throw invalid();
+    const hasMention = Object.hasOwn(input, 'mentionMemberId');
+    if (hasMention && (!this.mentionDelivery || kind !== 'post' || story)) throw invalid();
+    const memberKey = hasMention ? mentionMemberKey(mentionMemberId) : undefined;
     const observeOwner = story || kind === 'meetup' ? this.#storyObserver(podId) : undefined;
     const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target, ...(parentId === undefined ? {} : { parentId }) }, content);
     return this.#run(subject, target, podId, false, 'create', async accountId => {
       const scope = { ...captured.scope, ownerId: accountId };
       const organizer = kind === 'meetup' ? (await observeOwner(accountId)).member : undefined;
       const staged = story ? await this.registry.stageStory(scope, captured.content, story, selected => sources[resolver](subject, accountId, selected))
-        : await this.registry.stage(scope, captured.content, ...(organizer ? [{ id: organizer.id, epoch: organizer.membershipRevision ?? 0 }] : []));
+        : await this.registry.stage(scope, captured.content, organizer ? { id: organizer.id, epoch: organizer.membershipRevision ?? 0 } : undefined,
+          memberKey ? { memberKey, prepare: () => this.mentionDelivery.prepare(podId, accountId, mentionMemberId) } : undefined);
       let published;
       if (story) {
         const completed = await this.authority.run(subject, accountId, { capture: false }, async current => {
@@ -704,6 +710,7 @@ export class PodGroupService {
           void this.meetupAnnouncementDelivery.deliver(podId, published.id).catch(() => {});
         } else published = await (this.replyDelivery ?? this.registry).publish(scope, staged.revision);
       }
+      if (memberKey) await this.mentionDelivery.deliver(scope);
       return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
     }, (saved, accountId, admin) => ({ podId, ...(kind === 'comment' ? { parentId } : {}), entry: row(saved, accountId, admin) }), observeOwner ? { observe: observeOwner } : {});
   }

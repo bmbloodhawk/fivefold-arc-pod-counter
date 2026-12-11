@@ -158,7 +158,7 @@ function match(parts, method) {
 const feedOpen = { ...open, serviceMethod: 'openFeed', optional: ['limit'] };
 const feedPage = { ...history, serviceMethod: 'feed', optional: ['limit', 'cursor'] };
 const commentPage = { ...feedPage, serviceMethod: 'comments' };
-const feedCreate = { ...create, serviceMethod: 'createFeed', required: ['targetAccountId', 'createRequestId', 'content'], optional: ['story'] };
+const feedCreate = { ...create, serviceMethod: 'createFeed', required: ['targetAccountId', 'createRequestId', 'content'], optional: ['story', 'mentionMemberId'] };
 const storySources = { operation: 'history', method: 'POST', serviceMethod: 'gameStorySources', required: ['targetAccountId'], optional: ['limit', 'cursor'] };
 const momentSources = { ...storySources, serviceMethod: 'personalMomentSources' };
 const deckSources = { ...storySources, serviceMethod: 'deckFieldNoteSources' };
@@ -307,7 +307,10 @@ function capture(route, { podId, id, parentId, feed, discussions, podToPod }, bo
       createRequestId: input.createRequestId }, input.content);
     const story = Object.hasOwn(input, 'story') ? captureStoryIntent(input.story) : undefined;
     if (story && (!feed || parentId)) throw new TypeError();
-    return { target, input: { ...context, kind: scope.kind, createRequestId: scope.createRequestId, content, ...(story ? { story } : {}) },
+    const mention = Object.hasOwn(input, 'mentionMemberId');
+    if (mention && (!feed || parentId || story || !isMemberId(input.mentionMemberId))) throw new TypeError();
+    return { target, input: { ...context, kind: scope.kind, createRequestId: scope.createRequestId, content, ...(story ? { story } : {}),
+      ...(mention ? { mentionMemberId: input.mentionMemberId } : {}) },
       expectedEntry: { id: groupIdForScope(scope), revision: 1, content: structuredClone(content) } };
   }
   const point = { ...context, id };

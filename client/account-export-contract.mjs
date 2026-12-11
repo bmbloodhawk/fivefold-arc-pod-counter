@@ -7,12 +7,13 @@ const targetId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,10
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const order = row => `i_${String(row.createdAt).padStart(16, '0')}_${row.id}`;
-export const COMMUNITY_UPDATES_REPRESENTATION = '4';
+export const COMMUNITY_UPDATES_REPRESENTATION = '5';
 export function communityUpdatesOptions(value) {
-  const includeFriendlyChallenges = value === COMMUNITY_UPDATES_REPRESENTATION;
+  const includeMentions = value === COMMUNITY_UPDATES_REPRESENTATION;
+  const includeFriendlyChallenges = includeMentions || value === '4';
   const includeAnnouncements = includeFriendlyChallenges || value === '3';
   return { includeInvitations: includeAnnouncements || value === '2', includeAnnouncements,
-    ...(includeFriendlyChallenges ? { includeFriendlyChallenges: true } : {}) };
+    ...(includeFriendlyChallenges ? { includeFriendlyChallenges: true } : {}), ...(includeMentions ? { includeMentions: true } : {}) };
 }
 const metadataFields = ['id', 'kind', 'podId', 'postId', 'replyId', 'createdAt', 'attention', 'read'];
 
@@ -81,7 +82,15 @@ function position(cursor) {
   if (cursor !== 'ci1.' + canonical) throw invalid();
   return decoded;
 }
-function metadata(value, includeInvitations, includeAnnouncements, includeFriendlyChallenges) {
+function metadata(value, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions) {
+  if (includeMentions && Object.getOwnPropertyDescriptor(value ?? {}, 'kind')?.value === 'pod-mention') {
+    const saved = fields(value, ['id', 'kind', 'podId', 'postId', 'createdAt', 'attention', 'read']);
+    if (typeof saved.id !== 'string' || !/^notice_[a-f0-9]{64}$/.test(saved.id)
+      || typeof saved.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(saved.podId)
+      || typeof saved.postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(saved.postId)
+      || !time(saved.createdAt) || saved.attention !== 'quiet' || typeof saved.read !== 'boolean') throw invalid();
+    return saved;
+  }
   if (includeFriendlyChallenges && Object.getOwnPropertyDescriptor(value ?? {}, 'kind')?.value === 'pod-friendly-challenge') {
     const saved = fields(value, ['id', 'kind', 'podId', 'challengeId', 'createdAt', 'attention', 'read']);
     if (typeof saved.id !== 'string' || !/^notice_[a-f0-9]{64}$/.test(saved.id)
@@ -122,7 +131,7 @@ async function nativeDigestHex(value) {
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, '0')).join('');
 }
 const epoch = value => Number.isSafeInteger(value) && value >= 0;
-export function captureCommunityInboxPreferences(input, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false) {
+export function captureCommunityInboxPreferences(input, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
   const value = fields(input, ['mode', 'ownPostReplies', 'globalEpoch', 'replyEpoch', 'pods']);
   if (!['quiet', 'off'].includes(value.mode) || typeof value.ownPostReplies !== 'boolean' || !epoch(value.globalEpoch) || !epoch(value.replyEpoch)
     || !plain(value.pods) || Reflect.ownKeys(value.pods).length > 256) throw invalid();
@@ -131,17 +140,19 @@ export function captureCommunityInboxPreferences(input, includeInvitations = fal
     if (typeof key !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(key)) throw invalid();
     const field = Object.getOwnPropertyDescriptor(value.pods, key); if (!field?.enumerable || !Object.hasOwn(field, 'value')) throw invalid();
     const pod = fields(field.value, ['muted', 'epoch'], [...(includeInvitations ? ['privateInvitations'] : []),
-      ...(includeAnnouncements ? ['meetupAnnouncements'] : []), ...(includeFriendlyChallenges ? ['friendlyChallenges'] : [])]);
+      ...(includeAnnouncements ? ['meetupAnnouncements'] : []), ...(includeFriendlyChallenges ? ['friendlyChallenges'] : []),
+      ...(includeMentions ? ['mentions'] : [])]);
     if (typeof pod.muted !== 'boolean' || !epoch(pod.epoch)
       || Object.hasOwn(pod, 'privateInvitations') && typeof pod.privateInvitations !== 'boolean'
       || Object.hasOwn(pod, 'meetupAnnouncements') && typeof pod.meetupAnnouncements !== 'boolean'
-      || Object.hasOwn(pod, 'friendlyChallenges') && typeof pod.friendlyChallenges !== 'boolean') throw invalid();
+      || Object.hasOwn(pod, 'friendlyChallenges') && typeof pod.friendlyChallenges !== 'boolean'
+      || Object.hasOwn(pod, 'mentions') && typeof pod.mentions !== 'boolean') throw invalid();
     pods[key] = pod;
   }
   return { ...value, pods };
 }
 export function captureCommunityInboxPreferenceChange(input) {
-  const value = fields(input, [], ['mode', 'ownPostReplies', 'podId', 'muted', 'privateInvitations', 'meetupAnnouncements', 'friendlyChallenges']), keys = Object.keys(value);
+  const value = fields(input, [], ['mode', 'ownPostReplies', 'podId', 'muted', 'privateInvitations', 'meetupAnnouncements', 'friendlyChallenges', 'mentions']), keys = Object.keys(value);
   if (keys.length === 1 && ['quiet', 'off'].includes(value.mode)) return { mode: value.mode };
   if (keys.length === 1 && typeof value.ownPostReplies === 'boolean') return { ownPostReplies: value.ownPostReplies };
   if (keys.length === 2 && typeof value.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)) {
@@ -149,6 +160,7 @@ export function captureCommunityInboxPreferenceChange(input) {
     if (typeof value.privateInvitations === 'boolean') return { podId: value.podId, privateInvitations: value.privateInvitations };
     if (typeof value.meetupAnnouncements === 'boolean') return { podId: value.podId, meetupAnnouncements: value.meetupAnnouncements };
     if (typeof value.friendlyChallenges === 'boolean') return { podId: value.podId, friendlyChallenges: value.friendlyChallenges };
+    if (typeof value.mentions === 'boolean') return { podId: value.podId, mentions: value.mentions };
   }
   throw invalid();
 }
@@ -161,13 +173,14 @@ function statePosition(cursor) {
   if (cursor !== 'cio1.' + canonical) throw invalid(); return value;
 }
 export async function validateCommunityInboxStatePage(value, request, options) {
-  const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges']), assertCurrent = callbacks.assertCurrent, digestHex = callbacks.digestHex ?? nativeDigestHex;
+  const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges', 'includeMentions']), assertCurrent = callbacks.assertCurrent, digestHex = callbacks.digestHex ?? nativeDigestHex;
   if (typeof assertCurrent !== 'function' || typeof digestHex !== 'function') throw invalid();
   const page = fields(request, ['targetAccountId', 'limit', 'cursor']), receipt = fields(value, ['targetAccountId', 'data']);
   const data = fields(receipt.data, ['preferences', 'deliveryOperations', 'nextCursor']);
   if (!targetId(page.targetAccountId) || receipt.targetAccountId !== page.targetAccountId || !Number.isInteger(page.limit) || page.limit < 1 || page.limit > 20) throw invalid();
   if (!Array.isArray(data.deliveryOperations) || Object.getOwnPropertyDescriptor(data.deliveryOperations, 'length')?.value > page.limit) throw invalid();
-  const preferences = captureCommunityInboxPreferences(data.preferences, callbacks.includeInvitations === true, callbacks.includeAnnouncements === true, callbacks.includeFriendlyChallenges === true), before = statePosition(page.cursor), after = statePosition(data.nextCursor);
+  const preferences = captureCommunityInboxPreferences(data.preferences, callbacks.includeInvitations === true, callbacks.includeAnnouncements === true,
+    callbacks.includeFriendlyChallenges === true, callbacks.includeMentions === true), before = statePosition(page.cursor), after = statePosition(data.nextCursor);
   let previous = before?.after ?? null;
   const operations = indexed(data.deliveryOperations, input => {
     const saved = fields(input, ['id', 'kind', 'podId', 'postId', 'replyId', 'createdAt', 'attention', 'state', 'preferenceEpochs']);
@@ -198,7 +211,7 @@ export async function validateCommunityInboxExportPage(value, request, options) 
   let page, receipt, items, before, after, assertCurrent, digestHex;
   try {
     page = fields(request, ['targetAccountId', 'limit', 'cursor']);
-    const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges']);
+    const callbacks = fields(options, ['assertCurrent'], ['digestHex', 'includeInvitations', 'includeAnnouncements', 'includeFriendlyChallenges', 'includeMentions']);
     assertCurrent = callbacks.assertCurrent; digestHex = Object.hasOwn(callbacks, 'digestHex') ? callbacks.digestHex : nativeDigestHex;
     if (!targetId(page.targetAccountId) || !Number.isInteger(page.limit) || page.limit < 1 || page.limit > 20
       || typeof assertCurrent !== 'function' || typeof digestHex !== 'function') throw invalid();
@@ -207,7 +220,9 @@ export async function validateCommunityInboxExportPage(value, request, options) 
     if (receipt.targetAccountId !== page.targetAccountId || !Array.isArray(data.items)
       || Object.getOwnPropertyDescriptor(data.items, 'length')?.value > page.limit) throw invalid();
     // Snapshot every scalar, row and cursor before the first async boundary.
-    items = indexed(data.items, item => metadata(item, callbacks.includeInvitations === true, callbacks.includeAnnouncements === true, callbacks.includeFriendlyChallenges === true)); receipt = { targetAccountId: page.targetAccountId, data: { items, nextCursor: data.nextCursor } };
+    items = indexed(data.items, item => metadata(item, callbacks.includeInvitations === true, callbacks.includeAnnouncements === true,
+      callbacks.includeFriendlyChallenges === true, callbacks.includeMentions === true));
+    receipt = { targetAccountId: page.targetAccountId, data: { items, nextCursor: data.nextCursor } };
     before = position(page.cursor); after = position(data.nextCursor);
     let previous = before?.after ?? null;
     const ids = new Set();

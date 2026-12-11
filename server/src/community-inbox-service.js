@@ -37,7 +37,8 @@ export class CommunityInboxService {
   #announcements;
   #challengeDelivery;
   #friendlyChallenges;
-  constructor({ accountHistory, inbox, groups, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges } = {}) {
+  #mentions;
+  constructor({ accountHistory, inbox, groups, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges, mentionDelivery } = {}) {
     this.#authority = new ExistingAccountAuthority({ accountHistory });
     this.#pages = new CommunityInboxOwnedExportService({ accountHistory, inbox });
     if (typeof inbox.markRead !== 'function') throw new TypeError('Updates require recipient mark storage.');
@@ -49,23 +50,25 @@ export class CommunityInboxService {
     this.#announcements = meetupAnnouncementDelivery;
     this.#challengeDelivery = challengeDelivery;
     this.#friendlyChallenges = friendlyChallenges;
+    this.#mentions = mentionDelivery;
   }
   list(subject, target, input = {}, representation) {
     // The existing service finalizes its source proof after account authority.
     // Do not add outer account awaits after that private page is finalized.
     return this.#pages.exportPage(subject, target, input, representation);
   }
-  async preferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false } = {}) {
+  async preferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     const enabled = includeInvitations && Boolean(this.#invitations), announcementsEnabled = includeAnnouncements && Boolean(this.#announcements);
     const challengesEnabled = includeFriendlyChallenges && Boolean(this.#challengeDelivery && this.#friendlyChallenges);
+    const mentionsEnabled = includeMentions && Boolean(this.#mentions);
     const current = new Map(), confirmedAnnouncements = new Map();
     const completed = await this.#authority.run(subject, target, { capture: false }, async owner => {
       try {
-        if (enabled || announcementsEnabled || challengesEnabled) {
+        if (enabled || announcementsEnabled || challengesEnabled || mentionsEnabled) {
           const prefs = await this.#inbox.preferences(owner);
           for (const [podId, pod] of Object.entries(prefs.pods)) {
             if (!(enabled && pod.invitations?.enabled) && !(announcementsEnabled && pod.announcements?.enabled)
-              && !(challengesEnabled && pod.challenges?.enabled)) continue;
+              && !(challengesEnabled && pod.challenges?.enabled) && !(mentionsEnabled && pod.mentions?.enabled)) continue;
             try { current.set(podId, await this.#podAuthority(owner, podId)); }
             catch (cause) { if (cause?.code !== 'COMPETITION_ACCESS') throw cause; }
             if (announcementsEnabled && current.has(podId) && pod.announcements?.enabled
@@ -83,18 +86,19 @@ export class CommunityInboxService {
         const member = current.get(podId);
         return member?.id === invitation.memberId && member.revision === invitation.membershipRevision
           && (!Object.hasOwn(invitation, 'changedAt') || confirmedAnnouncements.get(podId) === invitation.epoch);
-      }, announcementsEnabled, challengesEnabled);
+      }, announcementsEnabled, challengesEnabled, mentionsEnabled);
       return { targetAccountId: completed.accountId, data: { preferences, ...(enabled ? { privateInvitationsAvailable: true } : {}),
         ...(announcementsEnabled ? { meetupAnnouncementsAvailable: true } : {}),
-        ...(challengesEnabled ? { friendlyChallengesAvailable: true } : {}) } };
+        ...(challengesEnabled ? { friendlyChallengesAvailable: true } : {}), ...(mentionsEnabled ? { mentionsAvailable: true } : {}) } };
     } catch (cause) { throw sourceFailure(cause); }
   }
-  async setPreferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false } = {}) {
+  async setPreferences(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     let patch; try { patch = captureInboxPreferenceChange(input); } catch { throw invalid(); }
     const announcement = Object.hasOwn(patch, 'meetupAnnouncements'), challenge = Object.hasOwn(patch, 'friendlyChallenges');
     if (Object.hasOwn(patch, 'privateInvitations') && (!includeInvitations || !this.#invitations)
       || announcement && (!includeAnnouncements || !this.#announcements)
-      || challenge && (!includeFriendlyChallenges || !this.#challengeDelivery)) throw invalid();
+      || challenge && (!includeFriendlyChallenges || !this.#challengeDelivery)
+      || Object.hasOwn(patch, 'mentions') && (!includeMentions || !this.#mentions)) throw invalid();
     let owner, witness, failure, failed = false;
     try {
       await this.#authority.run(subject, target, { capture: false }, async current => {
@@ -103,6 +107,7 @@ export class CommunityInboxService {
         try {
           if (announcement) await this.#announcements.enroll(current, patch.podId);
           if (challenge) await this.#challengeDelivery.enroll(current, patch.podId);
+          if (patch.mentions === true) await this.#mentions.enroll(current, patch.podId, witness.id);
           const saved = await this.#inbox.setPreferences(current, patch, witness);
           if (announcement && patch.meetupAnnouncements) await this.#announcements.confirm(current, patch.podId, saved.pods[patch.podId].announcements.epoch);
         } catch (cause) { sourceError = sourceFailure(cause); sourceFailed = true; }
@@ -135,22 +140,22 @@ export class CommunityInboxService {
       throw unavailable();
     }
   }
-  async markRead(subject, target, input, { includeAnnouncements = false, includeFriendlyChallenges = false } = {}) {
+  async markRead(subject, target, input, { includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     const id = captureNotice(input);
     await this.#authority.run(subject, target, { capture: false }, async owner => {
-      try { await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges); }
+      try { await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges, includeMentions); }
       catch (cause) { throw sourceFailure(cause); }
     });
     // A confirmed mark or missing owned item has the same no-content ACK.
     // It says nothing about current notice existence after these observations.
   }
-  async markAllRead(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false } = {}) {
+  async markAllRead(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     if (input === null || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input)) || Reflect.ownKeys(input).length) throw invalid();
     await this.#authority.run(subject, target, { capture: false }, async owner => {
-      try { await this.#inbox.markAllRead(owner, includeInvitations, includeAnnouncements, includeFriendlyChallenges); } catch (cause) { throw sourceFailure(cause); }
+      try { await this.#inbox.markAllRead(owner, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions); } catch (cause) { throw sourceFailure(cause); }
     });
   }
-  async openNotice(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false } = {}) {
+  async openNotice(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     const id = captureNotice(input);
     if (!this.#groups) throw unavailable();
     const completed = await this.#authority.run(subject, target, { capture: false }, async owner => {
@@ -158,13 +163,19 @@ export class CommunityInboxService {
         const notice = await this.#inbox.get(owner, id);
         if (!notice || notice.kind === 'pod-invitation' && (!includeInvitations || !this.#invitations)
           || notice.kind === 'pod-meetup-announcement' && !includeAnnouncements
-          || notice.kind === 'pod-friendly-challenge' && (!includeFriendlyChallenges || !this.#friendlyChallenges)) return null;
-        await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges);
+          || notice.kind === 'pod-friendly-challenge' && (!includeFriendlyChallenges || !this.#friendlyChallenges)
+          || notice.kind === 'pod-mention' && !includeMentions) return null;
+        await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges, includeMentions);
         return notice;
       } catch (cause) { throw sourceFailure(cause); }
     });
     if (completed.data === null) throw error('INBOX_NOTICE_UNAVAILABLE', 404, 'That reply is unavailable.');
     const { kind, podId, postId, replyId, planId, planRevision, invitationId, challengeId } = completed.data;
+    if (kind === 'pod-mention') {
+      const saved = await this.#groups.liveEntry(subject, completed.accountId, { podId, id: postId, kind: 'post', surface: 'discussions' });
+      if (saved.data.entry.removed) throw error('INBOX_NOTICE_UNAVAILABLE', 404, 'That post is unavailable.');
+      return { targetAccountId: saved.targetAccountId, data: { kind, podId, postId, entry: saved.data.entry } };
+    }
     if (kind === 'pod-friendly-challenge') {
       const targetAccountId = await this.#friendlyChallenges.authorizeUpdate(subject, completed.accountId, { podId, id: challengeId });
       return { targetAccountId, data: { kind, podId, challengeId } };

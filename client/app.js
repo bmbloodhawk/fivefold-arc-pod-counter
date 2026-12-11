@@ -8,13 +8,13 @@ import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=1';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=5';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=6';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=44';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=19';
+import { createCompetitionHub } from './competition-ui.js?v=45';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=20';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=3';
@@ -31,9 +31,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=4';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=2';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=2';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=24';
-import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=25';
-import { mountPodGroupView } from './pod-group-view.mjs?v=36';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=25';
+import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=26';
+import { mountPodGroupView } from './pod-group-view.mjs?v=37';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -185,10 +185,10 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup }) => mountPodGroupView({
+  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup }) => mountPodGroupView({
     root, handle: venueMeetup ? podDiscussionsRequests.fromVenueMeetup(venueMeetup.lease, venueMeetup.selection)
       : podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onBack, onUnavailable, isForeground, showBack,
-    challengeContext, attendanceMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
+    challengeContext, attendanceMembers, mentionMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
       sourcePodId: podId,
       probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),
@@ -1893,7 +1893,7 @@ function offerAccountExportSection(session, kind) {
       let file, nextCursor;
       if (inbox) {
         const saved = await (statePage ? validateCommunityInboxStatePage : validateCommunityInboxExportPage)(receipt,
-          { targetAccountId: lease.targetAccountId, limit: 20, cursor: section.cursor }, { assertCurrent, includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true });
+          { targetAccountId: lease.targetAccountId, limit: 20, cursor: section.cursor }, { assertCurrent, includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true });
         if (!current()) return;
         nextCursor = saved.data.nextCursor;
         file = { schemaVersion: 1, exportedAt: Date.now(), part: section.part,

@@ -343,6 +343,99 @@ test('Natural quiet Updates: actual reply publishes once and creates one owned e
   assert.deepEqual((await list(f.alice)).data.data.items.map(item => [item.id, item.read]), [[id, true]]);
 });
 
+test('Quiet Pod mentions freeze the opt-in and reopen the exact private post after a lost delivery acknowledgement', { timeout: 45000 }, async t => {
+  const f = await fixture(t);
+  const options = { appEnv: 'test', competitions: f.competitionEraser, podFeedEnabled: true, communityUpdatesEnabled: true };
+  const off = await f.open(options), active = await f.open({ ...options, communityMentionsTestEnabled: true });
+  const pod = await f.competitionEraser.readScope('pod', f.pod), bobMember = f.competitionEraser.member(pod, await f.competitionEraser.identity(f.bob)).id;
+  const posts = `/api/competitions/pods/${f.pod}/feed/posts`;
+  const build = requestId => ({ targetAccountId: f.alice, createRequestId: requestId, content: { text: 'Friday plan' }, mentionMemberId: bobMember });
+  const send = (http, input) => http(posts, { method: 'POST', input });
+  const updates = (http, action, token = 'bob', input = {}, era = '5') => http('/api/community/updates/' + action, {
+    method: 'POST', token, input: { targetAccountId: f[token], ...input }, headers: { 'x-community-updates-representation': era },
+  });
+  const items = async (...args) => {
+    const response = await updates(...args); assert.equal(response.status, 200); return response.data.data.items;
+  };
+  assert.equal((await off(config)).data.podMentionsEnabled, undefined);
+  assert.equal((await send(off, build('mention_disabled'))).status, 400);
+  assert.equal((await active(config)).data.podMentionsEnabled, true);
+  const before = build('mention_before_opt_in');
+  assert.equal((await send(active, before)).status, 201);
+  const change = { podId: f.pod, mentions: true };
+  assert.equal((await updates(active, 'preferences/set', 'bob', { change }, '4')).status, 400);
+  assert.equal((await updates(active, 'preferences/set', 'bob', { change })).status, 204);
+  assert.equal((await updates(active, 'preferences')).data.data.preferences.pods[f.pod].mentions, true);
+  assert.equal((await send(active, before)).status, 201);
+  assert.deepEqual(await items(active, 'list'), []);
+
+  const fetchBefore = f.ledger.fetch;
+  let lost = false;
+  f.ledger.fetch = async (url, request) => {
+    const response = await fetchBefore(url, request);
+    if (!lost && response.ok && request?.method === 'PUT' && new URL(url).pathname.endsWith('/' + inboxRoot(f.bob) + '/head.json')
+      && Object.values(JSON.parse(request.body).notices ?? {}).some(slot => slot.mentionPhase === 'visible')) {
+      lost = true;
+      throw new Error('Lost mention delivery acknowledgement.');
+    }
+    return response;
+  };
+  const message = build('mention_after_opt_in');
+  assert.equal((await send(active, message)).status, 503);
+  assert.equal(lost, true);
+  f.ledger.fetch = fetchBefore;
+  await active.close();
+  const restarted = await f.open({ ...options, communityMentionsTestEnabled: true });
+  const sent = await send(restarted, message);
+  assert.equal(sent.status, 201);
+  assert.equal(Object.hasOwn(sent.data.data.entry, 'mention'), false);
+  assert.equal(JSON.stringify(sent.data).includes(bobMember), false);
+  assert.equal((await send(restarted, { ...message, mentionMemberId: undefined })).status, 409);
+  assert.deepEqual(await items(restarted, 'list', 'alice'), []);
+  assert.deepEqual(await items(restarted, 'list', 'bob', {}, '4'), []);
+  const [notice, extra] = await items(restarted, 'list');
+  assert.equal(extra, undefined);
+  assert.deepEqual([notice.kind, notice.postId, notice.attention, notice.read], ['pod-mention', sent.data.data.entry.id, 'quiet', false]);
+  const opened = await updates(off, 'open', 'bob', { noticeId: notice.id });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.entry.content.text, message.content.text);
+  assert.equal((await items(restarted, 'list'))[0].read, true);
+  const exportInbox = (era, section) => off('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    headers: { 'x-community-updates-representation': era }, input: { targetAccountId: f.bob, ...(section ? { section } : {}) } });
+  assert.equal((await exportInbox('4')).status, 406);
+  assert.deepEqual((await exportInbox('5')).data.data.items, [{ ...notice, read: true }]);
+  assert.equal((await exportInbox('5', 'state')).data.data.preferences.pods[f.pod].mentions, true);
+
+  const another = await send(restarted, build('mention_remove_source'));
+  assert.equal(another.status, 201);
+  const removedId = another.data.data.entry.id;
+  const remove = () => restarted(posts + '/' + removedId, { method: 'DELETE', input: { targetAccountId: f.alice } });
+  let lostRemoval = false;
+  f.ledger.fetch = async (url, request) => {
+    const response = await fetchBefore(url, request);
+    if (!lostRemoval && response.ok && request?.method === 'PUT' && new URL(url).pathname.endsWith('/' + inboxRoot(f.bob) + '/head.json')
+      && Object.values(JSON.parse(request.body).notices ?? {}).some(slot => slot.mentionPhase === 'cancelled')) {
+      lostRemoval = true;
+      throw new Error('Lost mention removal acknowledgement.');
+    }
+    return response;
+  };
+  assert.equal((await remove()).status, 503);
+  assert.equal(lostRemoval, true);
+  f.ledger.fetch = fetchBefore;
+  assert.equal((await remove()).status, 200);
+  assert.deepEqual((await exportInbox('5')).data.data.items.map(item => item.postId), [notice.postId]);
+
+  await f.registry.closeAuthor(f.alice);
+  let erased = false;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    erased = (await f.registry.eraseAuthor(f.alice, { limit: 20 })).erased;
+    if (erased) break;
+  }
+  assert.equal(erased, true);
+  assert.deepEqual(await items(off, 'list'), []);
+});
+
 test('Community Updates member HTTP: off-first gate and enabled canonical list/read share privacy storage', async t => {
   const f = await fixture(t), inbox = new CommunityInboxStore({ store: f.competitionStore, now: () => 1000 });
   const saved = await inbox.append(f.alice, inboxReply(1)), path = '/api/community/updates';

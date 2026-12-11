@@ -1,5 +1,5 @@
-import { COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=5';
-import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge } from './pod-group-request.mjs?v=25';
+import { COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=6';
+import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge, validateSelectedMention } from './pod-group-request.mjs?v=26';
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
   UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',
@@ -71,26 +71,30 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         const available = receipt?.data?.privateInvitationsAvailable === true;
         const announcementsAvailable = receipt?.data?.meetupAnnouncementsAvailable === true;
         const challengesAvailable = receipt?.data?.friendlyChallengesAvailable === true;
+        const mentionsAvailable = receipt?.data?.mentionsAvailable === true;
         if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2
-          || Object.keys(receipt.data ?? {}).length !== 1 + Number(available) + Number(announcementsAvailable) + Number(challengesAvailable) || !Object.hasOwn(receipt.data, 'preferences')) throw invalid();
-        const preferences = captureCommunityInboxPreferences(receipt.data.preferences, available, announcementsAvailable, challengesAvailable); check(state);
+          || Object.keys(receipt.data ?? {}).length !== 1 + Number(available) + Number(announcementsAvailable) + Number(challengesAvailable) + Number(mentionsAvailable)
+          || !Object.hasOwn(receipt.data, 'preferences')) throw invalid();
+        const preferences = captureCommunityInboxPreferences(receipt.data.preferences, available, announcementsAvailable, challengesAvailable, mentionsAvailable); check(state);
         return { targetAccountId: state.target, data: { preferences, ...(available ? { privateInvitationsAvailable: true } : {}),
           ...(announcementsAvailable ? { meetupAnnouncementsAvailable: true } : {}),
-          ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}) } };
+          ...(challengesAvailable ? { friendlyChallengesAvailable: true } : {}), ...(mentionsAvailable ? { mentionsAvailable: true } : {}) } };
       }
       if (operation === 'open') {
         const notice = state.notices.get(input.noticeId);
         const invitation = notice?.kind === 'pod-invitation';
         const announcement = notice?.kind === 'pod-meetup-announcement', challenge = notice?.kind === 'pod-friendly-challenge';
+        const mention = notice?.kind === 'pod-mention';
         const validate = invitation ? validateSelectedInvitation : announcement ? validateSelectedMeetupAnnouncement
-          : challenge ? validateSelectedFriendlyChallenge : validateSelectedReplyWindow;
+          : challenge ? validateSelectedFriendlyChallenge : mention ? validateSelectedMention : validateSelectedReplyWindow;
         const value = validate(receipt, state.target);
         if (!notice || value.data.podId !== notice.podId || (challenge ? value.data.challengeId !== notice.challengeId : invitation || announcement
           ? value.data.planId !== notice.planId || invitation && (value.data.planRevision !== notice.planRevision || value.data.invitationId !== notice.invitationId)
-          : value.data.parentId !== notice.postId || value.data.selectedReplyId !== notice.replyId)) throw invalid();
+          : mention ? value.data.postId !== notice.postId : value.data.parentId !== notice.postId || value.data.selectedReplyId !== notice.replyId)) throw invalid();
         check(state); return value;
       }
-      const page = await validateCommunityInboxExportPage(receipt, { targetAccountId: state.target, ...input }, { assertCurrent: () => check(state), includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true });
+      const page = await validateCommunityInboxExportPage(receipt, { targetAccountId: state.target, ...input }, {
+        assertCurrent: () => check(state), includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true });
       check(state); state.notices = new Map(page.data.items.map(item => [item.id, item])); return page;
     } catch (cause) {
       if (cause instanceof UpdatesError && ['UPDATES_AUTH', 'UPDATES_STALE', 'UPDATES_TARGET_UNAVAILABLE', 'UPDATES_SETTING_LIMIT', 'UPDATES_PUSH_CHANGED'].includes(cause.code)) throw cause;

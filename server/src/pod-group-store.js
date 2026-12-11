@@ -4,6 +4,7 @@ import { createPlanParticipation } from './pod-plan-participation.js';
 import { createPlanAttendance } from './pod-plan-attendance.js';
 import { replyDecision, replyWorkId, workRecord, replyWorkPath, closeReplyWork } from './community-reply-state.js';
 import { CommunityInboxStore } from './community-inbox-store.js';
+import { capturePostMention, erasePostMention } from './community-mention-delivery.js';
 import { captureStoryIntent, storedStoryIntent, captureStoredStory, publicStory, selectedStorySource, storeStory } from './pod-game-story.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -103,8 +104,13 @@ function announcementWork(value) {
 }
 function record(raw, podId, key) {
   if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'erased') return tombstone();
+  if (exact(raw, ['schemaVersion', 'state', 'mentionCleanup']) && raw.schemaVersion === 1 && raw.state === 'erased'
+    && parsedKey(key)?.id.startsWith('post_') && typeof raw.mentionCleanup === 'string' && /^[a-f0-9]{64}$/.test(raw.mentionCleanup)) {
+    return { ...tombstone(), mentionCleanup: raw.mentionCleanup };
+  }
   const meetupFields = raw?.kind === 'meetup' ? ['participation', 'attendance', 'attendanceHost', 'meetupAnnouncement'].filter(field => Object.hasOwn(raw, field)) : [];
-  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest', ...(raw?.kind === 'comment' ? ['parentId'] : []), ...meetupFields, ...(Object.hasOwn(raw ?? {}, 'replyDelivery') ? ['replyDelivery'] : []), ...(Object.hasOwn(raw ?? {}, 'story') ? ['story'] : [])];
+  const hasMention = Object.hasOwn(raw ?? {}, 'mention');
+  const fields = ['schemaVersion', 'state', 'id', 'ownerId', 'createRequestId', 'kind', 'createdAt', 'updatedAt', 'revision', 'lastRequestId', 'requests', 'content', 'bodyDigest', ...(raw?.kind === 'comment' ? ['parentId'] : []), ...meetupFields, ...(Object.hasOwn(raw ?? {}, 'replyDelivery') ? ['replyDelivery'] : []), ...(Object.hasOwn(raw ?? {}, 'story') ? ['story'] : []), ...(hasMention ? ['mention'] : [])];
   if (!exact(raw, fields) || raw.schemaVersion !== 1 || !['staged', 'published'].includes(raw.state)) throw corrupt();
   try {
     const scope = checkedScope({ podId, ownerId: raw.ownerId, createRequestId: raw.createRequestId, kind: raw.kind, ...(raw.kind === 'comment' ? { parentId: raw.parentId } : {}) });
@@ -119,8 +125,10 @@ function record(raw, podId, key) {
       revision: raw.revision, lastRequestId: raw.lastRequestId,
       requests: Object.fromEntries(Object.keys(raw.requests).sort().map(request => [request, true])), content: content(scope.kind, raw.content),
       ...(Object.hasOwn(raw, 'story') ? { story: captureStoredStory(raw.story) } : {}),
-      ...(Object.hasOwn(raw, 'attendanceHost') ? { attendanceHost: attendance.captureHost(raw.attendanceHost) } : {}) };
+      ...(Object.hasOwn(raw, 'attendanceHost') ? { attendanceHost: attendance.captureHost(raw.attendanceHost) } : {}),
+      ...(hasMention ? { mention: capturePostMention(raw.mention) } : {}) };
     if (canonical.story && scope.kind !== 'post') throw corrupt();
+    if (hasMention && (scope.kind !== 'post' || canonical.story)) throw corrupt();
     if (raw.bodyDigest !== bodyDigest(canonical, podId)) throw corrupt();
     if ((Object.hasOwn(raw, 'participation') || Object.hasOwn(raw, 'attendance')) && raw.state !== 'published') throw corrupt();
     const delivery = replyDecision(raw.replyDelivery);
@@ -571,12 +579,13 @@ export class PodGroupStore {
     }
     return { candidates, nextCursor: more ? discussionCursor(podId, selected.at(-1).key) : null };
   }
-  async stage(input, body, attendanceHost) {
+  async stage(input, body, attendanceHost, selectedMention) {
     const { scope, content: savedContent } = captureGroupStage(input, body), id = idFor(scope), createdAt = this.now();
     if (attendanceHost !== undefined) {
       if (scope.kind !== 'meetup') throw invalid();
       attendanceHost = attendance.captureHost(attendanceHost);
     }
+    if (selectedMention !== undefined && (scope.kind !== 'post' || typeof selectedMention.prepare !== 'function')) throw invalid();
     if (!time(createdAt)) throw corrupt();
     const reserved = await this.#change(locatorPath(scope), current => {
       if (current !== null) return current;
@@ -585,17 +594,30 @@ export class PodGroupStore {
     }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
     const firstTime = parsedKey(reserved.key).createdAt;
-    const raw = await this.#change(bodyPath(scope.podId, reserved.key), current => {
+    const path = bodyPath(scope.podId, reserved.key);
+    const matching = current => {
+      const existing = record(current, scope.podId, reserved.key);
+      if (existing.state === 'erased') throw erased();
+      if (existing.story || existing.revision !== 1 || !sameContent(existing.content, savedContent)
+        || existing.mention?.memberKey !== selectedMention?.memberKey) throw conflict();
+      return existing;
+    };
+    let mention;
+    if (selectedMention) {
+      const existing = await io(() => this.store.read(path));
+      if (existing !== null) { const saved = matching(existing); await this.#stillOpen(scope, reserved.key); return view(saved); }
+      mention = capturePostMention(await selectedMention.prepare());
+      if (mention.memberKey !== selectedMention.memberKey) throw corrupt();
+    }
+    const raw = await this.#change(path, current => {
       if (current !== null) {
-        const existing = record(current, scope.podId, reserved.key);
-        if (existing.state === 'erased') throw erased();
-        if (existing.story || existing.revision !== 1 || !sameContent(existing.content, savedContent)) throw conflict();
+        matching(current);
         return current;
       }
       return sealed({ schemaVersion: 1, state: 'staged', id, ownerId: scope.ownerId, createRequestId: scope.createRequestId,
         kind: scope.kind, ...(scope.kind === 'comment' ? { parentId: scope.parentId } : {}), createdAt: firstTime, updatedAt: firstTime, revision: 1, lastRequestId: scope.createRequestId,
         requests: { [`r_${scope.createRequestId}`]: true }, content: savedContent,
-        ...(attendanceHost ? { attendanceHost } : {}) }, scope.podId);
+        ...(attendanceHost ? { attendanceHost } : {}), ...(mention ? { mention } : {}) }, scope.podId);
     }, value => record(value, scope.podId, reserved.key));
     const saved = record(raw, scope.podId, reserved.key);
     if (saved.state === 'erased' || saved.revision !== 1 || !sameContent(saved.content, savedContent)) throw corrupt();
@@ -990,7 +1012,7 @@ export class PodGroupStore {
   async resolvePublished(podId, id, parentId, includeAttendanceHost = false) {
     return this.#resolvePublished(podId, id, parentId, includeAttendanceHost);
   }
-  async #resolvePublished(podId, id, parentId, includeAttendanceHost = false) {
+  async #resolvePublished(podId, id, parentId, includeAttendanceHost = false, includeMention = false) {
     const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
@@ -1011,7 +1033,16 @@ export class PodGroupStore {
     if (after.key !== found.key) throw corrupt();
     if (saved?.state !== 'published') return null;
     return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key },
-      ...(includeAttendanceHost && saved.attendanceHost ? { attendanceHost: saved.attendanceHost } : {}) };
+      ...(includeAttendanceHost && saved.attendanceHost ? { attendanceHost: saved.attendanceHost } : {}),
+      ...(includeMention && saved.mention ? { mention: saved.mention } : {}) };
+  }
+  async readPostMention(input) {
+    const scope = checkedScope(input);
+    if (scope.kind !== 'post') throw invalid();
+    const postId = idFor(scope), saved = await this.#resolvePublished(scope.podId, postId, undefined, false, true);
+    if (!saved || saved.entry.revision !== 1 || !saved.mention) return null;
+    if (!isDeepStrictEqual(saved.scope, scope)) throw corrupt();
+    return { postId, createdAt: saved.entry.createdAt, mention: saved.mention };
   }
   // Revalidate a previously observed published placement without fetching body data.
   async isRetained(input, original) {
@@ -1097,20 +1128,39 @@ export class PodGroupStore {
       }, raw => parentCertificate(raw, retained.id, retained.key));
       await this.#legacyCertificate(scope.podId, retained.id, retained.key);
     }
-    const drain = () => this.#change(bodyPath(scope.podId, retained.key), current => {
-      if (current === null) throw corrupt();
-      const saved = record(current, scope.podId, retained.key);
-      if (saved.state !== 'erased') {
+    const path = bodyPath(scope.podId, retained.key);
+    const erasedRecord = raw => {
+      const erasedBody = record(raw, scope.podId, retained.key);
+      if (erasedBody.state !== 'erased') throw corrupt();
+      return erasedBody;
+    };
+    const drain = async () => {
+      const removed = await this.#change(path, current => {
+        if (current === null) throw corrupt();
+        const saved = record(current, scope.podId, retained.key);
+        if (saved.state === 'erased') return saved;
         if (saved.state !== 'published') throw unavailable();
         if (saved.id !== retained.id || saved.ownerId !== scope.ownerId
           || saved.createRequestId !== scope.createRequestId || saved.kind !== scope.kind) throw corrupt();
         if (expectedRevision !== undefined && saved.revision !== expectedRevision) throw conflict();
+        const recipientKey = saved.mention?.eligible?.recipientKey;
+        return recipientKey ? { ...tombstone(), mentionCleanup: recipientKey } : tombstone();
+      }, erasedRecord);
+      if (removed.mentionCleanup) {
+        // Keep one private cleanup key through the atomic text removal. A
+        // repeated Remove or account erasure can settle the same notice.
+        await this.#eraseMentionNotice(scope.podId, retained.id, removed.mentionCleanup);
+        await this.#change(path, current => {
+          const saved = erasedRecord(current);
+          if (saved.mentionCleanup && saved.mentionCleanup !== removed.mentionCleanup) throw corrupt();
+          return tombstone();
+        }, value => {
+          const saved = erasedRecord(value);
+          if (saved.mentionCleanup) throw corrupt();
+          return saved;
+        });
       }
-      return tombstone();
-    }, value => {
-      if (!exact(value, ['schemaVersion', 'state']) || value.schemaVersion !== 1 || value.state !== 'erased') throw corrupt();
-      return tombstone();
-    });
+    };
     // Check the reviewed revision in the same CAS that drains its payload.
     if (expectedRevision !== undefined) await drain();
     const closed = await this.#change(locatorPath(scope), current => {
@@ -1144,6 +1194,9 @@ export class PodGroupStore {
     // it through late authority waits without fetching body data again.
     return { removed: true };
   }
+  async #eraseMentionNotice(podId, postId, recipientKey) {
+    return io(() => erasePostMention(new CommunityInboxStore({ store: this.store, now: this.now }), podId, postId, recipientKey));
+  }
   async erase(input) {
     const scope = checkedScope(input), id = idFor(scope);
     // Close the locator before deleting body fields. The retained key is a
@@ -1160,6 +1213,13 @@ export class PodGroupStore {
         const raw = await io(() => this.store.read(bodyPath(scope.podId, closed.key)));
         const decision = replyDecision(raw?.replyDelivery);
         if (decision?.workId) await io(() => closeReplyWork(this.store, decision.workId, new CommunityInboxStore({ store: this.store, now: this.now }), decision, true));
+      }
+      if (scope.kind === 'post') {
+        const raw = await io(() => this.store.read(bodyPath(scope.podId, closed.key)));
+        if (Object.hasOwn(raw ?? {}, 'mention') || Object.hasOwn(raw ?? {}, 'mentionCleanup')) {
+          const saved = record(raw, scope.podId, closed.key), recipientKey = saved.mentionCleanup ?? saved.mention?.eligible?.recipientKey;
+          if (recipientKey) await this.#eraseMentionNotice(scope.podId, id, recipientKey);
+        }
       }
       const saved = await this.#change(bodyPath(scope.podId, closed.key), () => tombstone(), value => {
         if (!exact(value, ['schemaVersion', 'state']) || value.schemaVersion !== 1 || value.state !== 'erased') throw corrupt();

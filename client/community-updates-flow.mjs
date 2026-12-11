@@ -1,5 +1,5 @@
-import { mountCommunityInboxView } from './community-inbox-view.mjs?v=7';
-import { mountPodGroupView } from './pod-group-view.mjs?v=36';
+import { mountCommunityInboxView } from './community-inbox-view.mjs?v=8';
+import { mountPodGroupView } from './pod-group-view.mjs?v=37';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=5';
 
@@ -34,10 +34,11 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
     catch (cause) { if (current()) await view.refresh(); throw cause; }
     if (!current()) return;
     const invitation = selection.data.kind === 'pod-invitation', announcement = selection.data.kind === 'pod-meetup-announcement';
-    const friendly = selection.data.kind === 'pod-friendly-challenge';
+    const friendly = selection.data.kind === 'pod-friendly-challenge', mention = selection.data.kind === 'pod-mention';
     const source = invitation ? invitationRequests.fromInvitation(lease, selection)
       : announcement ? discussionsRequests.fromMeetupAnnouncement(lease, selection)
-        : friendly ? discussionsRequests.fromFriendlyChallenge(lease, selection) : discussionsRequests.fromSelection(lease, selection);
+        : friendly ? discussionsRequests.fromFriendlyChallenge(lease, selection)
+          : mention ? discussionsRequests.fromMention(lease, selection) : discussionsRequests.fromSelection(lease, selection);
     origin = view.suspend(id); childMode = true; const generation = ++childGeneration;
     const doc = root.ownerDocument, backButton = doc.createElement('button'), surface = doc.createElement('div');
     childStatus = doc.createElement('p'); childStatus.setAttribute('role', 'status');
@@ -66,14 +67,14 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
       let fresh;
       try { fresh = await handle.openNotice(id); }
       catch (cause) { if (cause?.code === 'UPDATES_TARGET_UNAVAILABLE' && childCurrent())
-        await restore(true, invitation ? 'That invitation is unavailable.' : announcement ? 'That meetup is unavailable.' : undefined); throw cause; }
+        await restore(true, invitation ? 'That invitation is unavailable.' : announcement ? 'That meetup is unavailable.' : mention ? 'That post is unavailable.' : undefined); throw cause; }
       if (!childCurrent()) throw new Error('Updates closed.');
       return fresh;
     }
     const selectedHandle = invitation ? { ...source, async challengeState() {
       const fresh = await recheck();
       return { targetAccountId: fresh.targetAccountId, data: fresh.data.participation };
-    } } : announcement ? { ...source, async history() {
+    } } : announcement || mention ? { ...source, async history() {
       const fresh = await recheck();
       const { podId, entry } = fresh.data;
       return { targetAccountId: fresh.targetAccountId, data: { podId, entries: [entry], nextCursor: null } };
@@ -89,7 +90,7 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
     try {
       const candidate = mountDiscussion({ root: surface, handle: selectedHandle, discussions: !invitation, showBack: false,
         ...(invitation ? { selectedInvitation: selection.data, challengeContext: { viewerMemberId: selection.data.participation.memberId } }
-          : announcement ? {} : { selectedReply: selection.data }),
+          : announcement ? {} : mention ? { selectedPost: selection.data.postId } : { selectedReply: selection.data }),
         isForeground: childCurrent, onUnavailable: () => {
           if (generation !== childGeneration || !childMode) return; if (current()) void restore(true); else unavailable();
         } });

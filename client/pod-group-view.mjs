@@ -67,12 +67,12 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
-  let selectedMeetupOnly = Boolean(selectedMeetup);
+  let selectedEntryOnly = Boolean(selectedMeetup || selectedPost);
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
   let invitation = null, seating = null, friendlyView, friendlyTrigger, podChallengeTrigger;
   let reportForm;
@@ -265,7 +265,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     older.hidden = !nextCursor;
     continuation.hidden = !nextCursor || !rollingPaused;
     if (rollingPaused && nextCursor && !physicalRead && !historyStatus.textContent) drawRows({ historyNotice: rollingPause });
-    newer.hidden = trail.length === 1; historyEnd.hidden = !ready || selectedMeetupOnly || nextCursor !== null;
+    newer.hidden = trail.length === 1; historyEnd.hidden = !ready || selectedEntryOnly || nextCursor !== null;
     if (focused === older && older.hidden) (continuation.hidden ? historyEnd : continuation).focus({ preventScroll: true });
     else if (focused === continuation && continuation.hidden) (older.hidden ? historyEnd : older).focus({ preventScroll: true });
     else if (focused === newer && newer.hidden) refresh.focus({ preventScroll: true });
@@ -312,6 +312,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const input = (label, name, type) => { const el = node('input'); el.type = type; el.required = true; return add(label, name, el); };
     if (textKind) {
       const el = add(discussions ? 'Post' : 'Message', 'text', node('textarea')); el.required = true; el.maxLength = 8192; el.value = row?.content.text ?? '';
+      if (!row && kind === 'post' && mentionMembers?.length) {
+        add('Mention a member (optional)', 'mentionMemberId', select([['', 'No mention'], ...mentionMembers.map(member => [member.id, member.name])]));
+      }
     } else {
       input('Meetup title', 'title', 'text').maxLength = 160;
       input('Date', 'date', 'date'); input('Time', 'time', 'time').step = '0.001';
@@ -333,6 +336,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     submit.type = 'submit'; form.append(submit);
     const model = { form, heading, submit, inputs, kind, row, composing: false, version: 0,
       originalDate: inputs.date?.value, originalTime: inputs.time?.value };
+    if (inputs.mentionMemberId) model.controls = locked => disable(inputs.mentionMemberId, locked);
     forms.add(model);
     form.addEventListener('input', () => { model.version++; });
     form.addEventListener('compositionstart', () => { model.composing = true; model.version++; });
@@ -365,8 +369,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const currentVisit = () => visit === null || postOpen && postVisit === visit;
     const unchanged = () => model.version === version && !model.composing && captured === signature(model);
     const submittedDate = model.inputs.date?.value, submittedTime = model.inputs.time?.value;
+    const mentionMemberId = model.inputs.mentionMemberId?.value;
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
-      : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body });
+      : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body, ...(mentionMemberId ? { mentionMemberId } : {}) });
     run({ send, operation: row ? 'edit' : 'create', composer: model, composeVisit: visit, preview: row ? undefined : (body.text ?? body.title),
       canReveal: () => currentVisit() && unchanged() && (model.form.contains(doc.activeElement)
         || visit !== null && (doc.activeElement === doc.body || !doc.activeElement)), done: saved => {
@@ -380,7 +385,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         return;
       }
       if (row) endEdit();
-      else if (model.kind === 'message' || model.kind === 'post') model.inputs.text.value = '';
+      else if (model.kind === 'message' || model.kind === 'post') {
+        model.inputs.text.value = '';
+        if (model.inputs.mentionMemberId) model.inputs.mentionMemberId.value = '';
+      }
       else {
         for (const name of ['title', 'date', 'time', 'fold', 'placeLabel']) model.inputs[name].value = '';
       }
@@ -1021,7 +1029,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         physicalPages = [{ cursor, ids }];
       }
       nextCursor = result.data.nextCursor;
-      selectedMeetupOnly = false;
+      selectedEntryOnly = false;
       if (mode === 'latest' && observedNotice === noticeVersion) streamNotice.textContent = ''; flushIncoming();
       delivery.hidden = true; delivery.textContent = ''; drawRows({ historyNotice: '' });
       if (mode !== 'older' && !uncertain && live()) status.textContent = '';
@@ -1165,6 +1173,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         && row.id === selectedMeetup.planId && row.revision === selectedMeetup.revision))) {
         unavailable(); return;
       }
+      if (selectedPost && !page.data.entries.some(row => !row.removed && row.kind === 'post' && row.id === selectedPost)) {
+        unavailable(); return;
+      }
       entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
       if (!live()) return;
       ready = true;
@@ -1173,8 +1184,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         const title = articles.get(selectedMeetup.planId)?.item.querySelector('h3');
         if (title) { title.tabIndex = -1; title.focus(); }
       }
+      if (selectedPost) {
+        const article = articles.get(selectedPost)?.item;
+        if (article) { article.tabIndex = -1; article.focus(); }
+      }
       if (!selectedInvitation) startStream();
-    } catch { if (selectedMeetup) unavailable(); else readError(); }
+    } catch { if (selectedMeetup || selectedPost) unavailable(); else readError(); }
     finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
     if (selectedInvitation && live() && ready) rowControls.find(el => el.dataset.entryId === selectedInvitation.planId)?.click();
   }
@@ -1353,7 +1368,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   try { unsubscribe = onAuthChange?.(visibility); } catch { unavailable(); }
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
-  const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value);
+  const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value || model.inputs.mentionMemberId?.value);
   return { close, ready: start(), hasPrivateChallenge: () => Boolean(planChild && planChild.kind !== 'come-play'), hasComePlay: () => planChild?.kind === 'come-play',
     canClose: () => planChild?.view?.canClose?.() !== false, blocksBack() {
     if (planChild) return planChild.view.back() === true;

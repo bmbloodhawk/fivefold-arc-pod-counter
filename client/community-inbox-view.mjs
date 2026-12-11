@@ -5,7 +5,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, suspended = false, busy = false, items = [], nextCursor = null, trail = [null];
   const controls = [], preferenceControls = []; let preferences, privateInvitationsAvailable = false, meetupAnnouncementsAvailable = false, friendlyChallengesAvailable = false;
-  let pushDevice;
+  let pushDevice, mentionsAvailable = false;
   const section = doc.createElement('section'), status = doc.createElement('p'); status.setAttribute('role', 'status');
   const toolbar = doc.createElement('div'), list = doc.createElement('ol'), pagination = doc.createElement('div');
   toolbar.className = pagination.className = 'competition-actions'; list.className = 'community-updates-list'; list.setAttribute('role', 'list');
@@ -50,6 +50,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     privateInvitationsAvailable = saved.data.privateInvitationsAvailable === true;
     meetupAnnouncementsAvailable = saved.data.meetupAnnouncementsAvailable === true;
     friendlyChallengesAvailable = saved.data.friendlyChallengesAvailable === true;
+    mentionsAvailable = saved.data.mentionsAvailable === true;
     drawPreferences();
     if (context) {
       context.restore = () => preferenceControls[0];
@@ -110,6 +111,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
         if (privateInvitationsAvailable) addPreferenceCheckbox('privateInvitations', 'Private invitation updates');
         if (meetupAnnouncementsAvailable) addPreferenceCheckbox('meetupAnnouncements', 'Meetup announcement updates');
         if (friendlyChallengesAvailable) addPreferenceCheckbox('friendlyChallenges', 'Friendly challenge updates');
+        if (mentionsAvailable) addPreferenceCheckbox('mentions', 'Mentions');
         settingsBody.append(group);
       }
     }
@@ -129,13 +131,14 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     list.replaceChildren(); pagination.replaceChildren(); let focus;
     for (const item of items) {
       const invitation = item.kind === 'pod-invitation', announcement = item.kind === 'pod-meetup-announcement', challenge = item.kind === 'pod-friendly-challenge';
+      const mention = item.kind === 'pod-mention';
       const row = node('li'), title = node('h3', invitation ? 'Private invitation' : announcement ? 'Meetup announcement'
-        : challenge ? 'Private challenge' : 'Reply to your post');
+        : challenge ? 'Private challenge' : mention ? 'Mention in a Pod' : 'Reply to your post');
       row.className = 'community-update';
       if (podNames.has(item.podId)) row.append(node('strong', podNames.get(item.podId)));
       const date = node('time', new Date(item.createdAt).toLocaleString()); date.dateTime = new Date(item.createdAt).toISOString();
       const read = node('p', item.read ? 'Read' : 'Unread'), actions = node('div'); actions.className = 'competition-actions';
-      if (onOpenNotice) actions.append(button(invitation ? 'Open invitation' : announcement ? 'Open meetup' : challenge ? 'Open challenge' : 'Open reply', () => onOpenNotice(item.id)));
+      if (onOpenNotice) actions.append(button(invitation ? 'Open invitation' : announcement ? 'Open meetup' : challenge ? 'Open challenge' : mention ? 'Open post' : 'Open reply', () => onOpenNotice(item.id)));
       if (!item.read) actions.append(button('Mark as read', async () => {
         await handle.markRead(item.id); if (!live()) return;
         items = items.map(row => row.id === item.id ? { ...row, read: true } : row); status.textContent = 'Marked as read.'; render(item.id);

@@ -30,6 +30,7 @@ export function createCompetitionHub(adapter) {
   let guests = readLocal(guestsKey) || {}, pending = readLocal(pendingKey, sessionStorage);
   let pendingRevision = 0;
   let enabled = false, podDeletionEnabled = false, podInviteScannerEnabled = false, podConversationEnabled = false, podChallengesEnabled = false, podFriendlyChallengesEnabled = false, podFeedEnabled = false, communityUpdatesEnabled = false, podGameStoriesEnabled = false, back = null, afterSignIn = null, authEpoch = 0, observation = null, syncing = null;
+  let podMentionsEnabled = false;
   let storeReferencesEnabled = false, storeConfigRevision = 0;
   let podPlayerToPodHandoffEnabled = false, podToPodHandoffEnabled = false;
   let inviteScanner = null, inviteScanVideo = null, inviteScanEpoch = 0;
@@ -633,6 +634,7 @@ export function createCompetitionHub(adapter) {
       if (selected !== 'feed' && podChallengesEnabled) options.challengeContext = { viewerMemberId: pod.me, members: otherMembers };
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
+        if (podMentionsEnabled) options.mentionMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;
         if (venueSource) {
           options.selectedMeetup = venueSource.reference;
@@ -1454,6 +1456,7 @@ export function createCompetitionHub(adapter) {
       podPlayerToPodHandoffEnabled = config.podPlayerToPodHandoffEnabled === true;
       podToPodHandoffEnabled = config.podToPodHandoffEnabled === true;
       podGameStoriesEnabled = config.podGameStoriesEnabled === true;
+      podMentionsEnabled = config.podMentionsEnabled === true;
       document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
       if (navigation !== navigationEpoch) return;
       if (!enabled) { if (fragment) draw('Invites unavailable', '<p>Pods and tournaments are not enabled on this server.</p>'); return; }

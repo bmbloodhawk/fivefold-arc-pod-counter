@@ -200,9 +200,12 @@ function captureFeed(podId, target, operation, identifier, input) {
       || !feedCursor(input.cursor ?? null, podId, parentId)) throw invalid();
     path = comment ? '/posts/' + parentId + '/comments/history' : '/' + operation; payload = { ...input };
   } else if (operation === 'create' || operation === 'createComment') {
-    if (!fields(input, ['createRequestId', 'content'], comment ? [] : ['story']) || !requestKey(input.createRequestId)) throw invalid();
+    if (!fields(input, ['createRequestId', 'content'], comment ? [] : ['story', 'mentionMemberId']) || !requestKey(input.createRequestId)) throw invalid();
+    const mention = Object.hasOwn(input, 'mentionMemberId');
+    if (mention && (!memberId(input.mentionMemberId) || Object.hasOwn(input, 'story'))) throw invalid();
     path = comment ? '/posts/' + parentId + '/comments' : '/posts';
-    payload = { createRequestId: input.createRequestId, content: content('message', input.content), ...(Object.hasOwn(input, 'story') ? { story: capturePodStoryIntent(input.story) } : {}) };
+    payload = { createRequestId: input.createRequestId, content: content('message', input.content), ...(Object.hasOwn(input, 'story') ? { story: capturePodStoryIntent(input.story) } : {}),
+      ...(mention ? { mentionMemberId: input.mentionMemberId } : {}) };
   } else {
     if (!feedKey(id, comment ? 'comment' : 'post')) throw invalid();
     path = comment ? '/posts/' + parentId + '/comments/' + id : '/posts/' + id;
@@ -481,8 +484,9 @@ function captureDiscussions(podId, target, operation, identifier, input) {
   const feed = ['comments', 'createComment', 'editComment', 'removeComment'].includes(operation)
     || operation === 'create' && input.kind === 'post' || typeof identifier === 'string' && identifier.startsWith('post_');
   const body = feed && operation === 'create' ? (() => {
-    if (!fields(input, ['kind', 'createRequestId', 'content'], ['story'])) throw invalid();
-    return { createRequestId: input.createRequestId, content: input.content, ...(Object.hasOwn(input, 'story') ? { story: input.story } : {}) };
+    if (!fields(input, ['kind', 'createRequestId', 'content'], ['story', 'mentionMemberId'])) throw invalid();
+    return { createRequestId: input.createRequestId, content: input.content, ...(Object.hasOwn(input, 'story') ? { story: input.story } : {}),
+      ...(Object.hasOwn(input, 'mentionMemberId') ? { mentionMemberId: input.mentionMemberId } : {}) };
   })() : input;
   return { ...(feed ? captureFeed : capture)(podId, target, operation, identifier, body), family: feed ? 'feed' : 'group' };
 }
@@ -545,6 +549,13 @@ export function validateSelectedMeetupAnnouncement(value, target) {
   const data = value.data, entry = memberRow(structuredClone(data.entry));
   if (data.kind !== 'pod-meetup-announcement' || !podKey(data.podId) || entry.id !== data.planId
     || entry.kind !== 'meetup' || entry.content.status !== 'scheduled' || entry.isMine) throw invalid();
+  return { targetAccountId: target, data: { ...data, entry } };
+}
+export function validateSelectedMention(value, target) {
+  if (!fields(value, ['targetAccountId', 'data']) || !targetKey(target) || value.targetAccountId !== target
+    || !fields(value.data, ['kind', 'podId', 'postId', 'entry'])) throw invalid();
+  const data = value.data, entry = feedRow(structuredClone(data.entry));
+  if (data.kind !== 'pod-mention' || !podKey(data.podId) || entry.id !== data.postId || entry.kind !== 'post' || entry.isMine) throw invalid();
   return { targetAccountId: target, data: { ...data, entry } };
 }
 function validateVenueMeetup(value, target) {
@@ -887,7 +898,8 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
         const validate = state.selected === 'invitation' ? validateSelectedInvitation
           : state.selected === 'meetup-announcement' ? validateSelectedMeetupAnnouncement
             : state.selected === 'venue-meetup' ? validateVenueMeetup
-              : state.selected === 'friendly-challenge' ? validateSelectedFriendlyChallenge : validateSelectedReplyWindow;
+              : state.selected === 'friendly-challenge' ? validateSelectedFriendlyChallenge
+                : state.selected === 'mention' ? validateSelectedMention : validateSelectedReplyWindow;
         const saved = validate(selection, state.target);
         requireCurrent(state); state.podId = saved.data.podId; state.ready = true;
         const entries = state.selected === 'friendly-challenge' ? [] : [saved.data.entry ?? saved.data.root];
@@ -994,6 +1006,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
     ...(discussions ? {
       fromSelection: (lease, selection) => makeView(undefined, {}, lease, selection, true),
       fromMeetupAnnouncement: (lease, selection) => makeView(undefined, {}, lease, selection, 'meetup-announcement'),
+      fromMention: (lease, selection) => makeView(undefined, {}, lease, selection, 'mention'),
       fromVenueMeetup: (lease, selection) => makeView(undefined, {}, lease, selection, 'venue-meetup'),
       fromFriendlyChallenge: (lease, selection) => makeView(undefined, {}, lease, selection, 'friendly-challenge'),
     } : {}),

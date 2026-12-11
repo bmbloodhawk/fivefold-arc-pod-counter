@@ -47,7 +47,16 @@ export function captureInboxExportRequest(input) {
   return { targetAccountId, ...captured };
 }
 const metadataFields = ['id', 'kind', 'podId', 'postId', 'replyId', 'createdAt', 'attention', 'read'];
-function metadata(value, target, internal = false, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false) {
+function metadata(value, target, internal = false, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
+  if (Object.getOwnPropertyDescriptor(value ?? {}, 'kind')?.value === 'pod-mention') {
+    if (!includeMentions || !fields(value, ['id', 'kind', 'podId', 'postId', 'createdAt', 'attention', 'read',
+      ...(internal ? ['schemaVersion', 'state'] : [])]) || internal && (value.schemaVersion !== 1 || value.state !== 'active')
+      || typeof value.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)
+      || typeof value.postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(value.postId)
+      || value.attention !== 'quiet' || !time(value.createdAt) || typeof value.read !== 'boolean' || value.id !== inboxNoticeId(digest(target), value)) throw badReceipt();
+    const { schemaVersion, state, ...safe } = value;
+    return safe;
+  }
   if (Object.getOwnPropertyDescriptor(value ?? {}, 'kind')?.value === 'pod-friendly-challenge') {
     if (!includeFriendlyChallenges || !fields(value, ['id', 'kind', 'podId', 'challengeId', 'createdAt', 'attention', 'read',
       ...(internal ? ['schemaVersion', 'state'] : [])]) || internal && (value.schemaVersion !== 1 || value.state !== 'active')
@@ -101,12 +110,12 @@ function indexedItems(value, limit, project) {
   }
   return items;
 }
-export function validateInboxExportReceipt(value, target, page, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false) {
+export function validateInboxExportReceipt(value, target, page, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
   if (!targetId(target) || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== target
     || !fields(value.data, ['items', 'nextCursor'])) throw badReceipt();
   const start = position(target, page.cursor); let previous = start; const ids = new Set();
   const items = indexedItems(value.data.items, page.limit, item => {
-    const saved = metadata(item, target, false, includeInvitations, includeAnnouncements, includeFriendlyChallenges), key = order(saved);
+    const saved = metadata(item, target, false, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions), key = order(saved);
     if (ids.has(saved.id) || previous !== null && key >= previous) throw badReceipt();
     ids.add(saved.id); previous = key; return saved;
   });
@@ -119,7 +128,7 @@ export function captureInboxStateRequest(input) {
   const { targetAccountId, ...page } = input, saved = captureInboxStateOptions(targetAccountId, page);
   return { targetAccountId, limit: saved.limit, cursor: saved.cursor };
 }
-export function validateInboxStateReceipt(value, target, page = {}, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false) {
+export function validateInboxStateReceipt(value, target, page = {}, includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
   const options = captureInboxStateOptions(target, page);
   if (!targetId(target) || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== target
     || !fields(value.data, ['preferences', 'deliveryOperations', 'nextCursor'])
@@ -134,7 +143,7 @@ export function validateInboxStateReceipt(value, target, page = {}, includeInvit
   });
   const next = captureInboxStateOptions(target, { limit: options.limit, cursor: value.data.nextCursor });
   if (next.after !== null && (operations.length !== options.limit || next.after !== previous)) throw badReceipt();
-  return { targetAccountId: target, data: { preferences: captureCommunityInboxPreferences(value.data.preferences, includeInvitations, includeAnnouncements, includeFriendlyChallenges), deliveryOperations: operations, nextCursor: value.data.nextCursor } };
+  return { targetAccountId: target, data: { preferences: captureCommunityInboxPreferences(value.data.preferences, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions), deliveryOperations: operations, nextCursor: value.data.nextCursor } };
 }
 function sourceFailure(cause) {
   let code;
@@ -160,14 +169,15 @@ export class CommunityInboxOwnedExportService {
     }
     this.#inbox = inbox;
   }
-  async requireCurrentRepresentation(subject, target) {
+  async requireCurrentRepresentation(subject, target, { includeFriendlyChallenges = false, includeMentions = false } = {}) {
     const observed = await this.#authority.run(subject, target, { capture: false }, async owner => {
-      try { return await this.#inbox.hasFriendlyChallengeExportData(owner); }
+      try { return !includeFriendlyChallenges && await this.#inbox.hasFriendlyChallengeExportData(owner)
+        || !includeMentions && await this.#inbox.hasMentionExportData(owner); }
       catch (cause) { throw sourceFailure(cause); }
     });
     if (observed.data) throw clientUpdate();
   }
-  async exportPage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, requireComplete = false } = {}) {
+  async exportPage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, requireComplete = false } = {}) {
     const page = Object.freeze(options(input));
     if (targetId(target)) position(target, page.cursor);
     let proof, failure, failed = false;
@@ -179,17 +189,18 @@ export class CommunityInboxOwnedExportService {
     });
     if (failed) throw failure;
     try {
-      const saved = await this.#inbox.finalizeExportPage(completed.accountId, proof, { rejectChallengeData: requireComplete && !includeFriendlyChallenges });
+      const saved = await this.#inbox.finalizeExportPage(completed.accountId, proof, {
+        rejectChallengeData: requireComplete && !includeFriendlyChallenges, rejectMentionData: requireComplete && !includeMentions });
       if (!fields(saved, ['items', 'nextCursor'])) throw badReceipt();
       return validateInboxExportReceipt({ targetAccountId: completed.accountId,
         data: { items: indexedItems(saved.items, page.limit, item => {
           if (!includeInvitations && item.kind === 'pod-invitation' || !includeAnnouncements && item.kind === 'pod-meetup-announcement'
-            || !includeFriendlyChallenges && item.kind === 'pod-friendly-challenge') return null;
-          return metadata(item, completed.accountId, true, includeInvitations, includeAnnouncements, includeFriendlyChallenges);
-        }).filter(Boolean), nextCursor: saved.nextCursor } }, completed.accountId, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges);
+            || !includeFriendlyChallenges && item.kind === 'pod-friendly-challenge' || !includeMentions && item.kind === 'pod-mention') return null;
+          return metadata(item, completed.accountId, true, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions);
+        }).filter(Boolean), nextCursor: saved.nextCursor } }, completed.accountId, page, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions);
     } catch (cause) { throw sourceFailure(cause); }
   }
-  async exportStatePage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, requireComplete = false } = {}) {
+  async exportStatePage(subject, target, input = {}, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, requireComplete = false } = {}) {
     const saved = captureInboxStateOptions(target, input), page = Object.freeze({ limit: saved.limit, cursor: saved.cursor }); let proof, failure, failed = false;
     const completed = await this.#authority.run(subject, target, { capture: false }, async owner => {
       try { proof = await this.#inbox.prepareExportState(owner, { ...page }); }
@@ -197,10 +208,11 @@ export class CommunityInboxOwnedExportService {
     });
     if (failed) throw failure;
     try {
-      const state = await this.#inbox.finalizeExportState(completed.accountId, proof, { rejectChallengeData: requireComplete && !includeFriendlyChallenges });
-      const preferences = publicInboxPreferences(state.preferences, includeInvitations, undefined, includeAnnouncements, includeFriendlyChallenges);
+      const state = await this.#inbox.finalizeExportState(completed.accountId, proof, {
+        rejectChallengeData: requireComplete && !includeFriendlyChallenges, rejectMentionData: requireComplete && !includeMentions });
+      const preferences = publicInboxPreferences(state.preferences, includeInvitations, undefined, includeAnnouncements, includeFriendlyChallenges, includeMentions);
       return validateInboxStateReceipt({ targetAccountId: completed.accountId, data: { ...state, preferences } }, completed.accountId, page,
-        includeInvitations, includeAnnouncements, includeFriendlyChallenges);
+        includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions);
     } catch (cause) { throw sourceFailure(cause); }
   }
 }
