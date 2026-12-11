@@ -119,6 +119,17 @@ test('activation pins the complete current local module graph and essential HTML
     assert.ok(shell.includes(url(match[1])), `missing initial HTML asset: ${match[1]}`);
     if (/\.m?js(?:\?|$)/.test(match[1]) && !match[1].startsWith('vendor/')) await imports(match[1]);
   }
+  const manifestPath = index.match(/<link rel="manifest" href="([^"]+)">/)?.[1];
+  assert.ok(manifestPath, 'missing web app manifest');
+  const manifestUrl = new URL(manifestPath, import.meta.url);
+  const manifest = JSON.parse(await readFile(manifestUrl, 'utf8'));
+  for (const icon of manifest.icons) {
+    assert.ok(shell.includes(new URL(icon.src, url(manifestPath)).href), `missing offline install icon: ${icon.src}`);
+    if (icon.type !== 'image/png') continue;
+    const bytes = await readFile(new URL(icon.src, manifestUrl));
+    assert.equal(bytes.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', icon.src);
+    assert.equal(`${bytes.readUInt32BE(16)}x${bytes.readUInt32BE(20)}`, icon.sizes, icon.src);
+  }
   const authFamily = [...seen].filter(path => new URL(path, origin).pathname.endsWith('/account-auth.js'));
   assert.deepEqual(authFamily.map(path => url(path)), [url('account-auth.js?v=8')], 'one exact auth module URL owns the paired reader');
   assert.ok([...seen].some(path => url(path) === url('account-deletion-recovery.js?v=2')));
