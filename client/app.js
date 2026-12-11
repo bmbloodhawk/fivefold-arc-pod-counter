@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=36';
+import { createCompetitionHub } from './competition-ui.js?v=37';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -22,8 +22,10 @@ import { mountNearbyView } from './nearby-view.mjs?v=4';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=3';
-import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=2';
+import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=3';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=2';
+import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=1';
+import { mountPlayingNow } from './playing-now-view.mjs?v=1';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=20';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
 import { mountPodGroupView } from './pod-group-view.mjs?v=33';
@@ -117,8 +119,10 @@ const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeO
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
 const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
 const comePlayRequests = createPublicComePlayRequest(privateChallengeOptions);
+const playingNowRequests = createPlayingNowRequest(privateChallengeOptions);
 let introductionProbeEpoch = 0, introductionHomeProbe;
-// One pending opaque reference serves introductions and come-play cards.
+let playingNowProbeEpoch = 0, playingNowHomeProbe;
+// The single pending public link follows the most recent deliberate open.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 let nearbyProbeEpoch = 0, nearbyHomeProbe;
 let privateChallengeProbeEpoch = 0;
@@ -134,11 +138,13 @@ const competitionHub = createCompetitionHub({
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open() }),
   mountPublicComePlay: options => mountPublicComePlay({ ...options, handle: comePlayRequests.open() }),
+  mountPlayingNow: options => mountPlayingNow({ ...options, handle: playingNowRequests.open() }),
   queuePublicIntroductionForSignIn(introductionId) {
     pendingIntroductionLink = introductionId;
     startupIntroductionPending = false;
   },
   queuePublicComePlayForSignIn(id) { pendingIntroductionLink = id; startupIntroductionPending = false; },
+  queuePlayingNowForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -416,6 +422,8 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
     introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
+    playingNowProbeEpoch++; playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; playingNowRequests.close();
+    $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
     $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
     $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
     $('#privateChallengesButton').hidden = true;
@@ -1382,6 +1390,7 @@ myGamesDialog.addEventListener('close', () => {
   if (!homeAccountSignedIn) { pendingIntroductionLink = null; startupIntroductionPending = false; }
   refreshPrivateChallengeEntry(homeAccountSignedIn);
   refreshNearbyEntry(homeAccountSignedIn);
+  refreshPlayingNowEntry(homeAccountSignedIn);
   refreshIntroductionEntry(homeAccountSignedIn);
 });
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
@@ -2046,10 +2055,11 @@ function renderHomeAccount(signedIn) {
   signInButton.hidden = signedIn;
   refreshPrivateChallengeEntry(signedIn);
   refreshNearbyEntry(signedIn);
+  refreshPlayingNowEntry(signedIn);
   refreshIntroductionEntry(signedIn);
 }
 function refreshIntroductionEntry(signedIn) {
-  if (pendingIntroductionLink?.startsWith('come_play_')) openPendingIntroduction();
+  if (pendingIntroductionLink && (typeof pendingIntroductionLink !== 'string' || pendingIntroductionLink.startsWith('come_play_'))) openPendingIntroduction();
   const button = $('#publicIntroductionButton'), epoch = ++introductionProbeEpoch;
   const opener = pendingIntroductionLink && document.activeElement === button ? button : null;
   introductionHomeProbe?.close(); introductionHomeProbe = undefined; button.hidden = true;
@@ -2059,7 +2069,7 @@ function refreshIntroductionEntry(signedIn) {
     void probe.opened.then(capability => {
       if (epoch !== introductionProbeEpoch || !probe.isCurrent()) return;
       button.hidden = !capability?.enabled;
-      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink && !pendingIntroductionLink.startsWith('come_play_') && !myGamesDialog.open) {
+      if (capability?.enabled && introductionRestoreReady && typeof pendingIntroductionLink === 'string' && !pendingIntroductionLink.startsWith('come_play_') && !myGamesDialog.open) {
         if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
         const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
       }
@@ -2071,12 +2081,25 @@ function openPendingIntroduction() {
   // Closing Profile retires the account view before refreshing the introduction entry.
   if (!introductionRestoreReady || !pendingIntroductionLink || myGamesDialog.open) return;
   if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
-  if (pendingIntroductionLink.startsWith('come_play_')) {
+  if (typeof pendingIntroductionLink !== 'string' || pendingIntroductionLink.startsWith('come_play_')) {
     if (!['guest', 'authorized'].includes(currentPersonalAccess().status)) return;
-    const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openComePlay(id); return;
+    const reference = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false;
+    if (typeof reference === 'string') competitionHub.openComePlay(reference);
+    else competitionHub.openPlayingNow(reference);
+    return;
   }
   if (currentPersonalAccess().status === 'guest') { const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id); }
   else refreshIntroductionEntry(homeAccountSignedIn);
+}
+function refreshPlayingNowEntry(signedIn) {
+  const button = $('#playingNowButton'), epoch = ++playingNowProbeEpoch;
+  playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; button.hidden = true;
+  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
+  try {
+    const probe = createPlayingNowRequest(privateChallengeOptions).open(); playingNowHomeProbe = probe;
+    void probe.opened.then(capability => { if (epoch === playingNowProbeEpoch && probe.isCurrent()) button.hidden = !capability?.enabled; }, () => {})
+      .finally(() => { probe.close(); if (playingNowHomeProbe === probe) playingNowHomeProbe = undefined; });
+  } catch { /* A missing capability or retired account leaves the entry hidden. */ }
 }
 function refreshNearbyEntry(signedIn) {
   const button = $('#nearbyButton'), epoch = ++nearbyProbeEpoch;
@@ -4247,6 +4270,7 @@ myDecksButton.addEventListener('click', openMyDecks);
 $('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
 $('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
 $('#publicIntroductionButton').addEventListener('click', () => { pendingIntroductionLink = null; competitionHub.openPublicIntroduction(); });
+$('#playingNowButton').addEventListener('click', event => { pendingIntroductionLink = null; competitionHub.openPlayingNow(undefined, event.currentTarget); });
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);
@@ -4364,7 +4388,8 @@ transport.addEventListener('protocolerror', () => recordClientDiagnostic('protoc
 if (practiceRelease === null && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
-const deepIntroduction = parseIntroductionFragment(location.hash) || parseComePlayFragment(location.hash);
+const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash);
+const deepIntroduction = parsePublicLink(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;
 if (!appearancePreviewMode) {
@@ -4373,7 +4398,7 @@ if (!appearancePreviewMode) {
   else void recoverActiveTable();
   window.addEventListener('online', recoverActiveTable);
   window.addEventListener('hashchange', () => {
-    const introduction = parseIntroductionFragment(location.hash) || parseComePlayFragment(location.hash);
+    const introduction = parsePublicLink(location.hash);
     startupIntroductionPending = false;
     pendingIntroductionLink = introduction;
     if (introduction) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); return; }

@@ -16,6 +16,8 @@ function installPersonalGate(context) {
     homeAccountSignedIn: false, privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null,
     nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
     introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
+    playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
+    createPlayingNowRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),

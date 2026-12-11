@@ -1,0 +1,93 @@
+export const exactPublicObject = (value, keys) => value && typeof value === 'object' && !Array.isArray(value)
+  && [Object.prototype, null].includes(Object.getPrototypeOf(value)) && Reflect.ownKeys(value).length === keys.length
+  && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
+
+const leaseFields = ['uid', 'targetAccountId', 'sessionKey', 'hostEpoch', 'profileEpoch', 'viewGeneration'];
+const generation = value => Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
+const definitiveCodes = ['DISABLED', 'INPUT', 'FORBIDDEN', 'UNAVAILABLE', 'CONFLICT', 'RATE_LIMIT'];
+const accountCodes = ['ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_INPUT', 'INVALID_JSON', 'BODY_TOO_LARGE'];
+
+export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl }, {
+  route, prefix, messages, otherDefinitive = [], resolveRetryConflict = false,
+}) {
+  let active;
+  const code = name => prefix + '_' + name;
+  const fail = (name, status) => Object.assign(new Error(messages[name]), { code: code(name) }, status ? { status } : {});
+  const known = new Set([...definitiveCodes.map(code), ...accountCodes, ...otherDefinitive]);
+  const close = state => { state?.controller.abort(); if (state) state.attempt = null; if (active === state) active = null; };
+  const current = state => {
+    try { return active === state && isAccountAccessCurrent(state.lease) === true && leaseFields.every(key => state.lease[key] === state.pinned[key]); }
+    catch { return false; }
+  };
+  const check = state => { if (!current(state)) { close(state); throw fail('STALE'); } };
+  async function dispatch(state, call, retry = false) {
+    check(state);
+    if (call.mutation && (state.busy || state.attempt && !retry)) throw fail('BUSY');
+    const wasUncertain = retry && state.attempt === call;
+    let sent = false, definitive = false, settledConflict = false;
+    if (call.mutation) { state.busy = true; state.attempt = call; }
+    try {
+      const token = await getAccountToken(state.lease);
+      check(state);
+      if (typeof token !== 'string' || !token.trim()) { close(state); throw fail('AUTH'); }
+      sent = true;
+      const response = await fetchImpl(route + '/' + call.operation, {
+        method: call.body ? 'POST' : 'GET', signal: state.controller.signal, cache: 'no-store', credentials: 'omit',
+        mode: 'same-origin', redirect: 'error', headers: { authorization: 'Bearer ' + token,
+          'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}) },
+        ...(call.body ? { body: call.body } : {}),
+      });
+      check(state);
+      const raw = await response.text();
+      check(state);
+      if (raw.length > 8192) throw fail('UNAVAILABLE');
+      const value = JSON.parse(raw);
+      if (!response.ok) {
+        const errorCode = exactPublicObject(value, ['error']) && exactPublicObject(value.error, ['code', 'message']) ? value.error.code : null;
+        definitive = known.has(errorCode) && response.status >= 400 && response.status < 500;
+        settledConflict = resolveRetryConflict && response.status === 409 && errorCode === code('CONFLICT');
+        if (call.operation === 'capability' && response.status === 404 && errorCode === code('DISABLED')) return null;
+        if (['ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED'].includes(errorCode)) {
+          close(state);
+          throw fail(errorCode === 'ACCOUNT_AUTH_REQUIRED' ? 'AUTH' : 'STALE');
+        }
+        throw fail(response.status === 409 ? 'CONFLICT' : 'UNAVAILABLE', response.status);
+      }
+      if (response.status !== 200) throw fail('UNAVAILABLE');
+      if (call.operation === 'capability') {
+        if (!exactPublicObject(value, ['enabled', 'syntheticOnly']) || value.enabled !== true || value.syntheticOnly !== true) throw fail('UNAVAILABLE');
+        return value;
+      }
+      if (!exactPublicObject(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.pinned.targetAccountId) throw fail('UNAVAILABLE');
+      call.validate(value.data);
+      if (call.mutation) state.attempt = null;
+      return structuredClone(value.data);
+    } catch (error) {
+      if (!current(state)) { close(state); throw fail(error?.code === code('AUTH') ? 'AUTH' : 'STALE'); }
+      if (call.mutation && (wasUncertain && !settledConflict || sent && !definitive)) throw fail('UNKNOWN');
+      if (call.mutation) state.attempt = null;
+      throw error?.code?.startsWith(prefix + '_') ? error : fail('UNAVAILABLE');
+    } finally {
+      if (call.mutation) state.busy = false;
+    }
+  }
+  return { close() { close(active); }, open() {
+    close(active);
+    const lease = getAccountAccess();
+    if (lease?.status !== 'authorized' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(lease.targetAccountId) || !lease.sessionKey
+      || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(generation)) throw fail('AUTH');
+    const state = { lease, pinned: Object.fromEntries(leaseFields.map(key => [key, lease[key]])), controller: new AbortController(), attempt: null, busy: false };
+    active = state;
+    state.opened = dispatch(state, { operation: 'capability' });
+    const call = async (operation, body, validate, mutation = false) => {
+      const fixed = Object.freeze({ operation, ...(body ? { body: JSON.stringify(structuredClone(body)) } : {}), mutation, validate });
+      if (!await state.opened) throw fail('UNAVAILABLE');
+      check(state);
+      return dispatch(state, fixed);
+    };
+    return { call, opened: state.opened, isCurrent: () => current(state), close: () => close(state),
+      hasUncertain: () => !!state.attempt,
+      retry() { check(state); if (!state.attempt) throw fail('INPUT'); return dispatch(state, state.attempt, true); },
+    };
+  } };
+}
