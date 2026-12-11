@@ -5,6 +5,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
   const fixedSource = source && Object.freeze(structuredClone(source));
   let closed = false, epoch = 0, busy = false, writing = false, uncertain, preview, revision, published = false, allowClose = false;
   let reportProbe, reportView;
+  let viewerOpen = false, refreshAfterReport = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
@@ -41,7 +42,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     } else body.append(button('Publish card', () => void save({ operation: 'publish', body: Object.freeze({ ...fixedSource, expectedRevision: preview.expectedRevision, previewDigest: preview.previewDigest }) })));
     body.append(button('Refresh card', () => void load())); controls();
   }
-  async function offerReport(card, visit) {
+  async function offerReport(card, visit, restoreFocus) {
     if (!reports) return;
     let probe;
     try {
@@ -51,6 +52,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       if (!current() || visit !== epoch || !context.canReport || !sameCard(context.card, card)) return;
       const trigger = button('Report announcement', () => openReport(context, trigger));
       body.append(trigger);
+      if (restoreFocus && !doc.hidden && doc.activeElement === body.querySelector('h3')) trigger.focus({ preventScroll: true });
     } catch { /* The optional report lookup leaves ordinary card access available. */ }
     finally { probe?.close(); if (reportProbe === probe) reportProbe = undefined; }
   }
@@ -64,7 +66,8 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       if (!here()) return;
       reportView?.close(); reportView = undefined; child.remove(); body.hidden = status.hidden = false;
       if (scroller) scroller.scrollTop = scrollTop;
-      if (!doc.hidden) trigger.focus({ preventScroll: true });
+      if (refreshAfterReport) void load(true);
+      else if (!doc.hidden) trigger.focus({ preventScroll: true });
     };
     if (scroller) scroller.scrollTop = 0;
     try {
@@ -73,8 +76,9 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       if (here()) reportView = mounted; else mounted.close();
     } catch { restore(); }
   }
-  async function load() {
+  async function load(restoreReportFocus = false) {
     if (!current() || busy || uncertain || reportView) return; const visit = ++epoch; busy = true;
+    viewerOpen = refreshAfterReport = false;
     reportProbe?.close(); reportProbe = undefined;
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); status.textContent = 'Opening card…'; controls();
     try {
@@ -96,7 +100,8 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
         if (!current() || visit !== epoch) return; preview = next; revision = next.expectedRevision; published = active; renderOwner();
       } else {
         const data = await handle.read(id); if (!current() || visit !== epoch) return; showCard(data.card); body.append(button('Refresh card', () => void load()));
-        void offerReport(data.card, visit);
+        viewerOpen = true;
+        void offerReport(data.card, visit, restoreReportFocus);
       }
       status.textContent = '';
     } catch (error) { if (visit === epoch) fail(error); }
@@ -122,7 +127,17 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     status.textContent = 'This change may have worked. Retry the same change, or discard this pending local change and go back. Reopen to check the public state.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; epoch++; preview = uncertain = undefined; reportProbe?.close(); reportView?.close(); handle.close(); panel.remove(); }
+  function onVisibility() {
+    if (doc.hidden || !viewerOpen || !current()) return;
+    if (reportView) refreshAfterReport = true;
+    else void load();
+  }
+  if (!fixedSource) doc.addEventListener('visibilitychange', onVisibility);
+  function close() {
+    if (closed) return; closed = true; epoch++; preview = uncertain = undefined;
+    if (!fixedSource) doc.removeEventListener('visibilitychange', onVisibility);
+    reportProbe?.close(); reportView?.close(); handle.close(); panel.remove();
+  }
   const ready = (async () => { try { const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.('COME_PLAY_UNAVAILABLE'); return; } await load(); } catch (error) { fail(error); } })();
   return { ready, close, canClose, hasDrafts: () => writing || !!uncertain, focusDraft: () => { canClose(); },
     back() { if (reportView) return reportView.back(); if (canClose()) onBack?.(); return true; } };
