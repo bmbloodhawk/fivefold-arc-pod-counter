@@ -49,7 +49,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     if (!expiry.hidden) {
       time.dateTime = new Date(point.expiresAt).toISOString();
       time.textContent = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short' }).format(point.expiresAt);
-      timer = clock.setTimeout(onVisibility, Math.min(remaining(), 2_147_483_647));
+      timer = clock.setTimeout(onExpiry, Math.min(remaining(), 2_147_483_647));
     } else {
       time.removeAttribute('datetime');
       time.textContent = '';
@@ -70,7 +70,12 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
       [start, withdraw, refresh, retry].find(action => !action.hidden && !action.disabled)?.focus({ preventScroll: true });
     }
   }
-  function onVisibility() { if (!doc.hidden && current()) render(); }
+  function onExpiry() { if (!doc.hidden && current()) render(); }
+  function onVisibility() {
+    if (doc.hidden || !current()) return;
+    if (!own && isActive()) void load();
+    else render();
+  }
   doc.addEventListener('visibilitychange', onVisibility);
   function fail(error) {
     if (!attached()) return;

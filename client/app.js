@@ -32,7 +32,7 @@ import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlay
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=4';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=2';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
-import { mountPlayingNow } from './playing-now-view.mjs?v=2';
+import { mountPlayingNow } from './playing-now-view.mjs?v=3';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=26';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=26';
 import { mountPodGroupView } from './pod-group-view.mjs?v=37';
