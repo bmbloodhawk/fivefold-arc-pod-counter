@@ -3,7 +3,7 @@ import { nearbyFixtureAreas } from './nearby-areas.mjs?v=1';
 export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const panel = node('section'), form = node('form'), field = node('div'), label = node('label', 'Area'), area = node('select');
-  const status = node('p'), results = node('div'), submit = node('button', 'Find meetups'), child = node('div');
+  const status = node('p'), results = node('div'), submit = node('button', 'Find events'), child = node('div');
   const scroller = root.closest('#competitionContent');
   panel.className = 'nearby-view';
   form.action = '/api/community/come-play/browse/list'; form.method = 'post'; form.hidden = true;
@@ -29,7 +29,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   function fail(error) {
     if (!attached()) return;
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return; }
-    status.textContent = 'Could not open upcoming meetups. Try again.';
+    status.textContent = 'Could not open upcoming events. Try again.';
   }
   function clear() { results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
   function open(card, trigger) {
@@ -55,6 +55,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       + ' · ' + card.timeZone);
     article.className = 'nearby-card'; date.dateTime = new Date(card.startsAt).toISOString(); openButton.type = 'button';
     openButton.addEventListener('click', () => open(card, openButton));
+    if (card.kind === 'tournament') article.append(node('p', 'Tournament'));
     article.append(title, date);
     if (card.venueCaption) {
       const caption = node('p', card.venueCaption); caption.className = 'pod-group-text'; article.append(caption);
@@ -66,13 +67,13 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
     event.preventDefault();
     if (!current() || !available || busy || !area.value) return;
     const selected = area.value;
-    busy = area.disabled = submit.disabled = true; clear(); status.textContent = 'Finding upcoming meetups…';
+    busy = area.disabled = submit.disabled = true; clear(); status.textContent = 'Finding upcoming events…';
     try {
       const data = await handle.list(selected);
       if (!current()) return;
       shownArea = selected;
       data.cards.forEach(add);
-      status.textContent = data.cards.length ? '' : 'No upcoming meetups in this area.';
+      status.textContent = data.cards.length ? '' : 'No upcoming events in this area.';
     } catch (error) { fail(error); }
     finally { busy = area.disabled = submit.disabled = false; }
   });
@@ -81,7 +82,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       available = !!await handle.opened;
       if (!current()) return;
       form.hidden = !available;
-      status.textContent = available ? '' : 'Upcoming meetup browsing is unavailable.';
+      status.textContent = available ? '' : 'Upcoming event browsing is unavailable.';
     } catch (error) { fail(error); }
   })();
   return { ready, close, canClose: () => opened?.canClose?.() !== false,

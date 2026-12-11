@@ -16,8 +16,11 @@ const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value
 function source(value) { return typeof value.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)
   && typeof value.planId === 'string' && /^plan_[a-f0-9]{64}$/.test(value.planId) && Number.isInteger(value.planRevision) && value.planRevision >= 1 && value.planRevision <= 128; }
 function card(value, expectedId) {
-  if (!exact(value, ['id', 'title', 'startsAt', 'timeZone', ...(Object.hasOwn(value ?? {}, 'venueCaption') ? ['venueCaption'] : [])])
-    || !id(value.id) || expectedId && value.id !== expectedId || !planText(value.title, 160)
+  const tournament = Object.hasOwn(value ?? {}, 'kind');
+  if (!exact(value, ['id', 'title', 'startsAt', 'timeZone', ...(Object.hasOwn(value ?? {}, 'venueCaption') ? ['venueCaption'] : []),
+    ...(tournament ? ['kind'] : [])])
+    || !id(value.id) || expectedId && value.id !== expectedId
+    || (tournament ? value.kind !== 'tournament' || !caption(value.title) : !planText(value.title, 160))
     || !Number.isSafeInteger(value.startsAt) || value.startsAt < 0 || value.startsAt > 8_640_000_000_000_000
     || !planText(value.timeZone, 100) || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value.timeZone)
     || Object.hasOwn(value, 'venueCaption') && !caption(value.venueCaption)) throw fail('UNAVAILABLE');

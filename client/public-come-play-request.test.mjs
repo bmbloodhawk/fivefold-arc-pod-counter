@@ -54,3 +54,13 @@ test('canonical titles stay literal and UTF-8 bounded; captions use canonical co
     f.respond(() => receipt({ card: { ...card, ...changed } })); await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
   }
 });
+test('linked tournament cards accept canonical event titles but no tournament credentials or source IDs', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  const tournament = { ...card, kind: 'tournament', title: '😀'.repeat(80) };
+  f.respond(() => receipt({ card: tournament }));
+  assert.deepEqual((await handle.read(id)).card, tournament);
+  for (const changed of [{ kind: 'meetup' }, { title: '😀'.repeat(81) }, { eventId: 'event_test' }, { invite: 'private-invite' }]) {
+    f.respond(() => receipt({ card: { ...tournament, ...changed } }));
+    await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
+  }
+});

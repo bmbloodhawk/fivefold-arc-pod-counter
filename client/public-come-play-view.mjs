@@ -1,4 +1,5 @@
 let sequence = 0;
+const sameCard = (left, right) => ['id', 'kind', 'title', 'startsAt', 'timeZone', 'venueCaption'].every(key => left[key] === right[key]);
 export function mountPublicComePlay({ root, handle, source, id, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, panel = doc.createElement('section'); panel.className = 'nearby-view come-play-view'; root.append(panel);
   const fixedSource = source && Object.freeze(structuredClone(source));
@@ -20,9 +21,14 @@ export function mountPublicComePlay({ root, handle, source, id, isCurrent = () =
     if (fixedSource) body.append(node('p', 'Return to Discussions and refresh the meetup before reopening its public card.'), button('Back to meetup', () => onBack?.()));
   }
   function showCard(card) {
+    if (card.kind === 'tournament') body.append(node('p', 'Tournament'));
     body.append(node('h4', card.title)); const time = node('time', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: card.timeZone }).format(card.startsAt) + ' · ' + card.timeZone);
     time.dateTime = new Date(card.startsAt).toISOString(); body.append(time); if (card.venueCaption) body.append(node('p', card.venueCaption));
-    body.append(node('p', (fixedSource ? 'People who can open the link see these fields.' : 'These are the fields the host chose to publish.') + ' The host and confirmed players see private logistics in the meetup.'));
+    const disclosure = fixedSource ? 'People who can open the link see these fields.' : 'These are the fields the host chose to publish.';
+    if (card.kind === 'tournament') {
+      body.append(node('p', disclosure));
+      if (!fixedSource) body.append(node('p', 'To enter, use an invite from the tournament host in Tournaments.'));
+    } else body.append(node('p', disclosure + ' The host and confirmed players see private logistics in the meetup.'));
   }
   function renderOwner() {
     heading('Review come-play card'); showCard(preview.card);
@@ -41,12 +47,12 @@ export function mountPublicComePlay({ root, handle, source, id, isCurrent = () =
         let next = await handle.preview(fixedSource); if (!current() || visit !== epoch) return;
         let active = false;
         if (next.expectedRevision > 0) {
-          try { const opened = await handle.read(next.card.id); if (['id', 'title', 'startsAt', 'timeZone', 'venueCaption'].some(key => opened.card[key] !== next.card[key])) throw Object.assign(new Error('The card changed. Refresh the meetup.'), { code: 'COME_PLAY_CONFLICT' }); active = true; }
+          try { const opened = await handle.read(next.card.id); if (!sameCard(opened.card, next.card)) throw Object.assign(new Error('The card changed. Refresh the meetup.'), { code: 'COME_PLAY_CONFLICT' }); active = true; }
           catch (error) {
             if (error.status !== 404) throw error;
             if (!current() || visit !== epoch) return;
             const confirmed = await handle.preview(fixedSource); if (!current() || visit !== epoch) return;
-            if (confirmed.expectedRevision !== next.expectedRevision || ['id', 'title', 'startsAt', 'timeZone', 'venueCaption'].some(key => confirmed.card[key] !== next.card[key])) {
+            if (confirmed.expectedRevision !== next.expectedRevision || !sameCard(confirmed.card, next.card)) {
               throw Object.assign(new Error('The public card changed. Refresh before continuing.'), { code: 'COME_PLAY_CONFLICT' });
             }
             next = confirmed;
@@ -64,7 +70,7 @@ export function mountPublicComePlay({ root, handle, source, id, isCurrent = () =
     if (!current() || busy || !job) return; const visit = ++epoch; busy = writing = true; controls(); status.textContent = 'Saving public card…';
     try {
       const data = await (retrying ? handle.retry() : handle[job.operation](job.body)); if (!current() || visit !== epoch) return;
-      if (job.operation === 'publish' && ['id', 'title', 'startsAt', 'timeZone', 'venueCaption'].some(key => data.card[key] !== preview.card[key])) throw Object.assign(new Error('The public card differs from the reviewed card. Refresh before continuing.'), { code: 'COME_PLAY_CONFLICT' });
+      if (job.operation === 'publish' && !sameCard(data.card, preview.card)) throw Object.assign(new Error('The public card differs from the reviewed card. Refresh before continuing.'), { code: 'COME_PLAY_CONFLICT' });
       uncertain = undefined; revision = data.revision; published = job.operation === 'publish';
       if (published) { renderOwner(); status.textContent = 'Card published.'; }
       else { preview = undefined; heading('Review come-play card'); status.textContent = 'Card withdrawn.'; body.append(button('Review card again', () => void load())); }

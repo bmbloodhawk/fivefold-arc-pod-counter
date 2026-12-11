@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=41';
+import { createCompetitionHub } from './competition-ui.js?v=42';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=17';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -26,9 +26,9 @@ import { createIntroductionReportRequest, parseIntroductionReportFragment } from
 import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=1';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=1';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=1';
-import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=5';
-import { mountPublicComePlay } from './public-come-play-view.mjs?v=2';
-import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=1';
+import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=6';
+import { mountPublicComePlay } from './public-come-play-view.mjs?v=3';
+import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=2';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=2';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=22';

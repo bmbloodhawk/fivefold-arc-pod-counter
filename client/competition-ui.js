@@ -170,7 +170,7 @@ export function createCompetitionHub(adapter) {
     if (navigation !== navigationEpoch) return false;
     if (signedIn) return true;
     if (kind === 'come-play-browse') {
-      draw('Sign in for Come Play', '<p>Sign in with your saved profile to see upcoming meetups.</p>' + button('hubSignIn', 'Sign in', true));
+      draw('Sign in for Come Play', '<p>Sign in with your saved profile to see upcoming events.</p>' + button('hubSignIn', 'Sign in', true));
       bind('#hubSignIn', () => signInThen(resume));
       return false;
     }

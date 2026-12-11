@@ -62,7 +62,7 @@ async function fixture(t, dbOptions) {
       const raw = await response.text();
       return { status: response.status, headers: response.headers, raw, data: raw ? JSON.parse(raw) : null };
     };
-    return { request, verificationCount: () => calls };
+    return { request, tournaments: app.tournaments, verificationCount: () => calls };
   };
   return { mount, db, store, history, accounts, registry, competitions, pod, scope, plan, manifest };
 }
@@ -176,6 +176,51 @@ test('mounted Come Play browse uses configured areas and only current published 
   expectStatus(await server.request(base + '/withdraw', { body: { id: first.id, expectedRevision: 1 } }));
   assert.deepEqual(await list(north), { areaId: north, cards: [sooner] });
   expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: first.id } }), 404);
+});
+
+test('a linked tournament uses its exact published announcement and keeps ordinary invitation authority', async t => {
+  const f = await fixture(t), host = { accountId: f.accounts.host };
+  const scope = { ...f.scope, createRequestId: 'come_play_tournament_fixture' };
+  const hostId = (await f.competitions.observeScope('pod', f.pod.id)).ownerId;
+  const staged = await f.registry.stage(scope, { ...content, startsAt: content.startsAt + 1000 }, { id: hostId, epoch: 0 });
+  await f.registry.publish(scope, staged.revision);
+  const plan = { podId: scope.podId, planId: staged.id, planRevision: staged.revision };
+  const point = { podId: plan.podId, planId: plan.planId };
+  const publicComePlayTestManifest = { ...f.manifest, plans: [...f.manifest.plans, { ...point, venueCaption: caption }] };
+  const ordinary = await f.mount({ publicComePlayTestManifest });
+  const event = await ordinary.tournaments.create(host.accountId, { name: 'Fixture Commander Tournament', displayName: 'Private tournament host', preferredSize: 2 });
+  const areaId = 'fixture-salem', server = await f.mount({
+    publicComePlayTestManifest,
+    publicComePlayTournamentTestManifest: { links: [{ ...point, eventId: event.id }] },
+    publicComePlayBrowseTestManifest: { areas: [
+      { areaId, plans: f.manifest.plans.map(({ podId, planId }) => ({ podId, planId })).concat(point) },
+      { areaId: 'fixture-salem-south', plans: [] },
+    ] },
+  });
+  const meetup = (await publish(server, f.plan, await preview(server, f.plan))).card;
+  const offered = await preview(server, plan), { id } = offered.card;
+  assert.deepEqual(offered.card, { id, kind: 'tournament', title: event.name,
+    startsAt: content.startsAt + 1000, timeZone: content.timeZone, venueCaption: caption });
+  const list = async () => expectStatus(await server.request(base + '/browse/list', { subject: 'guest', body: { areaId } })).cards;
+  const open = (writer = server) => writer.request(base + '/open', { subject: 'guest', body: { id } });
+  expectStatus(await open(), 404);
+  assert.deepEqual(await list(), [meetup]);
+  await publish(server, plan, offered);
+  assert.deepEqual(await list(), [meetup, offered.card]);
+  assert.deepEqual(expectStatus(await open()), { card: offered.card });
+  expectStatus(await open(ordinary), 404);
+  assert.equal((await server.request('/api/competitions/tournament/' + event.id, { subject: 'guest' })).status, 403);
+
+  const invite = await f.competitions.invite(host.accountId, 'tournament', event.id);
+  await server.tournaments.join(host.accountId, invite.token, { displayName: 'Private tournament host' });
+  await server.tournaments.join(f.accounts.guest, invite.token, { displayName: 'Private tournament entrant' });
+  const drafted = await server.tournaments.prepareRound(host, event.id);
+  assert.deepEqual(expectStatus(await open()), { card: offered.card });
+  await server.tournaments.startRound(host, event.id, { roundId: drafted.rounds[0].id, baseVersion: drafted.version });
+  expectStatus(await open(), 404);
+  assert.deepEqual(await list(), [meetup]);
+  assert.deepEqual(expectStatus(await server.request(base + '/withdraw', { body: { id, expectedRevision: 1 } })), { id, revision: 2 });
+  assert.deepEqual(expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: meetup.id } })), { card: meetup });
 });
 
 test('a disabled Come play manifest leaves existing competition and account routes available', async t => {

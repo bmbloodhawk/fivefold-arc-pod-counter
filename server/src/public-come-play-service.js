@@ -1,6 +1,6 @@
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { digest } from './competition-values.js';
+import { cleanText, digest } from './competition-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { challengeMembershipEpoch } from './pod-scoped-challenge-values.js';
 import { nearbyFixtureAreas } from '../../client/nearby-areas.mjs';
@@ -53,6 +53,17 @@ function captureBrowseManifest(input, publishingPlans) {
   }
   return areas;
 }
+function captureTournamentLinks(input, publishingPlans) {
+  const links = new Map(), events = new Set();
+  if (!comePlayShape(input, ['links']) || !Array.isArray(input.links) || input.links.length > 50) return links;
+  for (const row of input.links) {
+    if (!comePlayShape(row, ['podId', 'planId', 'eventId']) || !comePlayPod(row.podId) || !comePlayPlan(row.planId)
+      || typeof row.eventId !== 'string' || !/^event_[A-Za-z0-9_-]{1,94}$/.test(row.eventId)
+      || !publishingPlans.has(planKey(row)) || links.has(planKey(row)) || events.has(row.eventId)) return new Map();
+    links.set(planKey(row), row.eventId); events.add(row.eventId);
+  }
+  return links;
+}
 function capturePlan(input, publish = false) {
   if (!comePlayShape(input, [...planFields, ...(publish ? ['expectedRevision', 'previewDigest'] : [])]) || !comePlayPod(input.podId)
     || !comePlayPlan(input.planId) || !comePlaySourceRevision(input.planRevision)
@@ -63,12 +74,13 @@ function capturePlan(input, publish = false) {
 
 class PublicComePlayService {
   #previewKey = randomBytes(32);
-  constructor({ manifest, browseAreas, accountHistory, competitions, registry, now }) {
+  constructor({ manifest, browseAreas, tournamentLinks, accountHistory, competitions, registry, now }) {
     this.manifest = manifest;
     this.history = accountHistory;
     this.competitions = competitions;
     this.registry = registry;
     this.browseAreas = browseAreas;
+    this.tournamentLinks = tournamentLinks;
     this.now = now;
     this.authority = new ExistingAccountAuthority({ accountHistory });
   }
@@ -112,8 +124,35 @@ class PublicComePlayService {
       memberId: plan.attendanceHost.id, identityId: await this.competitions.identity(owner), membershipEpoch: plan.attendanceHost.epoch,
     });
     const { title, startsAt, timeZone } = plan.entry.content, venueCaption = this.manifest.plans.get(key);
-    const card = { id: comePlayIdFor(reference), title, startsAt, timeZone, ...(venueCaption ? { venueCaption } : {}) };
-    return { reference, plan, card };
+    const eventId = this.tournamentLinks.get(key);
+    const tournament = eventId ? await this.#tournament(reference, eventId) : null;
+    if (tournament && startsAt <= this.now()) throw missing();
+    const card = { id: comePlayIdFor(reference), title: tournament?.title ?? title, startsAt, timeZone,
+      ...(venueCaption ? { venueCaption } : {}), ...(tournament ? { kind: 'tournament' } : {}) };
+    return { reference, plan, card, tournament };
+  }
+  async #tournament(reference, eventId) {
+    const event = await this.competitions.observeScope('tournament', eventId);
+    const creator = event.members[event.creatorId], [first] = event.rounds;
+    const beforePlay = event.status === 'registration' && event.rounds.length === 0
+      || event.status === 'between_rounds' && event.rounds.length === 1
+        && first.number === 1 && first.status === 'draft' && first.startedAt == null;
+    if (!beforePlay || !creator || creator.id !== event.creatorId || creator.kind !== 'member' || creator.role !== 'admin'
+      || creator.status !== 'active' || creator.identityId !== reference.identityId) throw missing();
+    // Come Play requires legacy control, which keeps the creator's leave audit
+    // in the same record as membership. A re-entry cannot revive an old card.
+    const leaves = event.audit.filter(row => row.action === 'leave' && row.targetId === creator.id).length;
+    if (cleanText(event.name, 'Tournament name') !== event.name) throw missing();
+    return { eventId, creatorId: creator.id, identityId: creator.identityId, title: event.name, leaves };
+  }
+  async #confirmTournament(source) {
+    if (!source.tournament) return;
+    if (!isDeepStrictEqual(await this.#tournament(source.reference, source.tournament.eventId), source.tournament)
+      || source.card.startsAt <= this.now()) throw missing();
+  }
+  async #confirmPublicationSource(source) {
+    await this.#confirmSource(source);
+    await this.#confirmTournament(source);
   }
   async #confirmSource(source) {
     const { reference } = source;
@@ -130,7 +169,8 @@ class PublicComePlayService {
     if ((await this.competitions.observeScope('pod', reference.podId)).version !== version) throw missing();
   }
   #previewDigest(source, expectedRevision) {
-    return createHmac('sha256', this.#previewKey).update(JSON.stringify([source.reference, source.card, expectedRevision])).digest('hex');
+    const reviewed = source.tournament ? projectionDigest(source) : source.card;
+    return createHmac('sha256', this.#previewKey).update(JSON.stringify([source.reference, reviewed, expectedRevision])).digest('hex');
   }
   preview(subject, target, input) {
     const fixed = capturePlan(input);
@@ -141,7 +181,7 @@ class PublicComePlayService {
       const expectedRevision = point?.revision ?? 0;
       checks.push(async () => {
         if (!isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw conflict();
-        await this.#confirmSource(source);
+        await this.#confirmPublicationSource(source);
       });
       return { card: source.card, expectedRevision, previewDigest: this.#previewDigest(source, expectedRevision) };
     });
@@ -151,18 +191,18 @@ class PublicComePlayService {
     return this.#run(subject, target, async (owner, checks) => {
       const source = await this.#source(owner, fixed);
       const { reference, card } = source, { expectedRevision, previewDigest } = fixed;
-      const lastIntent = digest(['publish', previewDigest]), projectionDigest = digest(card);
+      const lastIntent = digest(['publish', previewDigest]), projection = projectionDigest(source);
       const previous = await this.registry.readPublicComePlay(card.id);
       const replay = previous?.revision === expectedRevision + 1 && previous.lastIntent === lastIntent
-        && previous.published && previous.projectionDigest === projectionDigest;
+        && previous.published && previous.projectionDigest === projection;
       if (previous?.state === 'closed' || !replay && (previous?.revision ?? 0) !== expectedRevision) throw conflict();
       if (!replay && !timingSafeEqual(Buffer.from(previewDigest, 'hex'), Buffer.from(this.#previewDigest(source, expectedRevision), 'hex'))) {
         throw conflict();
       }
-      await this.#confirmSource(source);
+      await this.#confirmPublicationSource(source);
       const point = replay ? previous : await this.registry.commitPublicComePlay(reference, expectedRevision, {
-        published: true, lastIntent, projectionDigest, ...(card.venueCaption ? { venueCaption: card.venueCaption } : {}),
-      }, () => this.#confirmSource(source));
+        published: true, lastIntent, projectionDigest: projection, ...(card.venueCaption ? { venueCaption: card.venueCaption } : {}),
+      }, () => this.#confirmPublicationSource(source));
       checks.push(() => this.#confirmPublic(owner, source, point));
       return { card, revision: point.revision };
     });
@@ -177,11 +217,13 @@ class PublicComePlayService {
       || viewer !== source.reference.ownerId && await this.history.isAccountAvailable(source.reference.ownerId) !== true) throw missing();
     await this.#confirmPodVersion(source, version);
     await this.#confirmPlan(source);
+    await this.#confirmTournament(source);
     if (!isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw missing();
+    if (source.tournament && source.card.startsAt <= this.now()) throw missing();
   }
   #isPublished(source, point) {
     return point?.state === 'active' && point.published && isDeepStrictEqual(point.reference, source.reference)
-      && digest(source.card) === point.projectionDigest;
+      && projectionDigest(source) === point.projectionDigest;
   }
   list(subject, target, input) {
     if (!comePlayShape(input, ['areaId']) || !this.browseAreas?.has(input.areaId)) throw inputError();
@@ -244,9 +286,16 @@ class PublicComePlayService {
   }
 }
 
-export function createPublicComePlayService({ appEnv, manifest, browseManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
+// Keep the plain-card digest compatible with existing records. Only the linked
+// variant binds a private canonical event and creator; neither ID enters the DTO.
+function projectionDigest({ card, tournament }) {
+  return digest(tournament ? ['tournament', card, tournament] : card);
+}
+
+export function createPublicComePlayService({ appEnv, manifest, browseManifest, tournamentManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
   if (appEnv !== 'test' || podPrivacyReady !== true || !accountHistory || !competitions || !registry) return null;
   const captured = captureManifest(manifest);
   return captured ? new PublicComePlayService({ manifest: captured, browseAreas: captureBrowseManifest(browseManifest, captured.plans),
+    tournamentLinks: captureTournamentLinks(tournamentManifest, captured.plans),
     accountHistory, competitions, registry, now }) : null;
 }
