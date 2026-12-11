@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
+import { AccountHistory } from '../src/account-history.js';
+import { createRealtimeServer } from '../src/app.js';
+import { Competitions } from '../src/competitions.js';
+import { FirebasePlaytestLedger, MemoryPlaytestLedger } from '../src/playtest-ledger.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+
+const base = '/api/community/come-play';
+const title = 'Fictional Saturday Commander';
+const caption = 'Fixture library game room';
+const content = {
+  title, startsAt: 20_000, timeZone: 'America/Los_Angeles', status: 'scheduled',
+  place: { kind: 'private-area', label: 'Private logistics must stay private' },
+};
+const now = () => 1000;
+async function fixture(t, dbOptions) {
+  const db = await startCompetitionRestFixture(dbOptions);
+  t.after(() => db.close());
+  const store = new FirebasePlaytestLedger({
+    databaseUrl: db.url, clientEmail: 'fixture', privateKey: 'fixture',
+    fetchImpl: (url, init) => { assert.equal(new URL(url).origin, db.url); return fetch(url, init); },
+  });
+  store.accessToken = async () => 'local-fixture-only';
+  const history = new AccountHistory({ store }), accounts = {};
+  for (const name of ['host', 'guest', 'admin']) accounts[name] = await history.ensureAccount('come-play-' + name);
+  const registry = new PodGroupRegistry({ store, now });
+  const competitions = new Competitions({ store, podContentEraser: registry, podOwnershipEnabled: true, now });
+  const pod = await competitions.createPod(accounts.host, { name: 'Private fixture Pod', displayName: 'Private fixture host' });
+  const state = await competitions.observeScope('pod', pod.id);
+  const scope = { kind: 'meetup', podId: pod.id, ownerId: accounts.host, createRequestId: 'come_play_plan_fixture' };
+  const staged = await registry.stage(scope, content, { id: state.ownerId, epoch: 0 });
+  await registry.publish(scope, staged.revision);
+  const plan = { podId: pod.id, planId: staged.id, planRevision: staged.revision };
+  const manifest = {
+    accounts: Object.entries(accounts).map(([name, accountId]) => ({ providerSubject: 'come-play-' + name, accountId })),
+    plans: [{ podId: plan.podId, planId: plan.planId, venueCaption: caption }],
+  };
+  const mount = async (options = {}) => {
+    let calls = 0;
+    const { enabled = true, ...overrides } = options;
+    const app = createRealtimeServer({
+      appEnv: 'test', now, autoRecoverRooms: false, durableRecoveryEnabled: false, ledger: new MemoryPlaytestLedger(),
+      accountHistory: history, competitions, competitionEraser: competitions,
+      podContentPrivacy: { registry, setups: new TrackerSetupStore({ store, authorize: () => false }) },
+      accountVerifier: { verify: async subject => { calls++; return { providerSubject: subject }; } },
+      ...(enabled ? { publicComePlayTestManifest: manifest } : {}), ...overrides,
+    });
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    t.after(async () => { app.closePrivateChallengeLive(); app.server.closeAllConnections(); await new Promise(resolve => app.server.close(resolve)); });
+    const request = async (path, { subject = 'host', body, method, headers } = {}) => {
+      const response = await fetch('http://127.0.0.1:' + app.server.address().port + path, {
+        method: method ?? (body === undefined ? 'GET' : 'POST'),
+        headers: {
+          authorization: 'Bearer come-play-' + subject, 'x-account-target': accounts[subject] ?? accounts.guest,
+          ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers,
+        },
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      });
+      const raw = await response.text();
+      return { status: response.status, headers: response.headers, raw, data: raw ? JSON.parse(raw) : null };
+    };
+    return { request, verificationCount: () => calls };
+  };
+  return { mount, db, store, history, accounts, registry, competitions, pod, scope, plan, manifest };
+}
+function expectStatus(response, status = 200) {
+  assert.equal(response.status, status, response.raw);
+  return response.data?.data;
+}
+const preview = async (server, plan) => expectStatus(await server.request(base + '/preview', { body: plan }));
+const publish = async (server, plan, { expectedRevision, previewDigest }) => expectStatus(await server.request(base + '/publish', {
+  body: { ...plan, expectedRevision, previewDigest },
+}));
+async function owned(server, f, subject = 'host') {
+  let cursor = null;
+  const result = [];
+  for (let page = 0; page < 20; page++) {
+    const data = expectStatus(await server.request('/api/account/export/pod-content', {
+      subject, body: { targetAccountId: f.accounts[subject], cursor, limit: 20 },
+    }));
+    result.push(...data.entries);
+    cursor = data.nextCursor;
+    if (cursor === null) return result.filter(row => row.kind === 'public-come-play');
+  }
+  assert.fail('export did not finish within fixture bound');
+}
+
+test('mounted Come play is explicitly published by the original current host and projects only the preview', async t => {
+  const f = await fixture(t), server = await f.mount();
+  const invite = await f.competitions.invite(f.accounts.host, 'pod', f.pod.id);
+  const pod = await f.competitions.joinPod(f.accounts.admin, invite.token, { displayName: 'Fixture admin' });
+  const member = pod.members.find(row => row.name === 'Fixture admin');
+  await f.competitions.podMemberAction(f.accounts.host, f.pod.id, { action: 'admin', targetId: member.id, enabled: true });
+  for (const subject of ['guest', 'admin']) expectStatus(await server.request(base + '/preview', { subject, body: f.plan }), 404);
+  const before = f.db.calls.filter(call => call.method === 'PUT').length;
+  const offered = await preview(server, f.plan);
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, before);
+  assert.match(offered.card.id, /^come_play_[a-f0-9]{64}$/);
+  assert.deepEqual(offered.card, { id: offered.card.id, title, startsAt: content.startsAt, timeZone: content.timeZone, venueCaption: caption });
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+  expectStatus(await server.request(base + '/publish', { body: { ...f.plan, expectedRevision: 0, previewDigest: '0'.repeat(64) } }), 409);
+  expectStatus(await server.request(base + '/publish', { subject: 'admin', body: { ...f.plan, expectedRevision: 0, previewDigest: offered.previewDigest } }), 404);
+  const saved = await publish(server, f.plan, offered);
+  assert.deepEqual(saved, { card: offered.card, revision: 1 });
+  const writes = f.db.calls.filter(call => call.method === 'PUT').length;
+  assert.deepEqual(await publish(server, f.plan, offered), saved);
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, writes);
+  const opened = await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } });
+  assert.equal(opened.headers.get('cache-control'), 'no-store');
+  assert.equal(opened.data.targetAccountId, f.accounts.guest);
+  assert.deepEqual(expectStatus(opened), { card: offered.card });
+  assert.doesNotMatch(JSON.stringify(opened.data.data), /acct_|Private logistics|Private fixture Pod|member_|plan_/);
+  const body = { id: offered.card.id, expectedRevision: 1 };
+  expectStatus(await server.request(base + '/withdraw', { subject: 'guest', body }), 404);
+  for (let i = 0; i < 2; i++) assert.deepEqual(expectStatus(await server.request(base + '/withdraw', { body })), { id: body.id, revision: 2 });
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: body.id } }), 404);
+  expectStatus(await server.request(base + '/publish', { body: { ...f.plan, expectedRevision: 0, previewDigest: offered.previewDigest } }), 409);
+});
+
+test('mounted disabled and malformed Come play paths are refused before authentication or storage', async t => {
+  const f = await fixture(t);
+  for (const options of [
+    { enabled: false }, { appEnv: 'staging' }, { podContentPrivacy: undefined }, { publicComePlayTestManifest: { ...f.manifest, plans: [] } },
+  ]) {
+    const server = await f.mount(options), before = f.db.calls.length;
+    expectStatus(await server.request(base + '/capability'), 404);
+    expectStatus(await server.request(base + '/publish', { body: { invalid: true } }), 404);
+    assert.equal(server.verificationCount(), 0);
+    assert.equal(f.db.calls.length, before);
+  }
+  const enabled = await f.mount(), before = f.db.calls.length;
+  expectStatus(await enabled.request(base + '/open?unexpected=1', { body: {} }), 404);
+  expectStatus(await enabled.request(base + '/open', { body: {}, headers: { 'x-event-viewer-token': 'fictional-token' } }), 403);
+  assert.equal(enabled.verificationCount(), 0);
+  assert.equal(f.db.calls.length, before);
+});
+
+test('an accepted exact preview can replay after restart, but an unused preview cannot authorize a new write after restart', async t => {
+  const f = await fixture(t), first = await f.mount(), offered = await preview(first, f.plan);
+  const restarted = await f.mount();
+  expectStatus(await restarted.request(base + '/publish', { body: { ...f.plan, expectedRevision: 0, previewDigest: offered.previewDigest } }), 409);
+  const saved = await publish(first, f.plan, offered);
+  const before = f.db.calls.filter(call => call.method === 'PUT').length;
+  assert.deepEqual(await publish(restarted, f.plan, offered), saved);
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, before);
+});
+
+test('editing or canceling the canonical plan invalidates the old exact public revision', async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const source = await f.registry.resolvePublished(f.plan.podId, f.plan.planId);
+  await f.registry.revise(f.scope, { requestId: 'come_play_change_01', expectedRevision: 1, content: { ...content, title: 'Fictional revised title' } }, source.placement);
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+  expectStatus(await server.request(base + '/publish', { body: { ...f.plan, expectedRevision: 0, previewDigest: offered.previewDigest } }), 404);
+  const edited = { ...f.plan, planRevision: 2 }, fresh = await preview(server, edited);
+  assert.notEqual(fresh.card.id, offered.card.id);
+  assert.equal(fresh.card.title, 'Fictional revised title');
+  await publish(server, edited, fresh);
+  await f.registry.revise(f.scope, { requestId: 'come_play_cancel_01', expectedRevision: 2, content: { ...content, status: 'cancelled' } }, source.placement);
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: fresh.card.id } }), 404);
+  expectStatus(await server.request(base + '/preview', { body: { ...edited, planRevision: 3 } }), 404);
+  assert.deepEqual(expectStatus(await server.request(base + '/withdraw', { body: { id: fresh.card.id, expectedRevision: 1 } })),
+    { id: fresh.card.id, revision: 2 });
+});
+
+test('a held canonical-plan read cannot release a public card after the original host leaves', async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const invite = await f.competitions.invite(f.accounts.host, 'pod', f.pod.id);
+  const joined = await f.competitions.joinPod(f.accounts.admin, invite.token, { displayName: 'Fixture successor' });
+  const member = joined.members.find(row => row.name === 'Fixture successor');
+  await f.competitions.podMemberAction(f.accounts.host, f.pod.id, { action: 'admin', targetId: member.id, enabled: true });
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  t.after(() => released.resolve());
+  const resolvePublished = f.registry.resolvePublished.bind(f.registry);
+  let hold = true;
+  f.registry.resolvePublished = async (...args) => {
+    const result = await resolvePublished(...args);
+    if (hold) { hold = false; entered.resolve(); await released.promise; }
+    return result;
+  };
+  const opening = server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } });
+  await entered.promise;
+  await f.competitions.podMemberAction(f.accounts.host, f.pod.id, { action: 'leave' });
+  released.resolve();
+  expectStatus(await opening, 404);
+  expectStatus(await server.request(base + '/preview', { subject: 'admin', body: f.plan }), 404);
+});
+
+for (const revocation of ['canonical cancellation', 'viewer closure', 'publisher closure']) test(`a held final card check observes ${revocation}`, async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const source = await f.registry.resolvePublished(f.plan.podId, f.plan.planId);
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  const confirm = f.registry.confirmPublicComePlay.bind(f.registry);
+  let checks = 0;
+  f.registry.confirmPublicComePlay = async point => {
+    const retained = await confirm(point);
+    if (++checks === 2) { entered.resolve(); await released.promise; }
+    return retained;
+  };
+  const opening = server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } });
+  let response;
+  try {
+    await entered.promise;
+    if (revocation === 'canonical cancellation') {
+      await f.registry.revise(f.scope, { requestId: 'come_play_race_cancel', expectedRevision: 1, content: { ...content, status: 'cancelled' } }, source.placement);
+    } else {
+      const subject = revocation === 'viewer closure' ? 'guest' : 'host';
+      await f.history.closeDeletionTarget(f.accounts[subject]);
+    }
+  } finally {
+    released.resolve();
+    response = await opening;
+  }
+  expectStatus(response, 404);
+});
+
+test('producer-off owned export survives restart and reconciled account erasure removes the point', async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const off = await f.mount({ enabled: false });
+  expectStatus(await off.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+  assert.deepEqual(await owned(off, f), [{
+    kind: 'public-come-play', id: offered.card.id, podId: f.plan.podId, planId: f.plan.planId, planRevision: 1,
+    published: true, revision: 1, venueCaption: caption,
+  }]);
+  assert.deepEqual(await owned(off, f, 'guest'), []);
+  const body = { deletionId: 'a0345270-2d41-4ae5-9a5b-e2ee12bd125e', targetAccountId: f.accounts.host };
+  let response;
+  for (let i = 0; i < 24; i++) {
+    response = await off.request('/api/account', { body, method: 'DELETE' });
+    if (response.status === 204) break;
+    expectStatus(response, 503);
+  }
+  expectStatus(response, 204);
+  assert.deepEqual(await f.registry.readPublicComePlay(offered.card.id), { schemaVersion: 1, state: 'closed' });
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+});
+
+test('Pod erasure fences a native first-publish conditional write before the card exists', async t => {
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  t.after(() => released.resolve());
+  let hold = true;
+  const f = await fixture(t, { beforeConditionalPut: async ({ path }) => {
+    if (!hold || !path.startsWith('/public-come-play-v1/')) return;
+    hold = false;
+    entered.resolve();
+    await released.promise;
+  } });
+  const server = await f.mount(), offered = await preview(server, f.plan);
+  const publishing = server.request(base + '/publish', {
+    body: { ...f.plan, expectedRevision: offered.expectedRevision, previewDigest: offered.previewDigest },
+  });
+  let landed;
+  try {
+    await entered.promise;
+    let deleted = false;
+    for (let attempts = 0; attempts < 16 && !deleted; attempts++) {
+      try {
+        const receipt = await f.competitions.deletePod(f.accounts.host, f.pod.id, { confirmationName: 'Private fixture Pod' });
+        deleted = receipt.deleted === true;
+      } catch (cause) {
+        assert.equal(cause.code, 'POD_DELETION_PENDING');
+      }
+    }
+    assert.equal(deleted, true);
+  } finally {
+    released.resolve();
+    landed = await publishing;
+  }
+  expectStatus(landed, 404);
+  assert.ok(f.db.conflicts > 0);
+  assert.deepEqual(await f.registry.readPublicComePlay(offered.card.id), { schemaVersion: 1, state: 'closed' });
+  const off = await f.mount({ enabled: false });
+  assert.deepEqual(await owned(off, f), []);
+  expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+});

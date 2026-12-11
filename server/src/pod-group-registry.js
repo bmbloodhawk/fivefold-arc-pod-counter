@@ -31,6 +31,7 @@ import { nearbyRequestKind, captureNearbyRequestReference, nearbyRequestAuthorRo
   nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
 import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
+import { PublicComePlay, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -58,6 +59,9 @@ const sorted = map => Object.fromEntries(Object.keys(map).sort().map(key => [key
 const participation = createPlanParticipation({ hash, invalid, conflict: closed, erased: closed, corrupt, full });
 
 function scope(input) {
+  if (input?.kind === publicComePlayKind) {
+    try { return captureComePlayReference(input); } catch { throw invalid(); }
+  }
   if (input?.kind === privateFollowKind) {
     try { return capturePrivateFollowReference(input); } catch { throw invalid(); }
   }
@@ -389,6 +393,7 @@ export class PodGroupRegistry {
   #podListings;
   #nearbyRequests;
   #follows;
+  #comePlay;
   #accountContact;
   #ownedBatches = new WeakMap();
   #memberBatches = new WeakMap();
@@ -403,6 +408,7 @@ export class PodGroupRegistry {
     this.#accountContact = new PodToPlayerContactStore({ store });
     this.#podListings = new PodPublicListings({ store });
     this.#nearbyRequests = new NearbyRequests({ store });
+    this.#comePlay = new PublicComePlay(store);
   }
   async #change(path, change, check) {
     let expected;
@@ -463,6 +469,19 @@ export class PodGroupRegistry {
     await this.#enroll(key, value); if (podRoot) await this.#enroll(podRoot, value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
+  }
+  async readPublicComePlay(id) { return io(() => this.#comePlay.read(id)); }
+  async confirmPublicComePlay(point) {
+    const value = captureComePlayReference(point.reference);
+    return this.#withBoth(value, async () => isDeepStrictEqual(await this.readPublicComePlay(comePlayIdFor(value)), point));
+  }
+  async commitPublicComePlay(input, expectedRevision, desired, confirm) {
+    const value = captureComePlayReference(input);
+    if (desired.published) await this.register(value);
+    return this.#withBoth(value, async () => {
+      if (confirm) await confirm();
+      return this.#comePlay.commit(value, expectedRevision, desired);
+    });
   }
   async readPrivateFollow(owner, introductionId) {
     await this.#available(author(owner)); await this.#available(privateFollowRoot(owner));
@@ -2035,6 +2054,15 @@ export class PodGroupRegistry {
         }
         if (value.ownerId !== owner || privateChallengeKinds.includes(value.kind)) throw corrupt();
         if (['meetup-announcement-recipient', 'friendly-challenge-update-recipient'].includes(value.kind)) continue;
+        if (value.kind === publicComePlayKind) {
+          try {
+            const point = await this.#withBoth(value, () => this.readPublicComePlay(comePlayIdFor(value)));
+            if (point?.state === 'active' && isDeepStrictEqual(point.reference, value)) {
+              candidates.push({ scope: value, point, entry: ownedComePlay(point) });
+            }
+          } catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+          continue;
+        }
         if (value.kind === podListingKind) {
           try {
             const saved = await this.#ownedPublicPodListing(value);
@@ -2110,6 +2138,10 @@ export class PodGroupRegistry {
       const entries = [];
       for (const candidate of batch.candidates) {
         try {
+          if (candidate.scope.kind === publicComePlayKind) {
+            if (await this.confirmPublicComePlay(candidate.point)) entries.push(candidate.entry);
+            continue;
+          }
           if (candidate.scope.kind === privateFollowKind) {
             if (await this.privateFollowRetained(candidate.point)) entries.push(candidate.entry);
             continue;
@@ -2341,6 +2373,7 @@ export class PodGroupRegistry {
           if (!result.erased) return { erased: false };
         } else {
           const acknowledgement = await io(async () => {
+            if (value.kind === publicComePlayKind) return this.#comePlay.erase(value);
             if (value.kind === podListingKind) return this.#podListings.erase(value);
             if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);
             if (value.kind === podToPlayerHandoffKind) return this.#accountContact.eraseHandoff(value);

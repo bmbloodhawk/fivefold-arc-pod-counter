@@ -51,6 +51,8 @@ import { createPublicIntroductionService } from './public-introduction-service.j
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
+import { createPublicComePlayService } from './public-come-play-service.js';
+import { publicComePlayRoute } from './public-come-play-http.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { extname, resolve, sep } from "node:path";
 import QRCode from "qrcode";
@@ -2267,7 +2269,8 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
   const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
   const privateFollowConfigured = Object.hasOwn(options, 'privateFollowTestManifest');
-  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured;
+  const publicComePlayConfigured = Object.hasOwn(options, 'publicComePlayTestManifest');
+  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured || publicComePlayConfigured;
   const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || registryPrivacyConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
@@ -2360,6 +2363,8 @@ export function createRealtimeServer(options = {}) {
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
+  const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
+    podPrivacyReady, accountHistory, competitions, registry });
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
   const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);
@@ -2424,6 +2429,7 @@ export function createRealtimeServer(options = {}) {
   const admitNearby = createPodConversationAdmission(options.now);
   const admitStoreReferences = createPodConversationAdmission(options.now);
   const admitPrivateFollows = createPodConversationAdmission(options.now);
+  const admitPublicComePlay = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2545,6 +2551,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/come-play') || req.url.startsWith('/api/community/come-play')) {
+        const announcement = await publicComePlayRoute({ req, url, service: publicComePlay, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitPublicComePlay });
+        if (announcement) return json(res, announcement.status, announcement.data, announcement.headers);
+      }
       if (url.pathname.startsWith('/api/community/follows') || req.url.startsWith('/api/community/follows')) {
         const follow = await privateFollowRoute({ req, url, service: privateFollows, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPrivateFollows });

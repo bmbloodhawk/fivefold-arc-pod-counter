@@ -10,6 +10,7 @@ import { captureOwnedPodReport } from '../../client/pod-report-values.mjs';
 import { captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 import { captureOwnedNearbyRequest, nearbyRequestKind } from './community-nearby-request-values.js';
 import { captureOwnedPrivateFollow, privateFollowKind } from './private-follows.js';
+import { captureOwnedComePlay, publicComePlayKind } from './public-come-play.js';
 
 const path = '/api/account/export/pod-content';
 const bodyLimit = 32 * 1024;
@@ -64,6 +65,7 @@ function cursorPosition(cursor, target) {
 }
 
 function validEntry(entry) {
+  if (entry?.kind === publicComePlayKind) return Boolean(captureOwnedComePlay(entry));
   if (entry?.kind === privateFollowKind) return Boolean(captureOwnedPrivateFollow(entry));
   if (entry?.kind === nearbyRequestKind) return Boolean(captureOwnedNearbyRequest(entry));
   if (entry?.kind === podListingKind) return Boolean(captureOwnedPodListing(entry));
