@@ -95,6 +95,35 @@ test('Updates Back keeps cached private rows detached until the same-A refresh c
   assert.match(f.root.textContent, /Reply to your post/); view.close();
 });
 
+for (const settlesBeforeBack of [true, false]) {
+  test(`Updates Back keeps retained settings in sync when opening settles ${settlesBeforeBack ? 'before' : 'after'} Back`, async () => {
+    const f = fixture(), opening = deferred();
+    const { mountCommunityInboxView } = await import('./community-inbox-view.mjs');
+    f.handle.preferences = async () => ({ data: {
+      preferences: { mode: 'quiet', ownPostReplies: true, pods: {} }, mentionsAvailable: true,
+    } });
+    f.handle.history = async () => f.page([{ ...f.item, read: true }]);
+    let origin;
+    const view = mountCommunityInboxView({ root: f.root, handle: f.handle, podNames: new Map([['pod_friday', 'Friday Pod']]),
+      onOpenNotice(id) { origin = view.suspend(id); return opening.promise; } });
+    await view.ready;
+    button(f, 'Load update settings').emit('click'); await flush();
+    const quiet = button(f, 'Turn Updates off');
+    const mentions = all(f.root).find(node => node.tagName === 'input');
+    assert.deepEqual([quiet.disabled, mentions.disabled], [false, false]);
+    button(f, 'Open reply').emit('click');
+    assert.equal(f.root.textContent, '');
+    assert.deepEqual([quiet.disabled, mentions.disabled], [true, true]);
+    if (settlesBeforeBack) { opening.release(); await flush(); }
+    await view.resume(origin);
+    assert.equal(button(f, 'Turn Updates off'), quiet);
+    assert.deepEqual([quiet.disabled, mentions.disabled], [!settlesBeforeBack, !settlesBeforeBack]);
+    if (!settlesBeforeBack) { opening.release(); await flush(); }
+    assert.deepEqual([quiet.disabled, mentions.disabled], [false, false]);
+    view.close();
+  });
+}
+
 async function flowFixture() {
   const f = fixture(), lease = Object.freeze({ targetAccountId: 'acct_alice' }); f.childCloses = 0; f.draft = false; f.focusedDraft = 0;
   const selection = { targetAccountId: 'acct_alice', data: { podId: 'pod_test', parentId: 'post_' + 'a'.repeat(64), selectedReplyId: 'comment_' + 'b'.repeat(64), entries: [] } }; f.selection = selection;

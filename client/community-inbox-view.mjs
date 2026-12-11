@@ -34,7 +34,9 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     const page = await handle.history({ cursor: trail.at(-1), limit: 20 });
     if (closed || !handle.isCurrent() || !isForeground()) { unavailable(); return; }
     items = page.data.items; nextCursor = page.data.nextCursor;
-    suspended = false; root.replaceChildren(section); render(origin?.noticeId);
+    suspended = false;
+    for (const control of preferenceControls) control.disabled = busy;
+    root.replaceChildren(section); render(origin?.noticeId);
     status.textContent = message ?? '';
     const scroller = root.closest?.('.competition-content') ?? root; scroller.scrollTop = origin?.scrollTop ?? 0;
   }
