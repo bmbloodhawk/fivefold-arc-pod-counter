@@ -679,6 +679,9 @@ for (const change of ['current', 'reopened Profile', 'new provider without notif
   if (change === 'new provider without notification') f.auth.currentUser = { uid: 'next', getIdToken: async () => 'next-token' };
   release.resolve(); await pending;
   assert.equal(f.context.myGamesDialog.open, change !== 'current');
+  const confirmedGuest = change !== 'new provider without notification';
+  assert.equal(f.context.currentPersonalAccess().status, confirmedGuest ? 'guest' : 'blocked');
+  assert.equal(f.context.$('#accountRecoveryPanel').hidden, confirmedGuest);
 });
 
 for (const outcome of ['failure', 'success']) test(`mounted Sign out ${outcome} after Profile Close and reopen releases account controls`, async t => {

@@ -282,7 +282,11 @@ export function createAccountDeletionRecovery({ getSession = currentAccountSessi
       } catch (caught) { return Promise.reject(caught); }
     },
     retireView() { viewNumber++; view = null; viewIntent = null; },
-    retire() { epoch++; viewNumber++; active = null; view = null; viewIntent = null; },
+    retire({ confirmedGuest = false } = {}) {
+      epoch++; viewNumber++;
+      active = confirmedGuest ? { phase: 'guest' } : null;
+      view = null; viewIntent = null;
+    },
     dispose() { disposed = true; epoch++; viewNumber++; active = null; view = null; viewIntent = null; },
   };
 }

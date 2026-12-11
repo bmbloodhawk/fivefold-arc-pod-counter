@@ -7,7 +7,7 @@ import { connectionPresentation } from './connection-state.js?v=1';
 import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
-import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=1';
+import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=2';
 import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=6';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
@@ -2049,11 +2049,13 @@ async function signOut() {
       retirePersonalAccount();
     } else {
       // Provider sign-out can retire the origin before its promise resolves.
-      // Only its exact retirement followed by a verified guest may close it.
-      if (!retiringSession || attempt.retiredEpoch !== accountHostEpoch || personalSession || (!ownsProfile() && !ownsDecks())) return;
+      // Confirm the guest state even when sign-out started on Home.
+      if (!retiringSession || attempt.retiredEpoch !== accountHostEpoch || personalSession) return;
       if (await currentAccountSession() !== null) return;
       isAccountSessionCurrent(retiringSession);
       if (attempt.retiredEpoch !== accountHostEpoch) return;
+      accountRecovery.retire({ confirmedGuest: true });
+      renderAccountRecovery();
     }
     if (ownsProfile()) myGamesDialog.close();
     if (ownsDecks()) myDecksDialog.close();
