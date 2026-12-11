@@ -1,3 +1,5 @@
+import { validNearbyBrowseLimitHeader } from './community-nearby-ranking.js';
+
 const base = '/api/community/nearby/pods';
 const media = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -13,6 +15,8 @@ export async function nearbyPodRoute({ req, url, service, verifySubject, readBod
   const save = req.method === 'PUT' && url.pathname === base + '/profile';
   const browse = req.method === 'POST' && url.pathname === base + '/browse';
   if (req.url !== url.pathname || ![capability, own, save, browse].some(Boolean)) return error(404, 'NEARBY_UNAVAILABLE');
+  const browseLimit = req.headers['x-nearby-browse-limit'];
+  if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if (!capability && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)) return error(400, 'NEARBY_INPUT');
   const target = req.headers['x-account-target'];
@@ -23,7 +27,8 @@ export async function nearbyPodRoute({ req, url, service, verifySubject, readBod
     if (!admit({ subject, operation: save ? 'saveNearbyPodProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const input = await readBody(8192);
-    const result = own ? await service.get(subject, target, input) : save ? await service.save(subject, target, input) : await service.browse(subject, target, input);
+    const result = own ? await service.get(subject, target, input) : save ? await service.save(subject, target, input)
+      : await service.browse(subject, target, input, browseLimit === undefined ? undefined : Number(browseLimit));
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (cause) {
     const statuses = { NEARBY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,

@@ -17,10 +17,12 @@ function tags(value, labels) {
 const text = (value, maximum, empty = false) => typeof value === 'string'
   && value.length <= maximum && (empty || value.length > 0) && value.trim() === value && !/[\u0000-\u001f\u007f]/.test(value);
 
+export const validNearbyBrowseLimitHeader = value => typeof value === 'string' && /^(?:[1-9]|[1-4][0-9]|50)$/.test(value);
+
 // Source-only trial: the caller must supply already eligible public projections
 // from one coarse area/common time zone, after current account/contact checks.
 // This ranks only that supplied window; it authorizes nothing and stores nothing.
-// Tags, weights, 50-candidate window and 12-result cap are provisional, not rollout policy.
+// The default shows twelve results. Expanded browsing may show the full bounded window.
 export function rankNearbyPlayers(input) {
   record(input, ['viewer', 'candidates', 'rotationDay', 'limit']);
   const { viewer, candidates, rotationDay, limit = 12 } = input;
@@ -28,7 +30,7 @@ export function rankNearbyPlayers(input) {
   const viewerDecks = tags(viewer.deckExpectations, deckLabels);
   const viewerTimes = tags(viewer.availability, availabilityLabels);
   if (!Array.isArray(candidates) || candidates.length > 50 || !Number.isSafeInteger(rotationDay) || rotationDay < 0
-    || !Number.isInteger(limit) || limit < 1 || limit > 12) invalid();
+    || !Number.isInteger(limit) || limit < 1 || limit > 50) invalid();
   const seen = new Set(), groups = [[], [], [], []];
   for (const candidate of candidates) {
     record(candidate, ['listingId', 'displayName', 'introduction', 'deckExpectations', 'availability']);

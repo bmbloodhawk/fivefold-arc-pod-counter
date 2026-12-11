@@ -50,6 +50,24 @@ test('public rows reject private fields, missing revision and over-limit respons
   }
 });
 
+test('Nearby negotiates a bounded expanded prefix without changing the legacy browse body', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const request = { areaId: 'fixture-salem', preferences: { deckExpectations: [], availability: [] } };
+  const rows = Array.from({ length: 14 }, (_, index) => ({
+    listingId: 'nl_fixture_' + index, publicationRevision: 1, displayName: 'Fixture ' + index, introduction: '', reasons: [],
+  }));
+  const respond = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  respond({ players: rows.slice(0, 12) });
+  assert.deepEqual(await handle.browse('player', request.areaId, request.preferences), { players: rows.slice(0, 12) });
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-browse-limit'], '12');
+  respond({ pods: rows, hasMore: false });
+  assert.deepEqual(await handle.browse('pod', request.areaId, request.preferences, 24), { pods: rows, hasMore: false });
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-browse-limit'], '24');
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), request);
+  respond({ pods: rows, hasMore: true });
+  await assert.rejects(handle.browse('pod', request.areaId, request.preferences, 24), { code: 'NEARBY_UNAVAILABLE' });
+});
+
 test('personal block from a player card retries the original exact public target', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   const player = { ...target };

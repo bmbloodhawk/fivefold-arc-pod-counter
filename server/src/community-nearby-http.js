@@ -1,3 +1,5 @@
+import { validNearbyBrowseLimitHeader } from './community-nearby-ranking.js';
+
 const base = '/api/community/nearby';
 const media = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -15,6 +17,8 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   const save = req.method === 'PUT' && url.pathname === base + '/profile';
   const browse = req.method === 'POST' && url.pathname === base + '/browse';
   if (req.url !== url.pathname || ![capability, get, save, browse].some(Boolean)) return missing();
+  const browseLimit = req.headers['x-nearby-browse-limit'];
+  if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if ((save || browse) && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT', 'Use a JSON Nearby request.');
   if ((capability || get) && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)) return error(400, 'NEARBY_INPUT');
   const target = req.headers['x-account-target'];
@@ -25,7 +29,7 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (!admit({ subject, operation: save ? 'saveNearbyProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT', 'Too many requests. Try again later.');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192));
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit));
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED', 'Sign in to open Nearby.');

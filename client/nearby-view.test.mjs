@@ -19,13 +19,49 @@ function createRoot() {
         },
         querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
         addEventListener(event, listener) { listeners.set(event, listener); },
-        click() { listeners.get('click')?.(); }
+        click() { listeners.get('click')?.(); },
+        change() { listeners.get('change')?.(); }
       };
     },
     createTextNode: textContent => ({ textContent })
   };
   return doc.createElement('div');
 }
+
+test('changing match preferences supersedes an in-flight expansion and resets the result count', async () => {
+  const root = createRoot();
+  const rows = Array.from({ length: 15 }, (_, index) => ({
+    listingId: 'nl_row_' + index, publicationRevision: 1, displayName: 'Row ' + index, introduction: '', reasons: [],
+  }));
+  const held = Promise.withResolvers(), calls = [];
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true }),
+    isCurrent: () => true,
+    profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+    requestCapability: async () => null,
+    podCapability: async () => null,
+    async browse(type, area, preferences, limit) {
+      calls.push({ preferences, limit });
+      if (limit === 24) return held.promise;
+      if (preferences.deckExpectations.length) return { players: [rows[0]], hasMore: false };
+      return { players: rows.slice(0, 12), hasMore: true };
+    },
+  } });
+  await view.ready;
+  const showMore = root.querySelectorAll('button').find(node => node.textContent === 'Show more');
+  assert.equal(showMore.hidden, false);
+  showMore.click();
+  assert.equal(showMore.disabled, true);
+  const precon = root.querySelectorAll('input').find(node => node.value === 'precon');
+  precon.checked = true; precon.change();
+  await new Promise(setImmediate);
+  held.resolve({ players: rows, hasMore: false });
+  await new Promise(setImmediate);
+  assert.equal(root.querySelectorAll('article').length, 1);
+  assert.equal(showMore.hidden, true);
+  assert.equal(showMore.disabled, false);
+  assert.deepEqual(calls.map(call => call.limit), [12, 24, 12]);
+});
 
 test('Nearby shows Players while an independent Pods capability is pending, disabled or unavailable', async () => {
   for (const reject of [false, true]) {

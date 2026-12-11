@@ -3,6 +3,7 @@ import { nearbyFixtureAreas, resolveFixtureArea } from './nearby-areas.mjs?v=1';
 let sequence = 0;
 const deckOptions = [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']];
 const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Saturday afternoon'], ['sun-afternoon', 'Sunday afternoon']];
+const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
@@ -12,7 +13,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
   let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
-  let filtersExpanded = false;
+  let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
@@ -20,8 +21,8 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const current = view => !closed && handle.isCurrent() && isForeground() && (!view || screen === view);
   const nav = node('nav', undefined, 'nearby-tabs'); nav.setAttribute('aria-label', 'Nearby views');
   nav.hidden = true;
-  const players = button('Players', () => { if (!locked() && mayLeaveEditor()) { kind = 'player'; void showList(); } });
-  const pods = button('Pods', () => { if (current() && !pods.hidden && !locked() && mayLeaveEditor()) { kind = 'pod'; void showList(); } });
+  const players = button('Players', () => chooseKind('player'));
+  const pods = button('Pods', () => { if (current() && !pods.hidden) chooseKind('pod'); });
   pods.hidden = true;
   const requests = button('Requests', () => { if (!locked() && mayLeaveEditor()) void showRequests(); }); requests.hidden = true;
   const listing = button('My public listing', () => { if (!locked() && mayLeaveEditor()) showPublication(); });
@@ -33,6 +34,12 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const hasComposeDraft = () => !!(compose?.text || compose?.privateLabel || compose?.representationLabel || compose?.plan);
   const dirty = () => hasComposeDraft() || [...replyDrafts.values()].some(Boolean) || publication?.isDirty();
   const mayLeaveEditor = () => !publication || publication.canClose();
+  function chooseKind(type) {
+    if (locked() || !mayLeaveEditor()) return;
+    if (kind !== type) browseLimit = browseStep;
+    kind = type;
+    void showList();
+  }
   function locked() {
     if (childView) return true;
     if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
@@ -95,7 +102,10 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       button('Find area', () => {
         choices.replaceChildren(); const found = resolveFixtureArea(areaInput.value);
         if (!found.length) choices.append(node('p', 'No fictional area found. Try Salem, 00001 or 00002.'));
-        for (const area of found) choices.append(button(area.label, () => { areaId = area.id; void showList(); }));
+        for (const area of found) choices.append(button(area.label, () => {
+          if (areaId !== area.id) browseLimit = browseStep;
+          areaId = area.id; void showList();
+        }));
       }), choices); content.append(picker);
     if (!areaId) { picker.open = true; content.append(node('p', 'Choose a playing area to browse privately.')); return; }
     content.append(node('p', 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === areaId)?.label ?? areaId) + ' · Fictional Nearby playtest', 'nearby-help'));
@@ -104,7 +114,10 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       const group = node('fieldset'); group.append(node('legend', legend));
       for (const [value, label] of options) {
         const holder = node('label'), input = node('input'); input.type = 'checkbox'; input.checked = preferences[key].includes(value);
-        input.addEventListener('change', () => { preferences[key] = options.map(([tag]) => tag).filter(tag => [...group.querySelectorAll('input')].find(el => el.value === tag)?.checked); void load(); });
+        input.addEventListener('change', () => {
+          preferences[key] = options.map(([tag]) => tag).filter(tag => [...group.querySelectorAll('input')].find(el => el.value === tag)?.checked);
+          browseLimit = browseStep; more.hidden = true; void load();
+        });
         input.value = value; holder.append(input, doc.createTextNode(label)); group.append(holder);
       }
       filters.append(group);
@@ -113,15 +126,27 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     disclosure.open = filtersExpanded;
     disclosure.append(node('summary', 'Match preferences'), filters);
     disclosure.addEventListener('toggle', () => { if (current(view)) filtersExpanded = disclosure.open; });
-    const list = node('div', undefined, 'nearby-cards'); content.append(disclosure, list);
-    async function load() {
-      const epoch = ++readEpoch, type = kind; list.setAttribute('aria-busy', 'true');
+    const list = node('div', undefined, 'nearby-cards');
+    const more = button('Show more', () => {
+      if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), true);
+    }, 'secondary-action');
+    more.hidden = true;
+    content.append(disclosure, list, more);
+    async function load(limit = browseLimit, expanding = false, returning = false) {
+      const epoch = ++readEpoch, type = kind, area = areaId;
+      const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;
+      list.setAttribute('aria-busy', 'true'); more.disabled = true;
+      status.textContent = '';
       try {
-        const data = await handle.browse(type, areaId, structuredClone(preferences));
+        const data = await handle.browse(type, area, structuredClone(preferences), limit);
         if (!current(view) || epoch !== readEpoch) return;
+        browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
+        more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
+        let firstNewCard;
         for (const row of rows) {
           const card = node('article', undefined, 'nearby-card'); card.dataset.listingId = row.listingId;
+          if (visibleIds && !visibleIds.has(row.listingId) && !firstNewCard) firstNewCard = card;
           card.append(node('h4', row.displayName), node('p', row.introduction));
           const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
           if (!row.reasons.length) reasons.append(node('li', 'No shared preferences.'));
@@ -131,14 +156,14 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
             const challenge = button('Challenge', () => {
               if (locked()) return;
               listScroll = (root.closest('.competition-content') ?? root).scrollTop;
-              const next = { ...structuredClone(row), kind: type, areaId };
+              const next = { ...structuredClone(row), kind: type, areaId: area };
               const sameCard = selectedCard && ['kind', 'areaId', 'listingId', 'publicationRevision'].every(key => selectedCard[key] === next[key]);
               if (sameCard) { showChoices(); return; }
               const changeCard = () => { selectedCard = next; compose = null; showChoices(); };
               if (hasComposeDraft()) confirmDraftSwitch(changeCard); else changeCard();
             }, 'secondary-action');
             if (type === 'player') {
-              const target = { kind: 'player', areaId, listingId: row.listingId, publicationRevision: row.publicationRevision };
+              const target = { kind: 'player', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
               const block = button('Block player', () => {
                 if (current(view) && !locked()) showBlockPlayer(target, row.displayName);
               }, 'secondary-action');
@@ -148,7 +173,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           }
           const mountReport = type === 'player' ? mountPlayerReport : mountPodReport;
           if (mountReport) {
-            const source = { areaId, listingId: row.listingId, publicationRevision: row.publicationRevision };
+            const source = { areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
             const report = button('Report', () => showChild(view, report, options => mountReport({ ...options, source })), 'secondary-action');
             report.dataset.nearbyReport = type;
             report.hidden = !reportEnabled.has(type);
@@ -158,19 +183,23 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           list.append(card);
         }
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
-        if (restoreBlock) {
+        if (returning && restoreBlock) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === restoreBlock.listingId);
           const trigger = card && [...card.querySelectorAll('button')].find(el => el.dataset.blockPlayer === 'yes');
           if (!doc.hidden) trigger?.focus({ preventScroll: true });
           (root.closest('.competition-content') ?? root).scrollTop = trigger ? restoreBlock.scrollTop : 0;
-        } else if (restore) {
+        } else if (expanding && firstNewCard && !doc.hidden) {
+          firstNewCard.tabIndex = -1; firstNewCard.focus();
+        } else if (expanding && more.hidden && !doc.hidden) {
+          content.querySelector('h3')?.focus({ preventScroll: true });
+        } else if (returning && restore) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
-          card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = listScroll;
+          card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = card ? listScroll : 0;
         }
       } catch (error) { if (current(view) && epoch === readEpoch) status.textContent = error.message; }
-      finally { if (current(view)) list.removeAttribute('aria-busy'); }
+      finally { if (current(view) && epoch === readEpoch) { list.removeAttribute('aria-busy'); more.disabled = false; } }
     }
-    await load();
+    await load(browseLimit, false, true);
   }
   function showBlockPlayer(target, name) {
     const scroller = root.closest('.competition-content') ?? root;
@@ -191,7 +220,8 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };
     const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
     publication = mountNearbyPublication({ root: content, handle, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
-      onSaved: value => { profile = value; if (value.areaId) areaId = value.areaId; }, onUnavailable: () => { close(); onUnavailable?.(); } });
+      onSaved: value => { profile = value; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
+      onUnavailable: () => { close(); onUnavailable?.(); } });
   }
   function showChoices(mode) {
     draw('Challenge ' + selectedCard.displayName, () => showList(true));

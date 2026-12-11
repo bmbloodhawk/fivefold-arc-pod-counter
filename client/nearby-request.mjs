@@ -21,8 +21,8 @@ function profile(value) {
     || !tags(value.deckExpectations, decks) || !tags(value.availability, times)) fail();
   return value;
 }
-function publicRows(value) {
-  if (!Array.isArray(value) || value.length > 12) fail();
+function publicRows(value, limit) {
+  if (!Array.isArray(value) || value.length > limit) fail();
   const seen = new Set();
   for (const row of value) {
     if (!exact(row, ['listingId', 'publicationRevision', 'displayName', 'introduction', 'reasons']) || !listing(row.listingId) || seen.has(row.listingId)
@@ -86,7 +86,8 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       if (typeof token !== 'string' || !token.trim()) { retire(state); throw failure('NEARBY_AUTH'); }
       sent = true;
       const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
-        headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}) }, ...(call.body ? { body: call.body } : {}) });
+        headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
+          ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
       check(state); const raw = await response.text(); check(state); if (raw.length > 1024 * 1024) fail();
       const result = JSON.parse(raw);
       if (!response.ok) {
@@ -159,8 +160,19 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       saveProfile: input => saveProfile(input), savePodProfile: (podId, input) => saveProfile(input, podId),
       podCapability: () => call('/api/community/nearby/pods/capability', undefined, { capability: true }),
       ownPod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/community/nearby/pods/own', { podId }, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }); },
-      browse: (kind, areaId, preferences) => call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, { validate: data => {
-        const key = kind === 'pod' ? 'pods' : 'players'; if (!exact(data, [key])) fail(); publicRows(data[key]); } }),
+      browse(kind, areaId, preferences, limit = 12) {
+        if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw failure('NEARBY_INPUT');
+        const key = kind === 'pod' ? 'pods' : 'players';
+        return call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, {
+          browseLimit: limit,
+          validate: data => {
+            if (exact(data, [key])) { publicRows(data[key], 12); return; }
+            if (!exact(data, [key, 'hasMore']) || typeof data.hasMore !== 'boolean') fail();
+            publicRows(data[key], limit);
+            if (data.hasMore && (data[key].length !== limit || limit === 50)) fail();
+          },
+        });
+      },
       preview: body => requestCall('preview', body), send: body => requestCall('send', body, true),
       pending: (cursor = null) => requestCall('pending', { limit: 8, cursor }), openRequest: id => requestCall('open', { id }),
       accept: body => requestCall('accept', body, true), decline: body => requestCall('decline', body, true), reply: body => requestCall('reply', body, true), block: id => requestCall('block', { id }, true),

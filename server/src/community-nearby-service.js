@@ -89,11 +89,11 @@ class NearbyDiscovery {
     const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
     if (!result) throw requestConflict(); return result;
   }
-  async browse(subject, target, input) {
+  async browse(subject, target, input, limit) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
-    try { rankNearbyPlayers({ viewer: input.preferences, candidates: [], rotationDay: 0 }); preferences = structuredClone(input.preferences); }
+    try { rankNearbyPlayers({ viewer: input.preferences, candidates: [], rotationDay: 0, limit }); preferences = structuredClone(input.preferences); }
     catch { throw failure('NEARBY_INPUT', 400); }
     return this.#run(subject, target, async viewer => {
       try {
@@ -107,8 +107,9 @@ class NearbyDiscovery {
         }
         const rotationDay = Math.floor(this.now() / 86_400_000);
         const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
-        return { players: rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay })
-          .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) })) };
+        const players = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay, limit })
+          .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
+        return limit === undefined ? { players } : { players, hasMore: eligible.length > limit };
       } catch { throw failure('NEARBY_STORAGE'); }
     });
   }

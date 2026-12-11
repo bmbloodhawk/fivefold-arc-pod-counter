@@ -76,6 +76,7 @@ test('limits apply after ranking and the bounded window accepts 50 candidates', 
   assert.equal(rankNearbyPlayers(request(candidates)).length, 12);
   assert.deepEqual(ids(rankNearbyPlayers(request(candidates, { limit: 1 }))), ['nl_best']);
   assert.equal(rankNearbyPlayers(request(candidates, { limit: 12 })).length, 12);
+  assert.equal(rankNearbyPlayers(request(candidates, { limit: 50 })).length, 50);
   assert.throws(() => rankNearbyPlayers(request([...candidates, candidate('nl_extra')])), invalid);
 });
 
@@ -148,11 +149,11 @@ test('rejects invalid, duplicate and sparse matching tags in viewer and candidat
   }
 });
 
-test('requires a nonnegative safe rotation day and a result limit from one to twelve', () => {
+test('requires a nonnegative safe rotation day and a result limit within the bounded window', () => {
   for (const rotationDay of [undefined, null, -1, 0.5, NaN, Infinity, '1', Number.MAX_SAFE_INTEGER + 1]) {
     assert.throws(() => rankNearbyPlayers(request([], { rotationDay })), invalid);
   }
-  for (const limit of [null, 0, -1, 1.5, 13, NaN, Infinity, '1']) {
+  for (const limit of [null, 0, -1, 1.5, 51, NaN, Infinity, '1']) {
     assert.throws(() => rankNearbyPlayers(request([], { limit })), invalid);
   }
   assert.deepEqual(rankNearbyPlayers(request([], { rotationDay: Number.MAX_SAFE_INTEGER })), []);

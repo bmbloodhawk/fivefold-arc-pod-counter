@@ -57,6 +57,46 @@ test('mounted two-account zero-Pod publication, bounded browse and withdrawal pr
   assert.deepEqual(ok(await app.call(prefix + '/browse', { method: 'POST', body: request })).data.players, []);
 });
 
+test('expanded Nearby browse reranks only current eligible players and preserves the legacy first twelve', async t => {
+  const f = await fixture(t);
+  const profiles = new NearbyProfiles({ store: f.store });
+  const seeded = new Map();
+  for (let index = 0; index < 15; index++) {
+    const providerSubject = 'additional_' + index;
+    const accountId = await f.createAccount(providerSubject);
+    f.accounts[providerSubject] = accountId;
+    f.manifest.accounts.push({ providerSubject, accountId });
+    const areaId = index === 14 ? 'fixture-other' : 'fixture-salem';
+    const saved = await profiles.save(accountId, { ...profile, areaId, displayName: 'Nearby player ' + index, expectedRevision: 0 });
+    seeded.set(saved.listingId, providerSubject);
+  }
+  const app = await f.open();
+  const body = { areaId: 'fixture-salem', preferences: { deckExpectations: ['precon'], availability: ['sat-afternoon'] } };
+  const browse = async limit => ok(await app.call(prefix + '/browse', {
+    method: 'POST', body, headers: limit === undefined ? {} : { 'x-nearby-browse-limit': String(limit) },
+  })).data;
+  const legacy = await browse();
+  assert.equal(legacy.players.length, 12);
+  assert.deepEqual(Object.keys(legacy), ['players']);
+  assert.deepEqual(await browse(12), { players: legacy.players, hasMore: true });
+  const expanded = await browse(24);
+  assert.equal(expanded.players.length, 14);
+  assert.equal(expanded.hasMore, false);
+  assert.deepEqual(expanded.players.slice(0, 12), legacy.players);
+  assert.equal(expanded.players.some(row => row.displayName === 'Nearby player 14'), false);
+  assert.equal(JSON.stringify(expanded).includes('acct_'), false);
+  const withdrawn = expanded.players.at(-1);
+  const subject = seeded.get(withdrawn.listingId);
+  ok(await app.call(prefix + '/profile', { subject, method: 'PUT', body: { ...profile, expectedRevision: 1, discoverable: false } }));
+  const refreshed = await browse(24);
+  assert.equal(refreshed.players.length, 13);
+  assert.equal(refreshed.players.some(row => row.listingId === withdrawn.listingId), false);
+  const verifications = f.verifications();
+  const invalid = await app.call(prefix + '/browse', { method: 'POST', body, headers: { 'x-nearby-browse-limit': '51' } });
+  assert.equal(invalid.status, 400);
+  assert.equal(f.verifications(), verifications);
+});
+
 test('default/invalid/non-test HTTP paths deny before verification or account/Nearby storage', async t => {
   const f = await fixture(t);
   for (const overrides of [{ nearbyTestManifest: undefined }, { nearbyTestManifest: {} }, { appEnv: 'production' }, { appEnv: 'staging' },

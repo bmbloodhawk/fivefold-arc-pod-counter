@@ -123,10 +123,10 @@ class NearbyPodDiscovery {
     const result = await this.#candidate(viewer, witness);
     if (!result) throw requestConflict(); return result;
   }
-  async browse(subject, target, input) {
+  async browse(subject, target, input, limit) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const area = input.areaId; let preferences;
-    try { preferences = structuredClone(input.preferences); rankNearbyPlayers({ viewer: preferences, candidates: [], rotationDay: 0 }); }
+    try { preferences = structuredClone(input.preferences); rankNearbyPlayers({ viewer: preferences, candidates: [], rotationDay: 0, limit }); }
     catch { throw failure('NEARBY_INPUT', 400); }
     return this.#run(subject, target, async viewer => {
       const rows = await this.#area(area), eligible = [];
@@ -136,8 +136,9 @@ class NearbyPodDiscovery {
         for (const result of completed) if (result.value) eligible.push(result.value);
       }
       const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
-      return { pods: rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay: Math.floor(this.now() / 86_400_000) })
-        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) })) };
+      const pods = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay: Math.floor(this.now() / 86_400_000), limit })
+        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
+      return limit === undefined ? { pods } : { pods, hasMore: eligible.length > limit };
     });
   }
 }
