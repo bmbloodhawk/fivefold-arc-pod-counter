@@ -171,6 +171,15 @@ test('invited attendance shares member capacity and deduplicates a later member,
   assert.deepEqual(Object.keys(externalRow).sort(), ['externalId', 'version']);
   const approve = { ...host, operation: 'confirm', termsRevision: 1, expectedVersion: externalRow.version,
     requestId: 'approve_external_seat', externalId: externalRow.externalId };
+  const read = f.store.read.bind(f.store);
+  let grantReads = 0;
+  f.store.read = async path => {
+    if (path === invitePath) grantReads++;
+    return read(path);
+  };
+  await assert.rejects(groups.changeAttendance('alice', f.accounts.alice, { ...approve, expectedVersion: externalRow.version + 1 }),
+    { status: 409 });
+  assert.equal(grantReads, 0, 'A different seat revision must not receive this slot’s invitation proof.');
   await f.store.write(invitePath, { ...invitation, active: false });
   await assert.rejects(groups.changeAttendance('alice', f.accounts.alice, approve), error => [403, 409].includes(error.status));
   await assert.rejects(own(), { code: 'EXTERNAL_ATTENDANCE_UNAVAILABLE' });
@@ -183,6 +192,7 @@ test('invited attendance shares member capacity and deduplicates a later member,
   await assert.rejects(a.change('alice', 'confirm', 1, 1, { memberId: (await f.member('bob')).id }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
   await f.store.write(invitePath, { ...invitation, active: false });
   assert.deepEqual((await groups.changeAttendance('alice', f.accounts.alice, approve)).data, approved);
+  await assert.rejects(groups.changeAttendance('alice', f.accounts.alice, { ...approve, expectedVersion: externalRow.version + 1 }), { status: 409 });
   assert.equal((await own()).logistics, logistics);
   await a.edit(1, { startsAt: meeting.startsAt + 1000 });
   const held = await own();

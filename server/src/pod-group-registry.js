@@ -1312,6 +1312,13 @@ export class PodGroupRegistry {
       }
       if (change.operation !== 'configure' && !binding) {
         if (!slot || slot.state === 'erased') throw closed();
+        if (change.externalId) {
+          const exactVersion = slot.state === 'requested' ? change.expectedVersion === slot.version
+            : slot.state === 'confirmed' && change.expectedVersion === slot.version - 1 && slot.last.requestId === change.requestId;
+          // A newer pending seat must obtain its own invitation proof, even
+          // when the caller already expects its next version.
+          if (!exactVersion) throw closed();
+        }
         proof.recipientScope = await this.#participantScope({ ...input, ...attendanceParticipant(slot) }, slot.binding);
         if (change.operation !== 'confirm' && requester !== proof.recipientScope.ownerId) throw closed();
         binding = slot.binding;
