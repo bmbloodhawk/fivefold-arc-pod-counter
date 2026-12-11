@@ -5,7 +5,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
   const fixedSource = source && Object.freeze(structuredClone(source));
   let closed = false, epoch = 0, busy = false, writing = false, uncertain, preview, revision, published = false, allowClose = false;
   let reportProbe, reportView;
-  let viewerOpen = false, refreshAfterReport = false;
+  let viewerOpen = false, refreshOnReturn = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
@@ -66,7 +66,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       if (!here()) return;
       reportView?.close(); reportView = undefined; child.remove(); body.hidden = status.hidden = false;
       if (scroller) scroller.scrollTop = scrollTop;
-      if (refreshAfterReport) void load(true);
+      if (refreshOnReturn) void load(true);
       else if (!doc.hidden) trigger.focus({ preventScroll: true });
     };
     if (scroller) scroller.scrollTop = 0;
@@ -78,7 +78,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
   }
   async function load(restoreReportFocus = false) {
     if (!current() || busy || uncertain || reportView) return; const visit = ++epoch; busy = true;
-    viewerOpen = refreshAfterReport = false;
+    refreshOnReturn = false;
     reportProbe?.close(); reportProbe = undefined;
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); status.textContent = 'Opening card…'; controls();
     try {
@@ -99,13 +99,22 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
         }
         if (!current() || visit !== epoch) return; preview = next; revision = next.expectedRevision; published = active; renderOwner();
       } else {
-        const data = await handle.read(id); if (!current() || visit !== epoch) return; showCard(data.card); body.append(button('Refresh card', () => void load()));
+        const data = await handle.read(id);
+        if (!current() || visit !== epoch || refreshOnReturn) return;
+        showCard(data.card); body.append(button('Refresh card', () => void load()));
         viewerOpen = true;
         void offerReport(data.card, visit, restoreReportFocus);
       }
       status.textContent = '';
-    } catch (error) { if (visit === epoch) fail(error); }
-    finally { if (visit === epoch) { busy = false; if (current()) controls(); } }
+    } catch (error) {
+      if (visit === epoch) { viewerOpen = false; fail(error); }
+    } finally {
+      if (visit === epoch) {
+        busy = false;
+        if (current() && refreshOnReturn && !doc.hidden) void load(restoreReportFocus);
+        else if (current()) controls();
+      }
+    }
   }
   async function save(job, retrying = false) {
     if (!current() || busy || !job) return; const visit = ++epoch; busy = writing = true; controls(); status.textContent = 'Saving public card…';
@@ -128,9 +137,9 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
   function onVisibility() {
-    if (doc.hidden || !viewerOpen || !current()) return;
-    if (reportView) refreshAfterReport = true;
-    else void load();
+    if (doc.hidden || !current()) return;
+    if (busy || reportView) refreshOnReturn = true;
+    else if (viewerOpen || refreshOnReturn) void load();
   }
   if (!fixedSource) doc.addEventListener('visibilitychange', onVisibility);
   function close() {

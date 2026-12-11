@@ -6,7 +6,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   panel.className = 'nearby-view';
   root.append(panel);
   const suffix = ++sequence;
-  let closed = false, busy = false, writing = false, allowClose = false, available = false;
+  let closed = false, busy = false, writing = false, allowClose = false, available = false, refreshOnReturn = false;
   let point, pending, notice, timer, deadline = null;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -73,7 +73,8 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   function onExpiry() { if (!doc.hidden && current()) render(); }
   function onVisibility() {
     if (doc.hidden || !current()) return;
-    if (!own && isActive()) void load();
+    if (!own && busy) refreshOnReturn = true;
+    else if (!own && (refreshOnReturn || isActive())) void load();
     else render();
   }
   doc.addEventListener('visibilitychange', onVisibility);
@@ -87,18 +88,23 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   async function load() {
     if (!available || !current() || busy || pending) return;
     busy = true;
+    refreshOnReturn = false;
     point = undefined;
     deadline = null;
     notice = 'Opening Playing Now…';
     render();
     try {
       const data = await (own ? handle.state() : handle.read(reference));
-      if (!current()) return;
+      if (!current() || refreshOnReturn) return;
       point = data.declaration;
       deadline = data.deadline;
       notice = undefined;
     } catch (error) { fail(error); }
-    finally { busy = false; if (current()) render(); }
+    finally {
+      busy = false;
+      if (current() && refreshOnReturn && !doc.hidden) void load();
+      else if (current()) render();
+    }
   }
   function change(operation) {
     if (!own || !point || !current() || busy || pending || (operation === 'withdraw') !== canWithdraw()) return;
