@@ -147,15 +147,19 @@ test('a lost declare acknowledgement replays the same server deadline after rest
   status(await open(restarted, replay), 404);
 });
 
-for (const revocation of ['withdrawal', 'expiry', 'viewer block', 'owner block']) {
-  test(`a held declaration observation cannot release a stale card after ${revocation}`, { timeout: 30_000 }, async t => {
+const revocations = [
+  [2, 'withdrawal'], [2, 'expiry'], [2, 'viewer block'], [2, 'owner block'],
+  [3, 'viewer block'], [3, 'owner block'], [3, 'viewer closure'], [3, 'owner closure'],
+];
+for (const [observation, revocation] of revocations) {
+  test(`held declaration observation ${observation} observes ${revocation}`, { timeout: 30_000 }, async t => {
     const f = await fixture(t), app = await f.mount(), point = await start(app);
     const entered = Promise.withResolvers(), released = Promise.withResolvers();
     const read = f.store.read.bind(f.store);
     let reads = 0;
     f.store.read = async path => {
       const captured = await read(path);
-      if (path === pathFor(point.id) && ++reads === 2) {
+      if (path === pathFor(point.id) && ++reads === observation) {
         entered.resolve();
         await released.promise;
       }
@@ -169,6 +173,9 @@ for (const revocation of ['withdrawal', 'expiry', 'viewer block', 'owner block']
         status(await app.call(base + '/withdraw', { body: { expectedRevision: 1, requestId: 'held_playing_withdraw' } }));
       } else if (revocation === 'expiry') {
         f.setTime(point.expiresAt);
+      } else if (revocation.endsWith('closure')) {
+        const closing = revocation === 'viewer closure' ? 'viewer' : 'owner';
+        await f.history.closeDeletionTarget(f.accounts[closing]);
       } else {
         const blockedBy = revocation === 'viewer block' ? 'viewer' : 'owner';
         const blocked = blockedBy === 'viewer' ? 'owner' : 'viewer';
@@ -179,19 +186,19 @@ for (const revocation of ['withdrawal', 'expiry', 'viewer block', 'owner block']
       response = await reading;
     }
     status(response, 404);
-    status(await open(app, point), 404);
+    status(await open(app, point), revocation === 'viewer closure' ? 409 : 404);
   });
 }
 
-for (const lastWait of ['viewer authority', 'point']) {
-  test(`open rechecks ${lastWait === 'point' ? 'expiry' : 'visibility'} after the trailing ${lastWait} wait`, { timeout: 30_000 }, async t => {
+for (const [lastWait, observation] of [['viewer authority', 2], ['point', 3], ['viewer authority', 3], ['point', 4]]) {
+  test(`open rechecks ${lastWait === 'point' ? 'expiry' : 'visibility'} after ${lastWait} wait at observation ${observation}`, { timeout: 30_000 }, async t => {
     const f = await fixture(t), app = await f.mount(), point = await start(app);
     const entered = Promise.withResolvers(), released = Promise.withResolvers();
     const read = f.store.read.bind(f.store), available = f.history.isAccountAvailable.bind(f.history);
     let reads = 0, held = false;
     f.store.read = async path => {
       const captured = await read(path);
-      if (path === pathFor(point.id) && ++reads === 3 && lastWait === 'point') {
+      if (path === pathFor(point.id) && ++reads === observation && lastWait === 'point') {
         entered.resolve();
         await released.promise;
       }
@@ -199,7 +206,7 @@ for (const lastWait of ['viewer authority', 'point']) {
     };
     f.history.isAccountAvailable = async owner => {
       const current = await available(owner);
-      if (lastWait === 'viewer authority' && !held && owner === f.accounts.viewer && reads === 2) {
+      if (lastWait === 'viewer authority' && !held && owner === f.accounts.viewer && reads === observation) {
         held = true;
         entered.resolve();
         await released.promise;

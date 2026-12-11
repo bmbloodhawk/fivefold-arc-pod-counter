@@ -68,8 +68,10 @@ class PlayingNowService {
     if (point?.revision !== revision || !playingNowActive(point, this.now())) throw unavailable();
     await this.#eligible(accountId, point.ownerId);
     if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
-    // The point may have been retained while an account or block changed.
-    // Reobserve those gates before the last point read, then sample expiry.
+    await this.#eligible(accountId, point.ownerId);
+    if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
+    // The point read can outlast account closure or a block. Recheck
+    // eligibility, then visibility on the point and expiry after that wait.
     await this.#eligible(accountId, point.ownerId);
     if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
     return { accountId, data: { declaration: { id, revision, expiresAt: point.expiresAt } } };
