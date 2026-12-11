@@ -18,7 +18,7 @@ function installPersonalGate(context) {
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
     privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
     nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
-    introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, refreshIntroductionEntry() {},
+    introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
     createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: owner?.targetAccountId,
     personalSession: owner,

@@ -5,6 +5,7 @@ import { setImmediate } from 'node:timers/promises';
 import { createContext, runInContext } from 'node:vm';
 import { parseCompetitionFragment } from './competition-model.mjs';
 import { parseIntroductionFragment } from './public-introduction-request.mjs';
+import { parseComePlayFragment } from './public-come-play-request.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
@@ -62,7 +63,7 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
     hasStoredReclaimToken: credentials,
   };
   const context = createContext({
-    URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, location: { search, hash, pathname: '/' }, transport, state: null,
+    URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, parseComePlayFragment, location: { search, hash, pathname: '/' }, transport, state: null,
     pendingIntroductionLink: null, startupIntroductionPending: false,
     history: { replaceState() {} }, openPendingIntroduction() {},
     activeTableRecoveryEpoch: null, awaitingConfirmedResync: false, appearancePreviewMode: false,
@@ -81,6 +82,16 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
   runInContext(source, context);
   return { stored, calls, shown, invites, listeners, context };
 }
+test('Come Play startup and a newer exact card preserve pending active Table recovery', async () => {
+  let release; const held = new Promise(resolve => { release = resolve; });
+  const first = 'come_play_' + 'a'.repeat(64), latest = 'come_play_' + 'b'.repeat(64);
+  const page = startPage({ hash: '#come-play=' + first, claim: () => held });
+  assert.equal(page.context.pendingIntroductionLink, first);
+  page.context.location.hash = '#come-play=' + latest; page.listeners.get('hashchange')();
+  assert.equal(page.context.pendingIntroductionLink, latest);
+  release(confirmed); await setImmediate();
+  assert.deepEqual(page.shown, [confirmed]); assert.deepEqual(JSON.parse(page.stored.get(activeKey)), target);
+});
 
 test('reload returns to the exact active seat and authoritative life, not newest history', async () => {
   const page = startPage();

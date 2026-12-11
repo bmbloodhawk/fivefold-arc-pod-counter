@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=34';
+import { createCompetitionHub } from './competition-ui.js?v=35';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -22,9 +22,11 @@ import { mountNearbyView } from './nearby-view.mjs?v=4';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=3';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=19';
+import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=1';
+import { mountPublicComePlay } from './public-come-play-view.mjs?v=1';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=20';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
-import { mountPodGroupView } from './pod-group-view.mjs?v=32';
+import { mountPodGroupView } from './pod-group-view.mjs?v=33';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -114,7 +116,9 @@ const privateChallengeOptions = {
 const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
 const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
+const comePlayRequests = createPublicComePlayRequest(privateChallengeOptions);
 let introductionProbeEpoch = 0, introductionHomeProbe;
+// One pending opaque reference serves introductions and come-play cards.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 let nearbyProbeEpoch = 0, nearbyHomeProbe;
 let privateChallengeProbeEpoch = 0;
@@ -129,10 +133,12 @@ const competitionHub = createCompetitionHub({
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open() }),
+  mountPublicComePlay: options => mountPublicComePlay({ ...options, handle: comePlayRequests.open() }),
   queuePublicIntroductionForSignIn(introductionId) {
     pendingIntroductionLink = introductionId;
     startupIntroductionPending = false;
   },
+  queuePublicComePlayForSignIn(id) { pendingIntroductionLink = id; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -156,6 +162,8 @@ const competitionHub = createCompetitionHub({
       probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),
       mount: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
     },
+    comePlay: { podId, probe: () => createPublicComePlayRequest(privateChallengeOptions).open(),
+      mount: options => mountPublicComePlay({ ...options, handle: comePlayRequests.open() }) },
   }),
   getPreferredName: () => accountPreferredName.value || dom.createName.value || '',
   openSignIn: () => openMyProfile(),
@@ -407,6 +415,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     privateChallengeRequests.close();
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
     introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
+    comePlayRequests.close(); competitionHub.retireComePlay?.();
     $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
     $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
     $('#privateChallengesButton').hidden = true;
@@ -2040,6 +2049,7 @@ function renderHomeAccount(signedIn) {
   refreshIntroductionEntry(signedIn);
 }
 function refreshIntroductionEntry(signedIn) {
+  if (pendingIntroductionLink?.startsWith('come_play_')) openPendingIntroduction();
   const button = $('#publicIntroductionButton'), epoch = ++introductionProbeEpoch;
   const opener = pendingIntroductionLink && document.activeElement === button ? button : null;
   introductionHomeProbe?.close(); introductionHomeProbe = undefined; button.hidden = true;
@@ -2049,7 +2059,7 @@ function refreshIntroductionEntry(signedIn) {
     void probe.opened.then(capability => {
       if (epoch !== introductionProbeEpoch || !probe.isCurrent()) return;
       button.hidden = !capability?.enabled;
-      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink && !myGamesDialog.open) {
+      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink && !pendingIntroductionLink.startsWith('come_play_') && !myGamesDialog.open) {
         if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
         const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
       }
@@ -2061,6 +2071,10 @@ function openPendingIntroduction() {
   // Closing Profile retires the account view before refreshing the introduction entry.
   if (!introductionRestoreReady || !pendingIntroductionLink || myGamesDialog.open) return;
   if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
+  if (pendingIntroductionLink.startsWith('come_play_')) {
+    if (!['guest', 'authorized'].includes(currentPersonalAccess().status)) return;
+    const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openComePlay(id); return;
+  }
   if (currentPersonalAccess().status === 'guest') { const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id); }
   else refreshIntroductionEntry(homeAccountSignedIn);
 }
@@ -4350,7 +4364,7 @@ transport.addEventListener('protocolerror', () => recordClientDiagnostic('protoc
 if (practiceRelease === null && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
-const deepIntroduction = parseIntroductionFragment(location.hash);
+const deepIntroduction = parseIntroductionFragment(location.hash) || parseComePlayFragment(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;
 if (!appearancePreviewMode) {
@@ -4359,7 +4373,7 @@ if (!appearancePreviewMode) {
   else void recoverActiveTable();
   window.addEventListener('online', recoverActiveTable);
   window.addEventListener('hashchange', () => {
-    const introduction = parseIntroductionFragment(location.hash);
+    const introduction = parseIntroductionFragment(location.hash) || parseComePlayFragment(location.hash);
     startupIntroductionPending = false;
     pendingIntroductionLink = introduction;
     if (introduction) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); return; }

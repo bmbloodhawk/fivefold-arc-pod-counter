@@ -67,7 +67,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -83,7 +83,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const incoming = new Map(), removedIds = new Set(), articles = new Map();
   const representedPreflights = new Map();
   const privatePreflights = new Map();
-  let privateProbe, privateCapability, privateChild, privatePreflightsRunning = 0;
+  let privateProbe, privateCapability, planChild, privatePreflightsRunning = 0;
+  let comePlayProbe, comePlayEnabled = false;
   let preflightsRunning = 0;
   function node(tag, value, className) {
     const el = doc.createElement(tag);
@@ -130,7 +131,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     closeSeating();
     closeReport();
     friendlyView?.close();
-    privateChild?.view?.close(); privateChild = undefined; privateProbe?.close(); privatePreflights.clear();
+    planChild?.view?.close(); planChild = undefined; privateProbe?.close(); privatePreflights.clear();
+    comePlayProbe?.close();
     delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
     section.replaceChildren(); section.remove();
@@ -148,7 +150,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (closed) return false;
     try {
       if (mounted.get(root) === owner && section.parentNode === root && root.isConnected !== false
-        && (privateChild || !doc.hidden && doc.visibilityState !== 'hidden') && !root.closest?.('[hidden]')
+        && (planChild || !doc.hidden && doc.visibilityState !== 'hidden') && !root.closest?.('[hidden]')
         && isForeground() === true && handle.isCurrent() === true && !closed && mounted.get(root) === owner) return true;
     } catch { /* A failed foreground or lease observation retires the private view. */ }
     unavailable(); return false;
@@ -201,7 +203,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     incoming.clear();
   }
   function startStream() {
-    if (!live() || streamDisabled || typeof handle.subscribe !== 'function') return;
+    if (!live() || planChild || streamDisabled || typeof handle.subscribe !== 'function') return;
     stopStream(); const generation = streamGeneration;
     const current = () => live() && generation === streamGeneration;
     try {
@@ -696,36 +698,58 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     drainPreflights();
   }
   function currentPrivatePreflight(record) {
-    return !privateChild && live() && privatePreflights.get(record.row.id) === record && record.epoch === uiEpoch
+    return !planChild && live() && privatePreflights.get(record.row.id) === record && record.epoch === uiEpoch
       && visibleRows().includes(record.row) && record.row.content?.status === 'scheduled' && !record.row.removed;
   }
-  function returnFromPrivateChallenge(message) {
-    if (!privateChild) return;
-    const child = privateChild; privateChild = undefined; child.view.close(); section.hidden = false;
+  function returnFromPlanChild(message) {
+    if (!planChild) return;
+    const child = planChild; planChild = undefined; child.view.close(); section.hidden = false;
     const scroller = root.closest?.('.competition-content') ?? root;
     scroller.scrollTop = child.scrollTop;
-    const replacement = section.querySelector('[data-private-account-challenge-plan="' + child.row.id + '"]');
+    const replacement = section.querySelector('[' + (child.kind === 'come-play' ? 'data-come-play-plan' : 'data-private-account-challenge-plan') + '="' + child.row.id + '"]');
     const focus = child.trigger?.isConnected && !child.trigger.hidden ? child.trigger : replacement;
     focus?.focus({ preventScroll: true });
     if (message) status.textContent = message;
-    if (live()) { startStream(); queuePrivatePreflights(visibleRows()); drainPreflights(); }
+    if (live()) { startStream(); queuePrivatePreflights(visibleRows()); drainPreflights(); offerComePlay(visibleRows()); }
   }
   function openPrivateChallenge(record) {
     if (!currentPrivatePreflight(record) || reading || repliesReading() || action || uncertain || postOpen || friendlyView?.active()) return;
     const scroller = root.closest?.('.competition-content') ?? root;
-    const child = { row: record.row, trigger: record.trigger, scrollTop: scroller.scrollTop }; privateChild = child;
+    const child = { row: record.row, trigger: record.trigger, scrollTop: scroller.scrollTop }; planChild = child;
     stopStream(); section.hidden = true;
     try {
       child.view = privateChallenges.mount({ root, source: { sourcePodId: privateChallenges.sourcePodId, planId: record.row.id, planRevision: record.row.revision },
-        createId, isForeground: () => privateChild === child && live(), onBack: () => returnFromPrivateChallenge(),
+        createId, isForeground: () => planChild === child && live(), onBack: () => returnFromPlanChild(),
         onUnavailable: reason => {
           if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(reason)) unavailable();
-          else returnFromPrivateChallenge('Private challenges are unavailable.');
+          else returnFromPlanChild('Private challenges are unavailable.');
         } });
-    } catch { section.hidden = false; privateChild = undefined; if (live()) startStream(); status.textContent = 'Private challenges are unavailable.'; }
+    } catch { section.hidden = false; planChild = undefined; if (live()) startStream(); status.textContent = 'Private challenges are unavailable.'; }
+  }
+  function openComePlay(row, trigger) {
+    if (!comePlayEnabled || planChild || !live() || reading || repliesReading() || action || uncertain || postOpen || friendlyView?.active()
+      || !visibleRows().includes(row) || row.removed || !row.isMine || row.content.status !== 'scheduled') return;
+    const scroller = root.closest?.('.competition-content') ?? root;
+    const child = { kind: 'come-play', row, trigger, scrollTop: scroller.scrollTop }; planChild = child; stopStream(); section.hidden = true;
+    try {
+      child.view = comePlay.mount({ root, source: { podId: comePlay.podId, planId: row.id, planRevision: row.revision },
+        isCurrent: () => planChild === child && live(), onBack: () => returnFromPlanChild(), onUnavailable: reason => {
+          if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(reason)) unavailable(); else returnFromPlanChild('The come-play card is unavailable.');
+        } });
+    } catch { section.hidden = false; planChild = undefined; if (live()) startStream(); status.textContent = 'The come-play card is unavailable.'; }
+  }
+  function offerComePlay(rows) {
+    if (!comePlayEnabled || !live() || planChild) return;
+    for (const row of rows) {
+      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
+      if (!actions || actions.querySelector('[data-come-play-plan]')) continue;
+      const trigger = button('Public come-play card', () => openComePlay(row, trigger)); trigger.dataset.comePlayPlan = row.id; trigger.dataset.entryId = row.id;
+      actions.append(trigger); article.controls.push(trigger); rowControls.push(trigger);
+    }
   }
   function queuePrivatePreflights(rows) {
-    if (privateCapability?.newInvitesEnabled !== true || !privateProbe?.isCurrent() || privateChild) return;
+    if (privateCapability?.newInvitesEnabled !== true || !privateProbe?.isCurrent() || planChild) return;
     for (const [id, record] of privatePreflights) {
       if (!rows.includes(record.row) || record.epoch !== uiEpoch || record.row.removed || record.row.content?.status !== 'scheduled') {
         record.trigger?.remove(); privatePreflights.delete(id);
@@ -746,7 +770,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     drainPrivatePreflights();
   }
   function drainPrivatePreflights() {
-    if (!live() || privateChild) return;
+    if (!live() || planChild) return;
     for (const record of privatePreflights.values()) {
       if (privatePreflightsRunning >= 1) break;
       if (record.state !== 'waiting' || !currentPrivatePreflight(record)) continue;
@@ -769,7 +793,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
   }
   function drainPreflights() {
-    if (!live() || privateChild) return;
+    if (!live() || planChild) return;
     for (const record of representedPreflights.values()) {
       if (preflightsRunning >= 2) break;
       if (record.state !== 'waiting' || !currentPreflight(record)) continue;
@@ -910,6 +934,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
     queuePreflights(rows);
     queuePrivatePreflights(rows);
+    offerComePlay(rows);
     if (restore) (rowControls.find(el => el.dataset.entryId === restore.id && el.textContent === restore.action) ?? list).focus({ preventScroll: true });
     if (live() && !postOpen) {
       list.scrollTop = scroll;
@@ -1146,6 +1171,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   mounted.set(root, owner); previous?.close();
   if (mounted.get(root) === owner) {
     root.append(section);
+    if (discussions && !selectedReply && !selectedInvitation && typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
+      try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
+        if (live() && comePlayProbe.isCurrent()) { comePlayEnabled = capability?.syntheticOnly === true; offerComePlay(visibleRows()); }
+      }, () => {}); } catch { /* Optional capability never blocks Discussions. */ }
+    }
     if (discussions && !selectedReply && !selectedInvitation && typeof privateChallenges?.probe === 'function' && typeof privateChallenges?.mount === 'function') {
       try {
         privateProbe = privateChallenges.probe();
@@ -1301,7 +1331,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     ...[...forms].map(model => model.form));
   stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
-    canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !privateChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
+    canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !planChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older') });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);
@@ -1312,12 +1342,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   try { unsubscribe = onAuthChange?.(visibility); } catch { unavailable(); }
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
   const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value);
-  return { close, ready: start(), hasPrivateChallenge: () => Boolean(privateChild), blocksBack() {
-    if (privateChild) return privateChild.view.back() === true;
+  return { close, ready: start(), hasPrivateChallenge: () => Boolean(planChild && planChild.kind !== 'come-play'), hasComePlay: () => planChild?.kind === 'come-play',
+    canClose: () => planChild?.view?.canClose?.() !== false, blocksBack() {
+    if (planChild) return planChild.view.back() === true;
     if (postOpen && live()) { leavePostComposer(); return true; }
     return friendlyView?.back() === true || deckNotePosting();
-  }, hasDrafts: () => privateChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts),
-    focusDraft() { if (privateChild?.view.hasDrafts()) { privateChild.view.focusDraft(); return; } const model = [...forms].find(hasRootDraft); if (model?.focusDraft) model.focusDraft();
+  }, hasDrafts: () => planChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts),
+    focusDraft() { if (planChild?.view.hasDrafts()) { planChild.view.focusDraft(); return; } const model = [...forms].find(hasRootDraft); if (model?.focusDraft) model.focusDraft();
       else if (model) (model.inputs.text || model.inputs.title)?.focus();
       else [...replies.values()].find(thread => thread.hasDrafts)?.focusDraft(); } };
 }

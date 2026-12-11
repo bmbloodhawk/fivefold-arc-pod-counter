@@ -1,0 +1,45 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs';
+const id = 'come_play_' + 'a'.repeat(64), source = { podId: 'pod_fixture', planId: 'plan_' + 'b'.repeat(64), planRevision: 1 };
+const card = { id, title: 'Saturday Commander', startsAt: 1_900_000_000_000, timeZone: 'America/Los_Angeles', venueCaption: 'Fixture library' };
+const preview = { card, expectedRevision: 0, previewDigest: 'c'.repeat(64) };
+function fixture() {
+  let lease = { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  let respond = () => Response.json({ enabled: true, syntheticOnly: true }); const calls = [];
+  const api = createPublicComePlayRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'fixture-only',
+    fetchImpl: async (path, init) => { calls.push({ path, init }); return respond(path, init); } });
+  return { api, calls, respond(fn) { respond = fn; }, retire() { lease = { ...lease }; } };
+}
+const receipt = data => Response.json({ targetAccountId: 'acct_viewer', data });
+test('Come Play fragments are exact opaque references', () => {
+  assert.equal(parseComePlayFragment('#come-play=' + id), id);
+  for (const hash of ['#come-play=acct_private', '#come-play=' + id + '&invite=secret', '#come-play=' + id + '&come-play=' + id]) assert.equal(parseComePlayFragment(hash), null);
+});
+test('disabled capability prevents all dependent requests', async () => {
+  const f = fixture(); f.respond(() => Response.json({ error: { code: 'COME_PLAY_DISABLED', message: 'Off' } }, { status: 404 }));
+  const handle = f.api.open(); assert.equal(await handle.opened, null);
+  await assert.rejects(handle.preview(source), { code: 'COME_PLAY_UNAVAILABLE' }); assert.equal(f.calls.length, 1);
+});
+test('preview is bounded and rejects private projection fields', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened; f.respond(() => receipt(preview));
+  assert.deepEqual(await handle.preview(source), preview);
+  for (const invalid of [{ ...card, podId: source.podId }, { ...card, timeZone: 'invalid' }]) {
+    f.respond(() => receipt({ ...preview, card: invalid })); await assert.rejects(handle.preview(source), { code: 'COME_PLAY_UNAVAILABLE' });
+  }
+});
+test('unknown publish retries exact source, preview and revision with captured account', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  const body = { ...source, expectedRevision: preview.expectedRevision, previewDigest: preview.previewDigest }; let lose = true;
+  f.respond(() => { if (lose) { lose = false; throw new Error('lost ACK'); } return receipt({ card, revision: 1 }); });
+  await assert.rejects(handle.publish(body), { code: 'COME_PLAY_UNKNOWN' }); body.planRevision = 2; body.previewDigest = 'd'.repeat(64);
+  assert.deepEqual(await handle.retry(), { card, revision: 1 }); assert.equal(f.calls[1].init.body, f.calls[2].init.body);
+  assert.equal(f.calls[2].init.headers['x-account-target'], 'acct_viewer'); assert.equal(f.calls[2].init.method, 'POST');
+  f.retire(); await assert.rejects(handle.read(id), { code: 'COME_PLAY_STALE' });
+});
+test('exact Open and Withdraw bind response IDs and retire on account change', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened; f.respond(() => receipt({ card: { ...card, id: 'come_play_' + 'e'.repeat(64) } }));
+  await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
+  f.respond(() => Response.json({ error: { code: 'ACCOUNT_TARGET_CHANGED', message: 'Changed' } }, { status: 409 }));
+  await assert.rejects(handle.withdraw({ id, expectedRevision: 1 }), { code: 'COME_PLAY_STALE' }); assert.equal(handle.isCurrent(), false);
+});
