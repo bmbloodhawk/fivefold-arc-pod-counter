@@ -6,7 +6,7 @@ const statuses = {
   INTRODUCTION_REPORT_TARGET_CHANGED: 409, INTRODUCTION_REPORT_LIMIT: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_TARGET_REQUIRED: 409,
   ACCOUNT_UNAVAILABLE: 503, INTRODUCTION_REPORT_STORAGE: 503, INTRODUCTION_REPORT_SAVE_UNKNOWN: 503,
 };
-async function reportRoute({ req, url, service, verifySubject, readBody, admit }, { base, prefix, message, context = false }) {
+async function reportRoute({ req, url, service, verifySubject, readBody, admit }, { base, prefix, message, recoveryHeader, context = false }) {
   const error = (status, code) => reply(status, { error: { code, message } });
   if (!service) return error(404, prefix + '_DISABLED');
   const operation = url.pathname.slice(base.length + 1), capability = req.method === 'GET' && operation === 'capability';
@@ -22,7 +22,9 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit }
     if (!admit({ subject, operation: ['submit', 'decide'].includes(operation) ? operation : 'open' })) return error(429, prefix + '_RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const result = await service[operation](subject, req.headers['x-account-target'], await readBody(1024));
-    return reply(200, { targetAccountId: result.accountId, data: result.data });
+    const response = reply(200, { targetAccountId: result.accountId, data: result.data });
+    if (recoveryHeader && operation === 'detail' && result.canFinishHide === true) response.headers[recoveryHeader] = 'true';
+    return response;
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     const code = cause?.code;
@@ -33,6 +35,7 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit }
 }
 export const publicIntroductionReportRoute = args => reportRoute(args, {
   base: '/api/community/introduction-reports', prefix: 'INTRODUCTION_REPORT', message: 'Public introduction report is unavailable.',
+  recoveryHeader: 'x-introduction-report-can-finish-hide',
 });
 export const publicComePlayReportRoute = args => reportRoute(args, {
   base: '/api/community/come-play-reports', prefix: 'COME_PLAY_REPORT', message: 'Public announcement report is unavailable.', context: true,

@@ -23,9 +23,9 @@ class PublicIntroductionReportService {
       if (account !== this.subjects.get(subject)) throw fail('TARGET_CHANGED', 409);
       return action(account);
     });
-    const { data, release } = result.data;
+    const { data, release, canFinishHide } = result.data;
     await release();
-    return { accountId: result.accountId, data };
+    return { accountId: result.accountId, data, canFinishHide };
   }
   async #grant(account, captured) {
     if (await this.history.isAccountAvailable(account) !== true) throw forbidden();
@@ -102,17 +102,22 @@ class PublicIntroductionReportService {
       const grant = await this.#grant(account), point = await this.#point(reportId);
       const source = await this.#source(point.introductionId, point.authorId);
       const report = reportExport(reportId, point);
-      if (point.state === 'hiding' && source.moderationReceipt === reportId) report.state = 'hidden';
+      const marked = source.moderationReceipt === reportId;
+      if (point.state === 'hiding' && marked) report.state = 'hidden';
+      const canFinishHide = point.state === 'hiding' ? marked || inReview(point, source) && !source.moderationReceipt
+        : point.state === 'hidden' && marked;
       // The exact public projection has its own reader. Private report data
       // must finish with the captured moderator grant on its release path.
-      return { data: { report }, release: () => this.#review(reportId, point, account, grant) };
+      return { data: { report }, canFinishHide, release: () => this.#review(reportId, point, account, grant) };
     });
   }
   decide(subject, target, value) {
     const { reportId, action, requestId } = captureReview(value, true);
     return this.#run(subject, target, async account => {
-      const grant = await this.#grant(account), key = reportDecisionKey(account, action, requestId);
+      const grant = await this.#grant(account), finishing = action === 'finish-hide';
       let point = await this.#point(reportId);
+      if (finishing && !['hiding', 'hidden'].includes(point.state)) throw conflict();
+      const key = finishing ? point.decisionKey : reportDecisionKey(account, action, requestId);
       const source = await this.#source(point.introductionId, point.authorId);
       const applies = inReview(point, source), marked = source.moderationReceipt === reportId;
       const confirm = () => this.#review(reportId, point, account, grant, source);

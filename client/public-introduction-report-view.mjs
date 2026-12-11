@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=3';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=4';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE'].includes(error?.code);

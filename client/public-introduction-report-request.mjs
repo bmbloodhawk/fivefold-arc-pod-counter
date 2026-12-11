@@ -22,6 +22,12 @@ export function parseComePlayReportFragment(hash) {
   return match ? Object.freeze({ reportId: match[1], kind: 'come-play-report' }) : null;
 }
 
+function projectIntroductionRecovery(data, response) {
+  // The JSON stays compatible with clients using the earlier exact decoder.
+  if (data.report?.introductionId && response.headers.get('x-introduction-report-can-finish-hide') === 'true') data.report.canFinishHide = true;
+  return data;
+}
+
 function createReportRequest(options, comePlay) {
   const prefix = comePlay ? 'COME_PLAY_REPORT' : 'INTRODUCTION_REPORT';
   const content = comePlay ? 'announcement' : 'introduction';
@@ -34,7 +40,8 @@ function createReportRequest(options, comePlay) {
     UNAVAILABLE: 'This ' + content + ' report is unavailable.' };
   const fail = name => Object.assign(new Error(messages[name]), { code: prefix + '_' + name });
   const request = createPublicCardRequest(options, { route: '/api/community/' + (comePlay ? 'come-play-reports' : 'introduction-reports'), prefix, messages,
-    resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'] });
+    resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'],
+    projectResponse: comePlay ? undefined : projectIntroductionRecovery });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     function read(data, fields, expectedId) {
@@ -69,7 +76,7 @@ function createReportRequest(options, comePlay) {
         });
       },
       decide(body) {
-        const finishing = comePlay && body?.action === 'finish-hide';
+        const finishing = body?.action === 'finish-hide';
         if (!exact(body, ['reportId', 'action', ...(finishing ? [] : ['requestId'])]) || !reportId(body.reportId)
           || !finishing && (!['hide', 'decline'].includes(body.action) || !requestId(body.requestId))) throw fail('INPUT');
         return call('decide', body, data => {

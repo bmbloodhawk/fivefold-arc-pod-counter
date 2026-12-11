@@ -19,8 +19,9 @@ export function captureSubmission(input) {
   return structuredClone(input);
 }
 export function captureReview(input, deciding) {
-  if (!exact(input, ['reportId', ...(deciding ? ['action', 'requestId'] : [])]) || !introductionReportId(input.reportId)
-    || deciding && (!['decline', 'hide'].includes(input.action) || !request(input.requestId))) throw invalid();
+  const finishing = deciding && input?.action === 'finish-hide';
+  if (!exact(input, ['reportId', ...(finishing ? ['action'] : deciding ? ['action', 'requestId'] : [])]) || !introductionReportId(input.reportId)
+    || deciding && !finishing && (!['decline', 'hide'].includes(input.action) || !request(input.requestId))) throw invalid();
   return structuredClone(input);
 }
 export const reportIdFor = (reporter, source, revision) => 'introduction_report_' + hash([reporter, source, revision]);

@@ -169,6 +169,84 @@ test('lost Hide acknowledgement proves attribution across republish and ends onl
   assert.equal(readStatus(await app.call(follows + '/state', 'peer', reference)).state.following, false);
 });
 
+test('a reopened Introduction report finishes the original Hide without changing a newer publication or Follow', async t => {
+  const f = await fixture(t), app = await f.mount(), source = await publish(app);
+  const { reportId } = readStatus(await submit(app, submission(source))).report;
+  const reference = { introductionId: source.introductionId }, sourcePath = introductionPath(source.introductionId);
+  const recoveryHeader = 'x-introduction-report-can-finish-hide';
+  const finish = (subject = 'moderator') => app.call(base + '/decide', subject, { reportId, action: 'finish-hide' });
+  const reviewed = readStatus(await detail(app, reportId)).report;
+  readStatus(await finish(), 409);
+  assert.equal(readStatus(await app.call(follows + '/follow', 'peer',
+    { ...reference, publicationRevision: 1, expectedRevision: 0, requestId: 'fixture_opening_follow' })).state.following, true);
+
+  const update = f.store.update.bind(f.store);
+  let failBeforeWrite = true, loseHideAck = true, loseReportAck = false;
+  f.store.update = async (key, change, options) => {
+    if (key === sourcePath && options?.beforeWrite && failBeforeWrite) {
+      failBeforeWrite = false;
+      throw new Error('fixture unavailable before Hide');
+    }
+    const saved = await update(key, change, options);
+    if (key === sourcePath && saved?.moderationReceipt === reportId && loseHideAck) {
+      loseHideAck = false;
+      throw new Error('fixture lost Hide acknowledgement');
+    }
+    if (key === path(reportId) && saved?.state === 'hidden' && loseReportAck) {
+      loseReportAck = false;
+      throw new Error('fixture lost decision acknowledgement');
+    }
+    return saved;
+  };
+  readStatus(await decide(app, reportId), 503);
+  assert.equal(failBeforeWrite, false);
+  assert.equal((await f.store.read(sourcePath)).published, true);
+  const beforeApply = await detail(app, reportId);
+  assert.deepEqual(readStatus(beforeApply), { report: reviewed });
+  assert.equal(beforeApply.headers.get(recoveryHeader), 'true');
+  readStatus(await finish('reporter'), 403);
+  readStatus(await finish(), 503);
+  assert.equal(loseHideAck, false);
+  const afterApply = await detail(app, reportId);
+  const hidden = { ...reviewed, state: 'hidden' };
+  assert.deepEqual(readStatus(afterApply), { report: hidden });
+  assert.equal(afterApply.headers.get(recoveryHeader), 'true');
+  readStatus(await app.call(intro + '/open', 'peer', reference), 404);
+  const ended = readStatus(await app.call(follows + '/state', 'peer', reference)).state;
+  assert.equal(ended.following, false);
+
+  const newer = await publish(app, 2, { introduction: 'A different published introduction.' });
+  const { reportId: laterReport } = readStatus(await submit(app, { ...submission(newer), requestId: 'fixture_submit_improved' })).report;
+  readStatus(await decide(app, laterReport), 409);
+  assert.equal(readStatus(await app.call(follows + '/follow', 'peer', { ...reference, publicationRevision: newer.revision,
+    expectedRevision: ended.revision, requestId: 'fixture_renewed_follow' })).state.following, true);
+  const { moderationReceipt, ...newerPoint } = await f.store.read(sourcePath);
+  assert.equal(moderationReceipt, reportId);
+  await f.grant({ ...activeGrant, revision: 2, active: false });
+  readStatus(await finish(), 403);
+  await f.store.write(grantPath(f.accounts.peer), activeGrant);
+  loseReportAck = true;
+  readStatus(await finish('peer'), 503);
+  assert.equal(loseReportAck, false);
+  const unsettled = await detail(app, reportId, 'peer');
+  assert.deepEqual(readStatus(unsettled), { report: hidden });
+  assert.equal(unsettled.headers.get(recoveryHeader), 'true');
+  const receipt = { report: { reportId, state: 'hidden' } };
+  assert.deepEqual(readStatus(await finish('peer')), receipt);
+  assert.deepEqual(await f.store.read(sourcePath), newerPoint);
+  const settled = await detail(app, reportId, 'peer');
+  assert.deepEqual(readStatus(settled), { report: hidden });
+  assert.equal(settled.headers.get(recoveryHeader), null);
+  assert.equal(readStatus(await app.call(follows + '/state', 'peer', reference)).state.following, true);
+
+  await f.grant({ ...activeGrant, revision: 3 });
+  assert.deepEqual(readStatus(await decide(app, reportId)), receipt);
+  readStatus(await decide(app, reportId, 'hide', 'different_decision'), 409);
+  assert.deepEqual(readStatus(await decide(app, laterReport, 'hide', 'fixture_hide_newer')),
+    { report: { reportId: laterReport, state: 'hidden' } });
+  assert.equal(readStatus(await app.call(follows + '/state', 'peer', reference)).state.following, false);
+});
+
 test('reporter erasure fences a Hide held before its canonical introduction CAS', async t => {
   let holdPath;
   const arrived = Promise.withResolvers(), release = Promise.withResolvers();
