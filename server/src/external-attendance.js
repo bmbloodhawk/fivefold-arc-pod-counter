@@ -1,11 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { externalAttendanceId } from './pod-plan-participation.js';
+import { externalAttendanceId, externalAttendanceInviteId } from './pod-plan-participation.js';
 import { attendanceFields as exact, attendanceVersion, captureAttendanceChange } from '../../client/pod-attendance-values.mjs';
 
 const base = '/api/community/external-attendance';
 const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
-const inviteId = value => typeof value === 'string' && /^meetup_invite_[a-f0-9]{64}$/.test(value);
 const liveMember = value => value?.kind === 'member' && value.status === 'active';
 const retainedSeat = seat => ['confirmed', 'held'].includes(seat?.state);
 const fail = (suffix, status) => Object.assign(new Error('This meetup invitation is unavailable.'), { code: 'EXTERNAL_ATTENDANCE_' + suffix, status });
@@ -18,6 +17,15 @@ const supported = new Map(Object.entries({
   GROUP_CONTENT_ATTENDANCE_FULL: 409, GROUP_CONTENT_LIMIT: 409, GROUP_CONTENT_ERASED: 409, GROUP_REGISTRY_CLOSED: 409,
 }));
 
+export async function readExternalAttendanceInvite(store, id) {
+  if (!externalAttendanceInviteId(id)) return null;
+  const row = await store.read('external-attendance-invites-v1/' + id + '.json');
+  return exact(row, ['accountId', 'hostAccountId', 'podId', 'planId', 'active']) && account(row.accountId)
+    && account(row.hostAccountId) && row.hostAccountId !== row.accountId && typeof row.active === 'boolean'
+    && typeof row.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(row.podId)
+    && typeof row.planId === 'string' && /^plan_[a-f0-9]{64}$/.test(row.planId) ? row : null;
+}
+
 class ExternalAttendance {
   constructor({ accountHistory, subjects, competitions, registry }) {
     this.history = accountHistory; this.subjects = subjects; this.competitions = competitions; this.registry = registry;
@@ -25,10 +33,8 @@ class ExternalAttendance {
   }
   allowsSubject(subject) { return this.subjects.has(subject); }
   async #invite(id, owner) {
-    const row = await this.history.store.read('external-attendance-invites-v1/' + id + '.json');
-    if (!exact(row, ['accountId', 'hostAccountId', 'podId', 'planId', 'active']) || row.accountId !== owner
-      || !account(row.hostAccountId) || row.hostAccountId === owner || typeof row.active !== 'boolean'
-      || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(row.podId) || !/^plan_[a-f0-9]{64}$/.test(row.planId)) throw missing();
+    const row = await readExternalAttendanceInvite(this.history.store, id);
+    if (row?.accountId !== owner) throw missing();
     return row;
   }
   async #observe(found, invite, owner) {
@@ -44,7 +50,7 @@ class ExternalAttendance {
   }
   async handle(subject, target, input, mutation) {
     const { inviteId: id, ...intent } = input ?? {};
-    if (!inviteId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
+    if (!externalAttendanceInviteId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
     let change;
     try {
       if (mutation) change = captureAttendanceChange(intent);
@@ -58,17 +64,18 @@ class ExternalAttendance {
         || found.entry.content.status !== 'scheduled') throw missing();
       let authority = await this.#observe(found, invite, owner), state = await this.registry.readPlanAttendance(found, authority, owner);
       const matches = async ({ version, hostId, hostIdentity }, seat) => {
-        const current = await this.#observe(found, invite, owner);
         const grant = await this.#invite(id, owner);
         if (!isDeepStrictEqual({ ...grant, active: invite.active }, invite)) throw missing();
         if (!grant.active && !retainedSeat(seat) && change?.operation !== 'withdraw') throw missing();
         if (!grant.active && change?.operation === 'request') throw missing();
+        const current = await this.#observe(found, invite, owner);
         return version === current.version && hostId === current.hostId && hostIdentity === current.hostIdentity;
       };
       const before = state.projection.mySeat;
-      if (!invite.active && (change?.operation === 'request' || !retainedSeat(before) && !(change?.operation === 'withdraw' && ['requested', 'stale'].includes(before?.state)))) throw missing();
+      const withdrawing = change?.operation === 'withdraw' && ['requested', 'stale', 'withdrawn'].includes(before?.state);
+      if (!invite.active && (change?.operation === 'request' || !retainedSeat(before) && !withdrawing)) throw missing();
       if (change) {
-        await this.registry.changePlanAttendance(found, authority, change, owner, async () => {
+        await this.registry.changePlanAttendance(found, { ...authority, inviteId: id }, change, owner, async () => {
           if (!await matches(authority, before)) throw conflict();
         });
         authority = await this.#observe(found, invite, owner);

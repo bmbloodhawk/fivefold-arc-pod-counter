@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 
 export const externalAttendanceId = (account, planId) =>
   'external_' + createHash('sha256').update(JSON.stringify([account, planId])).digest('hex');
+export const externalAttendanceInviteId = value => typeof value === 'string' && /^meetup_invite_[a-f0-9]{64}$/.test(value);
 
 // Private meetup metadata only. Public content and its digest never include it.
 export const closedInvitationUpdate = Symbol('closed invitation Update');

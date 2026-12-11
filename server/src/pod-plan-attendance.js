@@ -1,6 +1,7 @@
 import { attendanceFields as exact, attendanceMember as member, attendanceVersion as version, attendanceSlots as slotLimit,
   attendanceCapacity, attendancePositive as positive, attendanceLogistics as logistics, attendanceStates,
   attendanceExternal as external, attendanceParticipant } from '../../client/pod-attendance-values.mjs';
+import { externalAttendanceInviteId } from './pod-plan-participation.js';
 
 // Private sibling of invitation participation. The canonical meetup CAS owns both.
 export function createPlanAttendance({ hash, participants, corrupt, conflict, erased, full, capacityFull, denied }) {
@@ -32,9 +33,10 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
   function slot(raw, id, settings) {
     if (exact(raw, ['state', 'version']) && raw.state === 'erased' && version(raw.version)) return raw;
     const accountBound = Object.hasOwn(raw ?? {}, 'externalId');
-    if (!settings || !exact(raw, [...(accountBound ? ['externalId'] : ['memberId', 'epoch']), 'binding', 'state', 'version', 'termsRevision', 'last'])
+    if (!settings || !exact(raw, [...(accountBound ? ['externalId', 'inviteId'] : ['memberId', 'epoch']), 'binding', 'state', 'version', 'termsRevision', 'last'])
       || key(seatId(raw)) !== id
-      || !(accountBound ? external(raw.externalId) : member(raw.memberId) && raw.memberId !== settings.hostId && version(raw.epoch))
+      || !(accountBound ? external(raw.externalId) && externalAttendanceInviteId(raw.inviteId)
+        : member(raw.memberId) && raw.memberId !== settings.hostId && version(raw.epoch))
       || !attendanceStates.includes(raw.state) || !positive(raw.version) || !positive(raw.termsRevision)
       || raw.termsRevision > settings.termsRevision || (raw.state === 'confirmed' && raw.termsRevision !== settings.termsRevision)
       || !receipt(raw.last) || raw.last.version > raw.version) throw corrupt();
@@ -105,7 +107,9 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     const previous = configure ? settings : value.slots[key(selected)];
     if (previous?.state === 'erased') throw erased();
     if (!configure && !settings) throw conflict();
-    const fingerprint = hash({ ...input, selected, epoch: authority.members.get(selected) });
+    const inviteId = operation === 'request' ? authority.inviteId ?? previous?.inviteId : previous?.inviteId;
+    if (accountBound && !externalAttendanceInviteId(inviteId)) throw denied();
+    const fingerprint = hash({ ...input, selected, epoch: authority.members.get(selected), ...(accountBound ? { inviteId } : {}) });
     if (previous?.last?.requestId === requestId) {
       if (previous.last.fingerprint !== fingerprint || previous.last.version !== previous.version
         || settings.termsRevision !== previous.last.termsRevision) throw conflict();
@@ -134,7 +138,7 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     if (!token || previous && !participants.sameBinding(previous.binding, token)) throw conflict();
     const states = { request: 'requested', confirm: 'confirmed', withdraw: 'withdrawn', reconfirm: 'confirmed' };
     return { ...value, authorityVersion: authority.version, slots: { ...value.slots, [key(selected)]: {
-      ...(accountBound ? { externalId: selected } : { memberId: selected, epoch }), binding: token,
+      ...(accountBound ? { externalId: selected, inviteId } : { memberId: selected, epoch }), binding: token,
       state: states[operation], version: next, termsRevision, last } } };
   }
   function erase(value, id, token) {

@@ -169,13 +169,22 @@ test('invited attendance shares member capacity and deduplicates a later member,
   const externalRow = review.requests.find(row => row.externalId);
   assert.equal(review.requests.length, 2);
   assert.deepEqual(Object.keys(externalRow).sort(), ['externalId', 'version']);
-  const approved = (await groups.changeAttendance('alice', f.accounts.alice, { ...host,
-    operation: 'confirm', termsRevision: 1, expectedVersion: externalRow.version, requestId: 'approve_external_seat', externalId: externalRow.externalId })).data;
+  const approve = { ...host, operation: 'confirm', termsRevision: 1, expectedVersion: externalRow.version,
+    requestId: 'approve_external_seat', externalId: externalRow.externalId };
+  await f.store.write(invitePath, { ...invitation, active: false });
+  await assert.rejects(groups.changeAttendance('alice', f.accounts.alice, approve), error => [403, 409].includes(error.status));
+  await assert.rejects(own(), { code: 'EXTERNAL_ATTENDANCE_UNAVAILABLE' });
+  assert.equal((await a.state('alice')).occupied, 0);
+  await f.store.write(invitePath, { ...invitation, planId: 'plan_' + 'b'.repeat(64) });
+  await assert.rejects(groups.changeAttendance('alice', f.accounts.alice, approve), error => [403, 409].includes(error.status));
+  await f.store.write(invitePath, invitation);
+  const approved = (await groups.changeAttendance('alice', f.accounts.alice, approve)).data;
   assert.equal(approved.occupied, 1);
   await assert.rejects(a.change('alice', 'confirm', 1, 1, { memberId: (await f.member('bob')).id }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
+  await f.store.write(invitePath, { ...invitation, active: false });
+  assert.deepEqual((await groups.changeAttendance('alice', f.accounts.alice, approve)).data, approved);
   assert.equal((await own()).logistics, logistics);
   await a.edit(1, { startsAt: meeting.startsAt + 1000 });
-  await f.store.write(invitePath, { ...invitation, active: false });
   const held = await own();
   assert.equal(held.seat.state, 'held');
   assert.equal(held.logistics, null);
@@ -185,6 +194,11 @@ test('invited attendance shares member capacity and deduplicates a later member,
   const owned = (await exporter.exportPage('outsider', guest)).data.entries;
   assert.deepEqual(owned, [{ kind: 'plan-participation', podId: f.pod.id, planId: f.plan.id, externalId: externalRow.externalId,
     attendance: { state: 'confirmed', version: 4, termsRevision: 2 } }]);
+  const withdraw = { inviteId, operation: 'withdraw', expectedVersion: 4, termsRevision: 2, requestId: 'withdraw_external_seat' };
+  const withdrawn = await own(withdraw, true);
+  assert.deepEqual(withdrawn.seat, { state: 'withdrawn', version: 5 });
+  assert.deepEqual(await own(withdraw, true), withdrawn);
+  await assert.rejects(own({ ...withdraw, requestId: 'new_external_withdrawal', expectedVersion: 5 }, true), { code: 'GROUP_CONTENT_CONFLICT' });
   let erased = false;
   for (let step = 0; step < 32 && !erased; step++) erased = (await f.registry.eraseAuthor(guest)).erased;
   assert.equal(erased, true);

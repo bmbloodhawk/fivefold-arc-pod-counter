@@ -1,4 +1,5 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { readExternalAttendanceInvite } from './external-attendance.js';
 import { captureMemberLive } from './pod-group-registry.js';
 import { closedInvitationUpdate } from './pod-plan-participation.js';
 import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
@@ -413,7 +414,11 @@ export class PodGroupService {
         if (!sameMember(host, initial.scope.members[host?.id]) || !action.externalId && !sameMember(selected, initial.scope.members[selected?.id])
           || ['confirm', 'configure'].includes(action.operation) !== (owner === found.scope.ownerId)) throw denied();
         await this.#challengeIdentities(selected ? [host.identityId, selected.identityId] : [host.identityId]);
-        await this.registry.changePlanAttendance(found, authority, action, owner, async participant => {
+        await this.registry.changePlanAttendance(found, authority, action, owner, async (participant, inviteId) => {
+          if (inviteId) {
+            const grant = await readExternalAttendanceInvite(this.accountHistory.store, inviteId);
+            if (!grant?.active || grant.accountId !== participant || grant.hostAccountId !== owner || grant.podId !== podId || grant.planId !== planId) return false;
+          }
           if (action.externalId && await this.accountHistory.isAccountAvailable(participant) !== true) throw denied();
           if (!sameAuthority(authority, await observe(owner))) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
         });

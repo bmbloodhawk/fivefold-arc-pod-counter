@@ -1317,9 +1317,13 @@ export class PodGroupRegistry {
         binding = slot.binding;
       }
       return this.#withParticipant(proof, async () => {
-        await observe(proof.recipientScope?.ownerId);
+        // Exact replay of an already confirmed seat has no pending invitation
+        // to authorize. The point's terms and receipt still decide that retry.
+        const pendingInvite = change.externalId && slot?.state === 'requested' ? slot.inviteId : undefined;
+        const verify = () => observe(proof.recipientScope?.ownerId, pendingInvite);
+        if (await verify() === false) throw closed();
         return this.#point.changePlanAttendance(input, placement, authority, change, binding,
-          attendanceExternal(authority.viewerId) || change.externalId ? () => observe(proof.recipientScope?.ownerId) : undefined);
+          attendanceExternal(authority.viewerId) || change.externalId ? verify : undefined);
       });
     });
   }

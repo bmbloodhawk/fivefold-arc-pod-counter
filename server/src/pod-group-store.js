@@ -24,12 +24,13 @@ const erased = () => new GroupError('ERASED', 409, 'That group content was remov
 const unavailable = () => new GroupError('UNAVAILABLE', 404, 'That group content is unavailable.');
 const corrupt = () => new GroupError('STORAGE', 503, 'Group content could not be saved or read safely.');
 const full = () => new GroupError('LIMIT', 409, 'That group content reached its revision storage limit.');
+const attendanceDenied = () => new GroupError('ATTENDANCE_ACCESS', 403, 'You cannot make that attendance change.');
 const io = async operation => { try { return await operation(); } catch (error) { throw error instanceof GroupError ? error : corrupt(); } };
 const tombstone = () => ({ schemaVersion: 1, state: 'erased' });
 const participants = createPlanParticipation({ hash, invalid, conflict, erased, corrupt, full });
 const attendance = createPlanAttendance({ hash, participants, corrupt, conflict, erased, full,
   capacityFull: () => new GroupError('ATTENDANCE_FULL', 409, 'There are no seats available at that capacity.'),
-  denied: () => new GroupError('ATTENDANCE_ACCESS', 403, 'You cannot make that attendance change.') });
+  denied: attendanceDenied });
 const rootId = value => typeof value === 'string' && /^(?:post|message|plan)_[a-f0-9]{64}$/.test(value);
 
 function checkedScope(input) {
@@ -811,7 +812,9 @@ export class PodGroupStore {
       if (change) attendance.checkHost(plan, authority);
       const next = change ? attendance.apply(reconciled, authority, change, binding) : reconciled;
       return next === stored ? current : { ...plan, attendance: next };
-    }, raw => this.#publishedPlan(raw, input, fixed.key), beforeWrite);
+    }, raw => this.#publishedPlan(raw, input, fixed.key), beforeWrite && (async () => {
+      if (await beforeWrite() === false) throw attendanceDenied();
+    }));
     await this.#planLocator(input, fixed);
     return saved;
   }
