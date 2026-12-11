@@ -56,8 +56,12 @@ test('native Nearby location is confined to explicitly opted-in loopback TEST ap
     try {
       assert.equal(await check('/', policy), 200);
       assert.equal(await check('/index.html', policy), 200);
+      assert.equal(await check('/', policy, { headers: { 'sec-fetch-dest': 'empty' } }), 200);
       assert.equal(await check('/index.html', deny, { navigation: false }), 200);
+      assert.equal(await check('/index.html', deny, { headers: { 'sec-fetch-mode': 'cors', 'sec-fetch-dest': 'empty' } }), 200);
+      assert.equal(await check('/index.html', deny, { headers: { 'sec-fetch-dest': 'iframe' } }), 200);
       assert.equal(await check('/index.html?appearance-preview=1', deny), 200);
+      assert.equal(await check('/index.html?appearance-preview=1', deny, { headers: { 'sec-fetch-dest': 'empty' } }), 200);
       assert.equal(await check('/index.html?appearance-review=1', deny), 200);
       assert.equal(await check('/terms.html', deny), 200);
       assert.equal(await check('/sw.js', deny), 200);

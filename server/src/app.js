@@ -3270,10 +3270,11 @@ export function createRealtimeServer(options = {}) {
       }
       if (req.method === "GET" && url.pathname === "/feedback" && await serveStatic(res, staticDir, "/feedback.html")) return;
       if (req.method === "GET" && !url.pathname.startsWith("/api/")) {
-        // A worker precache fetch must keep the deny policy, including when its
-        // canonical cached shell later serves an offline preview.
+        // Worker-forwarded navigations may have an empty destination, while
+        // worker precache requests use CORS mode and keep the deny policy.
+        const fetchDestination = req.headers['sec-fetch-dest'];
         const allowNearbyLocation = localNearbyLocationFixture && (req.url === '/' || req.url === '/index.html')
-          && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
+          && req.headers['sec-fetch-mode'] === 'navigate' && (fetchDestination === 'document' || fetchDestination === 'empty');
         if (await serveStatic(res, staticDir, url.pathname, allowNearbyLocation)) return;
       }
       return json(res, 404, errorBody("NOT_FOUND", "Endpoint not found"));
