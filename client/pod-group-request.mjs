@@ -1,6 +1,6 @@
 import { captureGameStory, capturePodStoryIntent, validateGameStorySources, validatePersonalMomentSources } from './pod-game-story.mjs?v=4';
 import { captureDeckNotePage, validateDeckNotePage } from './deck-field-note-values.mjs?v=1';
-import { attendanceFields, captureAttendanceChange, validateAttendanceResult } from './pod-attendance-values.mjs?v=1';
+import { attendanceFields, captureAttendanceChange, validateAttendanceResult } from './pod-attendance-values.mjs?v=2';
 import { isPodReportReason, validatePodReportResult } from './pod-report-values.mjs?v=1';
 
 const messages = {
@@ -86,7 +86,7 @@ function capture(podId, target, operation, id, input) {
     if (!entryKey(id) || !id.startsWith('plan_')) throw invalid();
     const change = operation === 'changeAttendance';
     if (!change && !attendanceFields(input, [])) throw invalid();
-    payload = change ? captureAttendanceChange(input) : {};
+    payload = { ...(change ? captureAttendanceChange(input) : {}), externalAttendance: true };
     path = '/plans/' + id + '/attendance/' + (change ? 'change' : 'state');
   } else if (operation === 'blockMeetupInvitations') {
     if (!entryKey(id) || !id.startsWith('plan_') || !fields(input, ['planRevision']) || !revision(input.planRevision)) throw invalid();

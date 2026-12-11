@@ -22,7 +22,7 @@ import { podToPlayerChallengeKind, challengeLifecyclePod } from './pod-to-player
 import { podToPlayerHandoffKind, capturePodToPlayerHandoff, capturePodToPlayerHandoffAttempt, podToPlayerContactKind,
   capturePodToPlayerConsentReference, capturePodToPlayerConsentIdentity, capturePodToPlayerConsentAttempt, podToPlayerConsentReferences } from './pod-to-player-contact-values.js';
 import { PodToPlayerContactStore } from './pod-to-player-contact-store.js';
-import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
+import { attendanceCapacity, attendancePositive, attendanceLogistics, attendanceStates, attendanceExternal, attendanceParticipant } from '../../client/pod-attendance-values.mjs';
 import { captureStoryIntent, capturePublicStory, selectedStorySource } from './pod-game-story.js';
 import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
 import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
@@ -334,7 +334,7 @@ function participantEntry(value, entry) {
       || !attendancePositive(entry.version) || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128)
     || seat && (!exact(entry.attendance, ['state', 'version', 'termsRevision']) || !attendanceStates.includes(entry.attendance.state)
       || !attendancePositive(entry.attendance.version) || !attendancePositive(entry.attendance.termsRevision))) throw corrupt();
-  return { kind: value.kind, podId: value.podId, planId: value.planId, memberId: value.memberId,
+  return { kind: value.kind, podId: value.podId, planId: value.planId, ...attendanceParticipant(value),
     ...(own ? { state: entry.state, version: entry.version, planRevision: entry.planRevision } : {}),
     ...(seat ? { attendance: { ...entry.attendance } } : {}) };
 }
@@ -1259,7 +1259,8 @@ export class PodGroupRegistry {
     if (!before || before.state !== 'active' || !before.buckets[part]) throw closed();
     const row = await this.#bucket(key, part), literal = row?.refs?.[token.referenceId];
     if (!literal || literal.state === 'erased' || literal.kind !== 'plan-participation' || literal.planId !== value.planId
-      || literal.memberId !== value.memberId || literal.podId !== key || !participation.sameBinding(participation.ownerBinding(literal), token)) throw closed();
+      || literal.memberId !== value.memberId || literal.externalId !== value.externalId
+      || literal.podId !== key || !participation.sameBinding(participation.ownerBinding(literal), token)) throw closed();
     await this.#assertBoth(literal); return literal;
   }
   async #withParticipant(proof, operation) {
@@ -1292,41 +1293,48 @@ export class PodGroupRegistry {
     return this.#withBoth(planScope, () => run(input, placement));
   }
   async changePlanAttendance(found, authority, change, requester, observe) {
+    authority = { ...authority, viewerActorKey: participation.actorKey(requester) };
     return this.#withAttendance(found, async (input, placement) => {
       const point = await this.#point.inspectPlanAttendance(input, placement);
-      const selected = change.operation === 'confirm' ? change.memberId : authority.viewerId;
+      const slot = change.operation === 'confirm' ? point.attendance?.slots[participation.key(change.externalId ?? change.memberId)]
+        : this.#point.ownAttendanceSlot(point, authority);
       const proof = { planScope: found.scope, placement };
       let binding;
       if (change.operation === 'request') {
         const projected = this.#point.projectPlanAttendance(point, input.podId, authority);
         if (projected.status !== 'open' || projected.isHost) throw closed();
-        proof.recipientScope = participation.owned({ ...input, kind: 'plan-participation', memberId: selected, ownerId: requester });
-        await this.register(proof.recipientScope);
-        binding = participation.ownerBinding(proof.recipientScope);
-      } else if (change.operation !== 'configure') {
-        const slot = point.attendance?.slots[participation.key(selected)];
+        if (!slot) {
+          const participant = attendanceExternal(authority.viewerId) ? { externalId: authority.viewerId } : { memberId: authority.viewerId };
+          proof.recipientScope = participation.owned({ ...input, kind: 'plan-participation', ...participant, ownerId: requester });
+          await this.register(proof.recipientScope);
+          binding = participation.ownerBinding(proof.recipientScope);
+        }
+      }
+      if (change.operation !== 'configure' && !binding) {
         if (!slot || slot.state === 'erased') throw closed();
-        proof.recipientScope = await this.#participantScope({ ...input, memberId: selected }, slot.binding);
+        proof.recipientScope = await this.#participantScope({ ...input, ...attendanceParticipant(slot) }, slot.binding);
         if (change.operation !== 'confirm' && requester !== proof.recipientScope.ownerId) throw closed();
         binding = slot.binding;
       }
       return this.#withParticipant(proof, async () => {
-        await observe();
-        return this.#point.changePlanAttendance(input, placement, authority, change, binding);
+        await observe(proof.recipientScope?.ownerId);
+        return this.#point.changePlanAttendance(input, placement, authority, change, binding,
+          attendanceExternal(authority.viewerId) || change.externalId ? () => observe(proof.recipientScope?.ownerId) : undefined);
       });
     });
   }
   async readPlanAttendance(found, authority, requester) {
+    authority = { ...authority, viewerActorKey: participation.actorKey(requester) };
     return this.#withAttendance(found, async (input, placement) => {
       let point = await this.#point.inspectPlanAttendance(input, placement);
       if (this.#point.needsPlanAttendanceReconciliation(point, authority)) {
         point = await this.#point.changePlanAttendance(input, placement, authority);
       }
       const projection = this.#point.projectPlanAttendance(point, input.podId, authority);
-      const own = point.attendance?.slots[participation.key(authority.viewerId)];
+      const own = this.#point.ownAttendanceSlot(point, authority);
       let recipientScope;
       if (own && own.state !== 'erased' && projection.mySeat && projection.mySeat.state !== 'none') {
-        recipientScope = await this.#participantScope({ ...input, memberId: authority.viewerId }, own.binding);
+        recipientScope = await this.#participantScope({ ...input, ...attendanceParticipant(own) }, own.binding);
         if (recipientScope.ownerId !== requester) throw closed();
       }
       return { projection, revision: point.revision, digest: hash(point.attendance ?? null), recipientScope };

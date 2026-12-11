@@ -1,0 +1,125 @@
+import { isDeepStrictEqual } from 'node:util';
+import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { externalAttendanceId } from './pod-plan-participation.js';
+import { attendanceFields as exact, attendanceVersion, captureAttendanceChange } from '../../client/pod-attendance-values.mjs';
+
+const base = '/api/community/external-attendance';
+const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+const inviteId = value => typeof value === 'string' && /^meetup_invite_[a-f0-9]{64}$/.test(value);
+const liveMember = value => value?.kind === 'member' && value.status === 'active';
+const retainedSeat = seat => ['confirmed', 'held'].includes(seat?.state);
+const fail = (suffix, status) => Object.assign(new Error('This meetup invitation is unavailable.'), { code: 'EXTERNAL_ATTENDANCE_' + suffix, status });
+const invalid = () => fail('INPUT', 400), missing = () => fail('UNAVAILABLE', 404), conflict = () => fail('CONFLICT', 409);
+const supported = new Map(Object.entries({
+  EXTERNAL_ATTENDANCE_INPUT: 400, EXTERNAL_ATTENDANCE_UNAVAILABLE: 404, EXTERNAL_ATTENDANCE_CONFLICT: 409,
+  ACCOUNT_INPUT: 400, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_UNAVAILABLE: 503,
+  INVALID_JSON: 400, BODY_TOO_LARGE: 413, COMPETITION_ACCESS: 403, IDENTITY_CLOSED: 403, COMPETITION_NOT_FOUND: 404, POD_DELETED: 404,
+  GROUP_CONTENT_ATTENDANCE_ACCESS: 403, GROUP_CONTENT_UNAVAILABLE: 404, GROUP_CONTENT_CONFLICT: 409,
+  GROUP_CONTENT_ATTENDANCE_FULL: 409, GROUP_CONTENT_LIMIT: 409, GROUP_CONTENT_ERASED: 409, GROUP_REGISTRY_CLOSED: 409,
+}));
+
+class ExternalAttendance {
+  constructor({ accountHistory, subjects, competitions, registry }) {
+    this.history = accountHistory; this.subjects = subjects; this.competitions = competitions; this.registry = registry;
+    this.authority = new ExistingAccountAuthority({ accountHistory });
+  }
+  allowsSubject(subject) { return this.subjects.has(subject); }
+  async #invite(id, owner) {
+    const row = await this.history.store.read('external-attendance-invites-v1/' + id + '.json');
+    if (!exact(row, ['accountId', 'hostAccountId', 'podId', 'planId', 'active']) || row.accountId !== owner
+      || !account(row.hostAccountId) || row.hostAccountId === owner || typeof row.active !== 'boolean'
+      || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(row.podId) || !/^plan_[a-f0-9]{64}$/.test(row.planId)) throw missing();
+    return row;
+  }
+  async #observe(found, invite, owner) {
+    const hostIdentity = await this.competitions.identity(invite.hostAccountId);
+    const scope = await this.competitions.observeScope('pod', invite.podId), bound = found.attendanceHost;
+    const host = scope.members[bound.id];
+    if (!liveMember(host) || host.identityId !== hostIdentity || (host.membershipRevision ?? 0) !== bound.epoch
+      || !attendanceVersion(scope.version) || await this.history.isAccountAvailable(invite.hostAccountId) !== true
+      || await this.history.isAccountAvailable(owner) !== true || await this.competitions.identity(invite.hostAccountId) !== hostIdentity) throw missing();
+    const members = new Map(Object.values(scope.members).filter(liveMember).map(member => [member.id, member.membershipRevision ?? 0]));
+    if (![...members.values()].every(attendanceVersion)) throw missing();
+    return { version: scope.version, hostId: host.id, hostIdentity, viewerId: externalAttendanceId(owner, invite.planId), members, externalEnabled: true };
+  }
+  async handle(subject, target, input, mutation) {
+    const { inviteId: id, ...intent } = input ?? {};
+    if (!inviteId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
+    let change;
+    try {
+      if (mutation) change = captureAttendanceChange(intent);
+      if (mutation ? !['request', 'withdraw', 'reconfirm'].includes(change.operation) : !exact(input, ['inviteId'])) throw invalid();
+    } catch { throw invalid(); }
+    const result = await this.authority.run(subject, target, {}, async owner => {
+      if (this.subjects.get(subject) !== owner) throw missing();
+      const invite = await this.#invite(id, owner);
+      const found = await this.registry.resolvePublished(invite.podId, invite.planId, undefined, true);
+      if (!found?.attendanceHost || found.scope.kind !== 'meetup' || found.scope.ownerId !== invite.hostAccountId
+        || found.entry.content.status !== 'scheduled') throw missing();
+      let authority = await this.#observe(found, invite, owner), state = await this.registry.readPlanAttendance(found, authority, owner);
+      const matches = async ({ version, hostId, hostIdentity }, seat) => {
+        const current = await this.#observe(found, invite, owner);
+        const grant = await this.#invite(id, owner);
+        if (!isDeepStrictEqual({ ...grant, active: invite.active }, invite)) throw missing();
+        if (!grant.active && !retainedSeat(seat) && change?.operation !== 'withdraw') throw missing();
+        if (!grant.active && change?.operation === 'request') throw missing();
+        return version === current.version && hostId === current.hostId && hostIdentity === current.hostIdentity;
+      };
+      const before = state.projection.mySeat;
+      if (!invite.active && (change?.operation === 'request' || !retainedSeat(before) && !(change?.operation === 'withdraw' && ['requested', 'stale'].includes(before?.state)))) throw missing();
+      if (change) {
+        await this.registry.changePlanAttendance(found, authority, change, owner, async () => {
+          if (!await matches(authority, before)) throw conflict();
+        });
+        authority = await this.#observe(found, invite, owner);
+        state = await this.registry.readPlanAttendance(found, authority, owner);
+      }
+      const { projection, revision } = state;
+      if (revision !== found.entry.revision || projection.status === 'closed' || projection.isHost) throw conflict();
+      const { title, startsAt, timeZone } = found.entry.content;
+      return { data: { meetup: { title, startsAt, timeZone, revision }, status: projection.status,
+        termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: projection.logistics },
+      release: () => this.registry.confirmPlanAttendance(found, state, () => matches(authority, change?.operation === 'withdraw' ? before : projection.mySeat)) };
+    });
+    if (!await result.data.release()) throw conflict();
+    return { targetAccountId: result.accountId, data: result.data.data };
+  }
+}
+
+export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled }) {
+  if (appEnv !== 'test' || !enabled || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
+    || !manifest.accounts.length || manifest.accounts.length > 50 || typeof accountHistory?.store?.read !== 'function') return null;
+  const subjects = new Map(), accounts = new Set();
+  for (const row of manifest.accounts) {
+    if (!exact(row, ['providerSubject', 'accountId']) || typeof row.providerSubject !== 'string' || !row.providerSubject.trim()
+      || row.providerSubject.length > 128 || /[\p{Cc}\p{Cf}]/u.test(row.providerSubject) || !account(row.accountId)
+      || subjects.has(row.providerSubject) || accounts.has(row.accountId)) return null;
+    subjects.set(row.providerSubject, row.accountId); accounts.add(row.accountId);
+  }
+  return new ExternalAttendance({ accountHistory, subjects, competitions, registry });
+}
+
+export async function externalAttendanceRoute({ req, url, service, verifySubject, readBody, admit }) {
+  const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
+  const error = (status, code) => reply(status, { error: { code, message: 'This meetup invitation is unavailable.' } });
+  if (!service) return error(404, 'EXTERNAL_ATTENDANCE_DISABLED');
+  const capability = req.method === 'GET' && url.pathname === base + '/capability';
+  const open = req.method === 'POST' && url.pathname === base + '/open';
+  const change = req.method === 'POST' && url.pathname === base + '/change';
+  if (req.url !== url.pathname || !capability && !open && !change) return error(404, 'EXTERNAL_ATTENDANCE_DISABLED');
+  if (req.headers['x-event-token'] !== undefined || req.headers['x-event-viewer-token'] !== undefined) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
+  if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)) return error(400, 'EXTERNAL_ATTENDANCE_INPUT');
+  if (!capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? '')) return error(415, 'EXTERNAL_ATTENDANCE_INPUT');
+  try {
+    const subject = await verifySubject(req);
+    if (typeof subject !== 'string' || !subject.trim()) return error(401, 'ACCOUNT_AUTH_REQUIRED');
+    if (!service.allowsSubject(subject)) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
+    if (!admit({ subject, operation: change ? 'changeAttendance' : 'open' })) return error(429, 'EXTERNAL_ATTENDANCE_RATE_LIMIT');
+    if (capability) return reply(200, { enabled: true, syntheticOnly: true });
+    return reply(200, await service.handle(subject, req.headers['x-account-target'], await readBody(1024), change));
+  } catch (cause) {
+    if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
+    const status = supported.get(cause?.code);
+    return status ? error(status, cause.code) : error(503, 'EXTERNAL_ATTENDANCE_STORAGE');
+  }
+}

@@ -1,5 +1,5 @@
 import { COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=5';
-import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge } from './pod-group-request.mjs?v=23';
+import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge } from './pod-group-request.mjs?v=24';
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
   UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',

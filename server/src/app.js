@@ -10,6 +10,7 @@ import { competitionRoute } from './competition-http.js';
 import { createStoreReferences } from './store-reference-service.js';
 import { storeReferenceRoute } from './store-reference-http.js';
 import { podGroupRoute } from './pod-group-http.js';
+import { createExternalAttendance, externalAttendanceRoute } from './external-attendance.js';
 import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
 import { COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
 import { CommunityFriendlyChallengeDelivery } from './community-friendly-challenge-delivery.js';
@@ -2424,10 +2425,12 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+  const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, manifest: options.externalAttendanceTestManifest,
+    accountHistory, competitions, registry });
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
     replyDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
-    invitationBlocks, gameStories, deckNotes, publishRemoval: event => podLive.publish(event) }) : null;
+    invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), publishRemoval: event => podLive.publish(event) }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
     groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);
@@ -2438,6 +2441,7 @@ export function createRealtimeServer(options = {}) {
   const admitPrivateFollows = createPodConversationAdmission(options.now);
   const admitPublicComePlay = createPodConversationAdmission(options.now);
   const admitPlayingNow = createPodConversationAdmission(options.now);
+  const admitExternalAttendance = createPodConversationAdmission(options.now);
   const admitIntroductionReports = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
@@ -2560,6 +2564,11 @@ export function createRealtimeServer(options = {}) {
         res.setHeader("content-security-policy", "frame-ancestors 'self'");
       }
       const connectionId = req.headers["x-connection-id"];
+      if (url.pathname.startsWith('/api/community/external-attendance') || req.url.startsWith('/api/community/external-attendance')) {
+        const attendance = await externalAttendanceRoute({ req, url, service: externalAttendance, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitExternalAttendance });
+        return json(res, attendance.status, attendance.data, attendance.headers);
+      }
       if (url.pathname.startsWith('/api/community/introduction-reports') || req.url.startsWith('/api/community/introduction-reports')) {
         const report = await publicIntroductionReportRoute({ req, url, service: introductionReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitIntroductionReports });

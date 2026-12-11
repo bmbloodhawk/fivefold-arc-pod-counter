@@ -1,5 +1,6 @@
 import { attendanceFields as exact, attendanceMember as member, attendanceVersion as version, attendanceSlots as slotLimit,
-  attendanceCapacity, attendancePositive as positive, attendanceLogistics as logistics, attendanceStates } from '../../client/pod-attendance-values.mjs';
+  attendanceCapacity, attendancePositive as positive, attendanceLogistics as logistics, attendanceStates,
+  attendanceExternal as external, attendanceParticipant } from '../../client/pod-attendance-values.mjs';
 
 // Private sibling of invitation participation. The canonical meetup CAS owns both.
 export function createPlanAttendance({ hash, participants, corrupt, conflict, erased, full, capacityFull, denied }) {
@@ -11,6 +12,14 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     && typeof value.fingerprint === 'string' && /^[a-f0-9]{64}$/.test(value.fingerprint) && positive(value.version) && positive(value.termsRevision);
   const empty = () => ({ settings: null, authorityVersion: 0, slots: {} });
   const current = (authority, memberId, epoch) => authority.members.get(memberId) === epoch;
+  const currentSlot = (authority, seat) => !!seat.externalId || current(authority, seat.memberId, seat.epoch);
+  const seatId = seat => seat.externalId ?? seat.memberId;
+  function ownSeat(slots, authority) {
+    const exactSeat = slots[key(authority.viewerId)];
+    if (exactSeat?.state === 'erased' || exactSeat && currentSlot(authority, exactSeat)) return exactSeat;
+    return Object.values(slots).find(seat => authority.viewerActorKey && seat.binding?.actorKey === authority.viewerActorKey
+      && currentSlot(authority, seat)) ?? exactSeat;
+  }
   function captureHost(input) {
     if (!exact(input, ['id', 'epoch']) || !member(input.id) || !version(input.epoch)) throw corrupt();
     return { id: input.id, epoch: input.epoch };
@@ -22,8 +31,10 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
   }
   function slot(raw, id, settings) {
     if (exact(raw, ['state', 'version']) && raw.state === 'erased' && version(raw.version)) return raw;
-    if (!settings || !exact(raw, ['memberId', 'epoch', 'binding', 'state', 'version', 'termsRevision', 'last'])
-      || !member(raw.memberId) || key(raw.memberId) !== id || raw.memberId === settings.hostId || !version(raw.epoch)
+    const accountBound = Object.hasOwn(raw ?? {}, 'externalId');
+    if (!settings || !exact(raw, [...(accountBound ? ['externalId'] : ['memberId', 'epoch']), 'binding', 'state', 'version', 'termsRevision', 'last'])
+      || key(seatId(raw)) !== id
+      || !(accountBound ? external(raw.externalId) : member(raw.memberId) && raw.memberId !== settings.hostId && version(raw.epoch))
       || !attendanceStates.includes(raw.state) || !positive(raw.version) || !positive(raw.termsRevision)
       || raw.termsRevision > settings.termsRevision || (raw.state === 'confirmed' && raw.termsRevision !== settings.termsRevision)
       || !receipt(raw.last) || raw.last.version > raw.version) throw corrupt();
@@ -71,7 +82,7 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
       settings = { ...settings, closed: true };
     }
     for (const [id, slot] of Object.entries(value.slots)) {
-      if (!['erased', 'departed', 'withdrawn'].includes(slot.state) && !current(authority, slot.memberId, slot.epoch)) {
+      if (!['erased', 'departed', 'withdrawn'].includes(slot.state) && !currentSlot(authority, slot)) {
         if (slots === value.slots) slots = { ...slots };
         slots[id] = bumpSlot(slot, 'departed');
       }
@@ -81,12 +92,15 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
   }
   function apply(value, authority, input, binding) {
     const { operation, termsRevision, expectedVersion, requestId } = input;
-    const selected = operation === 'confirm' ? input.memberId : authority.viewerId;
     const configure = operation === 'configure';
+    const own = configure || operation === 'confirm' ? null : ownSeat(value.slots, authority);
+    const selected = operation === 'confirm' ? seatId(input) : own?.binding ? seatId(own) : authority.viewerId;
+    const accountBound = external(selected);
     if (authority.hostId === null || configure && authority.viewerId !== authority.hostId
       || operation === 'confirm' && (authority.viewerId !== authority.hostId || selected === authority.hostId)
       || !configure && operation !== 'confirm' && authority.viewerId === authority.hostId
-      || !authority.members.has(selected) || value.settings?.closed) throw denied();
+      || (accountBound ? operation === 'confirm' && !authority.externalEnabled : !authority.members.has(selected))
+      || value.settings?.closed) throw denied();
     const settings = value.settings;
     const previous = configure ? settings : value.slots[key(selected)];
     if (previous?.state === 'erased') throw erased();
@@ -108,8 +122,8 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
         closed: false, termsRevision: effectiveTerms, version: next, last: { ...last, termsRevision: effectiveTerms } } };
     }
     if (!previous && Object.keys(value.slots).length >= slotLimit) throw full();
-    const epoch = authority.members.get(selected), sameEpoch = previous?.epoch === epoch;
-    const state = sameEpoch ? previous.state : 'none';
+    const epoch = authority.members.get(selected), sameEpoch = accountBound || previous?.epoch === epoch;
+    const state = previous && sameEpoch ? previous.state : 'none';
     const stale = state === 'requested' && previous.termsRevision !== termsRevision;
     if (operation === 'request' && !['none', 'withdrawn', 'departed'].includes(state) && !stale
       || operation === 'confirm' && (state !== 'requested' || stale)
@@ -120,7 +134,8 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     if (!token || previous && !participants.sameBinding(previous.binding, token)) throw conflict();
     const states = { request: 'requested', confirm: 'confirmed', withdraw: 'withdrawn', reconfirm: 'confirmed' };
     return { ...value, authorityVersion: authority.version, slots: { ...value.slots, [key(selected)]: {
-      memberId: selected, epoch, binding: token, state: states[operation], version: next, termsRevision, last } } };
+      ...(accountBound ? { externalId: selected } : { memberId: selected, epoch }), binding: token,
+      state: states[operation], version: next, termsRevision, last } } };
   }
   function erase(value, id, token) {
     const previous = value.slots[key(id)];
@@ -134,15 +149,15 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     const status = plan.content.status !== 'scheduled' || settings?.closed || authority.hostId === null || !originalHost(plan, authority)
       ? 'closed' : settings ? 'open' : 'unconfigured';
     const isHost = status !== 'closed' && authority.hostId === authority.viewerId;
-    const own = slots[key(authority.viewerId)];
-    const ownState = !own || own.state === 'erased' || !current(authority, own.memberId, own.epoch) ? 'none'
+    const own = ownSeat(slots, authority);
+    const ownState = !own || own.state === 'erased' || !currentSlot(authority, own) ? 'none'
       : own.state === 'requested' && own.termsRevision !== settings.termsRevision ? 'stale' : own.state;
     return { podId: plan.podId, planId: plan.id, planRevision: plan.revision, status, isHost,
       configVersion: settings?.version ?? 0, termsRevision: settings?.termsRevision ?? 0, capacity: settings?.capacity ?? null,
       occupied: count(slots), mySeat: status === 'open' && !isHost ? { state: ownState, version: own?.version ?? 0 } : null,
-      requests: status === 'open' && isHost ? Object.values(slots).filter(slot => slot.state === 'requested' && slot.termsRevision === settings.termsRevision)
-        .map(({ memberId, version }) => ({ memberId, version })) : [],
+      requests: status === 'open' && isHost ? Object.values(slots).filter(slot => slot.state === 'requested' && slot.termsRevision === settings.termsRevision
+        && (!slot.externalId || authority.externalEnabled)).map(slot => ({ ...attendanceParticipant(slot), version: slot.version })) : [],
       logistics: status === 'open' && (isHost || ownState === 'confirmed') ? settings.logistics : null };
   }
-  return { empty, read, slot, revise, reconcile, apply, erase, project, captureHost, checkHost };
+  return { empty, read, slot, revise, reconcile, apply, erase, project, captureHost, checkHost, ownSeat };
 }

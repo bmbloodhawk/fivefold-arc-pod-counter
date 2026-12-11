@@ -13,8 +13,8 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=38';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
+import { createCompetitionHub } from './competition-ui.js?v=39';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=17';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=2';
@@ -24,13 +24,15 @@ import { createPublicIntroductionRequest, parseIntroductionFragment } from './pu
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=4';
 import { createIntroductionReportRequest, parseIntroductionReportFragment } from './public-introduction-report-request.mjs?v=1';
 import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=1';
+import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=1';
+import { mountExternalAttendance } from './external-attendance-view.mjs?v=1';
 import { createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=4';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=2';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
 import { mountPlayingNow } from './playing-now-view.mjs?v=2';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=20';
-import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
-import { mountPodGroupView } from './pod-group-view.mjs?v=33';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=21';
+import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=24';
+import { mountPodGroupView } from './pod-group-view.mjs?v=34';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -121,6 +123,7 @@ const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeO
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
 const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
 const introductionReportRequests = createIntroductionReportRequest(privateChallengeOptions);
+const externalAttendanceRequests = createExternalAttendanceRequest(privateChallengeOptions);
 const comePlayRequests = createPublicComePlayRequest(privateChallengeOptions);
 const playingNowRequests = createPlayingNowRequest(privateChallengeOptions);
 let introductionProbeEpoch = 0, introductionHomeProbe;
@@ -143,6 +146,7 @@ const competitionHub = createCompetitionHub({
     openReport: () => introductionReportRequests.open() }),
   mountIntroductionReport: options => mountIntroductionReport({ ...options, handle: introductionReportRequests.open(),
     openIntroduction: () => introductionRequests.open() }),
+  mountExternalAttendance: options => mountExternalAttendance({ ...options, handle: externalAttendanceRequests.open() }),
   mountPublicComePlay: options => mountPublicComePlay({ ...options, handle: comePlayRequests.open() }),
   mountPlayingNow: options => mountPlayingNow({ ...options, handle: playingNowRequests.open() }),
   queuePublicIntroductionForSignIn(introductionId) {
@@ -152,6 +156,7 @@ const competitionHub = createCompetitionHub({
   queuePublicComePlayForSignIn(id) { pendingIntroductionLink = id; startupIntroductionPending = false; },
   queuePlayingNowForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   queueIntroductionReportForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
+  queueExternalAttendanceForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -429,6 +434,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
     introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
     introductionReportRequests.close(); competitionHub.retireIntroductionReport?.();
+    externalAttendanceRequests.close(); competitionHub.retireExternalAttendance?.();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
     playingNowProbeEpoch++; playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; playingNowRequests.close();
     $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
@@ -2094,6 +2100,7 @@ function openPendingIntroduction() {
     const reference = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false;
     if (typeof reference === 'string') competitionHub.openComePlay(reference);
     else if (reference.reportId) competitionHub.openIntroductionReport(reference);
+    else if (reference.inviteId) competitionHub.openExternalAttendance(reference);
     else competitionHub.openPlayingNow(reference);
     return;
   }
@@ -4397,7 +4404,8 @@ transport.addEventListener('protocolerror', () => recordClientDiagnostic('protoc
 if (practiceRelease === null && 'serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('./sw.js').catch(() => {});
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
-const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash) || parseIntroductionReportFragment(hash);
+const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash)
+  || parseIntroductionReportFragment(hash) || parseExternalAttendanceFragment(hash);
 const deepIntroduction = parsePublicLink(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;

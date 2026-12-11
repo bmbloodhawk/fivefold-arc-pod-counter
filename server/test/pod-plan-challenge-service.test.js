@@ -11,6 +11,7 @@ import { CommunityInvitationDelivery } from '../src/community-invitation-deliver
 import { CommunityInboxOwnedExportService } from '../src/community-inbox-owned-export-service.js';
 import { communityInboxRoute } from '../src/community-inbox-http.js';
 import { communityInboxExportRoute } from '../src/community-inbox-export-http.js';
+import { createExternalAttendance } from '../src/external-attendance.js';
 
 class Store extends MemoryAccountHistoryStore {
   async read(path) {
@@ -143,6 +144,51 @@ test('attendance reconciles departures and owner export, and a returning host ca
   assert.equal((await a.state('bob')).status, 'closed');
   assert.equal((await a.state('alice')).logistics, null);
   await assert.rejects(a.change('alice', 'configure', 1, 1, { capacity: 2, logistics: '' }), { code: 'GROUP_CONTENT_ATTENDANCE_ACCESS' });
+});
+
+test('invited attendance shares member capacity and deduplicates a later member, preserving owned recovery', async () => {
+  const f = await fixture(), a = attendance(f), inviteId = 'meetup_invite_' + 'a'.repeat(64), guest = f.accounts.outsider;
+  const external = createExternalAttendance({ appEnv: 'test', enabled: true, accountHistory: f.history, competitions: f.competitions,
+    registry: f.registry, manifest: { accounts: [{ providerSubject: 'outsider', accountId: guest }] } });
+  const groups = new PodGroupService({ accountHistory: f.history, competitions: f.competitions, registry: f.registry, externalAttendanceEnabled: true });
+  const invitation = { accountId: guest, hostAccountId: f.accounts.alice, podId: f.pod.id, planId: f.plan.id, active: true };
+  const invitePath = 'external-attendance-invites-v1/' + inviteId + '.json', logistics = 'Fictional room code';
+  await f.store.write(invitePath, invitation);
+  await a.change('alice', 'configure', 0, 0, { capacity: 1, logistics });
+  const request = { inviteId, operation: 'request', termsRevision: 1, expectedVersion: 0, requestId: 'external_seat_request' };
+  const own = async (input = { inviteId }, mutation = false) => (await external.handle('outsider', guest, input, mutation)).data;
+  assert.equal((await own()).logistics, null);
+  assert.deepEqual((await own(request, true)).seat, { state: 'requested', version: 1 });
+  assert.deepEqual((await own(request, true)).seat, { state: 'requested', version: 1 });
+  await f.competitions.joinPod(guest, f.invite.token, { displayName: 'Guest became a member' });
+  assert.deepEqual((await a.state('outsider')).mySeat, { state: 'requested', version: 1 });
+  await assert.rejects(a.change('outsider', 'request', 1, 0), { code: 'GROUP_CONTENT_CONFLICT' });
+  await a.change('bob', 'request', 1, 0);
+  const host = { podId: f.pod.id, planId: f.plan.id, externalAttendance: true };
+  const review = (await groups.attendanceState('alice', f.accounts.alice, host)).data;
+  const externalRow = review.requests.find(row => row.externalId);
+  assert.equal(review.requests.length, 2);
+  assert.deepEqual(Object.keys(externalRow).sort(), ['externalId', 'version']);
+  const approved = (await groups.changeAttendance('alice', f.accounts.alice, { ...host,
+    operation: 'confirm', termsRevision: 1, expectedVersion: externalRow.version, requestId: 'approve_external_seat', externalId: externalRow.externalId })).data;
+  assert.equal(approved.occupied, 1);
+  await assert.rejects(a.change('alice', 'confirm', 1, 1, { memberId: (await f.member('bob')).id }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
+  assert.equal((await own()).logistics, logistics);
+  await a.edit(1, { startsAt: meeting.startsAt + 1000 });
+  await f.store.write(invitePath, { ...invitation, active: false });
+  const held = await own();
+  assert.equal(held.seat.state, 'held');
+  assert.equal(held.logistics, null);
+  assert.equal((await own({ inviteId, operation: 'reconfirm', expectedVersion: held.seat.version, termsRevision: held.termsRevision,
+    requestId: 'reconfirm_external_seat' }, true)).logistics, logistics);
+  const exporter = new PodGroupOwnedExportService({ accountHistory: f.history, registry: f.registry });
+  const owned = (await exporter.exportPage('outsider', guest)).data.entries;
+  assert.deepEqual(owned, [{ kind: 'plan-participation', podId: f.pod.id, planId: f.plan.id, externalId: externalRow.externalId,
+    attendance: { state: 'confirmed', version: 4, termsRevision: 2 } }]);
+  let erased = false;
+  for (let step = 0; step < 32 && !erased; step++) erased = (await f.registry.eraseAuthor(guest)).erased;
+  assert.equal(erased, true);
+  assert.equal((await a.state('alice')).occupied, 0);
 });
 
 test('a new meetup remembers its first host enrollment before seat settings exist', async () => {

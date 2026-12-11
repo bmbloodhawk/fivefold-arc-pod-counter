@@ -4,7 +4,7 @@ import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=4';
 import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=1';
 import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=2';
-import { attendanceSlots } from './pod-attendance-values.mjs?v=1';
+import { attendanceSlots, attendanceParticipant } from './pod-attendance-values.mjs?v=2';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=5';
 
@@ -601,9 +601,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
           });
           output.append(form);
           for (const request of data.requests) {
-            const name = (attendanceMembers.length ? attendanceMembers : challengeContext?.members ?? []).find(member => member.id === request.memberId)?.name ?? 'Pod member';
+            const name = request.externalId ? 'Invited player'
+              : (attendanceMembers.length ? attendanceMembers : challengeContext?.members ?? []).find(member => member.id === request.memberId)?.name ?? 'Pod member';
             const item = node('div', undefined, 'pod-group-actions');
-            const confirm = button('Confirm seat', () => send('confirm', data, request.version, { memberId: request.memberId }));
+            const confirm = button('Confirm seat', () => send('confirm', data, request.version, attendanceParticipant(request)));
             confirm.setAttribute('aria-label', 'Confirm seat for ' + name);
             item.append(node('span', name), confirm); output.append(item);
           }

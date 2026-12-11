@@ -1,3 +1,8 @@
+import { createHash } from 'node:crypto';
+
+export const externalAttendanceId = (account, planId) =>
+  'external_' + createHash('sha256').update(JSON.stringify([account, planId])).digest('hex');
+
 // Private meetup metadata only. Public content and its digest never include it.
 export const closedInvitationUpdate = Symbol('closed invitation Update');
 
@@ -25,12 +30,16 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
     return Object.fromEntries(fields.map(field => [field, input[field]]));
   }
   function owned(input) {
-    if (!exact(input, ['kind', 'podId', 'planId', 'memberId', 'ownerId']) || input.kind !== 'plan-participation'
+    const external = Object.hasOwn(input ?? {}, 'externalId');
+    if (!exact(input, ['kind', 'podId', 'planId', external ? 'externalId' : 'memberId', 'ownerId']) || input.kind !== 'plan-participation'
       || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId) || !/^plan_[a-f0-9]{64}$/.test(input.planId)
-      || !member(input.memberId) || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(input.ownerId)) throw invalid();
-    return { kind: input.kind, podId: input.podId, planId: input.planId, memberId: input.memberId, ownerId: input.ownerId };
+      || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(input.ownerId)
+      || !(external ? input.externalId === externalAttendanceId(input.ownerId, input.planId) : member(input.memberId))) throw invalid();
+    return { kind: input.kind, podId: input.podId, planId: input.planId,
+      ...(external ? { externalId: input.externalId } : { memberId: input.memberId }), ownerId: input.ownerId };
   }
-  const ownerBinding = input => ({ actorKey: 'author_' + hash(input.ownerId), referenceId: 'ref_' + hash(owned(input)) });
+  const actorKey = ownerId => 'author_' + hash(ownerId);
+  const ownerBinding = input => ({ actorKey: actorKey(input.ownerId), referenceId: 'ref_' + hash(owned(input)) });
   function update(value) {
     if (!exact(value, ['id', 'sentVersion', 'createdAt']) || typeof value.id !== 'string' || !/^inv_[a-f0-9]{64}$/.test(value.id)
       || !number(value.sentVersion) || value.sentVersion < 1 || !number(value.createdAt) || value.createdAt > 8_640_000_000_000_000) throw corrupt();
@@ -96,5 +105,5 @@ export function createPlanParticipation({ hash, invalid, conflict, erased, corru
       ...(input.operation === 'invite' ? { invitation: { memberId: input.memberId, planRevision: input.planRevision } } : {}) };
     return { ...slots, [id]: next };
   }
-  return { key, binding, sameBinding, capture, owned, ownerBinding, slot, map, observe, change };
+  return { key, binding, sameBinding, capture, owned, actorKey, ownerBinding, slot, map, observe, change };
 }

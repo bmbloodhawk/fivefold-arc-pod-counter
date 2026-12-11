@@ -69,9 +69,9 @@ const changeParticipation = { ...participation, operation: 'changeChallenge', se
   required: [...participation.required, 'operation', 'expectedVersion', 'requestId'] };
 const blockInvitations = { operation: 'blockMeetupInvitations', method: 'POST', serviceMethod: 'blockMeetupInvitations',
   required: ['targetAccountId', 'planRevision'] };
-const attendance = { operation: 'attendanceState', method: 'POST', serviceMethod: 'attendanceState', required: ['targetAccountId'] };
+const attendance = { operation: 'attendanceState', method: 'POST', serviceMethod: 'attendanceState', required: ['targetAccountId'], optional: ['externalAttendance'] };
 const changeAttendance = { ...attendance, operation: 'changeAttendance', serviceMethod: 'changeAttendance',
-  required: [...attendance.required, 'operation', 'termsRevision', 'expectedVersion', 'requestId'], optional: ['memberId', 'capacity', 'logistics'] };
+  required: [...attendance.required, 'operation', 'termsRevision', 'expectedVersion', 'requestId'], optional: ['memberId', 'externalId', 'capacity', 'logistics', 'externalAttendance'] };
 const restriction = { operation: 'scopedChallengePolicy', method: 'POST', serviceMethod: 'restriction',
   required: ['targetAccountId'], optional: ['enabled', 'expectedRevision'] };
 const contact = { ...restriction, serviceMethod: 'contact' };
@@ -278,7 +278,10 @@ function capture(route, { podId, id, parentId, feed, discussions, podToPod }, bo
   if ([storySources, momentSources].includes(route)) return { target, input: { podId, ...captureStorySourcePage(input) } };
   if (route === deckSources) return { target, input: { podId, ...captureDeckNotePage(input) } };
   if (route === attendance || route === changeAttendance) {
-    return { target, input: { podId, planId: id, ...(route === changeAttendance ? captureAttendanceChange(input) : {}) } };
+    const { externalAttendance, ...change } = input;
+    if (externalAttendance !== undefined && externalAttendance !== true) throw invalid();
+    return { target, input: { podId, planId: id, ...(route === changeAttendance ? captureAttendanceChange(change) : {}),
+      ...(externalAttendance ? { externalAttendance } : {}) } };
   }
   if (route === participation || route === changeParticipation || route === blockInvitations) {
     if (!Number.isInteger(input.planRevision) || input.planRevision < 1 || input.planRevision > 128

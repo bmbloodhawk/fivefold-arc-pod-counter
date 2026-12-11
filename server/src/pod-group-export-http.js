@@ -79,8 +79,9 @@ function validEntry(entry) {
   if (entry?.kind === 'pod-report') return Boolean(captureOwnedPodReport(entry));
   if (entry?.kind === 'plan-participation') {
     const invite = Object.hasOwn(entry, 'state'), seat = Object.hasOwn(entry, 'attendance');
-    if (!invite && !seat || !fields(entry, ['kind', 'podId', 'planId', 'memberId', ...(invite ? ['state', 'version', 'planRevision'] : []),
-      ...(seat ? ['attendance'] : [])]) || !/^member_[A-Za-z0-9_-]{1,93}$/.test(entry.memberId)
+    const external = Object.hasOwn(entry, 'externalId'), actor = external ? 'externalId' : 'memberId';
+    if (!invite && !seat || !fields(entry, ['kind', 'podId', 'planId', actor, ...(invite ? ['state', 'version', 'planRevision'] : []),
+      ...(seat ? ['attendance'] : [])]) || !(external ? !invite && /^external_[a-f0-9]{64}$/.test(entry.externalId) : /^member_[A-Za-z0-9_-]{1,93}$/.test(entry.memberId))
       || invite && (!['available', 'interested', 'declined', 'withdrawn'].includes(entry.state) || !attendancePositive(entry.version)
         || !Number.isInteger(entry.planRevision) || entry.planRevision < 1 || entry.planRevision > 128)
       || seat && (!fields(entry.attendance, ['state', 'version', 'termsRevision']) || !attendanceStates.includes(entry.attendance.state)
@@ -121,7 +122,7 @@ function publicReceipt(value, target, limit, previous) {
       ? JSON.stringify([entry.kind, entry.introductionId]) : entry.kind === nearbyRequestKind
       ? JSON.stringify([entry.kind, entry.id, entry.role]) : entry.kind === podListingKind
       ? JSON.stringify([entry.kind, entry.podId]) : entry.kind === 'plan-participation'
-        ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
+        ? JSON.stringify([entry.kind, entry.podId, entry.planId, entry.externalId ?? entry.memberId]) : entry.id)).size !== entries.length) throw new TypeError();
   const next = cursorPosition(nextCursor, target);
   const phaseRank = phase => phase === 'follows' ? 3 : phase === 'nearby' ? 2 : phase === 'policy' ? 1 : 0;
   if (next && previous && (phaseRank(previous.phase) > phaseRank(next.phase) || previous.phase === next.phase

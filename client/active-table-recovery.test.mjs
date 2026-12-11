@@ -8,6 +8,7 @@ import { parseIntroductionFragment } from './public-introduction-request.mjs';
 import { parseComePlayFragment } from './public-come-play-request.mjs';
 import { parsePlayingNowFragment } from './playing-now-request.mjs';
 import { parseIntroductionReportFragment } from './public-introduction-report-request.mjs';
+import { parseExternalAttendanceFragment } from './external-attendance-request.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 const html = await readFile(new URL('./index.html', import.meta.url), 'utf8');
@@ -65,7 +66,7 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
     hasStoredReclaimToken: credentials,
   };
   const context = createContext({
-    URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, parseComePlayFragment, parsePlayingNowFragment, parseIntroductionReportFragment,
+    URLSearchParams, parseCompetitionFragment, parseIntroductionFragment, parseComePlayFragment, parsePlayingNowFragment, parseIntroductionReportFragment, parseExternalAttendanceFragment,
     location: { search, hash, pathname: '/' }, transport, state: null,
     pendingIntroductionLink: null, startupIntroductionPending: false,
     history: { replaceState() {} }, openPendingIntroduction() {},

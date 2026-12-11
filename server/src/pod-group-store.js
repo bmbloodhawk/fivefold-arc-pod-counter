@@ -260,7 +260,7 @@ export class PodGroupStore {
     }
     this.store = store; this.now = now;
   }
-  async #change(path, change, check) {
+  async #change(path, change, check, beforeWrite) {
     let expected;
     const raw = await io(() => this.store.update(path, current => {
       const next = change(current);
@@ -268,7 +268,7 @@ export class PodGroupStore {
       // but different ACK must not redirect creation or discard an erase witness.
       expected = JSON.stringify(check(next));
       return next;
-    }));
+    }, beforeWrite ? { beforeWrite } : undefined));
     const saved = check(raw);
     if (expected === undefined || JSON.stringify(saved) !== expected) throw corrupt();
     return saved;
@@ -801,7 +801,7 @@ export class PodGroupStore {
     await this.#planLocator(input, fixed);
     return saved;
   }
-  async changePlanAttendance(input, original, authority, change, binding) {
+  async changePlanAttendance(input, original, authority, change, binding, beforeWrite) {
     const fixed = this.#planPlacement(input, original);
     await this.#planLocator(input, fixed);
     const saved = await this.#change(bodyPath(input.podId, fixed.key), current => {
@@ -811,12 +811,15 @@ export class PodGroupStore {
       if (change) attendance.checkHost(plan, authority);
       const next = change ? attendance.apply(reconciled, authority, change, binding) : reconciled;
       return next === stored ? current : { ...plan, attendance: next };
-    }, raw => this.#publishedPlan(raw, input, fixed.key));
+    }, raw => this.#publishedPlan(raw, input, fixed.key), beforeWrite);
     await this.#planLocator(input, fixed);
     return saved;
   }
   projectPlanAttendance(plan, podId, authority) {
     return attendance.project(plan.attendance, authority, { ...plan, podId });
+  }
+  ownAttendanceSlot(plan, authority) {
+    return attendance.ownSeat(plan.attendance?.slots ?? {}, authority);
   }
   needsPlanAttendanceReconciliation(plan, authority) {
     return Boolean(plan.attendance && attendance.reconcile(plan.attendance, authority) !== plan.attendance);
@@ -886,7 +889,7 @@ export class PodGroupStore {
     if (raw === null) return null;
     const saved = record(raw, value.podId, found.key);
     if (saved.state === 'erased') return null;
-    const id = participants.key(value.memberId), selected = saved.participation?.[id], seat = saved.attendance?.slots[id];
+    const id = participants.key(value.externalId ?? value.memberId), selected = value.externalId ? undefined : saved.participation?.[id], seat = saved.attendance?.slots[id];
     const included = item => item && item.state !== 'erased' && participants.sameBinding(item.binding, token);
     if (!included(selected) && !included(seat)) return null;
     try { await this.#planLocator(value, found); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return null; throw error; }
@@ -898,8 +901,8 @@ export class PodGroupStore {
     const value = participants.owned(input), fixed = this.#planPlacement(value, original), token = participants.ownerBinding(value);
     if (!participants.sameBinding(participants.binding(binding), token)) throw invalid();
     try { await this.#planLocator(value, fixed); } catch (error) { if (error.code === 'GROUP_CONTENT_ERASED') return false; throw error; }
-    const id = participants.key(value.memberId), path = bodyPath(value.podId, fixed.key).slice(0, -5);
-    if (!['participation', 'attendance'].includes(field)) throw invalid();
+    const id = participants.key(value.externalId ?? value.memberId), path = bodyPath(value.podId, fixed.key).slice(0, -5);
+    if (!['participation', 'attendance'].includes(field) || value.externalId && field !== 'attendance') throw invalid();
     const raw = await io(() => this.store.read(path + (field === 'attendance' ? '/attendance/slots/' : '/participation/') + id + '.json'));
     const selected = raw === null ? null : field === 'attendance'
       ? attendance.slot(raw, id, { hostId: '', termsRevision: raw.termsRevision }) : participants.slot(raw, id);
@@ -913,14 +916,14 @@ export class PodGroupStore {
     await this.#change(bodyPath(value.podId, found.key), current => {
       if (current === null) return null;
       const saved = record(current, value.podId, found.key); if (saved.state === 'erased') return current;
-      const slots = saved.participation ?? {}, id = participants.key(value.memberId), selected = slots[id];
+      const person = value.externalId ?? value.memberId, slots = saved.participation ?? {}, id = participants.key(person), selected = slots[id];
       // Slots, including erased fences, never shrink. A full canonical map
       // permanently excludes this absent member; the exact no-op CAS/ACK proves
       // the same bound that a delayed Allow must recheck after its 412 retry.
-      const invites = selected ? selected.state === 'erased' || !participants.sameBinding(selected.binding, token) ? slots
+      const invites = value.externalId ? slots : selected ? selected.state === 'erased' || !participants.sameBinding(selected.binding, token) ? slots
         : { ...slots, [id]: { state: 'erased', version: selected.version } }
         : Object.keys(slots).length === 32 ? slots : { ...slots, [id]: { state: 'erased', version: 0 } };
-      const seating = saved.attendance ? attendance.erase(saved.attendance, value.memberId, token) : undefined;
+      const seating = saved.attendance ? attendance.erase(saved.attendance, person, token) : undefined;
       if (invites === slots && seating === saved.attendance) return current;
       return { ...saved, ...(invites !== slots ? { participation: invites } : {}), ...(seating ? { attendance: seating } : {}) };
     }, raw => raw === null ? null : record(raw, value.podId, found.key));

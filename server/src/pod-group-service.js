@@ -57,8 +57,9 @@ const row = memberGroupRow;
 // These are finite source observations, not an atomic permission/storage commit.
 export class PodGroupService {
   constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, invitationBlocks, gameStories, deckNotes,
-    publishRemoval = () => {} } = {}) {
+    externalAttendanceEnabled = false, publishRemoval = () => {} } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
+    this.accountHistory = accountHistory;
     if (['identity', 'readScope', 'member', 'participantDirectory', 'name'].some(key => typeof competitions?.[key] !== 'function')
       || ['prepareMemberHistory', 'prepareMemberMutation', 'projectMemberAuthors', 'finalizeMemberResponse', 'resolvePublished', 'stage', 'publish', 'revise', 'readPublished'].some(key => typeof registry?.[key] !== 'function')) {
       throw new TypeError('Group service requires current Pod authority and registered content.');
@@ -66,6 +67,7 @@ export class PodGroupService {
     if (replyDelivery !== undefined && typeof replyDelivery?.publish !== 'function') throw new TypeError('Invalid reply delivery.');
     this.competitions = competitions; this.registry = registry; this.replyDelivery = replyDelivery; this.invitationDelivery = invitationDelivery; this.gameStories = gameStories; this.deckNotes = deckNotes;
     this.invitationBlocks = invitationBlocks; this.meetupAnnouncementDelivery = meetupAnnouncementDelivery;
+    this.externalAttendanceEnabled = externalAttendanceEnabled;
     this.publishRemoval = publishRemoval;
   }
 
@@ -363,13 +365,15 @@ export class PodGroupService {
   }
 
   async #attendance(subject, target, input, mutation) {
-    const { podId, planId, ...body } = input;
+    const { podId, planId, externalAttendance, ...body } = input;
     if (captureGroupId({ podId, id: planId }).kind !== 'meetup') throw invalid();
     let action;
     try {
       if (mutation) action = captureAttendanceChange(body);
       else if (Object.keys(body).length) throw invalid();
     } catch { throw invalid(); }
+    const externalEnabled = this.externalAttendanceEnabled && externalAttendance === true;
+    if (action?.externalId && !externalEnabled) throw safeFailure({ code: 'COMPETITION_ACCESS' });
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const denied = () => safeFailure({ code: 'COMPETITION_ACCESS' });
     const active = member => member?.kind === 'member' && member.status === 'active';
@@ -391,7 +395,7 @@ export class PodGroupService {
       const host = hostIdentity && Object.values(checked.scope.members).find(member => member.identityId === hostIdentity && active(member));
       const members = new Map(Object.values(checked.scope.members).filter(active).map(member => [member.id, epoch(member)]));
       return { version: checked.scope.version, viewerId: checked.member.id, hostId: host?.id ?? null,
-        hostIdentity, members, scope: checked.scope };
+        hostIdentity, members, externalEnabled, scope: checked.scope };
     };
     const sameAuthority = (before, after) => before.version === after.version
       && before.hostId === after.hostId && before.hostIdentity === after.hostIdentity;
@@ -405,17 +409,18 @@ export class PodGroupService {
         if (!action) return;
         const authority = await observe(owner);
         const host = authority.scope.members[authority.hostId];
-        const selected = authority.scope.members[action.memberId ?? authority.viewerId];
-        if (!sameMember(host, initial.scope.members[host?.id]) || !sameMember(selected, initial.scope.members[selected?.id])
+        const selected = action.externalId ? null : authority.scope.members[action.memberId ?? authority.viewerId];
+        if (!sameMember(host, initial.scope.members[host?.id]) || !action.externalId && !sameMember(selected, initial.scope.members[selected?.id])
           || ['confirm', 'configure'].includes(action.operation) !== (owner === found.scope.ownerId)) throw denied();
-        await this.#challengeIdentities([host.identityId, selected.identityId]);
-        await this.registry.changePlanAttendance(found, authority, action, owner, async () => {
+        await this.#challengeIdentities(selected ? [host.identityId, selected.identityId] : [host.identityId]);
+        await this.registry.changePlanAttendance(found, authority, action, owner, async participant => {
+          if (action.externalId && await this.accountHistory.isAccountAvailable(participant) !== true) throw denied();
           if (!sameAuthority(authority, await observe(owner))) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
         });
         // Membership and the meetup are separate sources. A late membership
         // change must not authorize the receipt from the original CAS.
         const latest = await observe(owner);
-        if (!sameMember(latest.scope.members[host.id], host) || !sameMember(latest.scope.members[selected.id], selected)) {
+        if (!sameMember(latest.scope.members[host.id], host) || selected && !sameMember(latest.scope.members[selected.id], selected)) {
           await this.registry.readPlanAttendance(found, latest, owner);
           throw denied();
         }

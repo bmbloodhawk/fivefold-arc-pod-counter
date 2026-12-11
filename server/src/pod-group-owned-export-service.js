@@ -50,7 +50,8 @@ const row = entry => {
   if ([playerToPodContactKind, podToPodContactKind].includes(entry.kind)) return captureOwnedPlayerToPodContact(entry);
   if ([playerToPodHandoffKind, podToPodHandoffKind].includes(entry.kind)) return captureOwnedPlayerToPodHandoff(entry);
   if (entry.kind === 'pod-report') return captureOwnedPodReport(entry);
-  if (entry.kind === 'plan-participation') return { kind: entry.kind, podId: entry.podId, planId: entry.planId, memberId: entry.memberId,
+  if (entry.kind === 'plan-participation') return { kind: entry.kind, podId: entry.podId, planId: entry.planId,
+    ...(entry.externalId ? { externalId: entry.externalId } : { memberId: entry.memberId }),
     ...(Object.hasOwn(entry, 'state') ? { state: entry.state, version: entry.version, planRevision: entry.planRevision } : {}),
     ...(entry.attendance ? { attendance: { ...entry.attendance } } : {}) };
   const parent = entry.kind === 'comment' ? { parentId: entry.parentId } : {};
