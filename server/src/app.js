@@ -2612,6 +2612,10 @@ export function createRealtimeServer(options = {}) {
     try {
       const url = new URL(req.url, "http://localhost");
       parts = url.pathname.split("/").filter(Boolean);
+      const localNearbyLocationFixture = nativeNearbyLocationTest
+        && req.socket.localAddress === '127.0.0.1' && req.socket.remoteAddress === '127.0.0.1'
+        && req.headers.host === '127.0.0.1:' + req.socket.localPort
+        && !Object.keys(req.headers).some(key => key === 'forwarded' || key.startsWith('x-forwarded-') || key === 'x-real-ip');
       // Studio embeds only this read-only, local-fixture document. Normal game
       // pages, developer pages, API responses and preflights remain unframeable.
       if (req.method === "GET" && url.pathname === "/index.html" && url.searchParams.get("appearance-preview") === "1") {
@@ -2692,7 +2696,12 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/community/nearby') || req.url.startsWith('/api/community/nearby')) {
         const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
-        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
+        if (nearby) {
+          if (localNearbyLocationFixture && req.method === 'GET' && req.url === '/api/community/nearby/capability' && nearby.status === 200) {
+            nearby.headers['x-nearby-native-location'] = '1';
+          }
+          return json(res, nearby.status, nearby.data, nearby.headers);
+        }
       }
       if (url.pathname.startsWith('/api/community/private-challenges') || req.url.startsWith('/api/community/private-challenges')) {
         const privateResponse = await podToPlayerRoute({ req, url, mode: privateChallengeMode, service: privateChallenges,
@@ -3263,10 +3272,8 @@ export function createRealtimeServer(options = {}) {
       if (req.method === "GET" && !url.pathname.startsWith("/api/")) {
         // A worker precache fetch must keep the deny policy, including when its
         // canonical cached shell later serves an offline preview.
-        const allowNearbyLocation = nativeNearbyLocationTest && (req.url === '/' || req.url === '/index.html')
-          && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document'
-          && req.socket.localAddress === '127.0.0.1' && req.socket.remoteAddress === '127.0.0.1'
-          && req.headers.host === '127.0.0.1:' + req.socket.localPort;
+        const allowNearbyLocation = localNearbyLocationFixture && (req.url === '/' || req.url === '/index.html')
+          && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
         if (await serveStatic(res, staticDir, url.pathname, allowNearbyLocation)) return;
       }
       return json(res, 404, errorBody("NOT_FOUND", "Endpoint not found"));

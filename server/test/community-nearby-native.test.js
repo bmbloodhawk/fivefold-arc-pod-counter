@@ -37,7 +37,7 @@ test('native Nearby location is confined to explicitly opted-in loopback TEST ap
       accountVerifier: { verify: async () => ({ providerSubject: 'fixture' }) }, autoRecoverRooms: false, ...options });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
     const origin = 'http://127.0.0.1:' + app.server.address().port;
-    const check = async (path, expected, { method = 'GET', navigation = true, headers = {} } = {}) => {
+    const check = async (path, expected, { method = 'GET', navigation = true, headers = {}, hint } = {}) => {
       const response = await new Promise((resolve, reject) => {
         const outgoing = request(origin + path, { method, headers: { ...(navigation
           ? { 'sec-fetch-mode': 'navigate', 'sec-fetch-dest': 'document' } : {}), ...headers } }, incoming => {
@@ -49,6 +49,7 @@ test('native Nearby location is confined to explicitly opted-in loopback TEST ap
         outgoing.end();
       });
       assert.equal(response.headers['permissions-policy'], expected, path);
+      assert.equal(response.headers['x-nearby-native-location'], hint, path);
       if (expected === allow) assert.equal(response.headers['cache-control'], 'no-store', path);
       return response.statusCode;
     };
@@ -63,6 +64,11 @@ test('native Nearby location is confined to explicitly opted-in loopback TEST ap
       assert.equal(await check('/health', deny), 200);
       assert.equal(await check('/', deny, { method: 'OPTIONS' }), 204);
       assert.equal(await check('/', deny, { headers: { host: 'outside.example', 'x-forwarded-host': new URL(origin).host } }), 200);
+      assert.equal(await check('/', deny, { headers: { forwarded: 'for=203.0.113.1' } }), 200);
+      assert.equal(await check('/index.html', deny, { headers: { 'x-forwarded-proto': 'https' } }), 200);
+      const capability = '/api/community/nearby/capability', authorization = 'Bearer fixture';
+      await check(capability, deny, { navigation: false, headers: { authorization }, ...(policy === allow ? { hint: '1' } : {}) });
+      await check(capability, deny, { navigation: false, headers: { authorization, 'x-forwarded-for': '203.0.113.1' } });
     } finally {
       app.closePrivateChallengeLive();
       app.server.closeAllConnections();

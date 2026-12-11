@@ -98,7 +98,12 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       }
       if (response.status !== 200) fail();
       let data = result;
-      if (call.capability) { if (!exact(result, ['enabled', 'syntheticOnly']) || result.enabled !== true || result.syntheticOnly !== true) fail(); }
+      if (call.capability) {
+        if (!exact(result, ['enabled', 'syntheticOnly']) || result.enabled !== true || result.syntheticOnly !== true) fail();
+        if (call.path === '/api/community/nearby/capability' && response.headers.get('x-nearby-native-location') === '1') {
+          data = { ...result, nativeLocation: true };
+        }
+      }
       else if (call.envelope !== false) { if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== state.pinned.targetAccountId) fail(); data = result.data; }
       call.validate?.(data);
       if (call.mutation) state.attempt = null;

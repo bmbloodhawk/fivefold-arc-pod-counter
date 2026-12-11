@@ -14,6 +14,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   const doc = root.ownerDocument, win = doc.defaultView, panel = doc.createElement('section');
   panel.className = 'nearby-view nearby-publication'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, locationEpoch = 0, locationPending = false, locationReady = false, preview = false, allowLeave = false;
+  let nativeLocation = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (text, action) => { const el = node('button', text); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent();
@@ -96,6 +97,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     body.append(node('p', 'Fictional local preview. Only your chosen public name, short introduction, coarse playing area, deck expectations and usual times are published. Receiving challenges is a separate choice.'));
     body.append(node('p', base.discoverable ? base.acceptChallenges ? 'Currently visible in Nearby.' : 'Publication is on. Hidden from Nearby while receiving challenges is off.' : 'Currently private. Your listing is withdrawn.'));
     const form = node('form'); form.setAttribute('aria-label', 'Public listing settings'); body.append(form);
+    if (!podId) form.append(node('p', 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.'));
     const discoverable = checkbox(form, 'Be discoverable', 'discoverable', input => {
       locationEpoch++; locationPending = false;
       if (!input.checked) {
@@ -114,7 +116,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       const denied = () => { if (!valid()) return; locationPending = false; locationReady = false; draft.discoverable = false; discoverable.checked = false; updateLocation(); message.textContent = 'A usable area was not found. You remain private. Choose a city or ZIP in Nearby to browse privately.'; };
       const { hostname, pathname, search } = win.location;
       // Fictional coordinates are for the loopback app only.
-      if (hostname !== '127.0.0.1' || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
+      if (!nativeLocation || hostname !== '127.0.0.1' || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
       try {
         win.navigator.geolocation.getCurrentPosition(position => {
           if (!valid()) return;
@@ -132,7 +134,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       select.append(new Option('Choose a fictional area', '')); for (const area of nearbyFixtureAreas) select.append(new Option(area.label, area.id)); select.value = draft.areaId ?? '';
       select.addEventListener('change', () => { draft.areaId = select.value || null; }); holder.append(select); form.append(holder);
     } else {
-      form.append(areaLabel, node('p', 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.')); updateLocation();
+      form.append(areaLabel); updateLocation();
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
     field(form, 'Public name', 'displayName', 64); field(form, 'Short introduction', 'introduction', 160, true);
@@ -169,6 +171,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       const playerCapability = await handle.opened;
       const capability = podId ? await handle.podCapability() : playerCapability; if (!current()) return;
       if (!capability?.syntheticOnly) { onUnavailable?.(); return; }
+      nativeLocation = !podId && playerCapability?.nativeLocation === true;
       await reload();
     } catch (error) { if (!retired(error)) { message.textContent = error.message; onUnavailable?.(); } }
   })();
