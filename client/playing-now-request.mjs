@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=1';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
 
 const messages = { AUTH: 'Sign in to use Playing Now.', STALE: 'Your account changed. Reopen Playing Now.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh Playing Now before continuing.',
@@ -27,8 +27,19 @@ function ownerState(data, expectedId) {
   return point;
 }
 
+function projectTiming(data, response, requestStartedAt) {
+  const point = data.declaration, header = response.headers.get('x-playing-now-observed-at') ?? '';
+  const observedAt = /^(?:0|[1-9][0-9]{0,15})$/.test(header) ? Number(header) : NaN;
+  const active = point.active !== false && time(point.expiresAt) && time(observedAt)
+    && point.expiresAt > observedAt && (point.declaredAt === undefined || observedAt >= point.declaredAt);
+  // Starting at the send time spends the entire response wait, even when the
+  // server sampled later. A delayed response cannot extend the local display.
+  return { ...data, deadline: active ? requestStartedAt + (point.expiresAt - observedAt) : null };
+}
+
 export function createPlayingNowRequest(options) {
-  const request = createPublicCardRequest(options, { route: '/api/community/playing-now', prefix: 'PLAYING_NOW', messages, resolveRetryConflict: true });
+  const request = createPublicCardRequest(options, { route: '/api/community/playing-now', prefix: 'PLAYING_NOW', messages,
+    resolveRetryConflict: true, projectResponse: projectTiming });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     const change = (operation, input, expectedId) => {

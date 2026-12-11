@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=1';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh the meetup before continuing.',

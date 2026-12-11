@@ -7,7 +7,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   root.append(panel);
   const suffix = ++sequence;
   let closed = false, busy = false, writing = false, allowClose = false, available = false;
-  let point, pending, notice, timer;
+  let point, pending, notice, timer, deadline = null;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent();
@@ -37,8 +37,10 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   actions.append(start, withdraw, refresh, retry, discard);
   panel.append(status, expiry, share, actions);
 
-  const remaining = () => (point?.expiresAt ?? 0) - Date.now();
+  const remaining = () => deadline === null ? 0 : deadline - clock.performance.now();
   const isActive = () => !!point && (!own || point.active) && remaining() > 0;
+  const timingUnknown = () => own && point?.active === true && deadline === null;
+  const canWithdraw = () => isActive() || timingUnknown();
   function render() {
     clock.clearTimeout(timer);
     const active = isActive(), canShare = own && active && !busy && !pending;
@@ -54,14 +56,15 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     }
     share.hidden = !canShare;
     link.value = canShare ? clock.location.origin + clock.location.pathname + '#playing-now=' + point.id + '&revision=' + point.revision : '';
-    start.hidden = !own || !point || active;
-    withdraw.hidden = !own || !active;
+    start.hidden = !own || !point || canWithdraw();
+    withdraw.hidden = !own || !canWithdraw();
     refresh.hidden = !available;
     for (const action of [start, withdraw, refresh]) action.disabled = busy || !!pending;
     retry.hidden = !pending;
     retry.disabled = busy;
     if (!writing && !pending) discard.hidden = true;
-    status.textContent = notice || (active ? own ? 'You’re playing now.' : 'Playing now.'
+    status.textContent = notice || (timingUnknown() ? 'Refresh status to check when Playing Now ends.'
+      : active ? own ? 'You’re playing now.' : 'Playing now.'
       : own && point ? 'Your Playing Now status is off.' : 'This Playing Now status is unavailable.');
     if (!doc.hidden && [start, withdraw, refresh, retry, link].includes(focused) && (focused.hidden || focused === link && share.hidden)) {
       [start, withdraw, refresh, retry].find(action => !action.hidden && !action.disabled)?.focus({ preventScroll: true });
@@ -73,24 +76,27 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     if (!attached()) return;
     if (['PLAYING_NOW_AUTH', 'PLAYING_NOW_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return; }
     point = undefined;
+    deadline = null;
     notice = error?.message || 'This Playing Now status is unavailable.';
   }
   async function load() {
     if (!available || !current() || busy || pending) return;
     busy = true;
     point = undefined;
+    deadline = null;
     notice = 'Opening Playing Now…';
     render();
     try {
       const data = await (own ? handle.state() : handle.read(reference));
       if (!current()) return;
       point = data.declaration;
+      deadline = data.deadline;
       notice = undefined;
     } catch (error) { fail(error); }
     finally { busy = false; if (current()) render(); }
   }
   function change(operation) {
-    if (!own || !point || !current() || busy || pending || (operation === 'withdraw') !== isActive()) return;
+    if (!own || !point || !current() || busy || pending || (operation === 'withdraw') !== canWithdraw()) return;
     const job = { operation, id: point.id, body: Object.freeze({ expectedRevision: point.revision, requestId: clock.crypto.randomUUID() }) };
     void save(job);
   }
@@ -104,6 +110,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
       if (!current()) return;
       pending = undefined;
       point = data.declaration;
+      deadline = data.deadline;
       notice = undefined;
     } catch (error) {
       if (!attached()) return;

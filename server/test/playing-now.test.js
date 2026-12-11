@@ -123,6 +123,31 @@ test('disabled, non-test, invalid, and lookalike requests deny before verifier o
   status(await app.call(base + '/state', { subject: 'outsider' }), 403);
 });
 
+test('successful Playing Now actions expose the service clock separately from their exact payload', async t => {
+  const f = await fixture(t), app = await f.mount();
+  const read = await app.call(base + '/state');
+  const observed = response => assert.equal(response.headers.get('x-playing-now-observed-at'), String(f.now()));
+  const inactive = status(read).declaration;
+  observed(read);
+  assert.deepEqual(inactive, { id: inactive.id, revision: 0, active: false, declaredAt: null, expiresAt: null });
+  f.setTime(7521);
+  const declared = await app.call(base + '/declare', { body: firstIntent });
+  observed(declared);
+  const point = status(declared).declaration;
+  assert.equal(point.expiresAt, f.now() + ttl);
+  f.setTime(point.expiresAt - 1);
+  const opened = await open(app, point);
+  observed(opened);
+  assert.deepEqual(status(opened), { declaration: reference(point) });
+  f.setTime(point.expiresAt);
+  const expired = await open(app, point);
+  status(expired, 404);
+  assert.equal(expired.headers.get('x-playing-now-observed-at'), null);
+  const withdrawn = await app.call(base + '/withdraw', { body: { expectedRevision: 1, requestId: 'fixture_clock_withdraw' } });
+  observed(withdrawn);
+  assert.deepEqual(status(withdrawn).declaration, { ...point, revision: 2, active: false });
+});
+
 test('a lost declare acknowledgement replays the same server deadline after restart and expiry', async t => {
   const f = await fixture(t), app = await f.mount();
   const { declaration: initial } = status(await app.call(base + '/state'));

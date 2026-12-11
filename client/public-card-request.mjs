@@ -8,7 +8,7 @@ const definitiveCodes = ['DISABLED', 'INPUT', 'FORBIDDEN', 'UNAVAILABLE', 'CONFL
 const accountCodes = ['ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_INPUT', 'INVALID_JSON', 'BODY_TOO_LARGE'];
 
 export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl }, {
-  route, prefix, messages, otherDefinitive = [], resolveRetryConflict = false,
+  route, prefix, messages, otherDefinitive = [], resolveRetryConflict = false, projectResponse,
 }) {
   let active;
   const code = name => prefix + '_' + name;
@@ -30,6 +30,7 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       const token = await getAccountToken(state.lease);
       check(state);
       if (typeof token !== 'string' || !token.trim()) { close(state); throw fail('AUTH'); }
+      const requestStartedAt = projectResponse && call.operation !== 'capability' ? performance.now() : undefined;
       sent = true;
       const response = await fetchImpl(route + '/' + call.operation, {
         method: call.body ? 'POST' : 'GET', signal: state.controller.signal, cache: 'no-store', credentials: 'omit',
@@ -61,7 +62,8 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       if (!exactPublicObject(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.pinned.targetAccountId) throw fail('UNAVAILABLE');
       call.validate(value.data);
       if (call.mutation) state.attempt = null;
-      return structuredClone(value.data);
+      const data = structuredClone(value.data);
+      return projectResponse ? projectResponse(data, response, requestStartedAt) : data;
     } catch (error) {
       if (!current(state)) { close(state); throw fail(error?.code === code('AUTH') ? 'AUTH' : 'STALE'); }
       if (call.mutation && (wasUncertain && !settledConflict || sent && !definitive)) throw fail('UNKNOWN');

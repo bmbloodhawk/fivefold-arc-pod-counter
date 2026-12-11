@@ -1,6 +1,6 @@
 const base = '/api/community/playing-now';
 const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
-const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
+const reply = (status, data, headers) => ({ status, data, headers: { 'cache-control': 'no-store', ...headers } });
 const error = (status, code) => reply(status, { error: { code, message: 'Playing Now is unavailable.' } });
 const statusByCode = {
   PLAYING_NOW_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
@@ -33,7 +33,7 @@ export async function playingNowRoute({ req, url, service, verifySubject, readBo
       const input = await readBody(4096);
       result = operation === 'open' ? await service.open(subject, target, input) : await service.change(subject, target, operation, input);
     }
-    return reply(200, { targetAccountId: result.accountId, data: result.data });
+    return reply(200, { targetAccountId: result.accountId, data: result.data }, { 'x-playing-now-observed-at': String(result.observedAt) });
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     return Object.hasOwn(statusByCode, cause?.code) ? error(statusByCode[cause.code], cause.code) : error(503, 'PLAYING_NOW_STORAGE');

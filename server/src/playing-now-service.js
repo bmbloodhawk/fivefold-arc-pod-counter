@@ -43,8 +43,8 @@ class PlayingNowService {
     const id = playingNowIdFor(accountId);
     if (await this.history.isAccountAvailable(accountId) !== true) throw changed();
     if (!isDeepStrictEqual(await this.points.read(id), point)) throw playingNowError('PLAYING_NOW_CONFLICT', 409);
-    const declaration = ownedPlayingNow(id, point, this.now());
-    return { accountId, data: { declaration } };
+    const observedAt = this.now(), declaration = ownedPlayingNow(id, point, observedAt);
+    return { accountId, data: { declaration }, observedAt };
   }
   async state(subject, target) {
     return this.#owned(await this.#run(subject, target, owner => this.points.read(playingNowIdFor(owner))));
@@ -73,8 +73,10 @@ class PlayingNowService {
     // The point read can outlast account closure or a block. Recheck
     // eligibility, then visibility on the point and expiry after that wait.
     await this.#eligible(accountId, point.ownerId);
-    if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
-    return { accountId, data: { declaration: { id, revision, expiresAt: point.expiresAt } } };
+    if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
+    const observedAt = this.now();
+    if (!playingNowActive(point, observedAt)) throw unavailable();
+    return { accountId, data: { declaration: { id, revision, expiresAt: point.expiresAt } }, observedAt };
   }
 }
 
