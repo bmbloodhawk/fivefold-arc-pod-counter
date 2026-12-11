@@ -98,12 +98,15 @@ class PublicComePlayService {
     const { reference } = source;
     if (await this.history.isAccountAvailable(reference.ownerId) !== true) throw missing();
     const version = await this.#host(reference);
-    await this.#confirmPosition(source, version);
+    await this.#confirmPlan(source);
+    await this.#confirmPodVersion(source, version);
     return version;
   }
-  async #confirmPosition({ reference, plan }, version) {
-    if (!await this.registry.confirmNearbyPlan({ scope: plan.scope, placement: plan.placement, revision: reference.planRevision })
-      || (await this.competitions.observeScope('pod', reference.podId)).version !== version) throw missing();
+  async #confirmPlan({ reference, plan }) {
+    if (!await this.registry.confirmNearbyPlan({ scope: plan.scope, placement: plan.placement, revision: reference.planRevision })) throw missing();
+  }
+  async #confirmPodVersion({ reference }, version) {
+    if ((await this.competitions.observeScope('pod', reference.podId)).version !== version) throw missing();
   }
   #previewDigest(source, expectedRevision) {
     return createHmac('sha256', this.#previewKey).update(JSON.stringify([source.reference, source.card, expectedRevision])).digest('hex');
@@ -147,12 +150,13 @@ class PublicComePlayService {
     if (await this.history.isAccountAvailable(viewer) !== true || !await this.registry.confirmPublicComePlay(point)) throw missing();
     const version = await this.#confirmSource(source);
     if (!await this.registry.confirmPublicComePlay(point)) throw missing();
-    // The card check can wait on its own lifecycle roots while the viewer,
-    // publisher or original source closes. Recheck their recorded authority
-    // and exact source position without rereading the private meetup body.
+    // Finish the authority waits before the final source and point reads.
+    // Recheck the plan after the Pod observation, and the card after both.
     if (await this.history.isAccountAvailable(viewer) !== true
       || viewer !== source.reference.ownerId && await this.history.isAccountAvailable(source.reference.ownerId) !== true) throw missing();
-    await this.#confirmPosition(source, version);
+    await this.#confirmPodVersion(source, version);
+    await this.#confirmPlan(source);
+    if (!isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw missing();
   }
   open(subject, target, input) {
     if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();

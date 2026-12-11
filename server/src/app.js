@@ -2269,8 +2269,7 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
   const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
   const privateFollowConfigured = Object.hasOwn(options, 'privateFollowTestManifest');
-  const publicComePlayConfigured = Object.hasOwn(options, 'publicComePlayTestManifest');
-  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured || publicComePlayConfigured;
+  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured;
   const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || registryPrivacyConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
@@ -2364,7 +2363,7 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequests = createNearbyRequestService({ appEnv, manifest: options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
-    podPrivacyReady, accountHistory, competitions, registry });
+    podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady, accountHistory, competitions, registry });
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
   const communityUpdatesEnabled = options.communityUpdatesEnabled === true && podPrivacyReady && Boolean(competitions);

@@ -138,6 +138,24 @@ test('mounted disabled and malformed Come play paths are refused before authenti
   assert.equal(f.db.calls.length, before);
 });
 
+test('a disabled Come play manifest leaves existing competition and account routes available', async t => {
+  const f = await fixture(t);
+  for (const options of [
+    { appEnv: 'staging', publicComePlayTestManifest: f.manifest },
+    { appEnv: 'test', publicComePlayTestManifest: { accounts: [], plans: [] } },
+    { appEnv: 'test', publicComePlayTestManifest: f.manifest },
+  ]) {
+    const server = await f.mount({ podContentPrivacy: undefined, ...options }), before = f.db.calls.length;
+    expectStatus(await server.request(base + '/capability'), 404);
+    assert.equal(server.verificationCount(), 0);
+    assert.equal(f.db.calls.length, before);
+    const configuration = await server.request('/api/competitions/config');
+    expectStatus(configuration);
+    assert.equal(configuration.data.enabled, true);
+    expectStatus(await server.request('/api/account/deletion-context'));
+  }
+});
+
 test('an accepted exact preview can replay after restart, but an unused preview cannot authorize a new write after restart', async t => {
   const f = await fixture(t), first = await f.mount(), offered = await preview(first, f.plan);
   const restarted = await f.mount();
@@ -212,6 +230,72 @@ for (const revocation of ['canonical cancellation', 'viewer closure', 'publisher
       const subject = revocation === 'viewer closure' ? 'guest' : 'host';
       await f.history.closeDeletionTarget(f.accounts[subject]);
     }
+  } finally {
+    released.resolve();
+    response = await opening;
+  }
+  expectStatus(response, 404);
+});
+
+test('withdrawal during the trailing viewer check prevents the cached public card from escaping', { timeout: 30_000 }, async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  const confirm = f.registry.confirmPublicComePlay.bind(f.registry), available = f.history.isAccountAvailable.bind(f.history);
+  let checks = 0, held = false;
+  f.registry.confirmPublicComePlay = async point => {
+    const retained = await confirm(point);
+    if (point.published) checks++;
+    return retained;
+  };
+  f.history.isAccountAvailable = async account => {
+    const current = await available(account);
+    if (!held && account === f.accounts.guest && checks >= 2) {
+      held = true;
+      entered.resolve();
+      await released.promise;
+    }
+    return current;
+  };
+  const opening = server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } });
+  let response;
+  try {
+    await Promise.race([entered.promise, opening.then(result => assert.fail('Missing viewer hold: ' + result.raw))]);
+    expectStatus(await server.request(base + '/withdraw', { body: { id: offered.card.id, expectedRevision: 1 } }));
+  } finally {
+    released.resolve();
+    response = await opening;
+  }
+  expectStatus(response, 404);
+});
+
+test('cancellation during the trailing Pod observation prevents the cached public card from escaping', { timeout: 30_000 }, async t => {
+  const f = await fixture(t), server = await f.mount(), offered = await preview(server, f.plan);
+  await publish(server, f.plan, offered);
+  const plan = await f.registry.resolvePublished(f.plan.podId, f.plan.planId);
+  const entered = Promise.withResolvers(), released = Promise.withResolvers();
+  const observe = f.competitions.observeScope.bind(f.competitions);
+  const confirm = f.registry.confirmPublicComePlay.bind(f.registry);
+  let checks = 0, held = false;
+  f.registry.confirmPublicComePlay = async point => {
+    const retained = await confirm(point);
+    if (point.published) checks++;
+    return retained;
+  };
+  f.competitions.observeScope = async (...args) => {
+    const pod = await observe(...args);
+    if (!held && checks >= 2) {
+      held = true;
+      entered.resolve();
+      await released.promise;
+    }
+    return pod;
+  };
+  const opening = server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } });
+  let response;
+  try {
+    await Promise.race([entered.promise, opening.then(result => assert.fail('Missing Pod hold: ' + result.raw))]);
+    await f.registry.revise(f.scope, { requestId: 'come_play_tail_cancel', expectedRevision: 1, content: { ...content, status: 'cancelled' } }, plan.placement);
   } finally {
     released.resolve();
     response = await opening;
