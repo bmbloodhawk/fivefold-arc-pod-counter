@@ -262,9 +262,15 @@ test('mounted announcement reports authorize exact Hide and retain reporter-only
   expectStatus(await post('decide', 'admin', { reportId, action: 'hide', requestId: 'fixture_report_hide' }), 403);
   await f.store.update(grantPath, () => ({ ...grant, revision: 3 }));
   const hide = { reportId, action: 'hide', requestId: 'fixture_report_hide' };
+  const finishHide = { reportId, action: 'finish-hide' };
+  expectStatus(await post('decide', 'admin', finishHide), 409);
   const update = f.store.update.bind(f.store);
-  let lost = false;
+  let unavailableBeforeWrite = true, lost = false;
   f.store.update = async (key, ...args) => {
+    if (unavailableBeforeWrite && key === comePlayPath(comePlayId) && args[1]?.beforeWrite) {
+      unavailableBeforeWrite = false;
+      throw new Error('announcement Hide temporarily unavailable');
+    }
     const saved = await update(key, ...args);
     if (!lost && key === comePlayPath(comePlayId) && comePlayHiddenBy(saved, reportId, republished.revision)) {
       lost = true;
@@ -273,13 +279,24 @@ test('mounted announcement reports authorize exact Hide and retain reporter-only
     return saved;
   };
   expectStatus(await post('decide', 'admin', hide), 503);
+  assert.equal(unavailableBeforeWrite, false);
+  const recoveryDetail = () => post('detail', 'admin', { reportId });
+  assert.deepEqual(expectStatus(await recoveryDetail()), { report: { ...detail, canFinishHide: true } });
+  assert.equal((await f.registry.readPublicComePlay(comePlayId)).published, true);
+  expectStatus(await post('decide', 'host', finishHide), 403);
+  expectStatus(await post('decide', 'admin', finishHide), 503);
   assert.equal(lost, true);
+  assert.deepEqual(expectStatus(await recoveryDetail()), { report: { ...detail, canFinishHide: true } });
+  expectStatus(await post('context', 'admin', { comePlayId }), 404);
   expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: comePlayId } }), 404);
   const pendingPreview = await preview(server, f.plan);
   expectStatus(await server.request(base + '/publish', { body: {
     ...f.plan, expectedRevision: pendingPreview.expectedRevision, previewDigest: pendingPreview.previewDigest,
   } }), 409);
-  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(expectStatus(await post('decide', 'admin', hide)), { report: { reportId, state: 'hidden' } });
+  const hidden = { report: { reportId, state: 'hidden' } };
+  for (const input of [finishHide, hide, finishHide]) assert.deepEqual(expectStatus(await post('decide', 'admin', input)), hidden);
+  expectStatus(await post('decide', 'admin', { ...hide, requestId: 'different_hide_intent' }), 409);
+  assert.deepEqual(expectStatus(await recoveryDetail()), { report: { ...detail, state: 'hidden' } });
   expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: comePlayId } }), 404);
   expectStatus(await server.request(base + '/withdraw', { body: { id: comePlayId, expectedRevision: republished.revision } }), 409);
   assert.deepEqual((await observations()).entry, source.entry);
@@ -294,6 +311,18 @@ test('mounted announcement reports authorize exact Hide and retain reporter-only
   assert.equal(await personal('host'), undefined);
   const later = await publish(server, f.plan, await preview(server, f.plan));
   const different = expectStatus(await post('submit', 'admin', { ...report, publicationRevision: later.revision, requestId: 'fixture_report_later_card' })).report.reportId;
+  unavailableBeforeWrite = true;
+  expectStatus(await post('decide', 'admin', { ...hide, reportId: different }), 503);
+  const beforeCancel = await f.registry.readPublicComePlay(comePlayId);
+  await f.registry.revise(f.scope, { requestId: 'come_play_report_stale', expectedRevision: 1,
+    content: { ...content, status: 'cancelled' } }, source.placement);
+  const stale = expectStatus(await post('detail', 'admin', { reportId: different })).report;
+  assert.equal(stale.state, 'open');
+  assert.equal(Object.hasOwn(stale, 'canFinishHide'), false);
+  expectStatus(await post('decide', 'admin', { ...finishHide, reportId: different }), 409);
+  assert.deepEqual(expectStatus(await post('decide', 'admin', { reportId: different, action: 'decline', requestId: 'decline_stale_report' })),
+    { report: { reportId: different, state: 'declined' } });
+  assert.deepEqual(await f.registry.readPublicComePlay(comePlayId), { ...beforeCancel, revision: beforeCancel.revision + 1 });
   const erase = async (subject, deletionId) => {
     const body = { targetAccountId: f.accounts[subject], deletionId };
     for (let attempt = 0; attempt < 24; attempt++) {

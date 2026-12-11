@@ -487,6 +487,9 @@ export class PodGroupRegistry {
     const value = captureComePlayReference(point.reference);
     return this.#withBoth(value, () => this.#comePlay.hide(id, point, reportId, confirm));
   }
+  async fenceStalePublicComePlayReport(id, point, confirm) {
+    return this.#comePlay.fenceStaleReport(id, point, confirm);
+  }
   async settlePublicComePlayReport(id, owner, reportId, revision, fence) {
     return io(() => this.#comePlay.settleReport(id, owner, reportId, revision, fence));
   }

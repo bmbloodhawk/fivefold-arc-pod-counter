@@ -60,17 +60,21 @@ function createReportRequest(options, comePlay) {
       detail(id) {
         if (!reportId(id)) throw fail('INPUT');
         return call('detail', { reportId: id }, data => {
-          const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state'], id);
+          const recovery = comePlay && Object.hasOwn(data?.report ?? {}, 'canFinishHide');
+          const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state',
+            ...(recovery ? ['canFinishHide'] : [])], id);
           if (!sourceId(report[sourceField]) || !revision(report.publicationRevision) || !reason(report.reason)
-            || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)) throw fail('UNAVAILABLE');
+            || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)
+            || recovery && (report.canFinishHide !== true || report.state === 'declined')) throw fail('UNAVAILABLE');
         });
       },
       decide(body) {
-        if (!exact(body, ['reportId', 'action', 'requestId']) || !reportId(body.reportId)
-          || !['hide', 'decline'].includes(body.action) || !requestId(body.requestId)) throw fail('INPUT');
+        const finishing = comePlay && body?.action === 'finish-hide';
+        if (!exact(body, ['reportId', 'action', ...(finishing ? [] : ['requestId'])]) || !reportId(body.reportId)
+          || !finishing && (!['hide', 'decline'].includes(body.action) || !requestId(body.requestId))) throw fail('INPUT');
         return call('decide', body, data => {
           const report = read(data, ['reportId', 'state'], body.reportId);
-          if (report.state !== (body.action === 'hide' ? 'hidden' : 'declined')) throw fail('UNAVAILABLE');
+          if (report.state !== (body.action === 'decline' ? 'declined' : 'hidden')) throw fail('UNAVAILABLE');
         }, true);
       },
     };

@@ -26,8 +26,9 @@ function captureSubmission(input) {
   return structuredClone(input);
 }
 function captureReview(input, decide) {
-  if (!exact(input, ['reportId', ...(decide ? ['action', 'requestId'] : [])]) || !comePlayReportId(input.reportId)
-    || decide && (!['decline', 'hide'].includes(input.action) || !requestId(input.requestId))) throw invalid();
+  const finishing = decide && input?.action === 'finish-hide';
+  if (!exact(input, ['reportId', ...(finishing ? ['action'] : decide ? ['action', 'requestId'] : [])]) || !comePlayReportId(input.reportId)
+    || decide && !finishing && (!['decline', 'hide'].includes(input.action) || !requestId(input.requestId))) throw invalid();
   return structuredClone(input);
 }
 
@@ -60,6 +61,10 @@ class ComePlayReports {
   async #currentCard(viewer, point) {
     try { return await this.publications.reportableCard(viewer, point); }
     catch (cause) { if ([403, 404, 409].includes(cause?.status)) throw missing(); throw cause; }
+  }
+  async #hasCurrentCard(viewer, point) {
+    try { await this.#currentCard(viewer, point); return true; }
+    catch (cause) { if (cause?.status === 404) return false; throw cause; }
   }
   context(subject, target, input) {
     if (!exact(input, ['comePlayId']) || !comePlayId(input.comePlayId)) throw invalid();
@@ -112,6 +117,12 @@ class ComePlayReports {
       const grant = await this.#grant(account), point = await this.reports.read(reportId);
       if (!active(point)) throw missing();
       const report = reportExport(reportId, point);
+      if (point.state === 'hiding' || point.state === 'hidden') {
+        const source = await this.registry.readPublicComePlay(point.comePlayId);
+        if (source?.reference?.ownerId === point.authorId && (comePlayHiddenBy(source, reportId, point.publicationRevision)
+          || point.state === 'hiding' && source.published && source.revision === point.publicationRevision
+          && await this.#hasCurrentCard(account, source))) report.canFinishHide = true;
+      }
       // Report metadata and public card projection have separate releases.
       return { data: { report }, release: async () => { await this.#participants(reportId, point); await this.#grant(account, grant); } };
     });
@@ -119,11 +130,13 @@ class ComePlayReports {
   decide(subject, target, value) {
     const { reportId, action, requestId: intent } = captureReview(value, true);
     return this.#run(subject, target, async account => {
-      const grant = await this.#grant(account), key = reportDecisionKey(account, action, intent);
+      const grant = await this.#grant(account), finishing = action === 'finish-hide';
       let point = await this.reports.read(reportId);
       if (!active(point)) throw missing();
+      if (finishing && !['hiding', 'hidden'].includes(point.state)) throw conflict();
+      const key = finishing ? point.decisionKey : reportDecisionKey(account, action, intent);
       const id = point.comePlayId, revision = point.publicationRevision, author = point.authorId;
-      const source = await this.registry.readPublicComePlay(id);
+      let source = await this.registry.readPublicComePlay(id);
       if (source?.state === 'active' && source.reference.ownerId !== author) throw conflict();
       const samePublication = source?.published === true && source.revision === revision;
       const marked = comePlayHiddenBy(source, reportId, revision);
@@ -137,7 +150,25 @@ class ComePlayReports {
       if (['hidden', 'declined'].includes(point.state)) {
         if (point.decisionKey !== key) throw conflict();
       } else if (action === 'decline') {
-        if (marked || point.state === 'hiding' && samePublication) throw conflict();
+        if (marked) throw conflict();
+        if (point.state === 'hiding' && samePublication) {
+          const confirmStale = async () => {
+            await this.#participants(reportId, point);
+            if (await this.#hasCurrentCard(account, source)) throw conflict();
+            await this.#grant(account, grant);
+          };
+          await confirmStale();
+          // Retire this revision before declining. An earlier Hide already at the
+          // publication CAS must either win with its marker or fail against this fence.
+          if (source.revision < Number.MAX_SAFE_INTEGER) {
+            try { source = await this.registry.fenceStalePublicComePlayReport(id, source, confirmStale); }
+            catch (cause) {
+              if (cause?.code?.startsWith('COME_PLAY_REPORT_')) throw cause;
+              if (cause?.status === 409) throw conflict();
+              throw fail('SAVE_UNKNOWN');
+            }
+          }
+        }
         point = await this.reports.transition(reportId, point, 'declined', key, exactSource);
       } else {
         if (!marked) {

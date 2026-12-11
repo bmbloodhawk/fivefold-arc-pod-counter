@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=2';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=3';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE'].includes(error?.code);
@@ -70,7 +70,8 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     return form;
   }
   function decision(action) {
-    void write('decide', Object.freeze({ reportId: reference.reportId, action, requestId: win.crypto.randomUUID() }));
+    void write('decide', Object.freeze({ reportId: reference.reportId, action,
+      ...(action === 'finish-hide' ? {} : { requestId: win.crypto.randomUUID() }) }));
   }
   function render() {
     body.replaceChildren();
@@ -88,7 +89,9 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       body.append(submissionForm());
     } else if (report) {
       body.append(node('p', 'Reason'), node('p', introductionReportReasons[report.reason]));
-      if (!stateMessage[report.state] && !loading) {
+      if (report.canFinishHide && !loading) {
+        actions.append(button('Finish hide', () => decision('finish-hide')));
+      } else if (!stateMessage[report.state] && !loading) {
         if (publication) {
           const card = node('article'); card.className = 'nearby-card';
           if (comePlay) {
@@ -129,9 +132,9 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       const data = await handle.detail(reference.reportId);
       if (!current()) return;
       report = data.report;
-      status.textContent = stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
+      status.textContent = report.canFinishHide ? 'A previous hide is pending.' : stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
       render();
-      if (report.state !== 'open') return;
+      if (report.state !== 'open' || report.canFinishHide) return;
       if (comePlay) {
         const context = await handle.context(report.comePlayId);
         if (current() && context.publicationRevision === report.publicationRevision) publication = context.card;
@@ -148,7 +151,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     } finally {
       reader?.close(); reader = undefined; loading = false;
       if (current()) {
-        if (report?.state === 'open') status.textContent = '';
+        if (report?.state === 'open' && !report.canFinishHide) status.textContent = '';
         render();
       }
     }

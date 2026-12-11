@@ -89,10 +89,15 @@ export class PublicComePlay {
     }
   }
   async hide(id, previous, reportId, beforeWrite) {
-    if (!comePlayReportId(reportId) || previous?.state !== 'active' || !previous.published || previous.revision >= Number.MAX_SAFE_INTEGER) {
-      throw comePlayError('CONFLICT', 409);
-    }
-    const next = { ...previous, published: false, revision: previous.revision + 1, lastIntent: hiddenIntent(reportId, previous.revision) };
+    if (!comePlayReportId(reportId)) throw comePlayError('INPUT', 400);
+    return this.#changeReportPublication(id, previous, { published: false, lastIntent: hiddenIntent(reportId, previous?.revision) }, beforeWrite);
+  }
+  async fenceStaleReport(id, previous, beforeWrite) {
+    return this.#changeReportPublication(id, previous, {}, beforeWrite);
+  }
+  async #changeReportPublication(id, previous, change, beforeWrite) {
+    if (previous?.state !== 'active' || !previous.published || previous.revision >= Number.MAX_SAFE_INTEGER) throw comePlayError('CONFLICT', 409);
+    const next = { ...previous, ...change, revision: previous.revision + 1 };
     const saved = await this.store.update(comePlayPath(id), raw => {
       const current = decode(raw, id);
       if (isDeepStrictEqual(current, next)) return raw;
@@ -100,6 +105,7 @@ export class PublicComePlay {
       return next;
     }, { beforeWrite });
     if (!isDeepStrictEqual(decode(saved, id), next)) throw comePlayError('SAVE_UNKNOWN');
+    return next;
   }
   async settleReport(id, owner, reportId, revision, fence = false) {
     if (!comePlayReportId(reportId) || !comePlayAccount(owner) || !comePlayRevision(revision) || revision < 1) throw comePlayError();
