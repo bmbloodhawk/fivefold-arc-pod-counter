@@ -12,7 +12,7 @@ import { storeReferenceRoute } from './store-reference-http.js';
 import { podGroupRoute } from './pod-group-http.js';
 import { createExternalAttendance, externalAttendanceRoute } from './external-attendance.js';
 import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
-import { COMMUNITY_UPDATES_REPRESENTATION, communityUpdatesOptions } from '../../client/account-export-contract.mjs';
+import { communityUpdatesOptions } from '../../client/account-export-contract.mjs';
 import { CommunityMentionDelivery } from './community-mention-delivery.js';
 import { CommunityFriendlyChallengeDelivery } from './community-friendly-challenge-delivery.js';
 import { PodFriendlyChallenges } from './pod-friendly-challenge-service.js';
@@ -2833,8 +2833,11 @@ export function createRealtimeServer(options = {}) {
             return field(cause, 'status') === 401
               ? deny(401, 'ACCOUNT_EXPORT_AUTH_REQUIRED', 'Sign in to export your data.') : unavailable();
           }
-          if (req.headers['x-community-updates-representation'] !== COMMUNITY_UPDATES_REPRESENTATION) {
-            await communityInboxExport.requireCurrentRepresentation(providerSubject, target, communityUpdatesOptions(req.headers['x-community-updates-representation']));
+          const representation = communityUpdatesOptions(req.headers['x-community-updates-representation']);
+          // V4 and later can start without reading inbox storage. The separate
+          // inbox pages reject any representation that cannot export their data.
+          if (!representation.includeFriendlyChallenges) {
+            await communityInboxExport.requireCurrentRepresentation(providerSubject, target, representation);
           }
           const completed = await personalExportAuthority.run(providerSubject, target, { capture: false }, async id => {
             try {

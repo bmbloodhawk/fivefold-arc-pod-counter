@@ -404,7 +404,14 @@ test('Quiet Pod mentions freeze the opt-in and reopen the exact private post aft
   assert.equal((await items(restarted, 'list'))[0].read, true);
   const exportInbox = (era, section) => off('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
     headers: { 'x-community-updates-representation': era }, input: { targetAccountId: f.bob, ...(section ? { section } : {}) } });
+  const oldManifest = await off('/api/account/export', { token: 'bob', headers: {
+    accept: WHOLE_EXPORT_V2, 'x-account-target': f.bob, 'x-community-updates-representation': '4',
+  } });
+  assert.equal(oldManifest.status, 200);
+  assert.equal(oldManifest.data.exportVersion, 2);
+  assert.deepEqual(oldManifest.data.sections, { podContent: true, communityInbox: true, communityInboxState: true });
   assert.equal((await exportInbox('4')).status, 406);
+  assert.equal((await exportInbox('4', 'state')).status, 406);
   assert.deepEqual((await exportInbox('5')).data.data.items, [{ ...notice, read: true }]);
   assert.equal((await exportInbox('5', 'state')).data.data.preferences.pods[f.pod].mentions, true);
 
