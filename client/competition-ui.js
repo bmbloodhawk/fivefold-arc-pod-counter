@@ -300,10 +300,13 @@ export function createCompetitionHub(adapter) {
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }
     if (!current()) owner.close();
   }
-  async function publicIntroductionScreen(introductionId) {
+  async function publicIntroductionScreen(introductionId, opener) {
     if (typeof adapter.mountPublicIntroduction !== 'function') return;
-    if (!await needAccount(() => publicIntroductionScreen(introductionId), 'introduction')) return;
-    const returnHome = () => close();
+    if (!await needAccount(() => publicIntroductionScreen(introductionId, opener), 'introduction')) return;
+    const returnHome = () => {
+      close();
+      if (!dialog.open && !document.hidden && opener?.isConnected && !opener.disabled && opener.getClientRects().length) opener.focus({ preventScroll: true });
+    };
     draw('Public introduction', '<div id="publicIntroductionSurface"></div>', returnHome);
     const root = content.querySelector('#publicIntroductionSurface'), navigation = navigationEpoch, stamp = viewStamp;
     let retired = false, mounted;
@@ -1348,7 +1351,11 @@ export function createCompetitionHub(adapter) {
     init, isOpen: () => dialog.open, openSpectator,
     openPrivateChallenges: () => { void run(privateChallengesScreen); },
     openNearby: () => { void run(nearbyScreen); },
-    openPublicIntroduction: introductionId => { if (conversation?.canClose?.() === false) return; void run(() => publicIntroductionScreen(introductionId)); },
+    openPublicIntroduction: (introductionId, opener) => {
+      if (conversation?.canClose?.() === false) return;
+      const origin = opener || (!dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null);
+      void run(() => publicIntroductionScreen(introductionId, origin));
+    },
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireNearby: () => { if (['nearby', 'nearby-publication'].includes(conversation?.surface)) retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },

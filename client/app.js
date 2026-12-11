@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=32';
+import { createCompetitionHub } from './competition-ui.js?v=33';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -21,7 +21,7 @@ import { createNearbyRequest } from './nearby-request.mjs?v=2';
 import { mountNearbyView } from './nearby-view.mjs?v=4';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=2';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=3';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=19';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=23';
 import { mountPodGroupView } from './pod-group-view.mjs?v=32';
@@ -2028,6 +2028,7 @@ function renderHomeAccount(signedIn) {
 }
 function refreshIntroductionEntry(signedIn) {
   const button = $('#publicIntroductionButton'), epoch = ++introductionProbeEpoch;
+  const opener = pendingIntroductionLink && document.activeElement === button ? button : null;
   introductionHomeProbe?.close(); introductionHomeProbe = undefined; button.hidden = true;
   if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
   try {
@@ -2037,7 +2038,7 @@ function refreshIntroductionEntry(signedIn) {
       button.hidden = !capability?.enabled;
       if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink) {
         if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
-        const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id);
+        const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
       }
     }, () => {})
       .finally(() => { probe.close(); if (introductionHomeProbe === probe) introductionHomeProbe = undefined; });

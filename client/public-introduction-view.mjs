@@ -2,7 +2,7 @@ let fieldId = 0;
 export function mountPublicIntroduction({ root, handle, introductionId, isCurrent = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, review = false, allowClose = false;
-  let mode = introductionId ? 'public' : 'owner', selectedId = introductionId, ownId, publicRow, savedState, followsEnabled = false, readEpoch = 0, writing = false;
+  let mode = introductionId ? 'public' : 'owner', selectedId = introductionId, ownId, followsEnabled = false, readEpoch = 0, writing = false;
   let followingOrigin, pageCursor = null, fromSaved = false, followNeedsRefresh = false;
   const node = (tag, value) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -13,7 +13,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
   const nav = node('nav'); nav.className = 'nearby-actions'; nav.setAttribute('aria-label', 'Introduction views'); nav.hidden = true;
   const mine = button('My introduction', () => { if (!busy && !uncertain) { mode = 'owner'; fromSaved = false; if (dirty()) render(); else void loadOwner(); } });
   const followingButton = button('Following', () => { if (!busy && !uncertain) void loadFollowing(); }); nav.append(mine, followingButton);
-  const discard = button('Discard draft and close', () => { allowClose = true; if (uncertain || writing) close(); onBack?.(); }); discard.hidden = true;
+  const discard = button('Discard draft and close', () => { allowClose = true; if (uncertain?.type === 'publication') { close(); onUnavailable?.(); } else onBack?.(); }); discard.hidden = true;
   panel.append(nav, status, retry, discard, body);
   function controls() {
     for (const el of panel.querySelectorAll('button,input,textarea')) {
@@ -45,7 +45,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
   }
   async function loadPublic(id = selectedId, origin = fromSaved) {
     if (!current() || busy || uncertain) return;
-    const epoch = ++readEpoch; selectedId = id; fromSaved = origin; mode = 'public'; publicRow = null; savedState = null; followNeedsRefresh = false;
+    const epoch = ++readEpoch; selectedId = id; fromSaved = origin; mode = 'public'; followNeedsRefresh = false;
     busy = true; heading('Public introduction'); controls(); status.textContent = 'Opening introduction…';
     try {
       let unavailable, row, state, followError, offered;
@@ -62,13 +62,12 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
       if (!current() || epoch !== readEpoch) return;
       const changed = row && offered && row.publicationRevision !== offered.publicationRevision;
       if (row && (!offered || changed)) state = null;
-      savedState = state; publicRow = row;
-      if (unavailable) { publicRow = null; status.textContent = unavailable.message; body.append(node('p', 'This introduction is unavailable. Any earlier Follow is inactive; republishing requires a new Follow.')); }
-      else { body.append(node('h4', publicRow.displayName), node('p', publicRow.introduction)); if (publicRow.locationLabel) body.append(node('p', publicRow.locationLabel)); status.textContent = changed ? 'This publication changed. Refresh introduction before choosing Follow.' : followError ? 'Follow is unavailable. Refresh introduction to try again.' : ''; }
-      body.append(node('p', 'Following saves an introduction privately. It grants no contact, membership or Updates.'));
-      if (state && (publicRow || state.revision > 0)) {
-        const operation = publicRow && !state.following ? 'follow' : 'unfollow';
-        if (publicRow) body.append(node('p', state.following ? 'Saved privately in Following.' : 'Not following this publication.'));
+      if (unavailable) { status.textContent = unavailable.message; body.append(node('p', followsEnabled ? 'This introduction is unavailable. Any earlier Follow is inactive; republishing requires a new Follow.' : 'This introduction is unavailable.')); }
+      else { body.append(node('h4', row.displayName), node('p', row.introduction)); if (row.locationLabel) body.append(node('p', row.locationLabel)); status.textContent = changed ? 'This publication changed. Refresh introduction before choosing Follow.' : followError ? 'Follow is unavailable. Refresh introduction to try again.' : ''; }
+      body.append(node('p', followsEnabled ? 'Following saves an introduction privately. It grants no contact, membership or Updates.' : 'These are the fields this person chose to publish. Viewing grants no contact, membership or Updates.'));
+      if (state && (row || state.revision > 0)) {
+        const operation = row && !state.following ? 'follow' : 'unfollow';
+        if (row) body.append(node('p', state.following ? 'Saved privately in Following.' : 'Not following this publication.'));
         const action = button(operation === 'follow' ? 'Follow' : 'Unfollow', () => {
           const input = { introductionId: id, expectedRevision: state.revision, requestId: createId(), ...(operation === 'follow' ? { publicationRevision: row.publicationRevision } : {}) };
           void changeFollow({ type: 'follow', operation, input: Object.freeze(input), id });
@@ -106,7 +105,10 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
       if (epoch !== readEpoch) return;
       if (error.code === 'INTRODUCTION_UNKNOWN') uncertain = job;
       failed(error);
-      if (current() && error.code !== 'INTRODUCTION_UNKNOWN') { followNeedsRefresh = true; status.textContent = 'The saved choice or publication changed. Refresh introduction before choosing Follow again.'; }
+      if (current() && error.code !== 'INTRODUCTION_UNKNOWN') {
+        followNeedsRefresh = true; heading('Public introduction'); status.textContent = 'The saved choice or publication changed. Refresh introduction before choosing Follow again.';
+        body.append(node('p', 'This introduction is unavailable or has changed.'), button('Refresh introduction', () => void loadPublic(job.id, fromSaved)));
+      }
     } finally { if (epoch === readEpoch) { busy = false; writing = false; if (current()) controls(); } }
   }
   async function save(change, retrying = false) {
@@ -157,7 +159,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, isCurren
       : uncertain ? 'This change may have worked. Retry it, or discard this device’s draft and close.' : 'Your draft is still here. Use Back to keep editing, or discard it.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; base = null; draft = null; publicRow = null; savedState = null; uncertain = null; handle.close(); panel.remove(); }
+  function close() { if (closed) return; closed = true; readEpoch++; base = null; draft = null; uncertain = null; handle.close(); panel.remove(); }
   const ready = (async () => { try {
     const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.(); return; }
     try { followsEnabled = !!(await handle.followCapability())?.syntheticOnly; }
