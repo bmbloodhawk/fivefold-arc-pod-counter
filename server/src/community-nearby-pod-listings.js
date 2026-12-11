@@ -11,6 +11,8 @@ export const exactPodListingShape = (value, keys) => value && typeof value === '
   && keys.every(key => Object.hasOwn(value, key));
 export const podListingFailure = (code = 'NEARBY_STORAGE', status = 503) => Object.assign(new Error('Nearby Pod settings are unavailable.'), { code, status });
 const bad = () => podListingFailure();
+const conflict = () => podListingFailure('NEARBY_CONFLICT', 409);
+const reportReceipt = value => typeof value === 'string' && /^nearby_pod_report_[a-f0-9]{64}$/.test(value);
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const defaults = { discoverable: false, acceptChallenges: false, areaId: null, displayName: '', introduction: '', deckExpectations: [], availability: [] };
 const desiredOf = point => Object.fromEntries(fields.map(key => [key, structuredClone(point[key])]));
@@ -38,17 +40,19 @@ export function podListingAreaQuery(areaId) {
 export function decodePodListing(raw) {
   if (raw === null || isDeepStrictEqual(raw, { state: 'closed' })) return raw;
   try {
-    const keys = ['schemaVersion', 'state', 'revision', 'listingId', 'ownerBinding', 'browseAreaId', ...fields];
+    const keys = ['schemaVersion', 'state', 'revision', 'listingId', 'ownerBinding', 'browseAreaId', 'moderationReceipt', ...fields];
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ![Object.prototype, null].includes(Object.getPrototypeOf(raw))
       || Reflect.ownKeys(raw).some(key => !keys.includes(key))
       || !['schemaVersion', 'state', 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'displayName', 'introduction'].every(key => Object.hasOwn(raw, key))
       || raw.schemaVersion !== 1 || raw.state !== 'active' || !revision(raw.revision) || raw.revision < 1
+      || Object.hasOwn(raw, 'moderationReceipt') && !reportReceipt(raw.moderationReceipt)
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw bad();
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
     const ownerBinding = raw.ownerBinding == null ? null : capturePodPublisherBinding(raw.ownerBinding);
     const browseAreaId = desired.discoverable && desired.acceptChallenges ? desired.areaId : null;
     if ((raw.browseAreaId ?? null) !== browseAreaId || !ownerBinding && !isDeepStrictEqual(desired, defaults)) throw bad();
-    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, ownerBinding, browseAreaId };
+    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, ownerBinding, browseAreaId,
+      ...(raw.moderationReceipt ? { moderationReceipt: raw.moderationReceipt } : {}) };
   } catch { throw bad(); }
 }
 export function ownedPodListing(point, binding) {
@@ -62,6 +66,12 @@ export function captureOwnedPodListing(entry) {
   return { kind: podListingKind, podId: entry.podId, revision: entry.revision, listingId: entry.listingId,
     ...nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, entry[key]]))) };
 }
+function withoutReceipt(point) {
+  if (!point) return point;
+  const { moderationReceipt, ...publicPoint } = point;
+  return publicPoint;
+}
+
 export class PodPublicListings {
   constructor({ store, createId = randomUUID }) { this.store = store; this.createId = createId; }
   async read(id) { try { return decodePodListing(await this.store.read(podListingPath(id))); } catch { throw bad(); } }
@@ -80,19 +90,49 @@ export class PodPublicListings {
     decodePodListing(next); return { baseRevision, next };
   }
   async commit(id, attempt) {
+    const next = withoutReceipt(attempt.next);
     try {
       const result = await this.store.update(podListingPath(id), raw => {
         const current = decodePodListing(raw);
-        if (isDeepStrictEqual(current, attempt.next)) return raw;
-        if (current?.state === 'closed' || (current?.revision ?? 0) !== attempt.baseRevision) throw podListingFailure('NEARBY_CONFLICT', 409);
-        return structuredClone(attempt.next);
+        if (isDeepStrictEqual(withoutReceipt(current), next)) return raw;
+        if (current?.state === 'closed' || (current?.revision ?? 0) !== attempt.baseRevision) throw conflict();
+        // Receipt settlement does not advance the publication. Carry only the
+        // marker observed by this CAS, including after an ordinary republish.
+        return structuredClone({ ...next, ...(current?.moderationReceipt ? { moderationReceipt: current.moderationReceipt } : {}) });
       });
-      if (!isDeepStrictEqual(decodePodListing(result), attempt.next)) throw bad();
-      return ownedPodListing(attempt.next, attempt.next.ownerBinding);
+      const saved = decodePodListing(result);
+      if (!isDeepStrictEqual(withoutReceipt(saved), next)) throw bad();
+      return ownedPodListing(saved, next.ownerBinding);
     } catch (cause) {
       if (['NEARBY_CONFLICT', 'NEARBY_STORAGE'].includes(cause?.code)) throw cause;
       throw podListingFailure('NEARBY_SAVE_UNKNOWN');
     }
+  }
+  async hide(id, source, receipt, beforeWrite) {
+    if (!reportReceipt(receipt)) throw bad();
+    const saved = await this.store.update(podListingPath(id), raw => {
+      const current = decodePodListing(raw);
+      if (!isDeepStrictEqual(current, source) || !current?.browseAreaId || current.moderationReceipt
+        || current.revision === Number.MAX_SAFE_INTEGER) throw conflict();
+      return { ...current, discoverable: false, browseAreaId: null, revision: current.revision + 1, moderationReceipt: receipt };
+    }, { beforeWrite });
+    if (decodePodListing(saved)?.moderationReceipt !== receipt) throw bad();
+  }
+  async settleModeration(id, binding, listingId, receipt, fenceRevision) {
+    const matches = current => current?.state === 'active' && current.listingId === listingId;
+    const canFence = current => matches(current) && current.browseAreaId && !current.moderationReceipt
+      && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER
+      && isDeepStrictEqual(current.ownerBinding, binding);
+    const saved = await this.store.update(podListingPath(id), raw => {
+      const current = decodePodListing(raw);
+      if (matches(current) && current.moderationReceipt === receipt) {
+        const { moderationReceipt, ...retained } = raw;
+        return retained;
+      }
+      return canFence(current) ? { ...current, revision: current.revision + 1 } : raw;
+    });
+    const current = decodePodListing(saved);
+    if ((matches(current) && current.moderationReceipt === receipt) || canFence(current)) throw bad();
   }
   async area(areaId) {
     let raw; try { raw = await this.store.read(podListingAreaQuery(areaId)); } catch { throw bad(); }

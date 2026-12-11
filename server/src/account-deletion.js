@@ -94,11 +94,11 @@ export class AccountDeletion {
   #participants;
   #retainedFollowCleanup;
   #retainedFollowPending;
-  #comePlayReports;
+  #retainedReports;
   #pushDevices;
 
   constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants,
-    retainedFollowCleanup, retainedFollowPending, comePlayReports, pushDevices } = {}) {
+    retainedFollowCleanup, retainedFollowPending, retainedReports = [], pushDevices } = {}) {
     if (!accountHistory?.store?.read || !accountHistory.store.update || typeof now !== 'function'
       || ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget'].some(name => typeof accountHistory?.[name] !== 'function')) throw new TypeError('Deletion requires fixed-target history and conditional storage.');
     this.#requireCleanup = requireCleanupParticipants === true;
@@ -107,7 +107,7 @@ export class AccountDeletion {
     this.#retainedFollowCleanup = retainedFollowCleanup;
     if (retainedFollowPending !== undefined && typeof retainedFollowPending !== 'function') throw new TypeError('Retained Follow observation must be a fixed-target callback.');
     this.#retainedFollowPending = retainedFollowPending;
-    this.#comePlayReports = comePlayReports;
+    this.#retainedReports = retainedReports;
     this.#pushDevices = pushDevices;
     this.history = accountHistory; this.store = accountHistory.store; this.eraser = competitionEraser; this.now = now;
   }
@@ -133,14 +133,14 @@ export class AccountDeletion {
   async #observedReceipt(row, pendingByTarget = new Map()) {
     const current = receipt(row, this.#requireCleanup);
     if (current.status !== 'complete'
-      || !this.#retainedFollowPending && !this.history.hasRetainedIntroductionReports && !this.history.hasRetainedNearbyPlayerReports && !this.#comePlayReports && !this.#pushDevices) return current;
+      || !this.#retainedFollowPending && !this.history.hasRetainedIntroductionReports && !this.history.hasRetainedNearbyPlayerReports && !this.#retainedReports.length && !this.#pushDevices) return current;
     if (!pendingByTarget.has(row.targetAccountId)) {
       const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
       pendingByTarget.set(row.targetAccountId, storage(async () => {
         const retained = await Promise.all([this.#retainedFollowPending ? this.#retainedFollowPending(fixed) : false,
           this.history.hasRetainedIntroductionReports ? this.history.hasRetainedIntroductionReports(fixed.targetAccountId) : false,
           this.history.hasRetainedNearbyPlayerReports ? this.history.hasRetainedNearbyPlayerReports(fixed.targetAccountId) : false,
-          this.#comePlayReports ? this.#comePlayReports.pending(fixed.targetAccountId) : false,
+          ...this.#retainedReports.map(reports => reports.pending(fixed.targetAccountId)),
           this.#pushDevices ? this.#pushDevices.pending(fixed.targetAccountId) : false]);
         if (!retained.every(value => typeof value === 'boolean')) throw unavailable();
         return retained.some(Boolean);
@@ -236,8 +236,8 @@ export class AccountDeletion {
       && await storage(() => this.history.hasRetainedNearbyPlayerReports(row.targetAccountId))) {
       await storage(() => this.history.eraseRetainedNearbyPlayerReports(row.targetAccountId));
     }
-    if (row.step >= 1 && this.#comePlayReports && await storage(() => this.#comePlayReports.pending(row.targetAccountId))) {
-      await storage(() => this.#comePlayReports.erase(row.targetAccountId));
+    if (row.step >= 1) for (const reports of this.#retainedReports) {
+      if (await storage(() => reports.pending(row.targetAccountId))) await storage(() => reports.erase(row.targetAccountId));
     }
     if (row.step >= 1 && this.#pushDevices) await storage(() => this.#pushDevices.erase(row.targetAccountId));
     const currentReceipt = receipt(row, this.#requireCleanup);

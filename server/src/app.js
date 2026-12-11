@@ -55,8 +55,9 @@ import { createPublicIntroductionService } from './public-introduction-service.j
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
 import { NearbyPlayerReports } from './community-nearby-player-reports.js';
-import { createNearbyPlayerReportService } from './community-nearby-player-report-service.js';
-import { nearbyPlayerReportRoute, publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
+import { NearbyPodReports } from './community-nearby-pod-reports.js';
+import { createNearbyPlayerReportService, createNearbyPodReportService } from './community-nearby-listing-report-service.js';
+import { nearbyPlayerReportRoute, nearbyPodReportRoute, publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
 import { createComePlayReportRepository, createComePlayReportService } from './public-come-play-report-service.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
@@ -2381,6 +2382,9 @@ export function createRealtimeServer(options = {}) {
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, cohortOnly: Boolean(stagingNearby),
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas, pods: stagingNearby.pods } : options.nearbyPodTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
+  const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store) : null;
+  const nearbyPodReports = createNearbyPodReportService({ appEnv, manifest: options.nearbyPodReportTestManifest,
+    accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now });
   const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
@@ -2393,10 +2397,11 @@ export function createRealtimeServer(options = {}) {
   const pushDevices = appEnv === 'test' && podPrivacyReady ? new CommunityPushFixtureDevices(registry.store, options.now) : null;
   const exportPersonal = async accountId => {
     const personal = await accountHistory.export(accountId);
-    const [reports, push] = await Promise.all([comePlayReportRepository ? comePlayReportRepository.export(accountId) : [],
-      pushDevices?.export(accountId)]);
-    return reports.length || push ? { ...personal, preferences: { ...personal.preferences,
-      ...(reports.length ? { publicComePlayReports: reports } : {}), ...(push ? { communityPush: push } : {}) } } : personal;
+    const [reports, podReports, push] = await Promise.all([comePlayReportRepository?.export(accountId) ?? [],
+      nearbyPodReportRepository?.export(accountId) ?? [], pushDevices?.export(accountId)]);
+    return reports.length || podReports.length || push ? { ...personal, preferences: { ...personal.preferences,
+      ...(reports.length ? { publicComePlayReports: reports } : {}), ...(podReports.length ? { nearbyPodReports: podReports } : {}),
+      ...(push ? { communityPush: push } : {}) } } : personal;
   };
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
@@ -2488,6 +2493,7 @@ export function createRealtimeServer(options = {}) {
   const admitExternalAttendance = createPodConversationAdmission(options.now);
   const admitIntroductionReports = createPodConversationAdmission(options.now);
   const admitNearbyPlayerReports = createPodConversationAdmission(options.now);
+  const admitNearbyPodReports = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2662,6 +2668,11 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/community/nearby/player-reports') || req.url.startsWith('/api/community/nearby/player-reports')) {
         const report = await nearbyPlayerReportRoute({ req, url, service: nearbyPlayerReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearbyPlayerReports });
+        return json(res, report.status, report.data, report.headers);
+      }
+      if (url.pathname.startsWith('/api/community/nearby/pod-reports') || req.url.startsWith('/api/community/nearby/pod-reports')) {
+        const report = await nearbyPodReportRoute({ req, url, service: nearbyPodReports, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearbyPodReports });
         return json(res, report.status, report.data, report.headers);
       }
       if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
@@ -2933,7 +2944,7 @@ export function createRealtimeServer(options = {}) {
           }
           accountDeletion ??= podPrivacyReady
             ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now,
-              comePlayReports: comePlayReportRepository, pushDevices })
+              retainedReports: [comePlayReportRepository, nearbyPodReportRepository].filter(Boolean), pushDevices })
             : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }

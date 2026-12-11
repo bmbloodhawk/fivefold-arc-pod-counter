@@ -34,6 +34,7 @@ class NearbyPodDiscovery {
     this.listings = new PodPublicListings({ store: registry.store }); this.blocks = new MeetupInvitationBlocks(history.store);
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsPair(subject, account) { return this.allowsSubject(subject) && this.manifest.subjects.get(subject) === account; }
   #run(subject, target, operation) {
     if (!this.allowsSubject(subject)) throw failure('NEARBY_FORBIDDEN', 403);
     return this.authority.run(subject, target, {}, account => {

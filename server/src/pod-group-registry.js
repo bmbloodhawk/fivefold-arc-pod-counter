@@ -28,6 +28,7 @@ import { captureStoryIntent, capturePublicStory, selectedStorySource } from './p
 import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
 import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 import { NearbyRequests } from './community-nearby-request-store.js';
+import { NearbyPodReports } from './community-nearby-pod-reports.js';
 import { nearbyRequestKind, nearbyRequestId, captureNearbyRequestReference, nearbyRequestAuthorRoot, nearbyRequestPodRoot, nearbyAuthorRoot, nearbyPodRoot,
   nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
 import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
@@ -631,7 +632,7 @@ export class PodGroupRegistry {
         || !Number.isSafeInteger(source.version) || source.version < 1 || !plain(source.members)) throw corrupt();
       const point = await io(() => this.#podListings.read(value.podId));
       if (point?.state !== 'active' || !isDeepStrictEqual(point.ownerBinding, value.ownerBinding)) return null;
-      const { ownerBinding, browseAreaId, schemaVersion, state, ...profile } = point;
+      const { ownerBinding, browseAreaId, schemaVersion, state, moderationReceipt, ...profile } = point;
       return { entry: captureOwnedPodListing({ kind: podListingKind, podId: value.podId, ...profile }), revision: point.revision };
     });
   }
@@ -2461,7 +2462,10 @@ export class PodGroupRegistry {
         } else {
           const acknowledgement = await io(async () => {
             if (value.kind === publicComePlayKind) return this.#comePlay.erase(value);
-            if (value.kind === podListingKind) return this.#podListings.erase(value);
+            if (value.kind === podListingKind) {
+              await new NearbyPodReports(this.store).eraseListingTenure(value);
+              return this.#podListings.erase(value);
+            }
             if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);
             if (value.kind === podToPlayerHandoffKind) return this.#accountContact.eraseHandoff(value);
             if (threadKinds.includes(value.kind)) {

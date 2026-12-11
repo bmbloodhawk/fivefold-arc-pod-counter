@@ -47,3 +47,7 @@ export const nearbyPlayerReportRoute = args => reportRoute(args, {
   base: '/api/community/nearby/player-reports', prefix: 'NEARBY_PLAYER_REPORT', message: 'Nearby player report is unavailable.', context: true,
   pendingRepresentation: 'x-nearby-player-report-representation',
 });
+export const nearbyPodReportRoute = args => reportRoute(args, {
+  base: '/api/community/nearby/pod-reports', prefix: 'NEARBY_POD_REPORT', message: 'Nearby Pod report is unavailable.', context: true,
+  pendingRepresentation: 'x-nearby-pod-report-representation',
+});
