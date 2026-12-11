@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=33';
+import { createCompetitionHub } from './competition-ui.js?v=34';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=16';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -129,6 +129,10 @@ const competitionHub = createCompetitionHub({
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open() }),
+  queuePublicIntroductionForSignIn(introductionId) {
+    pendingIntroductionLink = introductionId;
+    startupIntroductionPending = false;
+  },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
     try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
@@ -1361,7 +1365,16 @@ function prepareProfileLoading() {
     .forEach(control => { control.hidden = true; });
   accountPassword.value = '';
 }
-myGamesDialog.addEventListener('close', () => { if (!myGamesDialog.open) { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); refreshPrivateChallengeEntry(homeAccountSignedIn); refreshNearbyEntry(homeAccountSignedIn); refreshIntroductionEntry(homeAccountSignedIn); } });
+myGamesDialog.addEventListener('close', () => {
+  if (myGamesDialog.open) return;
+  profileLoadAttempt++;
+  profileSignInUI = null;
+  retireAccountView();
+  if (!homeAccountSignedIn) { pendingIntroductionLink = null; startupIntroductionPending = false; }
+  refreshPrivateChallengeEntry(homeAccountSignedIn);
+  refreshNearbyEntry(homeAccountSignedIn);
+  refreshIntroductionEntry(homeAccountSignedIn);
+});
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
   const profileEpoch = awardProfileEpoch, attempt = ++profileLoadAttempt;

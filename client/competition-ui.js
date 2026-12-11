@@ -163,12 +163,16 @@ export function createCompetitionHub(adapter) {
     return data;
   }
   function signInThen(resume) { afterSignIn = resume; close(() => adapter.openSignIn()); }
-  async function needAccount(resume, kind = 'pod') {
+  async function needAccount(resume, kind = 'pod', beforeSignIn) {
     const navigation = navigationEpoch; const signedIn = await token();
     if (navigation !== navigationEpoch) return false;
     if (signedIn) return true;
     draw(kind === 'introduction' ? 'Sign in for public introductions' : kind === 'tournament' ? 'Sign in to host a tournament' : 'Sign in for Pods', `<p>${kind === 'introduction' ? 'Sign in with your saved profile to open this introduction.' : kind === 'tournament' ? 'Sign in to create and manage this tournament. Entrants can continue as guests.' : 'Pods keep private memberships and ratings. Sign in, then choose whether to join.'}</p>${button('hubSignIn', 'Sign in', true)}`);
-    bind('#hubSignIn', () => signInThen(resume)); return false;
+    bind('#hubSignIn', () => {
+      beforeSignIn?.();
+      signInThen(resume);
+    });
+    return false;
   }
   function rememberGuest(event) {
     if (!event.guestToken && event.kind !== 'tournament') return;
@@ -302,7 +306,11 @@ export function createCompetitionHub(adapter) {
   }
   async function publicIntroductionScreen(introductionId, opener) {
     if (typeof adapter.mountPublicIntroduction !== 'function') return;
-    if (!await needAccount(() => publicIntroductionScreen(introductionId, opener), 'introduction')) return;
+    const queueForSignIn = introductionId && adapter.queuePublicIntroductionForSignIn
+      ? () => adapter.queuePublicIntroductionForSignIn(introductionId)
+      : null;
+    const resume = queueForSignIn ? null : () => publicIntroductionScreen(introductionId, opener);
+    if (!await needAccount(resume, 'introduction', queueForSignIn)) return;
     const returnHome = () => {
       close();
       if (!dialog.open && !document.hidden && opener?.isConnected && !opener.disabled && opener.getClientRects().length) opener.focus({ preventScroll: true });
