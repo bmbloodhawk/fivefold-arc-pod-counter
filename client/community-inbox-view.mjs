@@ -5,6 +5,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, suspended = false, busy = false, items = [], nextCursor = null, trail = [null];
   const controls = [], preferenceControls = []; let preferences, privateInvitationsAvailable = false, meetupAnnouncementsAvailable = false, friendlyChallengesAvailable = false;
+  let pushDevice;
   const section = doc.createElement('section'), status = doc.createElement('p'); status.setAttribute('role', 'status');
   const toolbar = doc.createElement('div'), list = doc.createElement('ol'), pagination = doc.createElement('div');
   toolbar.className = pagination.className = 'competition-actions'; list.className = 'community-updates-list'; list.setAttribute('role', 'list');
@@ -15,7 +16,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   const owner = { close, ready: null, refresh, suspend, resume }; mounted.set(root, owner);
   function live() { return !closed && !suspended && mounted.get(root) === owner && isForeground() && handle.isCurrent(); }
   function close() {
-    if (closed) return; closed = true; items = []; trail = []; nextCursor = null; preferences = undefined;
+    if (closed) return; closed = true; items = []; trail = []; nextCursor = null; preferences = pushDevice = undefined;
     doc.removeEventListener('visibilitychange', visibility); win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) { mounted.delete(root); root.replaceChildren(); }
     handle.close();
@@ -50,11 +51,33 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     meetupAnnouncementsAvailable = saved.data.meetupAnnouncementsAvailable === true;
     friendlyChallengesAvailable = saved.data.friendlyChallengesAvailable === true;
     drawPreferences();
-    if (context) context.restore = () => preferenceControls[0];
+    if (context) {
+      context.restore = () => preferenceControls[0];
+      if (typeof handle.pushState === 'function') {
+        const device = await handle.pushState();
+        if (live()) { pushDevice = device; drawPreferences(); }
+      }
+    }
   }
   async function changePreferences(change, index, context) {
     await handle.setPreferences(change); if (!live()) return; await loadPreferences();
     if (live()) { status.textContent = 'Update setting saved. Your past updates stay here.'; context.restore = () => preferenceControls[index]; }
+  }
+  async function changePush(context) {
+    try {
+      const next = await handle.setPush(!pushDevice.enabled, pushDevice.generation);
+      if (!live()) return;
+      pushDevice = next;
+      status.textContent = next.enabled ? 'Test push enabled.' : 'Test push disabled.';
+    } catch (cause) {
+      if (cause?.code !== 'UPDATES_PUSH_CHANGED') throw cause;
+      const current = await handle.pushState();
+      if (!live()) return;
+      pushDevice = current;
+      status.textContent = cause.message;
+    }
+    drawPreferences();
+    context.restore = () => pushDevice ? preferenceControls.at(-1) : preferenceControls[0];
   }
   function drawPreferences() {
     preferenceControls.length = 0; settingsBody.replaceChildren();
@@ -90,6 +113,8 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
         settingsBody.append(group);
       }
     }
+    if (pushDevice) settingsBody.append(node('p', pushDevice.enabled ? 'Test push is on.' : 'Test push is off.'),
+      button(pushDevice.enabled ? 'Disable test push' : 'Enable test push', changePush, preferenceControls));
   }
   function render(focusId) {
     controls.length = 0;

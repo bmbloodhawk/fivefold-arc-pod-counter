@@ -95,9 +95,10 @@ export class AccountDeletion {
   #retainedFollowCleanup;
   #retainedFollowPending;
   #comePlayReports;
+  #pushDevices;
 
   constructor({ accountHistory, competitionEraser, now = Date.now, requireCleanupParticipants = false, cleanupParticipants,
-    retainedFollowCleanup, retainedFollowPending, comePlayReports } = {}) {
+    retainedFollowCleanup, retainedFollowPending, comePlayReports, pushDevices } = {}) {
     if (!accountHistory?.store?.read || !accountHistory.store.update || typeof now !== 'function'
       || ['existingAccount', 'isAccountAvailable', 'closeDeletionTarget', 'purgeDeletionTarget', 'detachDeletionTarget'].some(name => typeof accountHistory?.[name] !== 'function')) throw new TypeError('Deletion requires fixed-target history and conditional storage.');
     this.#requireCleanup = requireCleanupParticipants === true;
@@ -107,6 +108,7 @@ export class AccountDeletion {
     if (retainedFollowPending !== undefined && typeof retainedFollowPending !== 'function') throw new TypeError('Retained Follow observation must be a fixed-target callback.');
     this.#retainedFollowPending = retainedFollowPending;
     this.#comePlayReports = comePlayReports;
+    this.#pushDevices = pushDevices;
     this.history = accountHistory; this.store = accountHistory.store; this.eraser = competitionEraser; this.now = now;
   }
 
@@ -130,13 +132,15 @@ export class AccountDeletion {
 
   async #observedReceipt(row, pendingByTarget = new Map()) {
     const current = receipt(row, this.#requireCleanup);
-    if (current.status !== 'complete' || !this.#retainedFollowPending && !this.history.hasRetainedIntroductionReports && !this.#comePlayReports) return current;
+    if (current.status !== 'complete'
+      || !this.#retainedFollowPending && !this.history.hasRetainedIntroductionReports && !this.#comePlayReports && !this.#pushDevices) return current;
     if (!pendingByTarget.has(row.targetAccountId)) {
       const fixed = Object.freeze({ deletionId: row.deletionId, targetAccountId: row.targetAccountId });
       pendingByTarget.set(row.targetAccountId, storage(async () => {
         const retained = await Promise.all([this.#retainedFollowPending ? this.#retainedFollowPending(fixed) : false,
           this.history.hasRetainedIntroductionReports ? this.history.hasRetainedIntroductionReports(fixed.targetAccountId) : false,
-          this.#comePlayReports ? this.#comePlayReports.pending(fixed.targetAccountId) : false]);
+          this.#comePlayReports ? this.#comePlayReports.pending(fixed.targetAccountId) : false,
+          this.#pushDevices ? this.#pushDevices.pending(fixed.targetAccountId) : false]);
         if (!retained.every(value => typeof value === 'boolean')) throw unavailable();
         return retained.some(Boolean);
       }));
@@ -230,6 +234,7 @@ export class AccountDeletion {
     if (row.step >= 1 && this.#comePlayReports && await storage(() => this.#comePlayReports.pending(row.targetAccountId))) {
       await storage(() => this.#comePlayReports.erase(row.targetAccountId));
     }
+    if (row.step >= 1 && this.#pushDevices) await storage(() => this.#pushDevices.erase(row.targetAccountId));
     const currentReceipt = receipt(row, this.#requireCleanup);
     if (currentReceipt.status === 'complete') return currentReceipt;
     if (this.#requireCleanup && cleanupNames.some(name => typeof this.#participants?.[name] !== 'function')) throw unavailable();

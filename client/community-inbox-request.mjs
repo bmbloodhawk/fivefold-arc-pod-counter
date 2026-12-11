@@ -3,6 +3,7 @@ import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelect
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
   UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',
+  UPDATES_PUSH_CHANGED: 'Test push changed. Review the current setting.',
   UPDATES_UNAVAILABLE: 'Updates are unavailable. Try again.' };
 class UpdatesError extends Error { constructor(code) { super(messages[code]); this.code = code; } }
 const invalid = () => new UpdatesError('UPDATES_INPUT');
@@ -47,7 +48,9 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       if (!response.ok) {
         let code; try { code = JSON.parse(raw)?.error?.code; } catch { /* Public fallback only. */ }
         if (response.status === 401) { retire(state); throw new UpdatesError('UPDATES_AUTH'); }
-        if (['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'INBOX_CLOSED'].includes(code)) { retire(state); throw new UpdatesError('UPDATES_STALE'); }
+        if (['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'INBOX_CLOSED', 'INBOX_PUSH_CLOSED'].includes(code)) { retire(state); throw new UpdatesError('UPDATES_STALE'); }
+        if (operation === 'push/state' && ['INBOX_PUSH_DISABLED', 'INBOX_PUSH_FORBIDDEN', 'INBOX_HTTP_NOT_FOUND'].includes(code)) return null;
+        if (operation.startsWith('push/') && code === 'INBOX_PUSH_CONFLICT') throw new UpdatesError('UPDATES_PUSH_CHANGED');
         if (operation === 'preferences/set' && code === 'INBOX_LIMIT') throw new UpdatesError('UPDATES_SETTING_LIMIT');
         if (operation === 'open' && [403, 404].includes(response.status)) throw new UpdatesError('UPDATES_TARGET_UNAVAILABLE');
         throw new UpdatesError('UPDATES_UNAVAILABLE');
@@ -58,6 +61,12 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       }
       if (response.status !== 200) throw invalid();
       const receipt = JSON.parse(raw); check(state);
+      if (operation.startsWith('push/')) {
+        const device = receipt?.data;
+        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2 || Object.keys(device ?? {}).length !== 2
+          || typeof device.enabled !== 'boolean' || !Number.isSafeInteger(device.generation) || device.generation < 0) throw invalid();
+        return { enabled: device.enabled, generation: device.generation };
+      }
       if (operation === 'preferences') {
         const available = receipt?.data?.privateInvitationsAvailable === true;
         const announcementsAvailable = receipt?.data?.meetupAnnouncementsAvailable === true;
@@ -84,7 +93,7 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       const page = await validateCommunityInboxExportPage(receipt, { targetAccountId: state.target, ...input }, { assertCurrent: () => check(state), includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true });
       check(state); state.notices = new Map(page.data.items.map(item => [item.id, item])); return page;
     } catch (cause) {
-      if (cause instanceof UpdatesError && ['UPDATES_AUTH', 'UPDATES_STALE', 'UPDATES_TARGET_UNAVAILABLE', 'UPDATES_SETTING_LIMIT'].includes(cause.code)) throw cause;
+      if (cause instanceof UpdatesError && ['UPDATES_AUTH', 'UPDATES_STALE', 'UPDATES_TARGET_UNAVAILABLE', 'UPDATES_SETTING_LIMIT', 'UPDATES_PUSH_CHANGED'].includes(cause.code)) throw cause;
       check(state); throw new UpdatesError('UPDATES_UNAVAILABLE');
     }
   }
@@ -105,6 +114,11 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       return { opened, isCurrent: () => current(state), close: () => retire(state),
         pinnedLease() { check(state); return state.lease; },
         async preferences() { check(state); return send(state, 'preferences', {}); },
+        async pushState() { return send(state, 'push/state', {}); },
+        async setPush(enabled, expectedGeneration) {
+          if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw invalid();
+          return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration });
+        },
         async markAllRead() { check(state); return send(state, 'read-all', {}); },
         async setPreferences(input) { const change = captureCommunityInboxPreferenceChange(input); check(state); return send(state, 'preferences/set', { change }); },
         async openNotice(id) {

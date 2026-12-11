@@ -33,6 +33,7 @@ import { CommunityInboxStore } from './community-inbox-store.js';
 import { CommunityInboxOwnedExportService } from './community-inbox-owned-export-service.js';
 import { communityInboxExportRoute } from './community-inbox-export-http.js';
 import { CommunityInboxService } from './community-inbox-service.js';
+import { CommunityPushFixtureDevices, communityPushFixtureRoute, createCommunityPushFixture } from './community-push-fixture.js';
 import { CommunityReplyDelivery } from './community-reply-delivery.js';
 import { CommunityInvitationDelivery } from './community-invitation-delivery.js';
 import { CommunityMeetupAnnouncementDelivery } from './community-meetup-announcement-delivery.js';
@@ -2379,10 +2380,13 @@ export function createRealtimeServer(options = {}) {
   const comePlayReportRepository = appEnv === 'test' && podPrivacyReady ? createComePlayReportRepository(accountHistory.store, registry) : null;
   const comePlayReports = createComePlayReportService({ appEnv, manifest: options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
+  const pushDevices = appEnv === 'test' && podPrivacyReady ? new CommunityPushFixtureDevices(registry.store, options.now) : null;
   const exportPersonal = async accountId => {
     const personal = await accountHistory.export(accountId);
-    const reports = comePlayReportRepository ? await comePlayReportRepository.export(accountId) : [];
-    return reports.length ? { ...personal, preferences: { ...personal.preferences, publicComePlayReports: reports } } : personal;
+    const [reports, push] = await Promise.all([comePlayReportRepository ? comePlayReportRepository.export(accountId) : [],
+      pushDevices?.export(accountId)]);
+    return reports.length || push ? { ...personal, preferences: { ...personal.preferences,
+      ...(reports.length ? { publicComePlayReports: reports } : {}), ...(push ? { communityPush: push } : {}) } } : personal;
   };
   const podContentExport = podPrivacyReady ? new PodGroupOwnedExportService({ accountHistory, registry }) : null;
   const communityInboxExport = podPrivacyReady ? new CommunityInboxOwnedExportService({ accountHistory, inbox: communityInbox }) : null;
@@ -2448,6 +2452,8 @@ export function createRealtimeServer(options = {}) {
     publishRemoval: event => podLive.publish(event) }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
     groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
+  const communityPush = createCommunityPushFixture({ appEnv, enabled: communityUpdatesDeliveryEnabled, manifest: options.communityPushTestManifest,
+    fixture: options.communityPushTestFixture, devices: pushDevices, accountHistory, inbox: communityInbox, groups: podConversation });
   const admitPodConversation = createPodConversationAdmission(options.now);
   const admitMeetupBlocks = createPodConversationAdmission(options.now);
   const admitPrivateChallenges = createPodConversationAdmission(options.now);
@@ -2648,6 +2654,11 @@ export function createRealtimeServer(options = {}) {
         const privateResponse = await podToPlayerRoute({ req, url, mode: privateChallengeMode, service: privateChallenges,
           envelope: privateChallengeEnvelope, verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitPrivateChallenges });
         if (privateResponse) return json(res, privateResponse.status, privateResponse.data, privateResponse.headers);
+      }
+      if (url.pathname.startsWith('/api/community/updates/push') || req.url.startsWith('/api/community/updates/push')) {
+        const push = await communityPushFixtureRoute({ req, url, service: communityPush, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitCommunityUpdates });
+        return json(res, push.status, push.data, push.headers);
       }
       if (url.pathname.startsWith('/api/community/updates') || req.url.startsWith('/api/community/updates')) {
         const updates = await communityInboxRoute({ req, url, enabled: communityUpdatesEnabled, service: communityUpdates,
@@ -2890,7 +2901,7 @@ export function createRealtimeServer(options = {}) {
           }
           accountDeletion ??= podPrivacyReady
             ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now,
-              comePlayReports: comePlayReportRepository })
+              comePlayReports: comePlayReportRepository, pushDevices })
             : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }
@@ -3232,5 +3243,6 @@ export function createRealtimeServer(options = {}) {
     }
   });
   server.once("close", () => { clearInterval(deliveryTimer); service.clearEliminationTimers(); });
-  return { server, service, competitions, competitionTables, tournaments, closePrivateChallengeLive: () => friendlyLive.close() };
+  return { server, service, competitions, competitionTables, tournaments, closePrivateChallengeLive: () => friendlyLive.close(),
+    ...(communityPush ? { communityPushFixture: { deliver: communityPush.deliver } } : {}) };
 }
