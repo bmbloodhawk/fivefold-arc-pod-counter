@@ -2036,7 +2036,7 @@ function refreshIntroductionEntry(signedIn) {
     void probe.opened.then(capability => {
       if (epoch !== introductionProbeEpoch || !probe.isCurrent()) return;
       button.hidden = !capability?.enabled;
-      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink) {
+      if (capability?.enabled && introductionRestoreReady && pendingIntroductionLink && !myGamesDialog.open) {
         if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
         const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
       }
@@ -2045,7 +2045,8 @@ function refreshIntroductionEntry(signedIn) {
   } catch { /* Missing capability or retired account stays hidden. */ }
 }
 function openPendingIntroduction() {
-  if (!introductionRestoreReady || !pendingIntroductionLink) return;
+  // Closing Profile retires the account view before refreshing the introduction entry.
+  if (!introductionRestoreReady || !pendingIntroductionLink || myGamesDialog.open) return;
   if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
   if (currentPersonalAccess().status === 'guest') { const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id); }
   else refreshIntroductionEntry(homeAccountSignedIn);
