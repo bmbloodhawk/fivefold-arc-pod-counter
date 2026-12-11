@@ -16,6 +16,12 @@ export function parseExternalAttendanceFragment(hash) {
 
 function validate(value) {
   const { meetup, seat, status, termsRevision, logistics } = value ?? {};
+  if (status === 'withdraw-only') {
+    if (!exact(value, ['meetup', 'seat', 'status', 'termsRevision', 'logistics']) || meetup !== null || logistics !== null
+      || !attendanceVersion(termsRevision) || termsRevision < 1 || !exact(seat, ['state', 'version'])
+      || !['requested', 'stale', 'withdrawn'].includes(seat.state) || !attendanceVersion(seat.version) || seat.version < 1) throw fail('UNAVAILABLE');
+    return;
+  }
   if (!exact(value, ['meetup', 'seat', 'status', 'termsRevision', 'logistics'])
     || !exact(meetup, ['title', 'startsAt', 'timeZone', 'revision']) || typeof meetup.title !== 'string' || !meetup.title.trim() || meetup.title.length > 240
     || !attendanceVersion(meetup.startsAt) || meetup.startsAt > 8_640_000_000_000_000 || !Number.isInteger(meetup.revision) || meetup.revision < 1 || meetup.revision > 128

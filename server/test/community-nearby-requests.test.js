@@ -453,6 +453,7 @@ test('accepted individual planned invitations share canonical seat capacity and 
   const full = await confirm(second);
   assert.equal(full.data.error?.code, 'GROUP_CONTENT_ATTENDANCE_FULL', full.text);
   const state = await Promise.all(recipients.map((request, index) => guest('open', ['bob', 'carol'][index], request.id).then(success)));
+  let waiting;
   for (let index = 0; index < recipients.length; index++) {
     const request = recipients[index], subject = ['bob', 'carol'][index];
     const declined = success(await post(nearby + '/decline', subject, { id: request.id, expectedRevision: request.revision, operationId: 'bridge_decline_' + subject })).request;
@@ -461,10 +462,16 @@ test('accepted individual planned invitations share canonical seat capacity and 
       assert.equal(success(await guest('open', subject, request.id)).logistics, logistics);
       success(await guest('change', subject, request.id, { operation: 'withdraw', termsRevision: state[index].termsRevision,
         expectedVersion: state[index].seat.version, requestId: 'bridge_withdraw_' + subject }));
-    } else assert.equal((await guest('open', subject, request.id)).status, 404);
+    } else {
+      waiting = { subject, id: request.id };
+      assert.deepEqual(success(await guest('open', subject, request.id)), { status: 'withdraw-only',
+        meetup: null, logistics: null, termsRevision: state[index].termsRevision, seat: state[index].seat });
+    }
   }
   assert.equal((await confirm(second)).status, 409);
-  assert.equal(success(await host('state', {})).occupied, 0);
+  const stopped = success(await host('state', {}));
+  assert.equal(stopped.occupied, 0);
+  assert.deepEqual(stopped.requests, []);
 
   const beforeEdit = await f.registry.resolvePublished(plan.podId, plan.planId, undefined, true);
   const edited = await app.call(discussions + '/entries/' + plan.planId, { method: 'PATCH', body: {
@@ -481,6 +488,30 @@ test('accepted individual planned invitations share canonical seat capacity and 
     expectedVersion: second.version, externalId: second.externalId, requestId: 'bridge_late_confirm' }, f.accounts.alice, async () => true),
   { code: 'GROUP_CONTENT_CONFLICT' });
   assert.equal(success(await host('state', {})).occupied, 0);
+  const profile = await f.profiles.read(f.accounts[waiting.subject]);
+  const sent = success(await post(nearby + '/send', 'alice', { ...input, requestId: 'bridge_resend_fresh',
+    mode: 'planned', plan: { ...plan, planRevision: edited.data.data.entry.revision },
+    target: { ...input.target, listingId: profile.listingId, publicationRevision: profile.revision } })).request;
+  success(await post(nearby + '/accept', waiting.subject, { id: sent.id, expectedRevision: sent.revision, operationId: 'bridge_accept_fresh' }));
+  const recovery = success(await guest('open', waiting.subject, sent.id));
+  assert.deepEqual(recovery, { status: 'withdraw-only', meetup: null, logistics: null, termsRevision: hostState.termsRevision,
+    seat: { state: 'requested', version: second.version } });
+  const attempt = { termsRevision: recovery.termsRevision, expectedVersion: recovery.seat.version };
+  assert.equal((await guest('change', waiting.subject, sent.id, { ...attempt, operation: 'request', requestId: 'bridge_early_request' })).status, 404);
+  const cleared = success(await guest('change', waiting.subject, sent.id, { ...attempt, operation: 'withdraw', requestId: 'bridge_clear_earlier' }));
+  assert.deepEqual(cleared, { ...recovery, seat: { state: 'withdrawn', version: second.version + 1 } });
+  const fresh = success(await guest('open', waiting.subject, sent.id));
+  assert.equal(fresh.meetup.title, 'Updated title, same seat terms');
+  assert.equal(fresh.logistics, null);
+  const pending = success(await guest('change', waiting.subject, sent.id, { operation: 'request', termsRevision: fresh.termsRevision,
+    expectedVersion: fresh.seat.version, requestId: 'bridge_new_request' }));
+  assert.equal(pending.seat.state, 'requested');
+  const old = await guest('change', waiting.subject, waiting.id, { operation: 'withdraw', termsRevision: pending.termsRevision,
+    expectedVersion: pending.seat.version, requestId: 'bridge_old_link_withdraw' });
+  assert.equal(old.status, 404);
+  const live = success(await host('state', {}));
+  assert.equal(live.occupied, 0);
+  assert.deepEqual(live.requests, [{ externalId: second.externalId, version: pending.seat.version }]);
 });
 
 test('mounted request lookalike paths are refused before auth or storage', async t => {

@@ -7,6 +7,7 @@ const base = '/api/community/external-attendance';
 const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 const liveMember = value => value?.kind === 'member' && value.status === 'active';
 const retainedSeat = seat => ['confirmed', 'held'].includes(seat?.state);
+const pendingSeat = seat => ['requested', 'stale'].includes(seat?.state);
 const fail = (suffix, status) => Object.assign(new Error('This meetup invitation is unavailable.'), { code: 'EXTERNAL_ATTENDANCE_' + suffix, status });
 const invalid = () => fail('INPUT', 400), missing = () => fail('UNAVAILABLE', 404), conflict = () => fail('CONFLICT', 409);
 const supported = new Map(Object.entries({
@@ -55,7 +56,8 @@ class ExternalAttendance {
   async handle(subject, target, input, mutation) {
     const { inviteId: id, ...intent } = input ?? {};
     if (!externalAttendanceProofId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
-    if (!externalAttendanceInviteId(id) && !this.readNearbyInvite) throw missing();
+    const fixture = externalAttendanceInviteId(id);
+    if (!fixture && !this.readNearbyInvite) throw missing();
     let change;
     try {
       if (mutation) change = captureAttendanceChange(intent);
@@ -69,16 +71,21 @@ class ExternalAttendance {
         || found.entry.content.status !== 'scheduled') throw missing();
       let authority = await this.#observe(found, invite, owner), state = await this.registry.readPlanAttendance(found, authority, owner);
       const currentInvite = grant => grant.active && (grant.planRevision === undefined || grant.planRevision === found.entry.revision);
+      const before = state.projection.mySeat, storedInvite = state.inviteId;
+      const withdrawing = change?.operation === 'withdraw' && (pendingSeat(before) || before?.state === 'withdrawn');
+      const canRecover = grant => !fixture && storedInvite && (storedInvite === id || currentInvite(grant));
+      const recover = (pendingSeat(before) || withdrawing) && canRecover(invite) && (!currentInvite(invite) || storedInvite !== id);
+      if (recover && change && change.operation !== 'withdraw') throw missing();
+      const permits = (grant, seat) => recover ? canRecover(grant)
+        : currentInvite(grant) || change?.operation !== 'request' && (retainedSeat(seat) || fixture && withdrawing);
+      if (!permits(invite, before)) throw missing();
       const matches = async ({ version, hostId, hostIdentity }, seat) => {
         const grant = await this.#invite(id, owner);
         if (!isDeepStrictEqual({ ...grant, active: invite.active }, invite)) throw missing();
-        if (!currentInvite(grant) && (!retainedSeat(seat) && change?.operation !== 'withdraw' || change?.operation === 'request')) throw missing();
+        if (!permits(grant, seat)) throw missing();
         const current = await this.#observe(found, invite, owner);
         return version === current.version && hostId === current.hostId && hostIdentity === current.hostIdentity;
       };
-      const before = state.projection.mySeat;
-      const withdrawing = change?.operation === 'withdraw' && ['requested', 'stale', 'withdrawn'].includes(before?.state);
-      if (!currentInvite(invite) && (change?.operation === 'request' || !retainedSeat(before) && !withdrawing)) throw missing();
       if (change) {
         await this.registry.changePlanAttendance(found, { ...authority, inviteId: id }, change, owner, async () => {
           if (!await matches(authority, before)) throw conflict();
@@ -88,9 +95,10 @@ class ExternalAttendance {
       }
       const { projection, revision } = state;
       if (revision !== found.entry.revision || projection.status === 'closed' || projection.isHost) throw conflict();
+      if (recover && (state.inviteId !== storedInvite || !(change ? projection.mySeat?.state === 'withdrawn' : pendingSeat(projection.mySeat)))) throw conflict();
       const { title, startsAt, timeZone } = found.entry.content;
-      return { data: { meetup: { title, startsAt, timeZone, revision }, status: projection.status,
-        termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: projection.logistics },
+      return { data: { meetup: recover ? null : { title, startsAt, timeZone, revision }, status: recover ? 'withdraw-only' : projection.status,
+        termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: recover ? null : projection.logistics },
       release: () => this.registry.confirmPlanAttendance(found, state, () => matches(authority, change?.operation === 'withdraw' ? before : projection.mySeat)) };
     });
     if (!await result.data.release()) throw conflict();

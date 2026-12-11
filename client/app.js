@@ -24,8 +24,8 @@ import { createPublicIntroductionRequest, parseIntroductionFragment } from './pu
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=4';
 import { createIntroductionReportRequest, parseIntroductionReportFragment } from './public-introduction-report-request.mjs?v=1';
 import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=1';
-import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=2';
-import { mountExternalAttendance } from './external-attendance-view.mjs?v=1';
+import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=3';
+import { mountExternalAttendance } from './external-attendance-view.mjs?v=2';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=6';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=3';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=2';

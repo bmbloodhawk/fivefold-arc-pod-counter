@@ -402,6 +402,13 @@ export class PodGroupService {
     };
     const sameAuthority = (before, after) => before.version === after.version
       && before.hostId === after.hostId && before.hostIdentity === after.hostIdentity;
+    const inviteCurrent = async (owner, participant, inviteId, revision) => {
+      const fixture = externalAttendanceInviteId(inviteId);
+      const grant = fixture ? await readExternalAttendanceInvite(this.accountHistory.store, inviteId)
+        : await this.readNearbyAttendanceInvite?.(inviteId, participant);
+      return grant?.active === true && grant.accountId === participant && grant.hostAccountId === owner
+        && grant.podId === podId && grant.planId === planId && (fixture || grant.planRevision === revision);
+    };
     try {
       const completed = await this.authority.run(subject, target, { capture: false }, async owner => {
         initial = await this.#member(owner, podId);
@@ -417,13 +424,7 @@ export class PodGroupService {
           || ['confirm', 'configure'].includes(action.operation) !== (owner === found.scope.ownerId)) throw denied();
         await this.#challengeIdentities(selected ? [host.identityId, selected.identityId] : [host.identityId]);
         await this.registry.changePlanAttendance(found, authority, action, owner, async (participant, inviteId) => {
-          if (inviteId) {
-            const fixture = externalAttendanceInviteId(inviteId);
-            const grant = fixture ? await readExternalAttendanceInvite(this.accountHistory.store, inviteId)
-              : await this.readNearbyAttendanceInvite?.(inviteId, participant);
-            if (!grant?.active || grant.accountId !== participant || grant.hostAccountId !== owner || grant.podId !== podId || grant.planId !== planId) return false;
-            if (!fixture && grant.planRevision !== found.entry.revision) return false;
-          }
+          if (inviteId && !await inviteCurrent(owner, participant, inviteId, found.entry.revision)) return false;
           if (action.externalId && await this.accountHistory.isAccountAvailable(participant) !== true) throw denied();
           if (!sameAuthority(authority, await observe(owner))) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
         });
@@ -443,7 +444,12 @@ export class PodGroupService {
         });
         if (await this.registry.confirmPlanAttendance(found, read.data, async () => {
           const checked = await this.authority.run(subject, read.accountId, { capture: false }, observe);
-          return sameAuthority(before, checked.data);
+          if (!sameAuthority(before, checked.data)) return false;
+          if (read.data.pendingNearby?.length) {
+            read.data.projection.requests = await this.registry.filterNearbyAttendanceRequests(found, read.data,
+              (participant, inviteId) => inviteCurrent(read.accountId, participant, inviteId, read.data.revision));
+          }
+          return true;
         })) {
           return { targetAccountId: read.accountId, data: validateAttendanceResult(read.data.projection, podId, planId) };
         }

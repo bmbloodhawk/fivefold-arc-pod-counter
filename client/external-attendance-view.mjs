@@ -33,7 +33,12 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
   function render() {
     win.clearTimeout(timer); body.replaceChildren();
     const actions = node('div'); actions.className = 'nearby-actions';
-    if (data) {
+    if (data?.status === 'withdraw-only') {
+      if (data.seat.state !== 'withdrawn') {
+        body.append(node('p', 'Withdraw the earlier seat request before requesting again.'));
+        actions.append(button('Withdraw seat', () => change('withdraw')));
+      }
+    } else if (data) {
       const { meetup, seat, logistics } = data;
       const title = node('h3', meetup.title); title.className = 'pod-group-text';
       const time = node('time', new Intl.DateTimeFormat(undefined, { timeZone: meetup.timeZone, dateStyle: 'medium', timeStyle: 'short' }).format(meetup.startsAt));
@@ -78,7 +83,10 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
     busy = writing = true; data = undefined; status.textContent = 'Saving seat…'; render();
     try {
       const result = await (retry ? handle.retry() : handle.change(reference.inviteId, input));
-      if (current()) { data = result; pending = undefined; status.textContent = ''; }
+      if (current()) {
+        data = result; pending = undefined;
+        status.textContent = result.status === 'withdraw-only' && result.seat.state === 'withdrawn' ? 'Earlier seat request withdrawn.' : '';
+      }
     } catch (error) {
       pending = error?.code === 'EXTERNAL_ATTENDANCE_UNKNOWN' ? input : undefined;
       fail(error);

@@ -1354,8 +1354,25 @@ export class PodGroupRegistry {
         recipientScope = await this.#participantScope({ ...input, ...attendanceParticipant(own) }, own.binding);
         if (recipientScope.ownerId !== requester) throw closed();
       }
-      return { projection, revision: point.revision, digest: hash(point.attendance ?? null), recipientScope };
+      const pendingNearby = projection.isHost && authority.externalEnabled ? projection.requests.flatMap(row => {
+        const slot = row.externalId && point.attendance.slots[participation.key(row.externalId)];
+        return nearbyRequestId(slot?.inviteId) ? [slot] : [];
+      }) : [];
+      return { projection, revision: point.revision, digest: hash(point.attendance ?? null), recipientScope, inviteId: own?.inviteId, pendingNearby };
     });
+  }
+  async filterNearbyAttendanceRequests(found, observed, authorize) {
+    if (!observed.pendingNearby.length) return observed.projection.requests;
+    const omitted = new Set(await Promise.all(observed.pendingNearby.map(async slot => {
+      try {
+        const recipient = await this.#participantScope({ podId: found.scope.podId, planId: found.entry.id, externalId: slot.externalId }, slot.binding);
+        if (await authorize(recipient.ownerId, slot.inviteId)) return null;
+      } catch (cause) {
+        if (cause?.code !== 'GROUP_REGISTRY_CLOSED') throw cause;
+      }
+      return slot.externalId;
+    })));
+    return observed.projection.requests.filter(row => !omitted.has(row.externalId));
   }
   async confirmPlanAttendance(found, observed, recheckAuthority) {
     const { scope: planScope, placement } = captureGroupRemoval(found.scope, found.placement);
