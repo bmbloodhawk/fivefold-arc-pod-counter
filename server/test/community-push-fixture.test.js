@@ -30,7 +30,7 @@ test('TEST push uses one owned device, one canonical unread reply, and a private
       }
       return response;
     } });
-  store.accessToken = async () => 'loopback-only';
+  store.accessToken = async () => 'local-fixture-only';
   const accountHistory = new AccountHistory({ store, now }), registry = new PodGroupRegistry({ store, now });
   const competitions = new Competitions({ store, podContentEraser: registry, now });
   const setups = new TrackerSetupStore({ store, authorize: () => false }), inbox = new CommunityInboxStore({ store, now });
@@ -70,14 +70,16 @@ test('TEST push uses one owned device, one canonical unread reply, and a private
   }
   const off = await mount({}), on = await mount({ communityPushTestManifest: manifest, communityPushTestFixture: fixture });
   const staging = await mount({ appEnv: 'staging', communityPushTestManifest: manifest, communityPushTestFixture: fixture });
-  const before = [verifications, db.calls.length];
+  // Existing inbox recovery can read other paths concurrently at app startup.
+  const pushCalls = () => db.calls.filter(call => call.path.endsWith('/push-fixture.json')).length;
+  const before = [verifications, pushCalls()];
   for (const app of [off, staging]) {
     assert.equal(app.deliver, undefined);
     const denied = await app.call(push + 'enable');
     assert.equal(denied.status, 404);
     assert.equal(denied.headers.get('cache-control'), 'no-store');
   }
-  assert.deepEqual([verifications, db.calls.length], before);
+  assert.deepEqual([verifications, pushCalls()], before);
   const call = (action, fields = {}, subject = 'recipient') => on.call(push + action, { body: { targetAccountId: owner, ...fields }, subject });
   const state = (enabled, generation) => ({ targetAccountId: owner, data: { enabled, generation } });
   assert.deepEqual((await call('state')).data, state(false, 0));
