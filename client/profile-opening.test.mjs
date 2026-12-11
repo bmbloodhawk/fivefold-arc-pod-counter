@@ -16,7 +16,7 @@ function installPersonalGate(context) {
     homeAccountSignedIn: false, privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null,
     nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
     introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
-    introductionReportRequests: { close() {} },
+    introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
     comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
     playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
