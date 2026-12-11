@@ -2364,8 +2364,9 @@ export function createRealtimeServer(options = {}) {
     && typeof accountHistory?.store?.update === 'function';
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
     && Boolean(competitionEraser && accountHistory && accountVerifier) && (!registryPrivacyConfigured || nearbyPodDependenciesReady);
-  const stagingNearby = appEnv === 'staging' && options.podConversationEnabled === true && podPrivacyReady && nearbyPodDependenciesReady
-    && competitions.podOwnershipEnabled ? captureNearbyStagingCohort(options.nearbyStagingCohort) : null;
+  const stagingNearby = appEnv === 'staging' && options.podConversationEnabled === true && options.podFeedEnabled === true
+    && podPrivacyReady && nearbyPodDependenciesReady && competitions.podOwnershipEnabled
+    ? captureNearbyStagingCohort(options.nearbyStagingCohort) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas } : options.nearbyTestManifest,
     cohortOnly: Boolean(stagingNearby), accountHistory, now: options.now }) : null;

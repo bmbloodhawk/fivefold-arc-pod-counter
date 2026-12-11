@@ -25,7 +25,7 @@ export function captureNearbyStagingCohort(value) {
 export function nearbyStagingCohortFromEnvironment(env) {
   const raw = env.POD_NEARBY_STAGING_COHORT;
   if (env.APP_ENV !== 'staging' || env.POD_NEARBY_STAGING_MODE !== 'on' || env.POD_CONVERSATION_MODE !== 'on'
-    || env.COMPETITIONS_ENABLED !== 'true' || typeof raw !== 'string' || raw.length > 8192) return null;
+    || env.POD_FEED_MODE !== 'on' || env.COMPETITIONS_ENABLED !== 'true' || typeof raw !== 'string' || raw.length > 8192) return null;
   try { return captureNearbyStagingCohort(JSON.parse(raw)); } catch { return null; }
 }
 

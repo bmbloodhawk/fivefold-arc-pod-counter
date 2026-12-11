@@ -7,14 +7,15 @@ const cohort = {
   areas: ['fixture-salem'], pods: ['pod_fixture'], plans: [{ podId: 'pod_fixture', planId: 'plan_' + 'a'.repeat(64) }],
 };
 const env = {
-  APP_ENV: 'staging', POD_CONVERSATION_MODE: 'on', COMPETITIONS_ENABLED: 'true',
+  APP_ENV: 'staging', POD_CONVERSATION_MODE: 'on', POD_FEED_MODE: 'on', COMPETITIONS_ENABLED: 'true',
   POD_NEARBY_STAGING_MODE: 'on', POD_NEARBY_STAGING_COHORT: JSON.stringify(cohort),
 };
 
 test('Nearby staging startup requires all opt-ins and one valid fictional cohort', () => {
   assert.deepEqual(nearbyStagingCohortFromEnvironment(env), cohort);
   for (const override of [{ APP_ENV: 'production' }, { APP_ENV: 'test' }, { POD_CONVERSATION_MODE: 'privacy' },
-    { COMPETITIONS_ENABLED: undefined }, { POD_NEARBY_STAGING_MODE: undefined }, { POD_NEARBY_STAGING_MODE: 'off' },
+    { POD_FEED_MODE: undefined }, { POD_FEED_MODE: 'off' }, { COMPETITIONS_ENABLED: undefined },
+    { POD_NEARBY_STAGING_MODE: undefined }, { POD_NEARBY_STAGING_MODE: 'off' },
     { POD_NEARBY_STAGING_MODE: 'ON' }, { POD_NEARBY_STAGING_COHORT: '{bad' }, { POD_NEARBY_STAGING_COHORT: ' '.repeat(9000) }]) {
     assert.equal(nearbyStagingCohortFromEnvironment({ ...env, ...override }), null);
   }
