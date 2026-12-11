@@ -1152,9 +1152,13 @@ export class PodGroupRegistry {
     if (saved) await this.#assertBoth(scope({ kind: 'mention-recipient', podId, ownerId: saved.accountId, memberKey }));
     return saved;
   }
-  async readPostMention(input) {
-    const value = scope(input);
-    return this.#withBoth(value, () => this.#point.readPostMention(value));
+  async readPostMention(podId, postId) {
+    const key = pod(podId);
+    await this.#available(key);
+    const saved = await this.#point.readPostMention(key, postId);
+    if (saved?.scope) await this.#assertBoth(saved.scope);
+    await this.#available(key);
+    return saved;
   }
   async confirmMeetupAnnouncementRecipient(ownerId, podId, epoch) {
     const value = scope({ kind: 'meetup-announcement-recipient', podId, ownerId });

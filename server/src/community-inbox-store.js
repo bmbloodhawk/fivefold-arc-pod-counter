@@ -628,6 +628,7 @@ export class CommunityInboxStore {
     }, head);
   }
   async cancelInvitation(key, id) { return this.#cancelQuiet(key, id, 'invitationPhase'); }
+  async cancelMention(key, id) { return this.#cancelQuiet(key, id, 'mentionPhase'); }
   async cancelFriendlyChallenge(key, id) { return this.#cancelQuiet(key, id, 'challengePhase'); }
   async eraseFriendlyChallenge(key, id) { return this.#cancelQuiet(key, id, 'challengePhase', true); }
   async eraseMention(key, id) { return this.#cancelQuiet(key, id, 'mentionPhase', true); }

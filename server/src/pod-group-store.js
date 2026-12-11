@@ -4,7 +4,7 @@ import { createPlanParticipation } from './pod-plan-participation.js';
 import { createPlanAttendance } from './pod-plan-attendance.js';
 import { replyDecision, replyWorkId, workRecord, replyWorkPath, closeReplyWork } from './community-reply-state.js';
 import { CommunityInboxStore } from './community-inbox-store.js';
-import { capturePostMention, erasePostMention } from './community-mention-delivery.js';
+import { capturePostMention, erasePostMention, registerPostMentionWork } from './community-mention-delivery.js';
 import { captureStoryIntent, storedStoryIntent, captureStoredStory, publicStory, selectedStorySource, storeStory } from './pod-game-story.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -605,7 +605,7 @@ export class PodGroupStore {
     let mention;
     if (selectedMention) {
       const existing = await io(() => this.store.read(path));
-      if (existing !== null) { const saved = matching(existing); await this.#stillOpen(scope, reserved.key); return view(saved); }
+      if (existing !== null) return this.#finishStage(scope, reserved.key, matching(existing));
       mention = capturePostMention(await selectedMention.prepare());
       if (mention.memberKey !== selectedMention.memberKey) throw corrupt();
     }
@@ -621,7 +621,13 @@ export class PodGroupStore {
     }, value => record(value, scope.podId, reserved.key));
     const saved = record(raw, scope.podId, reserved.key);
     if (saved.state === 'erased' || saved.revision !== 1 || !sameContent(saved.content, savedContent)) throw corrupt();
-    await this.#stillOpen(scope, reserved.key);
+    return this.#finishStage(scope, reserved.key, saved);
+  }
+  async #finishStage(scope, key, saved) {
+    await this.#stillOpen(scope, key);
+    if (saved.mention?.eligible) {
+      await io(() => registerPostMentionWork(this.store, scope.podId, saved.id));
+    }
     return view(saved);
   }
   async stageStory(input, body, selected, resolve) {
@@ -1036,13 +1042,17 @@ export class PodGroupStore {
       ...(includeAttendanceHost && saved.attendanceHost ? { attendanceHost: saved.attendanceHost } : {}),
       ...(includeMention && saved.mention ? { mention: saved.mention } : {}) };
   }
-  async readPostMention(input) {
-    const scope = checkedScope(input);
-    if (scope.kind !== 'post') throw invalid();
-    const postId = idFor(scope), saved = await this.#resolvePublished(scope.podId, postId, undefined, false, true);
-    if (!saved || saved.entry.revision !== 1 || !saved.mention) return null;
-    if (!isDeepStrictEqual(saved.scope, scope)) throw corrupt();
-    return { postId, createdAt: saved.entry.createdAt, mention: saved.mention };
+  async readPostMention(podId, postId) {
+    const selected = captureGroupId({ podId, id: postId });
+    if (selected.kind !== 'post') throw invalid();
+    const raw = await io(() => this.store.read(postLocatorPath(selected.podId, selected.id)));
+    if (raw === null) return null;
+    const locator = placement(raw, selected.id);
+    if (locator.state === 'erased') return null;
+    if (!locator.published) return { pending: true };
+    const saved = await this.#resolvePublished(selected.podId, selected.id, undefined, false, true);
+    if (!saved || !saved.mention) return null;
+    return { scope: saved.scope, createdAt: saved.entry.createdAt, revision: saved.entry.revision, mention: saved.mention };
   }
   // Revalidate a previously observed published placement without fetching body data.
   async isRetained(input, original) {
@@ -1195,7 +1205,7 @@ export class PodGroupStore {
     return { removed: true };
   }
   async #eraseMentionNotice(podId, postId, recipientKey) {
-    return io(() => erasePostMention(new CommunityInboxStore({ store: this.store, now: this.now }), podId, postId, recipientKey));
+    return io(() => erasePostMention(this.store, new CommunityInboxStore({ store: this.store, now: this.now }), podId, postId, recipientKey));
   }
   async erase(input) {
     const scope = checkedScope(input), id = idFor(scope);

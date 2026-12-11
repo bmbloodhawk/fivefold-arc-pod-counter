@@ -710,7 +710,7 @@ export class PodGroupService {
           void this.meetupAnnouncementDelivery.deliver(podId, published.id).catch(() => {});
         } else published = await (this.replyDelivery ?? this.registry).publish(scope, staged.revision);
       }
-      if (memberKey) await this.mentionDelivery.deliver(scope);
+      if (memberKey) await this.mentionDelivery.resume(published.id);
       return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
     }, (saved, accountId, admin) => ({ podId, ...(kind === 'comment' ? { parentId } : {}), entry: row(saved, accountId, admin) }), observeOwner ? { observe: observeOwner } : {});
   }

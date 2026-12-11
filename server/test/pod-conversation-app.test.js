@@ -40,7 +40,7 @@ async function fixture(t) {
   await competitionEraser.joinPod(bob, invite.token, { displayName: 'Bob' });
 
   async function open(options = {}) {
-    const { server } = createRealtimeServer({
+    const { server, communityPushFixture } = createRealtimeServer({
       appEnv: 'staging', autoRecoverRooms: false, accountHistory,
       accountVerifier: { verify: async token => {
         if (!['alice', 'bob', 'carol', 'outsider'].includes(token)) throw Object.assign(new Error('Unauthorized'), { status: 401 });
@@ -61,7 +61,7 @@ async function fixture(t) {
       const body = await response.text();
       return { status: response.status, cache: response.headers.get('cache-control'), data: body ? JSON.parse(body) : null };
     };
-    return Object.assign(request, { origin, close, server });
+    return Object.assign(request, { origin, close, server, communityPushFixture });
   }
   return { open, ledger, accountHistory, competitionStore, registry, setups, competitionEraser, alice, bob, pod: pod.id, databaseCalls: database.calls,
     joinMember: (account, displayName) => competitionEraser.joinPod(account, invite.token, { displayName }) };
@@ -361,7 +361,9 @@ test('Quiet Pod mentions freeze the opt-in and reopen the exact private post aft
   assert.equal((await send(off, build('mention_disabled'))).status, 400);
   assert.equal((await active(config)).data.podMentionsEnabled, true);
   const before = build('mention_before_opt_in');
-  assert.equal((await send(active, before)).status, 201);
+  const withoutOptIn = await send(active, before);
+  assert.equal(withoutOptIn.status, 201);
+  assert.equal(await f.competitionStore.read(`community-mention-work-v1/jobs/${withoutOptIn.data.data.entry.id}.json`), null);
   const change = { podId: f.pod, mentions: true };
   assert.equal((await updates(active, 'preferences/set', 'bob', { change }, '4')).status, 400);
   assert.equal((await updates(active, 'preferences/set', 'bob', { change })).status, 204);
@@ -434,6 +436,83 @@ test('Quiet Pod mentions freeze the opt-in and reopen the exact private post aft
   }
   assert.equal(erased, true);
   assert.deepEqual(await items(off, 'list'), []);
+});
+
+test('Startup recovers only the retained quiet mention after the original sender stops before inbox reservation', { timeout: 45000 }, async t => {
+  const f = await fixture(t), sink = [];
+  const options = { appEnv: 'test', competitions: f.competitionEraser, podFeedEnabled: true, communityUpdatesEnabled: true,
+    communityMentionsTestEnabled: true,
+    communityPushTestManifest: { accounts: [{ providerSubject: 'bob', accountId: f.bob, deviceId: 'push_device_' + 'b'.repeat(64) }] },
+    communityPushTestFixture: { attention: () => ({ quiet: false, playing: false }), sink: (...input) => sink.push(input) } };
+  const writer = await f.open(options), posts = `/api/competitions/pods/${f.pod}/feed/posts`;
+  const pod = await f.competitionEraser.readScope('pod', f.pod);
+  const bobMember = f.competitionEraser.member(pod, await f.competitionEraser.identity(f.bob)).id;
+  const updates = (http, action, input = {}) => http('/api/community/updates/' + action, { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob, ...input }, headers: { 'x-community-updates-representation': '5' } });
+  const list = async http => {
+    const result = await updates(http, 'list'); assert.equal(result.status, 200);
+    return result.data.data.items;
+  };
+  assert.equal((await updates(writer, 'preferences/set', { change: { podId: f.pod, mentions: true } })).status, 204);
+  assert.equal((await updates(writer, 'push/enable', { expectedGeneration: 0 })).status, 200);
+  const fetchBefore = f.ledger.fetch, recipientHead = '/' + inboxRoot(f.bob) + '/head.json';
+  let failedReservations = 0;
+  f.ledger.fetch = async (url, request) => {
+    if (request?.method === 'PUT' && new URL(url).pathname.endsWith(recipientHead)
+      && Object.values(JSON.parse(request.body).notices ?? {}).some(slot => slot.mentionPhase === 'pending')) {
+      failedReservations++;
+      throw new Error('Stopped before the recipient reservation.');
+    }
+    return fetchBefore(url, request);
+  };
+  const ids = [];
+  for (const createRequestId of ['mention_restart_kept', 'mention_restart_removed']) {
+    const scope = { podId: f.pod, ownerId: f.alice, kind: 'post', createRequestId };
+    const postId = groupIdForScope(scope);
+    const attempted = await writer(posts, { method: 'POST', input: {
+      targetAccountId: f.alice, createRequestId, content: { text: 'A real committed post' }, mentionMemberId: bobMember,
+    } });
+    assert.equal(attempted.status, 503);
+    assert.equal((await f.registry.resolvePublished(f.pod, postId))?.entry.id, postId);
+    assert.deepEqual(await f.competitionStore.read(`community-mention-work-v1/jobs/${postId}.json`), { podId: f.pod });
+    ids.push(postId);
+  }
+  assert.ok(failedReservations >= 2);
+  assert.deepEqual(await list(writer), []);
+  await writer.close();
+  const inactive = await f.open({ ...options, communityMentionsTestEnabled: false });
+  assert.equal((await inactive(posts + '/' + ids[1], { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+  await inactive.close();
+  assert.deepEqual(await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[1]}.json`), { state: 'closed' });
+  f.ledger.fetch = fetchBefore;
+  const unreadable = 'post_' + '0'.repeat(64);
+  await f.competitionStore.update(`community-mention-work-v1/jobs/${unreadable}.json`, () => ({ malformed: true }));
+
+  const recoveryStart = f.databaseCalls.length;
+  const recovered = await f.open(options);
+  const deadline = Date.now() + 8000;
+  while (Date.now() < deadline) {
+    if ((await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[0]}.json`))?.state === 'closed') break;
+    await new Promise(resolve => setTimeout(resolve, 35));
+  }
+  assert.deepEqual(await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[0]}.json`), { state: 'closed' });
+  const calls = f.databaseCalls.slice(recoveryStart);
+  const pages = calls.filter(call => call.path.endsWith('/community-mention-work-v1/jobs.json'));
+  assert.ok(pages.length > 0);
+  assert.ok(pages.every(call => {
+    const limit = Number(new URLSearchParams(call.query).get('limitToFirst'));
+    return Number.isInteger(limit) && limit > 0 && limit <= 17;
+  }));
+  assert.ok(!calls.some(call => /\/(posts|entries)\.json$/.test(call.path)));
+  const notices = await list(recovered);
+  assert.deepEqual(notices.map(item => [item.kind, item.postId, item.attention, item.read]), [['pod-mention', ids[0], 'quiet', false]]);
+  assert.equal(await recovered.communityPushFixture.deliver({ accountId: f.bob, noticeId: notices[0].id }), false);
+  assert.deepEqual(sink, []);
+  await recovered.close();
+
+  const again = await f.open(options);
+  assert.deepEqual(await list(again), notices);
+  assert.deepEqual(sink, []);
 });
 
 test('Community Updates member HTTP: off-first gate and enabled canonical list/read share privacy storage', async t => {

@@ -3252,7 +3252,7 @@ export function createRealtimeServer(options = {}) {
   });
   let deliveryTimer;
   server.once('listening', () => {
-    const deliveries = [replyDelivery, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery].filter(Boolean);
+    const deliveries = [replyDelivery, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, mentionDelivery].filter(Boolean);
     if (deliveries.length) {
       const recover = () => Promise.allSettled(deliveries.map(delivery => delivery.sweep()));
       void recover(); deliveryTimer = setInterval(recover, 10000); deliveryTimer.unref();
