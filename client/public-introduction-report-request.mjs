@@ -48,7 +48,13 @@ function createReportRequest(options, kind) {
     UNKNOWN: 'The action may have worked. Retry the same action to check.',
     UNAVAILABLE: 'This ' + content + ' report is unavailable.' };
   const fail = name => Object.assign(new Error(messages[name]), { code: prefix + '_' + name });
-  const request = createPublicCardRequest(options, { route: '/api/community/' + route, prefix, messages,
+  const base = '/api/community/' + route;
+  const { fetchImpl } = options;
+  const transport = nearby ? { ...options, fetchImpl(path, init) {
+    if (path !== base + '/detail') return fetchImpl(path, init);
+    return fetchImpl(path, { ...init, headers: { ...init.headers, 'x-nearby-player-report-representation': '2' } });
+  } } : options;
+  const request = createPublicCardRequest(transport, { route: base, prefix, messages,
     resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'],
     projectResponse: kind === 'introduction' ? projectIntroductionRecovery : undefined });
   return { close: request.close, open() {
@@ -87,12 +93,14 @@ function createReportRequest(options, kind) {
         return call('detail', { reportId: id }, data => {
           const recovery = (comePlay || nearby) && Object.hasOwn(data?.report ?? {}, 'canFinishHide');
           const hide = nearby && Object.hasOwn(data?.report ?? {}, 'canHide');
+          const pending = nearby && Object.hasOwn(data?.report ?? {}, 'hidePending');
           const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state',
-            ...(recovery ? ['canFinishHide'] : []), ...(hide ? ['canHide'] : [])], id);
+            ...(recovery ? ['canFinishHide'] : []), ...(hide ? ['canHide'] : []), ...(pending ? ['hidePending'] : [])], id);
           if (!sourceId(report[sourceField]) || !revision(report.publicationRevision) || !reason(report.reason)
             || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)
             || recovery && (report.canFinishHide !== true || report.state === 'declined')
-            || hide && (recovery || report.canHide !== true || report.state !== 'open')) throw fail('UNAVAILABLE');
+            || hide && (recovery || report.canHide !== true || report.state !== 'open')
+            || pending && (recovery || hide || report.hidePending !== true || report.state !== 'open')) throw fail('UNAVAILABLE');
         });
       },
       decide(body) {

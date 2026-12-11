@@ -72,7 +72,7 @@ const browse = async (app, areaId, subject = 'reporter') =>
   result(await app.call(nearby + '/browse', subject, { areaId, preferences: preference })).players;
 const report = (app, areaId, card, requestId) => app.call(reports + '/submit', 'reporter',
   { areaId, listingId: card.listingId, publicationRevision: card.publicationRevision, reason: 'harassment', requestId });
-const detail = (app, reportId, subject = 'reviewer') => app.call(reports + '/detail', subject, { reportId });
+const detail = (app, reportId, subject = 'reviewer', init) => app.call(reports + '/detail', subject, { reportId }, init);
 const context = (app, reportId, subject = 'reviewer') => app.call(reports + '/context', subject, { reportId });
 const decide = (app, reportId, action = 'hide') => app.call(reports + '/decide', 'reviewer',
   { reportId, action, ...(action !== 'finish-hide' ? { requestId: 'review_fixture_' + action } : {}) });
@@ -349,6 +349,44 @@ test('native Hide rechecks the reviewer grant after its last visibility read', {
   assert.equal((await f.store.read(reportPath(reportId))).state, 'hiding');
   await f.store.write(grantPath(f.accounts.reviewer), { ...grant, revision: 3 });
   assert.equal(result(await detail(app, reportId)).report.canFinishHide, true);
+
+  result(await app.call(requests + '/block', 'reviewer', { target: challenge(profile.areaId, card).target }));
+  const review = () => detail(app, reportId, 'reviewer', { headers: { 'x-nearby-player-report-representation': '2' } });
+  const readsStarted = f.db.calls.length;
+  assert.deepEqual(result(await review()), { report: { reportId, listingId: card.listingId,
+    publicationRevision: card.publicationRevision, reason: 'harassment', submittedAt: 1000, state: 'open', hidePending: true } });
+  result(await detail(app, reportId), 409);
+  result(await detail(app, reportId, 'reviewer', { headers: { 'x-nearby-player-report-representation': 'unknown' } }), 409);
+  assert.ok(f.db.calls.slice(readsStarted).every(call => call.method === 'GET'));
+  result(await decide(app, reportId, 'finish-hide'), 404);
+  result(await decide(app, reportId, 'decline'), 409);
+  assert.deepEqual(result(await app.call(nearby + '/profile', 'author')).profile, first);
+
+  const visibility = Promise.withResolvers(), allowVisibility = Promise.withResolvers();
+  const blocks = '/api/account/meetup-invitation-blocks';
+  const reviewerBlocks = '/account-history/meetup-invitation-blocks/' + f.accounts.reviewer + '.json';
+  t.after(() => allowVisibility.resolve());
+  f.store.fetch = async (url, init) => {
+    const response = await nativeFetch(url, init);
+    if (new URL(url).pathname === reviewerBlocks && init?.method !== 'PUT') {
+      visibility.resolve();
+      await allowVisibility.promise;
+    }
+    return response;
+  };
+  const pendingDetail = review();
+  try {
+    await Promise.race([visibility.promise, pendingDetail.then(response => assert.fail('No pending visibility read held: ' + response.text))]);
+    await f.store.write(grantPath(f.accounts.reviewer), { ...grant, revision: 4, active: false });
+  } finally {
+    allowVisibility.resolve();
+    f.store.fetch = nativeFetch;
+  }
+  result(await pendingDetail, 403);
+  await f.store.write(grantPath(f.accounts.reviewer), { ...grant, revision: 5 });
+  const [block] = result(await app.call(blocks, 'reviewer')).blocks;
+  result(await app.call(blocks + '/' + block.id, 'reviewer', undefined, { method: 'DELETE' }));
+  assert.equal(result(await review()).report.canFinishHide, true);
   assert.equal(result(await decide(app, reportId, 'finish-hide')).report.state, 'hidden');
 });
 

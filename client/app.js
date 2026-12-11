@@ -23,8 +23,8 @@ import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=7';
 import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
-  createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment } from './public-introduction-report-request.mjs?v=5';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=5';
+  createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment } from './public-introduction-report-request.mjs?v=6';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=6';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=3';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=2';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=7';

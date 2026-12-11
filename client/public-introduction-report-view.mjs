@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=5';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=6';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE'].includes(error?.code);
@@ -93,7 +93,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       body.append(node('p', 'Reason'), node('p', introductionReportReasons[report.reason]));
       if (report.canFinishHide && !loading) {
         actions.append(button('Finish hide', () => decision('finish-hide')));
-      } else if (!stateMessage[report.state] && !loading) {
+      } else if (!report.hidePending && !stateMessage[report.state] && !loading) {
         if (publication) {
           const card = node('article'); card.className = 'nearby-card';
           if (comePlay) {
@@ -135,9 +135,10 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       const data = await handle.detail(reference.reportId);
       if (!current()) return;
       report = data.report;
-      status.textContent = report.canFinishHide ? 'A previous hide is pending.' : stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
+      status.textContent = report.hidePending ? 'A previous hide is pending. Refresh when the listing is available.'
+        : report.canFinishHide ? 'A previous hide is pending.' : stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
       render();
-      if (report.state !== 'open' || report.canFinishHide) return;
+      if (report.state !== 'open' || report.canFinishHide || report.hidePending) return;
       if (nearbyPlayer || comePlay) {
         const context = await handle.context(nearbyPlayer ? report.reportId : report.comePlayId);
         if (current() && context.publicationRevision === report.publicationRevision) publication = context.card;
@@ -154,7 +155,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
     } finally {
       reader?.close(); reader = undefined; loading = false;
       if (current()) {
-        if (report?.state === 'open' && !report.canFinishHide) status.textContent = '';
+        if (report?.state === 'open' && !report.canFinishHide && !report.hidePending) status.textContent = '';
         render();
       }
     }

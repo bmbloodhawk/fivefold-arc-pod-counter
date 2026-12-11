@@ -139,14 +139,27 @@ class NearbyPlayerReportService {
     return this.#run(subject, target, async account => {
       const grant = await this.#grant(account), point = await this.#point(reportId);
       const source = await this.#source(point), marked = source.moderationReceipt === reportId;
-      const canFinishHide = point.state === 'hiding' && (marked || applies(point, source) && !source.moderationReceipt)
-        || point.state === 'hidden' && marked;
+      const unapplied = point.state === 'hiding' && !marked && applies(point, source);
+      const canSettle = marked && (point.state === 'hiding' || point.state === 'hidden');
       const state = point.state === 'hiding' ? marked ? 'hidden' : 'open' : point.state;
       const canHide = point.state === 'open' && applies(point, source) && !source.moderationReceipt;
       const report = { reportId, listingId: point.listingId, publicationRevision: point.publicationRevision,
-        reason: point.reason, submittedAt: point.submittedAt, state, ...(canFinishHide ? { canFinishHide: true } : {}),
+        reason: point.reason, submittedAt: point.submittedAt, state,
         ...(canHide ? { canHide: true } : {}) };
-      return { data: { report }, release: () => this.#review(reportId, point, account, grant, canFinishHide || canHide ? source : undefined) };
+      return { data: { report }, release: async () => {
+        let canFinishHide = canSettle;
+        if (unapplied && !source.moderationReceipt) {
+          try {
+            await this.#visible(account, point, source);
+            canFinishHide = true;
+          } catch (cause) {
+            if (cause?.code !== 'NEARBY_PLAYER_REPORT_UNAVAILABLE') throw cause;
+          }
+        }
+        await this.#review(reportId, point, account, grant, unapplied || canSettle || canHide ? source : undefined);
+        if (canFinishHide) report.canFinishHide = true;
+        else if (unapplied) report.hidePending = true;
+      } };
     });
   }
 
