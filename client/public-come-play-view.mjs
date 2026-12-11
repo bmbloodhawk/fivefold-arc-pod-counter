@@ -38,11 +38,19 @@ export function mountPublicComePlay({ root, handle, source, id, isCurrent = () =
     if (!current() || busy || uncertain) return; const visit = ++epoch; busy = true; heading(fixedSource ? 'Review come-play card' : 'Come-play card'); status.textContent = 'Opening card…'; controls();
     try {
       if (fixedSource) {
-        const next = await handle.preview(fixedSource); if (!current() || visit !== epoch) return;
+        let next = await handle.preview(fixedSource); if (!current() || visit !== epoch) return;
         let active = false;
         if (next.expectedRevision > 0) {
           try { const opened = await handle.read(next.card.id); if (['id', 'title', 'startsAt', 'timeZone', 'venueCaption'].some(key => opened.card[key] !== next.card[key])) throw Object.assign(new Error('The card changed. Refresh the meetup.'), { code: 'COME_PLAY_CONFLICT' }); active = true; }
-          catch (error) { if (error.status !== 404) throw error; }
+          catch (error) {
+            if (error.status !== 404) throw error;
+            if (!current() || visit !== epoch) return;
+            const confirmed = await handle.preview(fixedSource); if (!current() || visit !== epoch) return;
+            if (confirmed.expectedRevision !== next.expectedRevision || ['id', 'title', 'startsAt', 'timeZone', 'venueCaption'].some(key => confirmed.card[key] !== next.card[key])) {
+              throw Object.assign(new Error('The public card changed. Refresh before continuing.'), { code: 'COME_PLAY_CONFLICT' });
+            }
+            next = confirmed;
+          }
         }
         if (!current() || visit !== epoch) return; preview = next; revision = next.expectedRevision; published = active; renderOwner();
       } else {

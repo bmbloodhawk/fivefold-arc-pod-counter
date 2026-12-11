@@ -7,16 +7,19 @@ const exact = (value, keys) => value && typeof value === 'object' && !Array.isAr
   && [Object.prototype, null].includes(Object.getPrototypeOf(value)) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
 const id = value => typeof value === 'string' && /^come_play_[a-f0-9]{64}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
-const text = (value, max) => typeof value === 'string' && value.length <= max && value === value.normalize('NFC').trim() && !/[\p{Cc}\p{Cf}]/u.test(value);
+const encoder = new TextEncoder();
+const planText = (value, bytes) => typeof value === 'string' && value.trim().length > 0 && encoder.encode(value).length <= bytes && !/[\u0000-\u001f\u007f]/.test(value);
+const caption = value => typeof value === 'string' && value.length > 0 && Array.from(value).length <= 80
+  && value === value.normalize('NFC').trim().replace(/\s+/gu, ' ') && !/[\p{Cc}\p{Cf}<>]/u.test(value);
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 function source(value) { return typeof value.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value.podId)
   && typeof value.planId === 'string' && /^plan_[a-f0-9]{64}$/.test(value.planId) && Number.isInteger(value.planRevision) && value.planRevision >= 1 && value.planRevision <= 128; }
 function card(value, expectedId) {
   if (!exact(value, ['id', 'title', 'startsAt', 'timeZone', ...(Object.hasOwn(value ?? {}, 'venueCaption') ? ['venueCaption'] : [])])
-    || !id(value.id) || expectedId && value.id !== expectedId || !text(value.title, 160) || !value.title
+    || !id(value.id) || expectedId && value.id !== expectedId || !planText(value.title, 160)
     || !Number.isSafeInteger(value.startsAt) || value.startsAt < 0 || value.startsAt > 8_640_000_000_000_000
-    || !text(value.timeZone, 100) || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value.timeZone)
-    || Object.hasOwn(value, 'venueCaption') && !text(value.venueCaption, 80)) throw fail('COME_PLAY_UNAVAILABLE');
+    || !planText(value.timeZone, 100) || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(value.timeZone)
+    || Object.hasOwn(value, 'venueCaption') && !caption(value.venueCaption)) throw fail('COME_PLAY_UNAVAILABLE');
   new Intl.DateTimeFormat('en', { timeZone: value.timeZone });
 }
 export function parseComePlayFragment(hash) {

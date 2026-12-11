@@ -521,6 +521,7 @@ export function createCompetitionHub(adapter) {
     const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected,
       hasPrivateChallenge: () => mounted?.hasPrivateChallenge?.() === true,
       hasComePlay: () => mounted?.hasComePlay?.() === true, canClose: () => mounted?.canClose?.() !== false,
+      hasDrafts: () => Boolean(mounted?.hasDrafts?.()), focusDraft: () => mounted?.focusDraft?.(),
       handleBack: () => current() && mounted?.blocksBack?.() === true };
     const current = () => !retired && conversation === owner && isScreenCurrent() && (!document.hidden || owner.hasPrivateChallenge() || owner.hasComePlay())
       && content.querySelector('#podConversationSurface') === root;
@@ -1382,7 +1383,12 @@ export function createCompetitionHub(adapter) {
       const origin = opener || (!dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null);
       void run(() => publicIntroductionScreen(introductionId, origin));
     },
-    openComePlay: id => { if (conversation?.canClose?.() === false) return; const opener = !dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null; void run(() => comePlayScreen(id, opener)); },
+    openComePlay: id => {
+      if (conversation?.canClose?.() === false) return;
+      if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the come-play link.'); return; }
+      const opener = !dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null;
+      void run(() => comePlayScreen(id, opener));
+    },
     retireComePlay: () => { if (conversation?.surface === 'come-play' || conversation?.hasComePlay?.()) retireConversation(); },
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireNearby: () => { if (['nearby', 'nearby-publication'].includes(conversation?.surface)) retireConversation(); },

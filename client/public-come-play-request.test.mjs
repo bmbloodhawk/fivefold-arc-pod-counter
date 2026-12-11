@@ -43,3 +43,14 @@ test('exact Open and Withdraw bind response IDs and retire on account change', a
   f.respond(() => Response.json({ error: { code: 'ACCOUNT_TARGET_CHANGED', message: 'Changed' } }, { status: 409 }));
   await assert.rejects(handle.withdraw({ id, expectedRevision: 1 }), { code: 'COME_PLAY_STALE' }); assert.equal(handle.isCurrent(), false);
 });
+test('canonical titles stay literal and UTF-8 bounded; captions use canonical code-point limits', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  for (const title of [' Cafe\u0301 Commander 👩‍💻 ', '<Commander>', 'Commander\u0085night']) {
+    f.respond(() => receipt({ card: { ...card, title } })); assert.equal((await handle.read(id)).card.title, title);
+  }
+  const venueCaption = '😀'.repeat(45); f.respond(() => receipt({ card: { ...card, venueCaption } })); assert.equal((await handle.read(id)).card.venueCaption, venueCaption);
+  for (const changed of [{ title: 'é'.repeat(81) }, { title: 'Commander\u0000' }, { title: 'Commander\u007f' },
+    { venueCaption: '😀'.repeat(81) }, { venueCaption: 'Cafe\u0301' }, { venueCaption: 'Two  spaces' }, { venueCaption: '<venue>' }]) {
+    f.respond(() => receipt({ card: { ...card, ...changed } })); await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
+  }
+});
