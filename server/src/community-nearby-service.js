@@ -64,23 +64,26 @@ class NearbyDiscovery {
       return { accountId: row.key, captured };
     });
   }
-  async #candidate(viewer, { accountId, captured }) {
+  async #candidate(viewer, { accountId, captured }, allowOwnBlock = false) {
     if (viewer === accountId || !this.manifest.accounts.has(accountId) || await this.history.isAccountAvailable(accountId) !== true) return null;
-    if (await this.blocks.blocks(viewer, accountId) || await this.blocks.blocks(accountId, viewer)) return null;
+    if ((!allowOwnBlock && await this.blocks.blocks(viewer, accountId)) || await this.blocks.blocks(accountId, viewer)) return null;
     const current = await this.profiles.read(accountId);
     if (!isDeepStrictEqual(current, captured)) return null;
     return { accountId, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
       deckExpectations: current.deckExpectations, availability: current.availability } };
   }
-  // Trusted composition after the request service has captured its viewer.
-  async resolveForRequest(viewer, input) {
+  async #resolvePlayer(viewer, input, allowOwnBlock = false) {
     const target = captureNearbyTarget(input);
     if (target.kind !== 'player' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
     const rows = (await this.#area(target.areaId)).filter(row => row.captured.listingId === target.listingId);
     if (rows.length !== 1 || rows[0].captured.revision !== target.publicationRevision) throw requestConflict();
-    const result = await this.#candidate(viewer, rows[0]);
+    const result = await this.#candidate(viewer, rows[0], allowOwnBlock);
     if (!result) throw requestConflict(); return result;
   }
+  // Trusted composition after the request service has captured its viewer.
+  resolveForRequest(viewer, input) { return this.#resolvePlayer(viewer, input); }
+  // A retry may observe the viewer's completed block before its response arrives.
+  resolveForPlayerBlock(viewer, input) { return this.#resolvePlayer(viewer, input, true); }
   async confirmForRequest(viewer, witness) {
     const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
     if (!result) throw requestConflict(); return result;

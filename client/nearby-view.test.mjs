@@ -7,10 +7,17 @@ function createRoot() {
     createElement(tagName) {
       const listeners = new Map();
       return {
-        tagName, ownerDocument: doc, textContent: '', hidden: false, children: [],
+        tagName: tagName.toUpperCase(), ownerDocument: doc, textContent: '', hidden: false, children: [], dataset: {}, scrollTop: 0,
         append(...nodes) { this.children.push(...nodes); },
         replaceChildren(...nodes) { this.children = nodes; },
-        setAttribute() {}, removeAttribute() {}, focus() {},
+        setAttribute() {}, removeAttribute() {},
+        focus() { doc.activeElement = this; },
+        closest() { return null; },
+        querySelectorAll(selector) {
+          const tags = selector.toUpperCase().split(',');
+          return this.children.flatMap(child => [...(tags.includes(child.tagName) ? [child] : []), ...(child.querySelectorAll?.(selector) ?? [])]);
+        },
+        querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
         addEventListener(event, listener) { listeners.set(event, listener); },
         click() { listeners.get('click')?.(); }
       };
@@ -48,5 +55,51 @@ test('Nearby shows Players while an independent Pods capability is pending, disa
     assert.equal(pods.hidden, true);
     assert.equal(status.textContent, '');
     assert.deepEqual(browses, ['player']);
+  }
+});
+
+test('Nearby offers personal block only on eligible player cards and restores focus after cancel and success', async () => {
+  const enabled = { enabled: true, syntheticOnly: true };
+  const player = { listingId: 'nl_player', publicationRevision: 2, displayName: 'Player fixture', introduction: '', reasons: [] };
+  const pod = { ...player, listingId: 'nl_pod', displayName: 'Pod fixture' };
+  const button = (root, label) => root.querySelectorAll('button').find(node => node.textContent === label);
+  for (const requestCapability of [null, enabled]) {
+    const root = createRoot(), sends = [];
+    const view = mountNearbyView({ root, handle: {
+      opened: Promise.resolve(enabled),
+      isCurrent: () => true,
+      profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+      requestCapability: async () => requestCapability,
+      podCapability: async () => enabled,
+      browse: async kind => kind === 'pod' ? { pods: [pod] } : { players: sends.length ? [] : [player] },
+      blockPlayer: async target => { sends.push(target); return { blocked: true, id: target.listingId }; }
+    } });
+    await view.ready;
+    assert.equal(Boolean(button(root, 'Block player')), Boolean(requestCapability));
+    if (!requestCapability) continue;
+    button(root, 'Pods').click();
+    await new Promise(setImmediate);
+    assert.ok(button(root, 'Challenge'));
+    assert.equal(button(root, 'Block player'), undefined);
+    button(root, 'Players').click();
+    await new Promise(setImmediate);
+
+    root.scrollTop = 31;
+    button(root, 'Block player').click();
+    assert.equal(root.ownerDocument.activeElement.textContent, 'Block Player fixture?');
+    button(root, 'Cancel').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(sends, []);
+    assert.equal(root.ownerDocument.activeElement, button(root, 'Block player'));
+    assert.equal(root.scrollTop, 31);
+
+    button(root, 'Block player').click();
+    button(root, 'Block').click();
+    await new Promise(setImmediate);
+    assert.deepEqual(sends, [{ kind: 'player', areaId: 'fixture-salem', listingId: 'nl_player', publicationRevision: 2 }]);
+    assert.equal(button(root, 'Block player'), undefined);
+    assert.equal(root.ownerDocument.activeElement.textContent, 'Players nearby');
+    assert.equal(root.scrollTop, 0);
+    assert.equal(Boolean(view.hasDrafts()), false);
   }
 });

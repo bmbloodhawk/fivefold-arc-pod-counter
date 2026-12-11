@@ -8,6 +8,7 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { AccountHistory } from '../src/account-history.js';
 import { Competitions } from '../src/competitions.js';
 import { NearbyProfiles } from '../src/community-nearby-profiles.js';
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { createNearbyPodDiscovery } from '../src/community-nearby-pod-service.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
@@ -532,6 +533,93 @@ test('personal and Pod-host invitations to individual guests share capacity and 
   const live = success(await host('state', {}));
   assert.equal(live.occupied, 0);
   assert.deepEqual(live.requests, [{ externalId: second.externalId, version: pending.seat.version }]);
+});
+
+test('mounted block from a player card works before first contact and retries a lost acknowledgement without another write', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests';
+  const settings = '/api/account/meetup-invitation-blocks';
+  const browse = { areaId: 'fixture-salem', preferences: { deckExpectations: ['precon'], availability: ['sat-afternoon'] } };
+  const list = async subject => {
+    const result = await app.call('/api/community/nearby/browse', { subject, body: browse });
+    assert.equal(result.status, 200, result.text);
+    return result.data.data.players.map(player => player.listingId);
+  };
+  const dave = await f.profiles.save(f.accounts.dave, { expectedRevision: 0, ...publicState, displayName: 'Dave public' });
+  const carol = await f.profiles.read(f.accounts.carol);
+  const card = row => ({ kind: 'player', areaId: browse.areaId, listingId: row.listingId, publicationRevision: row.revision });
+  const body = { target: card(carol) };
+  assert.ok((await list('dave')).includes(carol.listingId));
+  assert.ok((await list('carol')).includes(dave.listingId));
+  for (const subject of ['carol', 'dave']) {
+    const pending = await app.call(base + '/pending', { subject, body: { limit: 8, cursor: null } });
+    assert.deepEqual(pending.data.data.requests, []);
+  }
+
+  const originalFetch = f.store.fetch, blockPath = '/account-history/meetup-invitation-blocks/' + f.accounts.dave + '.json';
+  let lose = true;
+  f.store.fetch = async (url, options) => {
+    const response = await originalFetch(url, options);
+    if (lose && options?.method === 'PUT' && new URL(url).pathname === blockPath) {
+      lose = false;
+      await response.arrayBuffer();
+      throw new Error('Synthetic lost block ACK');
+    }
+    return response;
+  };
+  const before = f.db.calls.filter(call => call.method === 'PUT').length;
+  const unknown = await app.call(base + '/block', { subject: 'dave', body });
+  assert.equal(unknown.status, 503, unknown.text);
+  assert.equal(lose, false);
+  const privateBlocks = await app.call(settings, { subject: 'dave' });
+  assert.equal(privateBlocks.status, 200, privateBlocks.text);
+  assert.equal(privateBlocks.data.data.blocks.length, 1);
+  const [block] = privateBlocks.data.data.blocks;
+  assert.deepEqual(block, { id: block.id, label: 'Carol public' });
+
+  const retry = await app.call(base + '/block', { subject: 'dave', body });
+  assert.equal(retry.status, 200, retry.text);
+  assert.equal(retry.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(retry.data, { targetAccountId: f.accounts.dave, data: { blocked: true, id: carol.listingId } });
+  assert.equal((await list('dave')).includes(carol.listingId), false);
+  assert.equal((await list('carol')).includes(dave.listingId), false);
+  for (const [subject, peer] of [['dave', carol], ['carol', dave]]) {
+    const denied = await app.call(base + '/send', { subject, body: { ...input, target: card(peer) } });
+    assert.equal(denied.status, 409, denied.text);
+  }
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, before + 1);
+
+  // Both blocks can already exist when old independent requests crossed.
+  const blocks = new MeetupInvitationBlocks(f.store);
+  await blocks.block(f.accounts.carol, f.accounts.dave, 'Dave public');
+  const mutualWrites = f.db.calls.filter(call => call.method === 'PUT').length;
+  const mutual = await app.call(base + '/block', { subject: 'dave', body });
+  assert.equal(mutual.status, 409, mutual.text);
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, mutualWrites);
+  const [otherBlock] = await blocks.list(f.accounts.carol);
+  await blocks.unblock(f.accounts.carol, otherBlock.id);
+
+  const undone = await app.call(settings + '/' + block.id, { subject: 'dave', method: 'DELETE' });
+  assert.equal(undone.status, 200, undone.text);
+  assert.deepEqual(undone.data.data.blocks, []);
+  assert.ok((await list('dave')).includes(carol.listingId));
+  assert.ok((await list('carol')).includes(dave.listingId));
+
+  const opposite = await app.call(base + '/block', { subject: 'carol', body: { target: card(dave) } });
+  assert.equal(opposite.status, 200, opposite.text);
+  const writes = f.db.calls.filter(call => call.method === 'PUT').length;
+  const forbidden = await app.call(base + '/block', { subject: 'dave', body });
+  assert.equal(forbidden.status, 409, forbidden.text);
+  const bob = card(await f.profiles.read(f.accounts.bob));
+  for (const [invalidTarget, status] of [[{ ...bob, publicationRevision: 2 }, 409], [card(dave), 409],
+    [{ ...bob, kind: 'pod' }, 400], [{ ...bob, accountId: f.accounts.bob }, 400]]) {
+    const result = await app.call(base + '/block', { subject: 'dave', body: { target: invalidTarget } });
+    assert.equal(result.status, status, result.text);
+  }
+  const disabled = await mounted(t, f, {}, true), verifications = disabled.verifications();
+  assert.equal((await disabled.call(base + '/block', { subject: 'dave', body })).status, 404);
+  assert.equal(disabled.verifications(), verifications);
+  assert.deepEqual((await app.call(settings, { subject: 'dave' })).data.data.blocks, []);
+  assert.equal(f.db.calls.filter(call => call.method === 'PUT').length, writes);
 });
 
 test('mounted request lookalike paths are refused before auth or storage', async t => {

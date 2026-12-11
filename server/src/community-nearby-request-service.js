@@ -10,7 +10,7 @@ import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
 import { nearbyStagingCohortLimit } from './community-nearby-staging.js';
 import { exactPodListingShape as exact, podListingId } from './community-nearby-pod-listings.js';
 import { NearbyRequests } from './community-nearby-request-store.js';
-import { captureNearbySend, createNearbyRequestPoint, captureNearbyRequestActor, captureNearbyHost, captureNearbyPlan, nearbyRequestId, nearbyRequestIdFor,
+import { captureNearbySend, captureNearbyTarget, createNearbyRequestPoint, captureNearbyRequestActor, captureNearbyHost, captureNearbyPlan, nearbyRequestId, nearbyRequestIdFor,
   nearbyRequestReferences, nearbyRequestOperation, nearbyRequestView, classifyNearbyRequestReference,
   requestInput, requestConflict, requestMissing, nearbyRequestFailure } from './community-nearby-request-values.js';
 
@@ -252,6 +252,15 @@ class NearbyRequestService {
   decline(subject, target, input) { return this.#change(subject, target, 'decline', input); }
   reply(subject, target, input) { return this.#change(subject, target, 'reply', input); }
   block(subject, target, input) {
+    if (exact(input, ['target'])) {
+      const card = captureNearbyTarget(input.target);
+      if (card.kind !== 'player') throw requestInput();
+      return this.#run(subject, target, async account => {
+        const player = await this.players.resolveForPlayerBlock(account, card);
+        await this.blocks.block(account, player.accountId, player.point.displayName);
+        return { blocked: true, id: card.listingId };
+      });
+    }
     if (!exact(input, ['id'])) throw requestInput();
     const id = input.id;
     return this.#run(subject, target, async account => {

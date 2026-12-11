@@ -36,6 +36,19 @@ test('public rows reject private fields, missing revision and over-limit respons
     await assert.rejects(handle.browse('player', 'fixture-salem', { deckExpectations: [], availability: [] }), { code: 'NEARBY_UNAVAILABLE' });
   }
 });
+
+test('personal block from a player card retries the original exact public target', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const player = { ...target };
+  f.respond(() => { throw new Error('lost block ACK'); });
+  await assert.rejects(async () => handle.blockPlayer(player), { code: 'NEARBY_UNKNOWN' });
+  player.publicationRevision++;
+  f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_viewer', data: { blocked: true, id: target.listingId } })));
+  assert.deepEqual(await handle.retry(), { blocked: true, id: target.listingId });
+  assert.equal(f.calls[1].path, '/api/community/nearby/requests/block');
+  assert.equal(f.calls[1].init.body, f.calls[2].init.body);
+  assert.deepEqual(JSON.parse(f.calls[2].init.body), { target });
+});
 test('wrong account envelope and late response after account change cannot expose a request', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   f.respond(() => new Response(JSON.stringify({ targetAccountId: 'acct_other', data: { request: row } })));

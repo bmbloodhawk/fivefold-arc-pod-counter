@@ -85,7 +85,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     parent.append(node('strong', plan.title), node('p', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: plan.timeZone }).format(plan.startsAt) + ' · ' + plan.timeZone));
   }
   function focusButton(label) { if (!doc.hidden) [...content.querySelectorAll('button')].find(el => el.textContent === label)?.focus({ preventScroll: true }); }
-  async function showList(restore = false) {
+  async function showList(restore = false, restoreBlock) {
     const view = draw(kind === 'pod' ? 'Pods nearby' : 'Players nearby', onBack);
     const picker = node('details'), summary = node('summary', 'Choose a browsing area'); picker.append(summary);
     const inputLabel = node('label', 'City or ZIP', 'select-field'), areaInput = node('input'); areaInput.setAttribute('aria-label', 'City or ZIP'); inputLabel.append(areaInput);
@@ -124,19 +124,34 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
           if (!row.reasons.length) reasons.append(node('li', 'No shared preferences.'));
           card.append(reasons);
-          if (requestEnabled) card.append(button('Challenge', () => {
-            if (locked()) return;
-            listScroll = (root.closest('.competition-content') ?? root).scrollTop;
-            const next = { ...structuredClone(row), kind: type, areaId };
-            const sameCard = selectedCard && ['kind', 'areaId', 'listingId', 'publicationRevision'].every(key => selectedCard[key] === next[key]);
-            if (sameCard) { showChoices(); return; }
-            const changeCard = () => { selectedCard = next; compose = null; showChoices(); };
-            if (hasComposeDraft()) confirmDraftSwitch(changeCard); else changeCard();
-          }, 'secondary-action'));
+          if (requestEnabled) {
+            const challenge = button('Challenge', () => {
+              if (locked()) return;
+              listScroll = (root.closest('.competition-content') ?? root).scrollTop;
+              const next = { ...structuredClone(row), kind: type, areaId };
+              const sameCard = selectedCard && ['kind', 'areaId', 'listingId', 'publicationRevision'].every(key => selectedCard[key] === next[key]);
+              if (sameCard) { showChoices(); return; }
+              const changeCard = () => { selectedCard = next; compose = null; showChoices(); };
+              if (hasComposeDraft()) confirmDraftSwitch(changeCard); else changeCard();
+            }, 'secondary-action');
+            if (type === 'player') {
+              const target = { kind: 'player', areaId, listingId: row.listingId, publicationRevision: row.publicationRevision };
+              const block = button('Block player', () => {
+                if (current(view) && !locked()) showBlockPlayer(target, row.displayName);
+              }, 'secondary-action');
+              block.dataset.blockPlayer = 'yes';
+              const actions = node('div', undefined, 'nearby-actions'); actions.append(challenge, block); card.append(actions);
+            } else card.append(challenge);
+          }
           list.append(card);
         }
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
-        if (restore) {
+        if (restoreBlock) {
+          const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === restoreBlock.listingId);
+          const trigger = card && [...card.querySelectorAll('button')].find(el => el.dataset.blockPlayer === 'yes');
+          if (!doc.hidden) trigger?.focus({ preventScroll: true });
+          (root.closest('.competition-content') ?? root).scrollTop = trigger ? restoreBlock.scrollTop : 0;
+        } else if (restore) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
           card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = listScroll;
         }
@@ -144,6 +159,21 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       finally { if (current(view)) list.removeAttribute('aria-busy'); }
     }
     await load();
+  }
+  function showBlockPlayer(target, name) {
+    const scroller = root.closest('.competition-content') ?? root;
+    const restore = { listingId: target.listingId, scrollTop: scroller.scrollTop };
+    const cancel = () => void showList(false, restore);
+    const view = draw('Block ' + name + '?', cancel);
+    const actions = node('div', undefined, 'nearby-actions');
+    actions.append(button('Block', () => {
+      if (current(view)) void run({ reducing: true, send: () => handle.blockPlayer(target), done: () => {
+        scroller.scrollTop = 0;
+        void showList();
+        status.textContent = name + ' blocked. You can unblock them in your profile settings.';
+      } });
+    }, 'primary-action'), button('Cancel', cancel));
+    content.append(node('p', 'Hide each other in Nearby and block Nearby contact and meetup invitations from this player.'), actions);
   }
   function showPublication() {
     const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };

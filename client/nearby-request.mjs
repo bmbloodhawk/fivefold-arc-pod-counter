@@ -121,7 +121,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       return dispatch(state, Object.freeze({ path, method: body === undefined ? 'GET' : 'POST', body: fixed, ...options }));
     };
     const requestCall = (operation, input, mutation = false) => { const body = structuredClone(input); return call('/api/community/nearby/requests/' + operation, body, { mutation, reduce: ['decline', 'block'].includes(operation), validate: data => {
-      if (operation === 'block') { if (!exact(data, ['blocked', 'id']) || data.blocked !== true || data.id !== body.id) fail(); }
+      if (operation === 'block') { if (!exact(data, ['blocked', 'id']) || data.blocked !== true || data.id !== (body.target?.listingId ?? body.id)) fail(); }
       else if (operation === 'preview') {
         if (!plain(data) || !plain(data.preview) || typeof data.preview.alreadySent !== 'boolean') fail();
         if (data.preview.alreadySent) { if (!exact(data, ['preview', 'request']) || !exact(data.preview, ['mode', 'alreadySent'])) fail(); request(data.request); }
@@ -159,6 +159,11 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       preview: body => requestCall('preview', body), send: body => requestCall('send', body, true),
       pending: (cursor = null) => requestCall('pending', { limit: 8, cursor }), openRequest: id => requestCall('open', { id }),
       accept: body => requestCall('accept', body, true), decline: body => requestCall('decline', body, true), reply: body => requestCall('reply', body, true), block: id => requestCall('block', { id }, true),
+      async blockPlayer(target) {
+        if (!exact(target, ['kind', 'areaId', 'listingId', 'publicationRevision']) || target.kind !== 'player'
+          || !area(target.areaId) || !listing(target.listingId) || !integer(target.publicationRevision) || target.publicationRevision < 1) throw failure('NEARBY_INPUT');
+        return requestCall('block', { target }, true);
+      },
       memberships: () => call('/api/competitions/mine', undefined, { envelope: false, validate: data => {
         if (!exact(data, ['pods', 'tournaments']) || !Array.isArray(data.pods) || data.pods.length > 100 || !data.pods.every(row => pod(row.id) && text(row.name, 80))) fail(); } }),
       pod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/competitions/pod/' + podId, undefined, { envelope: false, validate: data => {
