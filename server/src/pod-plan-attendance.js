@@ -1,7 +1,7 @@
 import { attendanceFields as exact, attendanceMember as member, attendanceVersion as version, attendanceSlots as slotLimit,
   attendanceCapacity, attendancePositive as positive, attendanceLogistics as logistics, attendanceStates,
   attendanceExternal as external, attendanceParticipant } from '../../client/pod-attendance-values.mjs';
-import { externalAttendanceInviteId } from './pod-plan-participation.js';
+import { externalAttendanceProofId } from './pod-plan-participation.js';
 
 // Private sibling of invitation participation. The canonical meetup CAS owns both.
 export function createPlanAttendance({ hash, participants, corrupt, conflict, erased, full, capacityFull, denied }) {
@@ -35,7 +35,7 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     const accountBound = Object.hasOwn(raw ?? {}, 'externalId');
     if (!settings || !exact(raw, [...(accountBound ? ['externalId', 'inviteId'] : ['memberId', 'epoch']), 'binding', 'state', 'version', 'termsRevision', 'last'])
       || key(seatId(raw)) !== id
-      || !(accountBound ? external(raw.externalId) && externalAttendanceInviteId(raw.inviteId)
+      || !(accountBound ? external(raw.externalId) && externalAttendanceProofId(raw.inviteId)
         : member(raw.memberId) && raw.memberId !== settings.hostId && version(raw.epoch))
       || !attendanceStates.includes(raw.state) || !positive(raw.version) || !positive(raw.termsRevision)
       || raw.termsRevision > settings.termsRevision || (raw.state === 'confirmed' && raw.termsRevision !== settings.termsRevision)
@@ -108,7 +108,7 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     if (previous?.state === 'erased') throw erased();
     if (!configure && !settings) throw conflict();
     const inviteId = operation === 'request' ? authority.inviteId ?? previous?.inviteId : previous?.inviteId;
-    if (accountBound && !externalAttendanceInviteId(inviteId)) throw denied();
+    if (accountBound && !externalAttendanceProofId(inviteId)) throw denied();
     const fingerprint = hash({ ...input, selected, epoch: authority.members.get(selected), ...(accountBound ? { inviteId } : {}) });
     if (previous?.last?.requestId === requestId) {
       if (previous.last.fingerprint !== fingerprint || previous.last.version !== previous.version

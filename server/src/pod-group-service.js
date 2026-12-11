@@ -1,5 +1,6 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { readExternalAttendanceInvite } from './external-attendance.js';
+import { externalAttendanceInviteId } from './pod-plan-participation.js';
 import { captureMemberLive } from './pod-group-registry.js';
 import { closedInvitationUpdate } from './pod-plan-participation.js';
 import { captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
@@ -58,7 +59,7 @@ const row = memberGroupRow;
 // These are finite source observations, not an atomic permission/storage commit.
 export class PodGroupService {
   constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, invitationBlocks, gameStories, deckNotes,
-    externalAttendanceEnabled = false, publishRemoval = () => {} } = {}) {
+    externalAttendanceEnabled = false, readNearbyAttendanceInvite, publishRemoval = () => {} } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     this.accountHistory = accountHistory;
     if (['identity', 'readScope', 'member', 'participantDirectory', 'name'].some(key => typeof competitions?.[key] !== 'function')
@@ -69,6 +70,7 @@ export class PodGroupService {
     this.competitions = competitions; this.registry = registry; this.replyDelivery = replyDelivery; this.invitationDelivery = invitationDelivery; this.gameStories = gameStories; this.deckNotes = deckNotes;
     this.invitationBlocks = invitationBlocks; this.meetupAnnouncementDelivery = meetupAnnouncementDelivery;
     this.externalAttendanceEnabled = externalAttendanceEnabled;
+    this.readNearbyAttendanceInvite = readNearbyAttendanceInvite;
     this.publishRemoval = publishRemoval;
   }
 
@@ -416,8 +418,11 @@ export class PodGroupService {
         await this.#challengeIdentities(selected ? [host.identityId, selected.identityId] : [host.identityId]);
         await this.registry.changePlanAttendance(found, authority, action, owner, async (participant, inviteId) => {
           if (inviteId) {
-            const grant = await readExternalAttendanceInvite(this.accountHistory.store, inviteId);
+            const fixture = externalAttendanceInviteId(inviteId);
+            const grant = fixture ? await readExternalAttendanceInvite(this.accountHistory.store, inviteId)
+              : await this.readNearbyAttendanceInvite?.(inviteId, participant);
             if (!grant?.active || grant.accountId !== participant || grant.hostAccountId !== owner || grant.podId !== podId || grant.planId !== planId) return false;
+            if (!fixture && grant.planRevision !== found.entry.revision) return false;
           }
           if (action.externalId && await this.accountHistory.isAccountAvailable(participant) !== true) throw denied();
           if (!sameAuthority(authority, await observe(owner))) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });

@@ -2427,12 +2427,16 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+  const readNearbyAttendanceInvite = options.nearbyPlannedAttendanceTestEnabled === true && nearbyRequests
+    ? (id, accountId) => nearbyRequests.readPlannedAttendanceInvite(id, accountId) : undefined;
   const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, manifest: options.externalAttendanceTestManifest,
-    accountHistory, competitions, registry });
+    accountHistory, competitions, registry, readNearbyInvite: readNearbyAttendanceInvite });
+  if (externalAttendance && readNearbyAttendanceInvite) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
     replyDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
-    invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), publishRemoval: event => podLive.publish(event) }) : null;
+    invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), readNearbyAttendanceInvite,
+    publishRemoval: event => podLive.publish(event) }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
     groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges }) : null;
   const admitPodConversation = createPodConversationAdmission(options.now);

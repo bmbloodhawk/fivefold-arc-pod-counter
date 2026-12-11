@@ -2,7 +2,7 @@ import { createPublicCardRequest } from './public-card-request.mjs?v=2';
 import { attendanceFields as exact, attendanceVersion, attendanceStates, attendanceLogistics, captureAttendanceChange } from './pod-attendance-values.mjs?v=2';
 
 const prefix = 'EXTERNAL_ATTENDANCE';
-const inviteId = value => typeof value === 'string' && /^meetup_invite_[a-f0-9]{64}$/.test(value);
+const inviteId = value => typeof value === 'string' && /^(?:meetup_invite|nearby_request)_[a-f0-9]{64}$/.test(value);
 const messages = { AUTH: 'Sign in to open this meetup invitation.', STALE: 'Your account changed. Reopen the invitation.',
   BUSY: 'Finish or retry the current action first.', INPUT: 'Check the seat request and try again.',
   CONFLICT: 'The meetup or seat changed. Check seats before trying again.', UNKNOWN: 'The action may have worked. Retry the same action to check.',

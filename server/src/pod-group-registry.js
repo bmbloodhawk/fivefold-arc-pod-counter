@@ -27,7 +27,7 @@ import { captureStoryIntent, capturePublicStory, selectedStorySource } from './p
 import { captureOwnedPodReport, isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds } from '../../client/pod-report-values.mjs';
 import { PodPublicListings, capturePodListingReference, capturePodPublisherBinding, captureOwnedPodListing, podListingKind } from './community-nearby-pod-listings.js';
 import { NearbyRequests } from './community-nearby-request-store.js';
-import { nearbyRequestKind, captureNearbyRequestReference, nearbyRequestAuthorRoot, nearbyRequestPodRoot, nearbyAuthorRoot, nearbyPodRoot,
+import { nearbyRequestKind, nearbyRequestId, captureNearbyRequestReference, nearbyRequestAuthorRoot, nearbyRequestPodRoot, nearbyAuthorRoot, nearbyPodRoot,
   nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
 import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
@@ -1298,6 +1298,10 @@ export class PodGroupRegistry {
       const point = await this.#point.inspectPlanAttendance(input, placement);
       const slot = change.operation === 'confirm' ? point.attendance?.slots[participation.key(change.externalId ?? change.memberId)]
         : this.#point.ownAttendanceSlot(point, authority);
+      const nearbyRequest = change.operation === 'request' && nearbyRequestId(authority.inviteId);
+      // An existing member slot has no external proof field. Keep its ordinary
+      // member flow instead of dropping the proof from a new Nearby request.
+      if (nearbyRequest && slot?.memberId) throw closed();
       const proof = { planScope: found.scope, placement };
       let binding;
       if (change.operation === 'request') {
@@ -1327,9 +1331,11 @@ export class PodGroupRegistry {
         // Exact replay of an already confirmed seat has no pending invitation
         // to authorize. The point's terms and receipt still decide that retry.
         const pendingInvite = change.externalId && slot?.state === 'requested' ? slot.inviteId : undefined;
+        const admittingNearby = nearbyRequest || nearbyRequestId(pendingInvite);
+        const canonical = admittingNearby ? { ...input, planRevision: found.entry.revision } : input;
         const verify = () => observe(proof.recipientScope?.ownerId, pendingInvite);
         if (await verify() === false) throw closed();
-        return this.#point.changePlanAttendance(input, placement, authority, change, binding,
+        return this.#point.changePlanAttendance(canonical, placement, authority, change, binding,
           attendanceExternal(authority.viewerId) || change.externalId ? verify : undefined);
       });
     });

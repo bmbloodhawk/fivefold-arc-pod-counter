@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { externalAttendanceId, externalAttendanceInviteId } from './pod-plan-participation.js';
+import { externalAttendanceId, externalAttendanceInviteId, externalAttendanceProofId } from './pod-plan-participation.js';
 import { attendanceFields as exact, attendanceVersion, captureAttendanceChange } from '../../client/pod-attendance-values.mjs';
 
 const base = '/api/community/external-attendance';
@@ -27,13 +27,17 @@ export async function readExternalAttendanceInvite(store, id) {
 }
 
 class ExternalAttendance {
-  constructor({ accountHistory, subjects, competitions, registry }) {
-    this.history = accountHistory; this.subjects = subjects; this.competitions = competitions; this.registry = registry;
+  constructor({ accountHistory, subjects, competitions, registry, readNearbyInvite }) {
+    this.history = accountHistory; this.subjects = subjects; this.accounts = new Set(subjects.values());
+    this.competitions = competitions; this.registry = registry;
     this.authority = new ExistingAccountAuthority({ accountHistory });
+    this.readNearbyInvite = readNearbyInvite;
   }
   allowsSubject(subject) { return this.subjects.has(subject); }
+  allowsAccount(accountId) { return this.accounts.has(accountId); }
   async #invite(id, owner) {
-    const row = await readExternalAttendanceInvite(this.history.store, id);
+    const row = externalAttendanceInviteId(id) ? await readExternalAttendanceInvite(this.history.store, id)
+      : await this.readNearbyInvite?.(id, owner);
     if (row?.accountId !== owner) throw missing();
     return row;
   }
@@ -50,7 +54,8 @@ class ExternalAttendance {
   }
   async handle(subject, target, input, mutation) {
     const { inviteId: id, ...intent } = input ?? {};
-    if (!externalAttendanceInviteId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
+    if (!externalAttendanceProofId(id) || !Object.hasOwn(input, 'inviteId')) throw invalid();
+    if (!externalAttendanceInviteId(id) && !this.readNearbyInvite) throw missing();
     let change;
     try {
       if (mutation) change = captureAttendanceChange(intent);
@@ -63,17 +68,17 @@ class ExternalAttendance {
       if (!found?.attendanceHost || found.scope.kind !== 'meetup' || found.scope.ownerId !== invite.hostAccountId
         || found.entry.content.status !== 'scheduled') throw missing();
       let authority = await this.#observe(found, invite, owner), state = await this.registry.readPlanAttendance(found, authority, owner);
+      const currentInvite = grant => grant.active && (grant.planRevision === undefined || grant.planRevision === found.entry.revision);
       const matches = async ({ version, hostId, hostIdentity }, seat) => {
         const grant = await this.#invite(id, owner);
         if (!isDeepStrictEqual({ ...grant, active: invite.active }, invite)) throw missing();
-        if (!grant.active && !retainedSeat(seat) && change?.operation !== 'withdraw') throw missing();
-        if (!grant.active && change?.operation === 'request') throw missing();
+        if (!currentInvite(grant) && (!retainedSeat(seat) && change?.operation !== 'withdraw' || change?.operation === 'request')) throw missing();
         const current = await this.#observe(found, invite, owner);
         return version === current.version && hostId === current.hostId && hostIdentity === current.hostIdentity;
       };
       const before = state.projection.mySeat;
       const withdrawing = change?.operation === 'withdraw' && ['requested', 'stale', 'withdrawn'].includes(before?.state);
-      if (!invite.active && (change?.operation === 'request' || !retainedSeat(before) && !withdrawing)) throw missing();
+      if (!currentInvite(invite) && (change?.operation === 'request' || !retainedSeat(before) && !withdrawing)) throw missing();
       if (change) {
         await this.registry.changePlanAttendance(found, { ...authority, inviteId: id }, change, owner, async () => {
           if (!await matches(authority, before)) throw conflict();
@@ -93,7 +98,7 @@ class ExternalAttendance {
   }
 }
 
-export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled }) {
+export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled, readNearbyInvite }) {
   if (appEnv !== 'test' || !enabled || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
     || !manifest.accounts.length || manifest.accounts.length > 50 || typeof accountHistory?.store?.read !== 'function') return null;
   const subjects = new Map(), accounts = new Set();
@@ -103,7 +108,7 @@ export function createExternalAttendance({ appEnv, manifest, accountHistory, com
       || subjects.has(row.providerSubject) || accounts.has(row.accountId)) return null;
     subjects.set(row.providerSubject, row.accountId); accounts.add(row.accountId);
   }
-  return new ExternalAttendance({ accountHistory, subjects, competitions, registry });
+  return new ExternalAttendance({ accountHistory, subjects, competitions, registry, readNearbyInvite });
 }
 
 export async function externalAttendanceRoute({ req, url, service, verifySubject, readBody, admit }) {

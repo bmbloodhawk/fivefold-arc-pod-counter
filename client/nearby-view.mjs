@@ -6,11 +6,11 @@ const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Satur
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, createPlanReader, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
+export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
-  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication;
+  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, seatView;
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -31,6 +31,7 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
   const dirty = () => hasComposeDraft() || [...replyDrafts.values()].some(Boolean) || publication?.isDirty();
   const mayLeaveEditor = () => !publication || publication.canClose();
   function locked() {
+    if (seatView) return true;
     if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
     return false;
   }
@@ -243,6 +244,9 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
     if (preview.representationLabel) content.append(node('p', 'Your private name: ' + preview.privateLabel));
     if (preview.plan) showTime(content, preview.plan);
     content.append(node('p', preview.text, 'pod-group-text'), node('p', 'Accepting starts a private discussion. It does not add members or reserve a seat.', 'nearby-help'));
+    if (preview.plan && body.sender.kind === 'self' && body.target.kind === 'player') {
+      content.append(node('p', 'The host confirms any seat separately.', 'nearby-help'));
+    }
     content.append(button('Send request', () => void run({ send: () => handle.send(body), done: data => { compose = null; showRequest(data.request); } }), 'primary-action'));
   }
   async function showRequests(cursor = null, focusId) {
@@ -277,6 +281,10 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
     const mutate = operation => { const body = { id: request.id, expectedRevision: request.revision, operationId: createId() };
       void run({ reducing: operation === 'decline', send: () => handle[operation](body), done: data => showRequest(data.request) }); };
     if (request.canAccept) actions.append(button('Accept', () => mutate('accept'), 'primary-action'));
+    if (request.canCheckGameSeats && typeof mountSeatView === 'function') {
+      const seats = button('Check game seats', () => showSeats(view, request.id, seats));
+      actions.append(seats);
+    }
     if (request.canDecline) { const decline = button('Decline', () => mutate('decline')); decline.dataset.reducing = 'yes'; actions.append(decline); }
     if (request.canBlock) { const block = button('Block', () => void run({ reducing: true, send: () => handle.block(request.id), done: () => {
       replyDrafts.delete(request.id); void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
@@ -301,14 +309,44 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
     if (request.replyLimitReached) content.append(node('p', 'This request has reached its 40-reply limit.'));
     controls();
   }
-  function back() { if (!current()) return false; if (locked()) return true; if (publication) return publication.back(); screen?.previous?.(); return true; }
+  function showSeats(view, inviteId, trigger) {
+    if (!current(view) || locked()) return;
+    const surface = node('section'), heading = node('h3', 'Game seats');
+    const scroller = root.closest('.competition-content') ?? root, scrollTop = scroller.scrollTop;
+    heading.tabIndex = -1; surface.append(heading); panel.append(surface);
+    nav.hidden = content.hidden = true;
+    const child = { surface, mounted: null }; seatView = child;
+    const here = () => seatView === child && current(view);
+    const restore = () => {
+      if (!here()) return;
+      closeSeats();
+      nav.hidden = content.hidden = false;
+      scroller.scrollTop = scrollTop;
+      if (!doc.hidden) trigger.focus({ preventScroll: true });
+    };
+    scroller.scrollTop = 0;
+    if (!doc.hidden) heading.focus({ preventScroll: true });
+    try {
+      child.mounted = mountSeatView({ root: surface, reference: { inviteId }, isCurrent: here, onBack: restore, onUnavailable: restore });
+      if (seatView !== child) child.mounted?.close();
+    } catch {
+      restore();
+      if (current(view)) status.textContent = 'Could not open game seats. Try again.';
+    }
+  }
+  function closeSeats() {
+    const child = seatView; seatView = undefined;
+    child?.mounted?.close(); child?.surface.remove();
+  }
+  function back() { if (!current()) return false; if (seatView) return seatView.mounted?.back() ?? true; if (locked()) return true; if (publication) return publication.back(); screen?.previous?.(); return true; }
   function canClose() {
+    if (seatView?.mounted?.canClose() === false) return false;
     if (publication?.canClose() === false) return false;
     if (allowClose || !dirty() && !uncertain && !busy) return true;
     status.textContent = uncertain ? 'A request may already have worked. Retry it, or discard this device’s draft and close.' : 'Your unsent draft is still here. Use Back to keep it, or discard it and close.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; release(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
+  function close() { if (closed) return; closed = true; readEpoch++; release(); closeSeats(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
   async function revealPods() {
     try {
       const capability = await handle.podCapability();

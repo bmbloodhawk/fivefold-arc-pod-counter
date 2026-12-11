@@ -44,6 +44,23 @@ class NearbyRequestService {
       podPrivacyReady: true, accountHistory, competitions, registry, now }) : null;
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  enablePlannedAttendance(allowsAccount) { this.plannedAttendanceAccount = allowsAccount; }
+  #acceptedIndividualPlan(point) {
+    return point.state === 'active' && point.mode === 'planned' && !point.planRetired && point.plan && point.decisions.accept
+      && point.actors.sender.kind === 'self' && point.actors.recipient.kind === 'self' && point.target.kind === 'player'
+      && point.actors.sender.accountId === point.plan.hostBinding.accountId;
+  }
+  async readPlannedAttendanceInvite(id, accountId) {
+    if (!this.plannedAttendanceAccount?.(accountId) || !this.manifest.accounts.has(accountId)) return null;
+    try {
+      const { point, role } = await this.#owned(accountId, id);
+      if (role !== 'recipient' || !this.#acceptedIndividualPlan(point)) return null;
+      const active = point.status === 'accepted' && await this.#current(point);
+      if (!await this.registry.nearbyRequestRetained(point, role, active)) return null;
+      const { podId, planId, planRevision, hostBinding } = point.plan;
+      return { accountId, hostAccountId: hostBinding.accountId, podId, planId, planRevision, active };
+    } catch (cause) { if (denied(cause)) return null; throw cause; }
+  }
   async #run(subject, target, operation) {
     if (!this.allowsSubject(subject)) throw nearbyRequestFailure('NEARBY_REQUEST_FORBIDDEN', 403);
     const checks = [];
@@ -146,6 +163,8 @@ class NearbyRequestService {
       if (!await this.registry.nearbyRequestRetained(point, role, current)) throw requestMissing();
     });
     return { ...nearbyRequestView(point, role, { ownOnly: !current, planVisible: current }),
+      ...(role === 'recipient' && this.plannedAttendanceAccount?.(point.actors.recipient.accountId)
+        && this.#acceptedIndividualPlan(point) ? { canCheckGameSeats: true } : {}),
       canAccept: current && role === 'recipient' && point.status === 'pending',
       canDecline: point.state === 'active' && role === 'recipient' && ['pending', 'accepted'].includes(point.status),
       canReply: current && point.status === 'accepted' && point.replies.length < 40,

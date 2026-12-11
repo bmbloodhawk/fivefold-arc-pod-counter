@@ -43,11 +43,14 @@ function plan(value) {
 }
 function request(value, summary = false) {
   const keys = ['id', 'revision', 'role', 'status', 'mode', 'senderLabel', 'recipientLabel'];
-  if (!exact(value, [...keys, ...(summary ? ['createdAt'] : ['initial', 'replies', 'plan', 'canAccept', 'canDecline', 'canReply', 'canBlock', 'replyLimitReached'])])
+  const seatCheck = !summary && Object.hasOwn(value ?? {}, 'canCheckGameSeats');
+  if (!exact(value, [...keys, ...(summary ? ['createdAt'] : ['initial', 'replies', 'plan', 'canAccept', 'canDecline', 'canReply', 'canBlock', 'replyLimitReached']),
+    ...(seatCheck ? ['canCheckGameSeats'] : [])])
     || !id(value.id) || !integer(value.revision) || value.revision < 1 || !['sender', 'recipient'].includes(value.role)
     || !['pending', 'accepted', 'declined', 'unavailable'].includes(value.status) || !['arrange', 'planned'].includes(value.mode)
     || ![value.senderLabel, value.recipientLabel].every(label => label === null || text(label, 64))) fail();
   if (summary) { if (!integer(value.createdAt)) fail(); return value; }
+  if (seatCheck && (value.canCheckGameSeats !== true || value.role !== 'recipient' || value.mode !== 'planned' || value.status === 'pending')) fail();
   if (value.initial !== null) message(value.initial);
   if (!Array.isArray(value.replies) || value.replies.length > 40) fail(); value.replies.forEach(message);
   if (!['canAccept', 'canDecline', 'canReply', 'canBlock', 'replyLimitReached'].every(key => typeof value[key] === 'boolean')) fail();

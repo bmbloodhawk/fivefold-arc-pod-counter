@@ -406,6 +406,83 @@ test('mounted request capability, preview, send, pending, accept, reply, decline
   assert.equal(JSON.stringify(replied.data.data).includes('Secret home address'), false);
 });
 
+test('accepted individual planned invitations share canonical seat capacity and revoke only pending admission', async t => {
+  const f = await appFixture(t), nearby = '/api/community/nearby/requests', seats = '/api/community/external-attendance';
+  const options = { podConversationEnabled: true, externalAttendanceTestManifest: { accounts: f.manifest.accounts } };
+  const disabled = await mounted(t, f, options);
+  const app = await mounted(t, f, { ...options, nearbyPlannedAttendanceTestEnabled: true });
+  const plan = f.plans.alice, discussions = '/api/competitions/pods/' + plan.podId + '/conversation';
+  const hostPath = discussions + '/plans/' + plan.planId + '/attendance/';
+  const post = (path, subject, body, server = app) => server.call(path, { subject, body });
+  const success = response => {
+    assert.equal(response.status, 200, response.text);
+    return response.data.data;
+  };
+  const host = (path, body) => post(hostPath + path, 'alice', { targetAccountId: f.accounts.alice, externalAttendance: true, ...body });
+  const guest = (path, subject, inviteId, body) => post(seats + '/' + path, subject, { inviteId, ...body });
+  const logistics = 'Private room directions';
+  success(await host('change', { operation: 'configure', termsRevision: 0, expectedVersion: 0, requestId: 'bridge_configure', capacity: 1, logistics }));
+  const recipients = [];
+  for (const subject of ['bob', 'carol']) {
+    const profile = await f.profiles.read(f.accounts[subject]);
+    const sent = success(await post(nearby + '/send', 'alice', { ...input, requestId: 'bridge_send_' + subject,
+      mode: 'planned', plan, target: { ...input.target, listingId: profile.listingId, publicationRevision: profile.revision } })).request;
+    assert.equal(sent.canCheckGameSeats, undefined);
+    assert.equal((await guest('open', subject, sent.id)).status, 404);
+    const accepted = success(await post(nearby + '/accept', subject, { id: sent.id, expectedRevision: sent.revision, operationId: 'bridge_accept_' + subject })).request;
+    assert.equal(accepted.canCheckGameSeats, true);
+    assert.equal((await post(seats + '/open', subject, { inviteId: sent.id }, disabled)).status, 404);
+    assert.equal((await guest('open', 'dave', sent.id)).status, 404);
+    const open = success(await guest('open', subject, sent.id));
+    assert.deepEqual(open.seat, { state: 'none', version: 0 });
+    assert.equal(open.logistics, null);
+    assert.deepEqual(Object.keys(open.meetup).sort(), ['revision', 'startsAt', 'timeZone', 'title']);
+    assert.equal((await app.call('/api/competitions/pod/' + plan.podId, { subject })).status, 403);
+    const pending = success(await guest('change', subject, sent.id, { operation: 'request', termsRevision: open.termsRevision,
+      expectedVersion: 0, requestId: 'bridge_ask_' + subject }));
+    assert.equal(pending.seat.state, 'requested'); assert.equal(pending.logistics, null);
+    recipients.push(accepted);
+  }
+  const hostState = success(await host('state', {}));
+  assert.equal(hostState.occupied, 0);
+  const [first, second] = hostState.requests;
+  const confirm = seat => host('change', { operation: 'confirm', termsRevision: hostState.termsRevision,
+    expectedVersion: seat.version, externalId: seat.externalId, requestId: 'bridge_confirm_' + seat.externalId.slice(-12) });
+  const confirmed = success(await confirm(first));
+  assert.equal(confirmed.occupied, 1);
+  const full = await confirm(second);
+  assert.equal(full.data.error?.code, 'GROUP_CONTENT_ATTENDANCE_FULL', full.text);
+  const state = await Promise.all(recipients.map((request, index) => guest('open', ['bob', 'carol'][index], request.id).then(success)));
+  for (let index = 0; index < recipients.length; index++) {
+    const request = recipients[index], subject = ['bob', 'carol'][index];
+    const declined = success(await post(nearby + '/decline', subject, { id: request.id, expectedRevision: request.revision, operationId: 'bridge_decline_' + subject })).request;
+    assert.equal(declined.canCheckGameSeats, true);
+    if (state[index].seat.state === 'confirmed') {
+      assert.equal(success(await guest('open', subject, request.id)).logistics, logistics);
+      success(await guest('change', subject, request.id, { operation: 'withdraw', termsRevision: state[index].termsRevision,
+        expectedVersion: state[index].seat.version, requestId: 'bridge_withdraw_' + subject }));
+    } else assert.equal((await guest('open', subject, request.id)).status, 404);
+  }
+  assert.equal((await confirm(second)).status, 409);
+  assert.equal(success(await host('state', {})).occupied, 0);
+
+  const beforeEdit = await f.registry.resolvePublished(plan.podId, plan.planId, undefined, true);
+  const edited = await app.call(discussions + '/entries/' + plan.planId, { method: 'PATCH', body: {
+    targetAccountId: f.accounts.alice, expectedRevision: plan.planRevision, requestId: 'bridge_edit_title',
+    content: { ...beforeEdit.entry.content, title: 'Updated title, same seat terms' },
+  } });
+  assert.equal(edited.status, 200, edited.text);
+  const pod = await f.competitions.observeScope('pod', plan.podId);
+  const currentHost = pod.members[beforeEdit.attendanceHost.id];
+  const authority = { version: pod.version, hostId: currentHost.id, hostIdentity: currentHost.identityId, viewerId: currentHost.id,
+    members: new Map([[currentHost.id, beforeEdit.attendanceHost.epoch]]), externalEnabled: true };
+  // A consent observation from before the title edit must still fail inside the canonical write.
+  await assert.rejects(f.registry.changePlanAttendance(beforeEdit, authority, { operation: 'confirm', termsRevision: hostState.termsRevision,
+    expectedVersion: second.version, externalId: second.externalId, requestId: 'bridge_late_confirm' }, f.accounts.alice, async () => true),
+  { code: 'GROUP_CONTENT_CONFLICT' });
+  assert.equal(success(await host('state', {})).occupied, 0);
+});
+
 test('mounted request lookalike paths are refused before auth or storage', async t => {
   const f = await appFixture(t), app = await mounted(t, f), before = f.db.calls.length, auth = app.verifications();
   for (const path of ['/api/community/nearby/requestsXsend', '/api/community/nearby/requestsXopen', '/api/community/nearby/requests/send?next=1']) {

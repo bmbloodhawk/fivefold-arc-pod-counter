@@ -808,7 +808,7 @@ export class PodGroupStore {
     const saved = await this.#change(bodyPath(input.podId, fixed.key), current => {
       const plan = this.#publishedPlan(current, input, fixed.key);
       const stored = plan.attendance ?? attendance.empty(), reconciled = attendance.reconcile(stored, authority);
-      if (change && plan.content.status !== 'scheduled') throw conflict();
+      if (change && (plan.content.status !== 'scheduled' || input.planRevision !== undefined && plan.revision !== input.planRevision)) throw conflict();
       if (change) attendance.checkHost(plan, authority);
       const next = change ? attendance.apply(reconciled, authority, change, binding) : reconciled;
       return next === stored ? current : { ...plan, attendance: next };
