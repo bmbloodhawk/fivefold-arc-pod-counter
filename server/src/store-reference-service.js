@@ -126,6 +126,7 @@ class StoreReferences {
           if (cause?.status === 403) return false;
           throw cause;
         }));
+      await confirmLink();
       return { accountId: completed.accountId, data: { reference: witness.reference, entry } };
     }
     await this.#confirm(witness);

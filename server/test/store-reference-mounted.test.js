@@ -131,6 +131,43 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
   assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
 });
 
+for (const change of ['grant revoked', 'grant replaced', 'venue link replaced']) test(
+  'exact venue meetup denies when ' + change + ' during the final canonical revision read',
+  { timeout: 15000 }, async t => {
+    const f = await fixture(t);
+    const { call } = await f.open({ podConversationEnabled: true, podFeedEnabled: true,
+      podContentPrivacy: { registry: f.registry, setups: new TrackerSetupStore({ store: f.history.store, authorize: () => false }) } });
+    const body = { ...f.inputs.meetup, expectedRevision: f.plan.revision };
+    const grant = { ...f.grants.get(body.grantId), accountId: f.accounts.host };
+    f.grants.set(grant.id, grant);
+
+    const entered = deferred(), release = deferred(), revision = f.registry.reportSourceRevision.bind(f.registry);
+    t.after(() => release.release());
+    f.registry.reportSourceRevision = async witness => {
+      const observed = await revision(witness);
+      assert.equal(observed, f.plan.revision);
+      entered.release();
+      await release.promise;
+      return observed;
+    };
+    const before = f.database.calls.length;
+    const pending = call(route, { subject: 'host', body, headers: { 'x-store-reference-representation': 'meetup-entry-v1' } });
+    try {
+      await Promise.race([entered.promise, pending.then(response => assert.fail('No final canonical read held: ' + response.status))]);
+      if (change === 'venue link replaced') {
+        const link = f.links.get(body.venueLinkId);
+        f.links.set(link.id, { ...link, generation: link.generation + 1 });
+      } else {
+        f.grants.set(grant.id, change === 'grant revoked' ? { ...grant, state: 'revoked' } : { ...grant, generation: grant.generation + 1 });
+      }
+    } finally { release.release(); }
+    const denied = await pending;
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(denied.data, { error: { code: 'STORE_REFERENCE_DENIED', message: 'That store reference is unavailable.' } });
+    assert.ok(f.database.calls.slice(before).every(call => call.method === 'GET'));
+  });
+
 test('mounted default, invalid and non-test gates deny before account, authority or storage work and config reflects the same gate', { timeout: 20_000 }, async t => {
   const f = await fixture(t);
   for (const options of [{ storeReferenceTestManifest: undefined }, { storeReferenceTestManifest: {} }, { appEnv: 'production' }, { appEnv: 'staging' }, { storeReferenceAuthority: null }]) {
