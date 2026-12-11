@@ -139,7 +139,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       status.textContent = '';
       try {
         const data = await handle.browse(type, area, structuredClone(preferences), limit);
-        if (!current(view) || epoch !== readEpoch) return;
+        if (!current(view) || epoch !== readEpoch || childView) return;
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
         more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
@@ -196,7 +196,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
           card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = card ? listScroll : 0;
         }
-      } catch (error) { if (current(view) && epoch === readEpoch) status.textContent = error.message; }
+      } catch (error) { if (current(view) && epoch === readEpoch && !childView) status.textContent = error.message; }
       finally { if (current(view) && epoch === readEpoch) { list.removeAttribute('aria-busy'); more.disabled = false; } }
     }
     await load(browseLimit, false, true);

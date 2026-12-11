@@ -8,8 +8,9 @@ function createRoot() {
       const listeners = new Map();
       return {
         tagName: tagName.toUpperCase(), ownerDocument: doc, textContent: '', hidden: false, children: [], dataset: {}, scrollTop: 0,
-        append(...nodes) { this.children.push(...nodes); },
-        replaceChildren(...nodes) { this.children = nodes; },
+        append(...nodes) { for (const child of nodes) { child.parentNode = this; this.children.push(child); } },
+        replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
+        remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
         setAttribute() {}, removeAttribute() {},
         focus() { doc.activeElement = this; },
         closest() { return null; },
@@ -61,6 +62,40 @@ test('changing match preferences supersedes an in-flight expansion and resets th
   assert.equal(showMore.hidden, true);
   assert.equal(showMore.disabled, false);
   assert.deepEqual(calls.map(call => call.limit), [12, 24, 12]);
+});
+
+test('report Back retains its trigger when an expansion settles while the report is open', async () => {
+  const root = createRoot();
+  const rows = Array.from({ length: 14 }, (_, index) => ({
+    listingId: 'nl_report_' + index, publicationRevision: 1, displayName: 'Fixture ' + index, introduction: '', reasons: [],
+  }));
+  const held = Promise.withResolvers();
+  const view = mountNearbyView({ root, probePlayerReport: () => ({ opened: Promise.resolve({ enabled: true }), close() {} }),
+    mountPlayerReport: ({ onBack }) => ({ back: onBack, close() {} }), handle: {
+      opened: Promise.resolve({ enabled: true, syntheticOnly: true }),
+      isCurrent: () => true,
+      profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+      requestCapability: async () => null,
+      podCapability: async () => null,
+      async browse(type, area, preferences, limit) {
+        if (limit === 24) return held.promise;
+        await new Promise(setImmediate);
+        return { players: rows.slice(0, 12), hasMore: true };
+      },
+    },
+  });
+  await view.ready;
+  const buttons = () => root.querySelectorAll('button');
+  const more = buttons().find(node => node.textContent === 'Show more');
+  const report = buttons().find(node => node.textContent === 'Report');
+  assert.equal(report.hidden, false);
+  more.click(); report.click();
+  held.resolve({ players: rows, hasMore: false });
+  await new Promise(setImmediate);
+  view.back();
+  assert.equal(buttons().includes(report), true);
+  assert.equal(root.ownerDocument.activeElement, report);
+  assert.equal(more.disabled, false);
 });
 
 test('Nearby shows Players while an independent Pods capability is pending, disabled or unavailable', async () => {
