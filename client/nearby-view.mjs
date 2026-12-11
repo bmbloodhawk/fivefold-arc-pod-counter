@@ -18,7 +18,8 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
   const nav = node('nav', undefined, 'nearby-tabs'); nav.setAttribute('aria-label', 'Nearby views');
   nav.hidden = true;
   const players = button('Players', () => { if (!locked() && mayLeaveEditor()) { kind = 'player'; void showList(); } });
-  const pods = button('Pods', () => { if (!locked() && mayLeaveEditor()) { kind = 'pod'; void showList(); } });
+  const pods = button('Pods', () => { if (current() && !pods.hidden && !locked() && mayLeaveEditor()) { kind = 'pod'; void showList(); } });
+  pods.hidden = true;
   const requests = button('Requests', () => { if (!locked() && mayLeaveEditor()) void showRequests(); }); requests.hidden = true;
   const listing = button('My public listing', () => { if (!locked() && mayLeaveEditor()) showPublication(); });
   nav.append(players, pods, requests, listing);
@@ -308,13 +309,22 @@ export function mountNearbyView({ root, handle, createPlanReader, isForeground =
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
   function close() { if (closed) return; closed = true; readEpoch++; release(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
+  async function revealPods() {
+    try {
+      const capability = await handle.podCapability();
+      if (current() && capability?.enabled === true) pods.hidden = false;
+    } catch { /* Keep Pods hidden when their capability check fails. */ }
+  }
   const ready = (async () => {
     try {
       const capability = await handle.opened; if (!current() || !capability) { onUnavailable?.(); return; }
       const data = await handle.profile(); if (!current()) return;
       profile = data.profile; areaId = profile.areaId; preferences = { deckExpectations: [...profile.deckExpectations], availability: [...profile.availability] };
       const requestCapability = await handle.requestCapability(); if (!current()) return;
-      requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled; await showList();
+      requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled;
+      const initialList = showList();
+      void revealPods();
+      await initialList;
       if (current()) nav.hidden = false;
     } catch (error) { if (current()) { status.textContent = error.message; onUnavailable?.(error.code); } }
   })();
