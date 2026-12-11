@@ -4,6 +4,7 @@ import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
 
 const failure = (code, status = 503) => Object.assign(new Error(code === 'NEARBY_SAVE_UNKNOWN'
   ? 'This save could not be confirmed. Read your profile or retry the same change.' : 'Nearby settings are unavailable.'), { code, status });
+const reportId = value => typeof value === 'string' && /^nearby_player_report_[a-f0-9]{64}$/.test(value);
 const terminal = Object.freeze({ state: 'closed' });
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const defaults = { discoverable: false, acceptChallenges: false, areaId: null, displayName: '', introduction: '', deckExpectations: [], availability: [] };
@@ -32,15 +33,17 @@ export function decodeNearbyProfile(raw) {
   if (raw === null) return null;
   if (isDeepStrictEqual(raw, terminal)) return terminal;
   try {
-    if (!shape(raw, ['schemaVersion', 'state', 'revision', 'listingId', 'browseAreaId', ...fields],
+    if (!shape(raw, ['schemaVersion', 'state', 'revision', 'listingId', 'browseAreaId', 'moderationReceipt', ...fields],
       ['schemaVersion', 'state', 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'displayName', 'introduction'])
       || raw.schemaVersion !== 1 || raw.state !== 'active' || !Number.isSafeInteger(raw.revision) || raw.revision < 1
+      || Object.hasOwn(raw, 'moderationReceipt') && !reportId(raw.moderationReceipt)
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw failure('NEARBY_STORAGE');
     // RTDB removes explicit null fields and empty arrays; absence has these exact meanings.
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
     const browseAreaId = desired.discoverable && desired.acceptChallenges ? desired.areaId : null;
     if ((raw.browseAreaId ?? null) !== browseAreaId) throw failure('NEARBY_STORAGE');
-    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, browseAreaId };
+    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, browseAreaId,
+      ...(raw.moderationReceipt ? { moderationReceipt: raw.moderationReceipt } : {}) };
   } catch { throw failure('NEARBY_STORAGE'); }
 }
 const desiredOf = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
@@ -72,7 +75,8 @@ export class NearbyProfiles {
         if (same && (revision === expectedRevision || revision === expectedRevision + 1)) { expected = current; return raw; }
         if (revision !== expectedRevision || revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);
         expected = { schemaVersion: 1, state: 'active', revision: revision + 1, listingId: current?.listingId ?? listingId,
-          ...desired, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null };
+          ...desired, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null,
+          ...(current?.moderationReceipt ? { moderationReceipt: current.moderationReceipt } : {}) };
         return structuredClone(expected);
       });
       if (!expected || !isDeepStrictEqual(decodeNearbyProfile(result), expected)) throw failure('NEARBY_SAVE_UNKNOWN');
@@ -82,6 +86,34 @@ export class NearbyProfiles {
       throw failure('NEARBY_SAVE_UNKNOWN');
     }
   }
+  async hide(accountId, source, receipt, beforeWrite) {
+    if (!reportId(receipt)) throw failure('NEARBY_INPUT', 400);
+    const saved = await this.store.update(nearbyProfilePath(accountId), raw => {
+      const current = decodeNearbyProfile(raw);
+      if (!isDeepStrictEqual(current, source) || !current?.browseAreaId || current.moderationReceipt
+        || current.revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);
+      return { ...current, discoverable: false, browseAreaId: null, revision: current.revision + 1, moderationReceipt: receipt };
+    }, { beforeWrite });
+    if (decodeNearbyProfile(saved)?.moderationReceipt !== receipt) throw failure('NEARBY_SAVE_UNKNOWN');
+  }
+
+  async settleModeration(accountId, listingId, receipt, fenceRevision) {
+    const matches = current => current?.state === 'active' && current.listingId === listingId;
+    const canFence = current => matches(current) && current.browseAreaId && !current.moderationReceipt
+      && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER;
+    const saved = await this.store.update(nearbyProfilePath(accountId), raw => {
+      const current = decodeNearbyProfile(raw);
+      if (matches(current) && current.moderationReceipt === receipt) {
+        const { moderationReceipt, ...retained } = raw;
+        return retained;
+      }
+      // Invalidate a dispatched Hide's conditional write, without withdrawing the listing.
+      return canFence(current) ? { ...current, revision: current.revision + 1 } : raw;
+    });
+    const current = decodeNearbyProfile(saved);
+    if ((matches(current) && current.moderationReceipt === receipt) || canFence(current)) throw failure('NEARBY_SAVE_UNKNOWN');
+  }
+
   async close(accountId) {
     try {
       const saved = await this.store.update(nearbyProfilePath(accountId), raw => isDeepStrictEqual(raw, terminal) ? raw : { ...terminal });

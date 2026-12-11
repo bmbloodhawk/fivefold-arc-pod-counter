@@ -6,6 +6,9 @@ const introductionId = value => typeof value === 'string' && /^introduction_[a-f
 const introductionReportId = value => typeof value === 'string' && /^introduction_report_[a-f0-9]{64}$/.test(value);
 const comePlayId = value => typeof value === 'string' && /^come_play_[a-f0-9]{64}$/.test(value);
 const comePlayReportId = value => typeof value === 'string' && /^come_play_report_[a-f0-9]{64}$/.test(value);
+const nearbyListingId = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
+const nearbyReportId = value => typeof value === 'string' && /^nearby_player_report_[a-f0-9]{64}$/.test(value);
+const areaId = value => typeof value === 'string' && value.length <= 64 && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value > 0;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
@@ -22,26 +25,32 @@ export function parseComePlayReportFragment(hash) {
   return match ? Object.freeze({ reportId: match[1], kind: 'come-play-report' }) : null;
 }
 
+export function parseNearbyPlayerReportFragment(hash) {
+  const match = typeof hash === 'string' && /^#nearby-player-report=(nearby_player_report_[a-f0-9]{64})$/.exec(hash);
+  return match ? Object.freeze({ reportId: match[1], kind: 'nearby-player-report' }) : null;
+}
+
 function projectIntroductionRecovery(data, response) {
   // The JSON stays compatible with clients using the earlier exact decoder.
   if (data.report?.introductionId && response.headers.get('x-introduction-report-can-finish-hide') === 'true') data.report.canFinishHide = true;
   return data;
 }
 
-function createReportRequest(options, comePlay) {
-  const prefix = comePlay ? 'COME_PLAY_REPORT' : 'INTRODUCTION_REPORT';
-  const content = comePlay ? 'announcement' : 'introduction';
-  const sourceField = comePlay ? 'comePlayId' : 'introductionId', sourceId = comePlay ? comePlayId : introductionId;
-  const reportId = comePlay ? comePlayReportId : introductionReportId;
+function createReportRequest(options, kind) {
+  const comePlay = kind === 'come-play', nearby = kind === 'nearby-player';
+  const [prefix, content, route, sourceField, sourceId, reportId] = nearby
+    ? ['NEARBY_PLAYER_REPORT', 'Nearby listing', 'nearby/player-reports', 'listingId', nearbyListingId, nearbyReportId]
+    : comePlay ? ['COME_PLAY_REPORT', 'announcement', 'come-play-reports', 'comePlayId', comePlayId, comePlayReportId]
+      : ['INTRODUCTION_REPORT', 'introduction', 'introduction-reports', 'introductionId', introductionId, introductionReportId];
   const messages = { AUTH: 'Sign in to use ' + content + ' reports.', STALE: 'Your account changed. Reopen the report.',
     BUSY: 'Finish or retry the current action first.', INPUT: 'Check the report and try again.',
     CONFLICT: 'The ' + content + ' or report changed. Refresh before retrying.',
     UNKNOWN: 'The action may have worked. Retry the same action to check.',
     UNAVAILABLE: 'This ' + content + ' report is unavailable.' };
   const fail = name => Object.assign(new Error(messages[name]), { code: prefix + '_' + name });
-  const request = createPublicCardRequest(options, { route: '/api/community/' + (comePlay ? 'come-play-reports' : 'introduction-reports'), prefix, messages,
+  const request = createPublicCardRequest(options, { route: '/api/community/' + route, prefix, messages,
     resolveRetryConflict: true, otherDefinitive: [prefix + '_LIMIT', prefix + '_TARGET_CHANGED'],
-    projectResponse: comePlay ? undefined : projectIntroductionRecovery });
+    projectResponse: kind === 'introduction' ? projectIntroductionRecovery : undefined });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     function read(data, fields, expectedId) {
@@ -51,7 +60,15 @@ function createReportRequest(options, comePlay) {
       return report;
     }
     return { ...handle,
-      ...(comePlay ? { context(id) {
+      ...(nearby ? { context(id) {
+        if (!nearbyReportId(id)) throw fail('INPUT');
+        return call('context', { reportId: id }, data => {
+          if (!exact(data, ['card', 'publicationRevision']) || !revision(data.publicationRevision)
+            || !exact(data.card, ['displayName', 'introduction'])
+            || typeof data.card.displayName !== 'string' || !data.card.displayName || data.card.displayName.length > 64
+            || typeof data.card.introduction !== 'string' || data.card.introduction.length > 160) throw fail('UNAVAILABLE');
+        });
+      } } : comePlay ? { context(id) {
         if (!comePlayId(id)) throw fail('INPUT');
         return call('context', { comePlayId: id }, data => {
           if (!exact(data, ['card', 'publicationRevision', 'canReport']) || !revision(data.publicationRevision)
@@ -60,19 +77,22 @@ function createReportRequest(options, comePlay) {
         });
       } } : {}),
       submit(body) {
-        if (!exact(body, [sourceField, 'publicationRevision', 'reason', 'requestId']) || !sourceId(body[sourceField])
+        if (!exact(body, [sourceField, 'publicationRevision', 'reason', 'requestId', ...(nearby ? ['areaId'] : [])]) || !sourceId(body[sourceField])
+          || nearby && !areaId(body.areaId)
           || !revision(body.publicationRevision) || !reason(body.reason) || !requestId(body.requestId)) throw fail('INPUT');
         return call('submit', body, data => read(data, ['reportId']), true);
       },
       detail(id) {
         if (!reportId(id)) throw fail('INPUT');
         return call('detail', { reportId: id }, data => {
-          const recovery = comePlay && Object.hasOwn(data?.report ?? {}, 'canFinishHide');
+          const recovery = (comePlay || nearby) && Object.hasOwn(data?.report ?? {}, 'canFinishHide');
+          const hide = nearby && Object.hasOwn(data?.report ?? {}, 'canHide');
           const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state',
-            ...(recovery ? ['canFinishHide'] : [])], id);
+            ...(recovery ? ['canFinishHide'] : []), ...(hide ? ['canHide'] : [])], id);
           if (!sourceId(report[sourceField]) || !revision(report.publicationRevision) || !reason(report.reason)
             || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)
-            || recovery && (report.canFinishHide !== true || report.state === 'declined')) throw fail('UNAVAILABLE');
+            || recovery && (report.canFinishHide !== true || report.state === 'declined')
+            || hide && (recovery || report.canHide !== true || report.state !== 'open')) throw fail('UNAVAILABLE');
         });
       },
       decide(body) {
@@ -87,5 +107,6 @@ function createReportRequest(options, comePlay) {
     };
   } };
 }
-export const createIntroductionReportRequest = options => createReportRequest(options, false);
-export const createComePlayReportRequest = options => createReportRequest(options, true);
+export const createIntroductionReportRequest = options => createReportRequest(options, 'introduction');
+export const createComePlayReportRequest = options => createReportRequest(options, 'come-play');
+export const createNearbyPlayerReportRequest = options => createReportRequest(options, 'nearby-player');

@@ -16,6 +16,7 @@ import { nearbyAreaQueryRequest, nearbyAreaQueryResult } from './database-nearby
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PublicIntroductions } from './public-introductions.js';
 import { PlayingNow } from './playing-now.js';
+import { NearbyPlayerReports } from './community-nearby-player-reports.js';
 import { PublicIntroductionReports } from './public-introduction-reports.js';
 
 const accountPath = (accountId) => `account-history/accounts/${encodeURIComponent(accountId)}.json`;
@@ -1130,10 +1131,13 @@ export class AccountHistory {
     const nearby = await new NearbyProfiles({ store: this.store }).export(accountId);
     const publicIntroduction = await new PublicIntroductions({ store: this.store }).export(accountId);
     const playingNow = await new PlayingNow(this.store).export(accountId, exportedAt);
-    const publicIntroductionReports = await new PublicIntroductionReports(this.store).export(accountId);
+    const [publicIntroductionReports, nearbyPlayerReports] = await Promise.all([
+      new PublicIntroductionReports(this.store).export(accountId), new NearbyPlayerReports(this.store).export(accountId),
+    ]);
     return { schemaVersion: 1, exportedAt, history, decks,
       preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}),
-        ...(playingNow ? { playingNow } : {}), ...(publicIntroductionReports.length ? { publicIntroductionReports } : {}) } };
+        ...(playingNow ? { playingNow } : {}), ...(publicIntroductionReports.length ? { publicIntroductionReports } : {}),
+        ...(nearbyPlayerReports.length ? { nearbyPlayerReports } : {}) } };
   }
 
   async hasRetainedIntroductionReports(accountId) {
@@ -1141,6 +1145,12 @@ export class AccountHistory {
   }
   async eraseRetainedIntroductionReports(accountId) {
     await new PublicIntroductionReports(this.store).erase(accountId);
+  }
+  async hasRetainedNearbyPlayerReports(accountId) {
+    return new NearbyPlayerReports(this.store).pending(accountId);
+  }
+  async eraseRetainedNearbyPlayerReports(accountId) {
+    await new NearbyPlayerReports(this.store).erase(accountId);
   }
   // Fixed-target primitives for the unexposed deletion coordinator. They never
   // discover/create an account or substitute a replacement provider mapping.
@@ -1157,6 +1167,7 @@ export class AccountHistory {
     }
     await new MeetupInvitationBlocks(this.store).erase(accountId);
     await this.eraseRetainedIntroductionReports(accountId);
+    await this.eraseRetainedNearbyPlayerReports(accountId);
     return { targetAccountId: accountId, closed: true };
   }
 
@@ -1197,6 +1208,7 @@ export class AccountHistory {
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
     await new MeetupInvitationBlocks(this.store).erase(accountId);
     await this.eraseRetainedIntroductionReports(accountId);
+    await this.eraseRetainedNearbyPlayerReports(accountId);
     await this.#legacyDeckChange(accountId, () => null);
     await new PlayingNow(this.store).close(accountId);
     await Promise.all([

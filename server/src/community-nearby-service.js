@@ -32,6 +32,7 @@ class NearbyDiscovery {
     this.profiles = new NearbyProfiles({ store: history.store }); this.blocks = new MeetupInvitationBlocks(history.store);
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsPair(subject, accountId) { return this.allowsSubject(subject) && this.manifest.subjects.get(subject) === accountId; }
   async #run(subject, target, operation) {
     if (!this.allowsSubject(subject)) throw failure('NEARBY_FORBIDDEN', 403);
     return this.authority.run(subject, target, { capture: false }, accountId => {

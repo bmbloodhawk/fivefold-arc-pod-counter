@@ -69,7 +69,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const close = next => {
-    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) return;
+    if ((['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'external-attendance'].includes(conversation?.surface) || conversation?.hasComePlay?.()) && conversation.canClose?.() === false) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
     if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
@@ -407,6 +407,7 @@ export function createCompetitionHub(adapter) {
   }
   async function publicLinkScreen(surface, reference, opener) {
     const [title, rootId, mount, queueLink] = {
+      'nearby-player-report': ['Report review', 'nearbyPlayerReportSurface', adapter.mountNearbyPlayerReport, adapter.queueNearbyPlayerReportForSignIn],
       'introduction-report': ['Report review', 'introductionReportSurface', adapter.mountIntroductionReport, adapter.queueIntroductionReportForSignIn],
       'come-play-report': ['Report review', 'comePlayReportSurface', adapter.mountComePlayReport, adapter.queueComePlayReportForSignIn],
       'playing-now': ['Playing Now', 'playingNowSurface', adapter.mountPlayingNow, adapter.queuePlayingNowForSignIn],
@@ -1427,7 +1428,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1519,6 +1520,11 @@ export function createCompetitionHub(adapter) {
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the report link.'); return; }
       void run(() => publicLinkScreen('come-play-report', reference));
     },
+    openNearbyPlayerReport: reference => {
+      if (conversation?.canClose?.() === false) return;
+      if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the report link.'); return; }
+      void run(() => publicLinkScreen('nearby-player-report', reference));
+    },
     openExternalAttendance: reference => {
       if (conversation?.canClose?.() === false) return;
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the meetup invitation.'); return; }
@@ -1529,7 +1535,7 @@ export function createCompetitionHub(adapter) {
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireIntroductionReport: () => { if (conversation?.surface === 'introduction-report') retireConversation(); },
     retireExternalAttendance: () => { if (conversation?.surface === 'external-attendance') retireConversation(); },
-    retireNearby: () => { if (['nearby', 'nearby-publication'].includes(conversation?.surface)) retireConversation(); },
+    retireNearby: () => { if (['nearby', 'nearby-publication', 'nearby-player-report'].includes(conversation?.surface)) retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },

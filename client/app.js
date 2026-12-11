@@ -13,17 +13,18 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=45';
+import { createCompetitionHub } from './competition-ui.js?v=46';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=20';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=4';
-import { mountNearbyView } from './nearby-view.mjs?v=8';
+import { mountNearbyView } from './nearby-view.mjs?v=9';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=2';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=7';
-import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment } from './public-introduction-report-request.mjs?v=4';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=4';
+import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
+  createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment } from './public-introduction-report-request.mjs?v=5';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=5';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=3';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=2';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=7';
@@ -128,6 +129,8 @@ const externalAttendanceRequests = createExternalAttendanceRequest(privateChalle
 const comePlayRequests = createPublicComePlayRequest(privateChallengeOptions);
 const comePlayBrowseRequests = createComePlayBrowseRequest(privateChallengeOptions);
 const comePlayReportRequests = createComePlayReportRequest(privateChallengeOptions);
+const nearbyPlayerReportRequests = createNearbyPlayerReportRequest(privateChallengeOptions);
+const mountNearbyPlayerReport = options => mountIntroductionReport({ ...options, nearbyPlayer: true, handle: nearbyPlayerReportRequests.open() });
 const mountComePlayReport = options => mountIntroductionReport({ ...options, comePlay: true, handle: comePlayReportRequests.open() });
 const mountComePlayCard = options => mountPublicComePlay({ ...options, handle: comePlayRequests.open(), reports: {
   probe: () => createComePlayReportRequest(privateChallengeOptions).open(), mount: mountComePlayReport,
@@ -150,6 +153,7 @@ const competitionHub = createCompetitionHub({
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
     mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
+    mountPlayerReport: mountNearbyPlayerReport, probePlayerReport: () => createNearbyPlayerReportRequest(privateChallengeOptions).open(),
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open(),
     openReport: () => introductionReportRequests.open() }),
@@ -160,6 +164,7 @@ const competitionHub = createCompetitionHub({
   mountComePlayBrowse: options => mountComePlayBrowse({ ...options, handle: comePlayBrowseRequests.open(),
     mountCard: mountComePlayCard }),
   mountComePlayReport,
+  mountNearbyPlayerReport,
   mountPlayingNow: options => mountPlayingNow({ ...options, handle: playingNowRequests.open() }),
   queuePublicIntroductionForSignIn(introductionId) {
     pendingIntroductionLink = introductionId;
@@ -169,6 +174,7 @@ const competitionHub = createCompetitionHub({
   queuePlayingNowForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   queueIntroductionReportForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   queueComePlayReportForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
+  queueNearbyPlayerReportForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   queueExternalAttendanceForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
@@ -448,6 +454,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
     introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
     introductionReportRequests.close(); competitionHub.retireIntroductionReport?.();
+    nearbyPlayerReportRequests.close();
     externalAttendanceRequests.close(); competitionHub.retireExternalAttendance?.();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
     comePlayBrowseHomeProbe?.close(); comePlayBrowseHomeProbe = undefined;
@@ -2118,6 +2125,7 @@ function openPendingIntroduction() {
     const reference = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false;
     if (typeof reference === 'string') competitionHub.openComePlay(reference);
     else if (reference.kind === 'come-play-report') competitionHub.openComePlayReport(reference);
+    else if (reference.kind === 'nearby-player-report') competitionHub.openNearbyPlayerReport(reference);
     else if (reference.reportId) competitionHub.openIntroductionReport(reference);
     else if (reference.inviteId) competitionHub.openExternalAttendance(reference);
     else competitionHub.openPlayingNow(reference);
@@ -4436,7 +4444,7 @@ if (practiceRelease === null && 'serviceWorker' in navigator && location.protoco
 const deepJoinCode = new URLSearchParams(location.search).get('join');
 const deepCompetitionFragment = parseCompetitionFragment(location.hash);
 const parsePublicLink = hash => parseIntroductionFragment(hash) || parseComePlayFragment(hash) || parsePlayingNowFragment(hash)
-  || parseIntroductionReportFragment(hash) || parseComePlayReportFragment(hash) || parseExternalAttendanceFragment(hash);
+  || parseIntroductionReportFragment(hash) || parseComePlayReportFragment(hash) || parseNearbyPlayerReportFragment(hash) || parseExternalAttendanceFragment(hash);
 const deepIntroduction = parsePublicLink(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;

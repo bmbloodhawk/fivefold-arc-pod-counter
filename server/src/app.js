@@ -54,7 +54,9 @@ import { captureNearbyStagingCohort } from './community-nearby-staging.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
-import { publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
+import { NearbyPlayerReports } from './community-nearby-player-reports.js';
+import { createNearbyPlayerReportService } from './community-nearby-player-report-service.js';
+import { nearbyPlayerReportRoute, publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
 import { createComePlayReportRepository, createComePlayReportService } from './public-come-play-report-service.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
@@ -2371,6 +2373,9 @@ export function createRealtimeServer(options = {}) {
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas } : options.nearbyTestManifest,
     cohortOnly: Boolean(stagingNearby), accountHistory, now: options.now }) : null;
+  const nearbyPlayerReports = createNearbyPlayerReportService({ appEnv, manifest: options.nearbyPlayerReportTestManifest,
+    accountHistory, discovery: nearbyDiscovery, reports: appEnv === 'test' && podPrivacyReady ? new NearbyPlayerReports(accountHistory.store) : null,
+    now: options.now });
   const privateFollows = createPrivateFollowService({ appEnv, manifest: options.privateFollowTestManifest, podPrivacyReady,
     accountHistory, registry, publicIntroductions });
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, cohortOnly: Boolean(stagingNearby),
@@ -2480,6 +2485,7 @@ export function createRealtimeServer(options = {}) {
   const admitPlayingNow = createPodConversationAdmission(options.now);
   const admitExternalAttendance = createPodConversationAdmission(options.now);
   const admitIntroductionReports = createPodConversationAdmission(options.now);
+  const admitNearbyPlayerReports = createPodConversationAdmission(options.now);
   let accountDeletion;
   const accountIdentity = async (req) => {
     if (!accountHistory || !accountVerifier) throw Object.assign(new Error("Personal history is not configured yet"), { status: 503, code: "ACCOUNT_NOT_CONFIGURED" });
@@ -2650,6 +2656,11 @@ export function createRealtimeServer(options = {}) {
         const introduction = await publicIntroductionRoute({ req, url, service: publicIntroductions, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
         if (introduction) return json(res, introduction.status, introduction.data, introduction.headers);
+      }
+      if (url.pathname.startsWith('/api/community/nearby/player-reports') || req.url.startsWith('/api/community/nearby/player-reports')) {
+        const report = await nearbyPlayerReportRoute({ req, url, service: nearbyPlayerReports, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitNearbyPlayerReports });
+        return json(res, report.status, report.data, report.headers);
       }
       if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
         const nearby = await nearbyRequestRoute({ req, url, service: nearbyRequests, verifySubject: verifyPodSubject,

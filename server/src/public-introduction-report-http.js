@@ -28,8 +28,9 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit }
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     const code = cause?.code;
-    const mapped = context && typeof code === 'string'
-      ? code.startsWith('INTRODUCTION_REPORT_') ? null : code.replace(/^COME_PLAY_REPORT_/, 'INTRODUCTION_REPORT_') : code;
+    const family = typeof code === 'string' && code.startsWith(prefix + '_');
+    const mapped = family ? 'INTRODUCTION_REPORT_' + code.slice(prefix.length + 1) : code;
+    if (!family && typeof code === 'string' && code.startsWith('INTRODUCTION_REPORT_')) return error(503, prefix + '_STORAGE');
     return Object.hasOwn(statuses, mapped) ? error(statuses[mapped], code) : error(503, prefix + '_STORAGE');
   }
 }
@@ -39,4 +40,7 @@ export const publicIntroductionReportRoute = args => reportRoute(args, {
 });
 export const publicComePlayReportRoute = args => reportRoute(args, {
   base: '/api/community/come-play-reports', prefix: 'COME_PLAY_REPORT', message: 'Public announcement report is unavailable.', context: true,
+});
+export const nearbyPlayerReportRoute = args => reportRoute(args, {
+  base: '/api/community/nearby/player-reports', prefix: 'NEARBY_PLAYER_REPORT', message: 'Nearby player report is unavailable.', context: true,
 });

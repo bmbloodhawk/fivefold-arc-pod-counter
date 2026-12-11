@@ -6,12 +6,12 @@ const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Satur
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
+export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
-  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, seatView;
-  let filtersExpanded = false;
+  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView, reportProbe;
+  let filtersExpanded = false, reportEnabled = false;
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -32,7 +32,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const dirty = () => hasComposeDraft() || [...replyDrafts.values()].some(Boolean) || publication?.isDirty();
   const mayLeaveEditor = () => !publication || publication.canClose();
   function locked() {
-    if (seatView) return true;
+    if (childView) return true;
     if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
     return false;
   }
@@ -124,6 +124,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
           if (!row.reasons.length) reasons.append(node('li', 'No shared preferences.'));
           card.append(reasons);
+          const actions = node('div', undefined, 'nearby-actions');
           if (requestEnabled) {
             const challenge = button('Challenge', () => {
               if (locked()) return;
@@ -140,9 +141,17 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
                 if (current(view) && !locked()) showBlockPlayer(target, row.displayName);
               }, 'secondary-action');
               block.dataset.blockPlayer = 'yes';
-              const actions = node('div', undefined, 'nearby-actions'); actions.append(challenge, block); card.append(actions);
-            } else card.append(challenge);
+              actions.append(challenge, block);
+            } else actions.append(challenge);
           }
+          if (type === 'player' && mountPlayerReport) {
+            const source = { areaId, listingId: row.listingId, publicationRevision: row.publicationRevision };
+            const report = button('Report', () => showChild(view, report, options => mountPlayerReport({ ...options, source })), 'secondary-action');
+            report.dataset.nearbyReport = 'true';
+            report.hidden = !reportEnabled;
+            actions.append(report);
+          }
+          if (actions.children.length) card.append(actions);
           list.append(card);
         }
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
@@ -345,48 +354,64 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     controls();
   }
   function showSeats(view, inviteId, trigger) {
-    if (!current(view) || locked()) return;
-    const surface = node('section'), heading = node('h3', 'Game seats');
+    showChild(view, trigger, options => mountSeatView({ ...options, reference: { inviteId } }), 'Game seats');
+  }
+  function showChild(view, trigger, mount, title) {
+    if (!current(view) || locked() || trigger.hidden) return;
+    const surface = node('section'), heading = title ? node('h3', title) : null;
     const scroller = root.closest('.competition-content') ?? root, scrollTop = scroller.scrollTop;
-    heading.tabIndex = -1; surface.append(heading); panel.append(surface);
+    if (heading) { heading.tabIndex = -1; surface.append(heading); }
+    panel.append(surface);
     nav.hidden = content.hidden = true;
-    const child = { surface, mounted: null }; seatView = child;
-    const here = () => seatView === child && current(view);
+    const child = { surface, mounted: null }; childView = child;
+    const here = () => childView === child && current(view);
     const restore = () => {
       if (!here()) return;
-      closeSeats();
+      closeChild();
       nav.hidden = content.hidden = false;
       scroller.scrollTop = scrollTop;
       if (!doc.hidden) trigger.focus({ preventScroll: true });
     };
     scroller.scrollTop = 0;
-    if (!doc.hidden) heading.focus({ preventScroll: true });
+    if (!doc.hidden) heading?.focus({ preventScroll: true });
     try {
-      child.mounted = mountSeatView({ root: surface, reference: { inviteId }, isCurrent: here, onBack: restore, onUnavailable: restore });
-      if (seatView !== child) child.mounted?.close();
+      child.mounted = mount({ root: surface, isCurrent: here, onBack: restore, onUnavailable: restore });
+      if (childView !== child) child.mounted?.close();
     } catch {
       restore();
-      if (current(view)) status.textContent = 'Could not open game seats. Try again.';
+      if (current(view)) status.textContent = title ? 'Could not open game seats. Try again.' : 'Could not open report. Try again.';
     }
   }
-  function closeSeats() {
-    const child = seatView; seatView = undefined;
+  function closeChild() {
+    const child = childView; childView = undefined;
     child?.mounted?.close(); child?.surface.remove();
   }
-  function back() { if (!current()) return false; if (seatView) return seatView.mounted?.back() ?? true; if (locked()) return true; if (publication) return publication.back(); screen?.previous?.(); return true; }
+  function back() { if (!current()) return false; if (childView) return childView.mounted?.back() ?? true; if (locked()) return true; if (publication) return publication.back(); screen?.previous?.(); return true; }
   function canClose() {
-    if (seatView?.mounted?.canClose() === false) return false;
+    if (childView?.mounted?.canClose() === false) return false;
     if (publication?.canClose() === false) return false;
     if (allowClose || !dirty() && !uncertain && !busy) return true;
     status.textContent = uncertain ? 'A request may already have worked. Retry it, or discard this device’s draft and close.' : 'Your unsent draft is still here. Use Back to keep it, or discard it and close.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; readEpoch++; release(); closeSeats(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
+  function close() { if (closed) return; closed = true; readEpoch++; release(); closeChild(); reportProbe?.close(); publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove(); }
   async function revealPods() {
     try {
       const capability = await handle.podCapability();
       if (current() && capability?.enabled === true) pods.hidden = false;
     } catch { /* Keep Pods hidden when their capability check fails. */ }
+  }
+  async function revealReports() {
+    if (!probePlayerReport) return;
+    try {
+      reportProbe = probePlayerReport();
+      const capability = await reportProbe.opened;
+      if (current() && capability?.enabled === true) {
+        reportEnabled = true;
+        for (const button of content.querySelectorAll('[data-nearby-report]')) button.hidden = false;
+      }
+    } catch { /* Keep reporting hidden when its capability check fails. */ }
+    finally { reportProbe?.close(); reportProbe = undefined; }
   }
   const ready = (async () => {
     try {
@@ -397,6 +422,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled;
       const initialList = showList();
       void revealPods();
+      void revealReports();
       await initialList;
       if (current()) nav.hidden = false;
     } catch (error) { if (current()) { status.textContent = error.message; onUnavailable?.(error.code); } }
