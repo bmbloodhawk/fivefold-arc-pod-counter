@@ -214,7 +214,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
           if (!current() || removedIds.has(row.id)) return;
           if (updatesRootId && row.kind !== 'comment' && row.id !== updatesRootId) return;
           if (row.kind === 'comment' && (!discussions || selectedReplies !== selected || selected?.parentId !== row.parentId)) return;
-          if (physicalRead || reading) {
+          // Replies have their own read queue. A delayed timeline page must
+          // not replay a live reply after the player has already removed it.
+          if (reading || physicalRead && row.kind !== 'comment') {
             const buffered = incoming.get(row.id);
             if (!buffered?.removed && (row.removed || !buffered || row.revision >= buffered.revision)) incoming.set(row.id, row);
             if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed(); }
@@ -285,7 +287,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     for (const [model, trigger] of postShortcuts) disable(trigger, postBlocked(model));
     if (!discussions && messageTrigger) disable(messageTrigger, postBlocked(messageComposer));
     if (postBack) disable(postBack, deckNotePosting());
-    for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain) || Boolean(physicalRead));
+    for (const thread of replies.values()) thread.controls(busy || Boolean(uncertain));
     stopOlder?.check?.();
   }
   function field(label, el, form, name) {
@@ -829,11 +831,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function replyController(row) {
     let thread = replies.get(row.id);
     if (!thread) {
+      const canUseReplies = () => live() && ready && !reading && !action && !uncertain && !repliesReading();
       thread = createPodReplies({ row, handle, node, button, live, createId, run,
         report: canReport ? openReport : undefined,
         initialSelection: selectedReply?.parentId === row.id ? selectedReply : undefined,
-        canRead: () => live() && ready && !physicalRead && !reading && !action && !uncertain && !repliesReading(),
-        canMutate: () => live() && ready && !reading && !action && !uncertain && !repliesReading(),
+        canRead: canUseReplies, canMutate: canUseReplies,
         changed: detail => {
           if (detail?.parentRemoved) { mergeEntry({ id: row.id, kind: row.kind, removed: true }); drawRows(); }
           controls();
@@ -915,7 +917,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       if (!row.removed && row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
       item.append(actions);
       if (discussions) {
-        const thread = replyController(row); actions.append(thread.toggle);
+        const thread = replyController(row);
+        thread.toggle.dataset.entryId = row.id;
+        actions.append(thread.toggle);
+        rowControls.push(thread.toggle);
         if (cached?.item.parentNode === list) {
           const protectedNodes = new Set([thread.panel, invitation?.row.id === row.id ? invitation.panel : null,
             seating?.row.id === row.id ? seating.panel : null]);

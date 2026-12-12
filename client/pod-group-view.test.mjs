@@ -495,6 +495,117 @@ test('Discussions local root removal keeps the public reply thread and reply mut
   assert.equal(f.root.querySelector('.pod-replies'), panel); assert.equal(panel.hidden, false); assert.ok(f.root.textContent.includes('New reply')); mounted.close();
 });
 
+test('Discussions can open and send a reply while older messages load, then retry the same history cursor', async () => {
+  const parent = viewEntry('a', 'Current message');
+  const f = viewFixture([parent], { nextCursor: 'older_cursor' });
+  const history = deferredView(), sent = [];
+  f.behavior.history = () => history.promise;
+  f.handle.comments = async parentId => {
+    assert.equal(parentId, parent.id);
+    return viewDTO([]);
+  };
+  f.handle.createComment = async (parentId, { content }) => {
+    sent.push({ parentId, content });
+    const entry = { ...viewEntry('b', content.text), kind: 'comment', id: 'comment_' + 'b'.repeat(64), parentId };
+    return { data: { entry } };
+  };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Load older').click();
+  assert.equal(f.calls.history.length, 1);
+  viewButton(f.root, 'Replies').click();
+  await settleView();
+  assert.equal(f.root.querySelector('.pod-replies').hidden, false);
+  const input = viewField(f.root, 'Reply');
+  input.value = 'I can play';
+  viewButton(f.root, 'Post reply').click();
+  await settleView();
+  assert.deepEqual(sent, [{ parentId: parent.id, content: { text: 'I can play' } }]);
+  assert.equal(input.value, '');
+  input.focus();
+  input.value = 'Second draft';
+  history.resolve(viewDTO([viewEntry('c', 'Stale page')]));
+  await settleView();
+  assert.doesNotMatch(f.root.textContent, /Stale page/);
+  assert.match(f.root.textContent, /I can play/);
+  assert.equal(f.document.activeElement, input);
+  assert.equal(input.value, 'Second draft');
+  f.behavior.history = async () => viewDTO([viewEntry('d', 'Earlier message')]);
+  viewButton(f.root, 'Load older').click();
+  await settleView();
+  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['older_cursor', 'older_cursor']);
+  assert.match(f.root.textContent, /Earlier message/);
+  assert.equal(viewField(f.root, 'Reply'), input);
+  mounted.close();
+});
+
+test('Discussions preserves a pending reply read when the older timeline settles first', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent], { nextCursor: 'older_cursor' });
+  const history = deferredView(), comments = deferredView();
+  f.behavior.history = () => history.promise;
+  f.handle.comments = () => comments.promise;
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Load older').click();
+  viewButton(f.root, 'Replies').click();
+  assert.match(f.root.textContent, /Loading replies/);
+  history.resolve(viewDTO([viewEntry('b', 'Earlier message')]));
+  await settleView();
+  assert.match(f.root.textContent, /Earlier message/);
+  assert.equal(viewButton(f.root, 'Post reply').disabled, true);
+  const reply = { ...viewEntry('c', 'Pending reply'), id: 'comment_' + 'c'.repeat(64), kind: 'comment', parentId: parent.id };
+  comments.resolve(viewDTO([reply]));
+  await settleView();
+  assert.match(f.root.textContent, /Pending reply/);
+  assert.equal(viewButton(f.root, 'Post reply').disabled, false);
+  mounted.close();
+});
+
+test('an older Discussions page cannot replay a live reply after its confirmed removal', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent], { nextCursor: 'older_cursor' });
+  const child = { ...viewEntry('b', 'Deleted reply'), kind: 'comment', id: 'comment_' + 'b'.repeat(64), parentId: parent.id };
+  const history = deferredView();
+  let stream;
+  f.handle.subscribe = (scope, hooks) => { stream = hooks; return { close() {} }; };
+  f.behavior.history = () => history.promise;
+  f.handle.comments = async () => viewDTO([child]);
+  f.handle.removeComment = async (parentId, id) => ({ data: { parentId, id, removed: true } });
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click();
+  await settleView();
+  viewButton(f.root, 'Load older').click();
+  stream.onEntry(child);
+  viewButton(f.root, 'Remove reply').click();
+  await settleView();
+  assert.doesNotMatch(f.root.textContent, /Deleted reply/);
+  history.resolve(viewDTO([]));
+  await settleView();
+  assert.doesNotMatch(f.root.textContent, /Deleted reply/);
+  mounted.close();
+});
+
+test('the focused Replies toggle stays with its parent when a removal arrives during older paging', async () => {
+  const parent = viewEntry('a', 'Root'), sibling = viewEntry('b', 'Another message');
+  const f = viewFixture([parent, sibling], { nextCursor: 'older_cursor' });
+  const history = deferredView();
+  let stream;
+  f.behavior.history = () => history.promise;
+  f.handle.subscribe = (scope, hooks) => { stream = hooks; return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Load older').click();
+  const toggle = viewButton(f.root, 'Replies');
+  toggle.focus();
+  stream.onEntry({ id: parent.id, kind: parent.kind, removed: true });
+  history.resolve(viewDTO([]));
+  await settleView();
+  assert.match(f.root.textContent, /Post removed/);
+  assert.equal(f.document.activeElement === toggle, true);
+  assert.equal(toggle.closest('article').dataset.entryId, parent.id);
+  mounted.close();
+});
+
 test('Discussions selected-parent live reply survives an older held reply-page response and keeps focused controls connected', async () => {
   const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView(); let hooks;
   f.handle.comments = () => held.promise; f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
