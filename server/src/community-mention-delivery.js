@@ -87,7 +87,8 @@ export async function erasePostMention(store, inbox, podId, postId, recipientKey
 
 export class CommunityMentionDelivery {
   #work;
-  constructor({ accountHistory, competitions, registry, inbox }) {
+  constructor({ accountHistory, competitions, registry, inbox, invitationBlocks }) {
+    this.blocks = invitationBlocks;
     this.accounts = accountHistory; this.competitions = competitions; this.registry = registry; this.store = registry.store; this.inbox = inbox;
   }
   enroll(accountId, podId, memberId) { return this.registry.enrollMentionRecipient(accountId, podId, memberId); }
@@ -111,7 +112,8 @@ export class CommunityMentionDelivery {
     if (selected?.kind !== 'member' || selected.status !== 'active' || selected.identityId === sender) throw failure('COMPETITION_ACCESS');
     const enrolled = await this.registry.readMentionRecipient(podId, memberKey);
     const accountId = enrolled?.accountId, member = accountId && await this.#member(podId, accountId, memberKey);
-    const witness = member && accountId !== senderId ? mentionPreference(await this.inbox.preferences(accountId), podId, member.id, member.revision) : null;
+    const witness = member && accountId !== senderId && !await this.blocks.between(senderId, accountId)
+      ? mentionPreference(await this.inbox.preferences(accountId), podId, member.id, member.revision) : null;
     return capturePostMention({ memberKey, ...(witness ? { eligible: { recipientKey: accountKey(accountId), membershipRevision: member.revision, witness } } : {}) });
   }
   async #read(podId, postId) {
@@ -137,7 +139,8 @@ export class CommunityMentionDelivery {
           if (member?.revision === membershipRevision) {
             await this.inbox.deliverMention(accountId, notice, createdAt, member, witness, async () => {
               const current = await this.#read(podId, postId);
-              return isDeepStrictEqual(current, saved) && isDeepStrictEqual(member, await this.#member(podId, accountId, marker.memberKey));
+              return isDeepStrictEqual(current, saved) && isDeepStrictEqual(member, await this.#member(podId, accountId, marker.memberKey))
+                && !await this.blocks.between(scope.ownerId, accountId);
             });
           }
         }

@@ -2,6 +2,7 @@ import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
+const blockCopy = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
 const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
@@ -252,7 +253,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         status.textContent = name + ' blocked. You can unblock them in your profile settings.';
       } });
     }, 'primary-action'), button('Cancel', cancel));
-    content.append(node('p', 'Hide each other in Nearby and block Nearby contact and meetup invitations from this player.'), actions);
+    content.append(node('p', blockCopy), actions);
   }
   function showPublication() {
     const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };
@@ -429,9 +430,26 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       actions.append(seats);
     }
     if (request.canDecline) { const decline = button('Decline', () => mutate('decline')); decline.dataset.reducing = 'yes'; actions.append(decline); }
-    if (request.canBlock) { const block = button('Block', () => void run({ reducing: true, send: () => handle.block(request.id), done: () => {
-      replyDrafts.delete(request.id); void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
-    } })); block.dataset.reducing = 'yes'; actions.append(block); }
+    if (request.canBlock) {
+      const warning = node('p', blockCopy);
+      const cancel = button('Cancel block', () => { toggle(false); block.focus(); });
+      const toggle = confirm => {
+        warning.hidden = cancel.hidden = !confirm;
+        block.textContent = confirm ? 'Confirm block' : 'Block';
+      };
+      const block = button('Block', () => {
+        if (!current(view) || busy) return;
+        if (warning.hidden) { toggle(true); return; }
+        toggle(false);
+        void run({ reducing: true, send: () => handle.block(request.id), done: () => {
+          replyDrafts.delete(request.id);
+          void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
+        } });
+      });
+      warning.setAttribute('role', 'status');
+      block.dataset.reducing = cancel.dataset.reducing = 'yes';
+      toggle(false); actions.append(warning, block, cancel);
+    }
     view.refreshRequest = button('Refresh request', () => void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }));
     actions.append(view.refreshRequest);
     if (request.canReply) {

@@ -2471,7 +2471,7 @@ export function createRealtimeServer(options = {}) {
   // A delivery pause retains the exact opener and recovers existing jobs even
   // when their original posting surfaces are hidden.
   const replyDelivery = communityUpdatesEnabled && (feedEnabled || communityUpdatesDeliveryPaused)
-    ? new CommunityReplyDelivery({ registry, inbox: communityInbox, accountHistory, competitions, now: options.now,
+    ? new CommunityReplyDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now,
       acceptNew: communityUpdatesDeliveryEnabled }) : undefined;
   const invitationDelivery = communityUpdatesEnabled && (challengeEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
@@ -2482,7 +2482,7 @@ export function createRealtimeServer(options = {}) {
   // Read mode can recover committed notices while their posting surfaces are hidden.
   const mentionRecovery = mentionsConfigured && nearbyPodDependenciesReady
     && (communityUpdatesDeliveryPaused || communityUpdatesDeliveryEnabled && conversationEnabled && feedEnabled)
-    ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+    ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks }) : undefined;
   const mentionDelivery = communityUpdatesDeliveryEnabled ? mentionRecovery : undefined;
   const nearbySeats = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests;
   const publicSeats = (publicScope || appEnv === 'test' && options.publicAttendanceTestEnabled === true) && publicComePlay;

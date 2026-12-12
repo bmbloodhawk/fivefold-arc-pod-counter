@@ -253,7 +253,7 @@ test(`B2 falsy source failure ${String(reason)} preserves final actor ${final}`,
     : { status: final === 'changed' ? 409 : 503, code: final === 'changed' ? 'ACCOUNT_TARGET_CHANGED' : 'ACCOUNT_UNAVAILABLE' });
 });
 const deferred = () => { let release; const promise = new Promise(resolve => { release = resolve; }); return { promise, release }; };
-for (const change of ['rename', 'block', 'consent', 'handoff'])
+for (const change of ['rename', 'block', 'host block', 'consent', 'handoff'])
 test(`B2 held final actor wait cannot release stale recipient preview after ${change}`, { timeout: 5000 }, async t => {
   const f = await fixture(), requestCode = await f.request(), approved = await f.approve(requestCode);
   const entered = deferred(), gate = deferred(), lookup = f.history.existingAccount.bind(f.history); let calls = 0;
@@ -268,6 +268,7 @@ test(`B2 held final actor wait cannot release stale recipient preview after ${ch
   try {
     if (change === 'rename') await f.competitions.podMemberAction(f.accounts.host, f.pod.id, { action: 'rename', name: 'Changed Pod' });
     else if (change === 'block') await f.blocks.block(f.accounts.recipient, f.accounts.host, 'Host');
+    else if (change === 'host block') await f.blocks.block(f.accounts.host, f.accounts.recipient, 'Recipient');
     else if (change === 'consent') {
       const id = podToPlayerContactId(approved.prepared.action.identity);
       f.store.values.get(`pod-to-player-contacts-v1/${f.pod.id}/${id}.json`).generation = 'e'.repeat(64);

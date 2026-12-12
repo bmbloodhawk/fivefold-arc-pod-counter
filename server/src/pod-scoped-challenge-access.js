@@ -178,12 +178,12 @@ export class PodScopedChallengeAccess {
   }
 
   authorizeFriendly(subject, target, input, invitationBlocks) {
-    if (typeof invitationBlocks?.blocks !== 'function') throw new TypeError('Friendly challenges require organizer block authority.');
+    if (typeof invitationBlocks?.between !== 'function') throw new TypeError('Friendly challenges require organizer block authority.');
     return this.#authorize(subject, target, input, invitationBlocks);
   }
 
   authorizeTrustedRecipient(target, input, invitationBlocks) {
-    if (typeof invitationBlocks?.blocks !== 'function') throw new TypeError('Friendly challenge Updates require organizer block authority.');
+    if (typeof invitationBlocks?.between !== 'function') throw new TypeError('Friendly challenge Updates require organizer block authority.');
     return this.#authorize(undefined, target, input, invitationBlocks, true);
   }
 
@@ -228,7 +228,7 @@ export class PodScopedChallengeAccess {
         const organizer = plan.scope.ownerId;
         if (!accountId || digest(accountId) !== before.recipient.subjectKey
           || await this.accounts.isAccountAvailable(accountId) !== true || await this.accounts.isAccountAvailable(organizer) !== true
-          || await invitationBlocks.blocks(accountId, organizer)) throw missing();
+          || await invitationBlocks.between(accountId, organizer)) throw missing();
       };
       await checkBlock();
       const latest = await observe();

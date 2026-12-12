@@ -125,7 +125,7 @@ export class CommunityInvitationDelivery {
     const owner = source.recipientAccountId;
     if (deliveryHash(owner) !== job.recipientKey) throw storage();
     if (!await this.#authorized(job.podId, source, owner)) return false;
-    if (this.invitationBlocks && await this.invitationBlocks.blocks(owner, source.found.scope.ownerId)) return false;
+    if (await this.invitationBlocks.between(owner, source.found.scope.ownerId)) return false;
     try {
       const prefs = await this.inbox.preferences(owner);
       return isDeepStrictEqual(invitationPreference(prefs, job.podId, slot.memberId, slot.memberEpoch), job.witness);
@@ -147,7 +147,9 @@ export class CommunityInvitationDelivery {
       const observe = async () => {
         try {
           const prepared = await this.prepareOpen(owner, update);
-          await this.finalizeOpen(owner, prepared); return true;
+          await this.finalizeOpen(owner, prepared);
+          // Keep earlier invitations readable, but stop new inbox and device delivery.
+          return !await this.invitationBlocks.between(owner, source.found.scope.ownerId);
         }
         catch (cause) { if (denied(cause) || cause?.code === 'INBOX_NOTICE_UNAVAILABLE') return false; throw cause; }
       };

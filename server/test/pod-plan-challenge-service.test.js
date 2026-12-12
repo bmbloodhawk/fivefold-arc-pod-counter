@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
@@ -47,15 +48,16 @@ async function fixture({ store = new Store(), identityStore = null, invitations 
   for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject });
   const registry = new PodGroupRegistry({ store, now: () => 1000 });
   const inbox = invitations ? new CommunityInboxStore({ store, now: () => 1000 }) : undefined;
-  const invitationDelivery = invitations ? new CommunityInvitationDelivery({ registry, inbox, accountHistory: history, competitions, now: () => 1000 }) : undefined;
-  const service = new PodGroupService({ accountHistory: history, competitions, registry, invitationDelivery });
+  const invitationBlocks = new MeetupInvitationBlocks(history.store);
+  const invitationDelivery = invitations ? new CommunityInvitationDelivery({ registry, inbox, invitationBlocks, accountHistory: history, competitions, now: () => 1000 }) : undefined;
+  const service = new PodGroupService({ accountHistory: history, competitions, registry, invitationDelivery, invitationBlocks });
   const updates = invitations ? new CommunityInboxService({ accountHistory: history, inbox, groups: service, competitions, invitationDelivery }) : undefined;
   const plan = (await service.create('alice', accounts.alice, { podId: pod.id, kind: 'meetup', createRequestId: 'challenge_plan_01', content: meeting })).data.entry;
   const identity = {}; for (const subject of ['alice', 'bob', 'carol']) identity[subject] = await competitions.identity(accounts[subject]);
   const member = async subject => Object.values((await competitions.readScope('pod', pod.id)).members).find(row => row.identityId === identity[subject]);
   const state = (subject, extra = {}) => service.challengeState(subject, accounts[subject], { podId: pod.id, planId: plan.id, planRevision: 1, ...extra });
   const change = (subject, operation, expectedVersion, extra = {}) => service.changeChallenge(subject, accounts[subject], { podId: pod.id, planId: plan.id, planRevision: 1, operation, expectedVersion, requestId: `challenge_${operation}_${expectedVersion}`, ...extra });
-  return { store, history, accounts, competitions, pod, invite, registry, service, plan, member, identity, state, change, inbox, updates };
+  return { store, history, accounts, competitions, pod, invite, registry, service, plan, member, identity, state, change, inbox, updates, invitationBlocks, invitationDelivery };
 }
 
 function attendance(f) {
@@ -509,7 +511,7 @@ test('native lost invitation row acknowledgement recovers once after a recipient
   assert.deepEqual((await request('bob', 'list')).data.data.items, []);
   await f.change('bob', 'interested', 2);
   const store = writer(), inbox = new CommunityInboxStore({ store }), registry = new PodGroupRegistry({ store });
-  const fresh = new CommunityInvitationDelivery({ registry, inbox, accountHistory: f.history, competitions: f.competitions });
+  const fresh = new CommunityInvitationDelivery({ registry, inbox, invitationBlocks: f.invitationBlocks, accountHistory: f.history, competitions: f.competitions });
   await fresh.sweep(); await fresh.sweep();
   const items = (await request('bob', 'list')).data.data.items;
   assert.equal(items.length, 1);
@@ -566,6 +568,28 @@ for (const who of ['alice', 'bob']) test(`private invitation opener rejects ${wh
   assert.equal(retired.data.error.code, 'INBOX_NOTICE_UNAVAILABLE');
 });
 
+test('a host block stops both a committed invitation awaiting delivery and a new direct invitation', async () => {
+  const f = await fixture({ invitations: true }), request = updatesFixture(f);
+  const target = { memberId: (await f.member('bob')).id };
+  assert.equal((await request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: true } })).status, 204);
+  await f.change('bob', 'allow', 0);
+  await f.invitationBlocks.block(f.accounts.alice, f.accounts.bob, 'Bob');
+  await assert.rejects(f.change('alice', 'invite', 1, target), { code: 'GROUP_CONTENT_CONFLICT' });
+  const [blocked] = await f.invitationBlocks.list(f.accounts.alice);
+  await f.invitationBlocks.unblock(f.accounts.alice, blocked.id);
+  const resume = f.invitationDelivery.resume.bind(f.invitationDelivery);
+  f.invitationDelivery.resume = async () => {};
+  await f.change('alice', 'invite', 1, { ...target, requestId: 'new_host_invitation' });
+  f.invitationDelivery.resume = resume;
+  await f.invitationBlocks.block(f.accounts.alice, f.accounts.bob, 'Bob');
+  await f.invitationDelivery.sweep();
+  await assert.rejects(f.change('bob', 'interested', 2), { code: 'GROUP_CONTENT_CONFLICT' });
+  await f.change('bob', 'withdraw', 2);
+  await assert.rejects(f.change('bob', 'allow', 3), { code: 'GROUP_CONTENT_CONFLICT' });
+  assert.deepEqual((await request('bob', 'list')).data.data.items, []);
+  assert.ok([...f.store.values].some(([key, job]) => key.includes('/jobs/inv_') && job.state === 'closed'));
+});
+
 test('an uncommitted invite attempt leaves a fresh authorized send at the same slot version deliverable', async () => {
   const f = await fixture({ invitations: true }), request = updatesFixture(f), bob = await f.member('bob');
   const preference = enabled => request('bob', 'preferences/set', { change: { podId: f.pod.id, privateInvitations: enabled } });
@@ -583,7 +607,7 @@ test('an uncommitted invite attempt leaves a fresh authorized send at the same s
   assert.deepEqual((await f.state('bob')).data.state, 'available');
   assert.equal((await preference(false)).status, 204);
   assert.equal((await preference(true)).status, 204);
-  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.history, competitions: f.competitions });
+  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, invitationBlocks: f.invitationBlocks, accountHistory: f.history, competitions: f.competitions });
   await delivery.sweep();
   const jobs = () => [...f.store.values].filter(([path]) => path.includes('/jobs/inv_')).map(([, job]) => job.state);
   assert.deepEqual(jobs(), ['closed']);
@@ -612,7 +636,7 @@ test('invitation recovery closes uncommitted work when the recipient leaves the 
   const [path] = [...f.store.values.keys()].filter(key => key.includes('/jobs/inv_'));
   assert.equal((await f.store.read(path)).state, 'pending');
   await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
-  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.history, competitions: f.competitions });
+  const delivery = new CommunityInvitationDelivery({ registry: f.registry, inbox: f.inbox, invitationBlocks: f.invitationBlocks, accountHistory: f.history, competitions: f.competitions });
   await delivery.sweep();
   assert.deepEqual(await f.store.read(path), { state: 'closed' });
   assert.deepEqual((await request('bob', 'list')).data.data.items, []);

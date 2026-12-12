@@ -26,6 +26,8 @@ A public game uses the normal attendance records. A guest requests an individual
 
 A player can block directly from a current introduction or Playing Now link. The confirmation refers to the current published revision and never accepts a player ID. A block hides the player and their saved introduction, with shared Pod discussions still visible. Unblocking can restore a previously saved introduction only if the same publication is still current. A withdrawn and republished introduction always needs a fresh Follow.
 
+Blocking works both ways for direct invitations and challenges. A block by either person prevents new invitations, new offers to receive one and new interest. It stops new mention and reply alerts between them, including pending delivery when the block is observed. Existing posts and replies in a shared Pod remain visible. Earlier invitation history is retained, and withdrawal and decline remain available. Neither a block nor an unblock cancels a seat or changes an active Table. Never infer that someone blocked a player from a generic unavailable result.
+
 Playing Now is voluntary. A new status lasts two hours. Renewal replaces the old link, and an exact retry retains its original deadline. Old five-minute records keep their existing expiry. Neither a table connection nor a scheduled event creates a declaration.
 
 ## Optional alerts

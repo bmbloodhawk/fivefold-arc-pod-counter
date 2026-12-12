@@ -1189,11 +1189,15 @@ test('An ambiguous meetup invitation block sends the owner to settings and canno
   const mounted = f.mount({ handle: { ...handle, subscribe: undefined }, challengeContext: { viewerMemberId: 'member_b', members: [] } });
   await mounted.ready;
   viewButton(f.root, 'Private invitation').click(); await settleView();
-  const block = viewButton(f.root, 'Block new meetup invitations');
-  block.focus(); block.click(); await settleView();
+  const block = viewButton(f.root, 'Block this host');
+  block.focus(); block.click();
+  assert.match(f.root.textContent, /Shared Pod discussions stay visible/);
+  viewButton(f.root, 'Cancel block').click();
+  assert.equal(blocks, 0);
+  block.click(); viewButton(f.root, 'Confirm block').click(); await settleView();
   assert.equal(blocked, true);
   const panel = f.root.querySelector('fieldset');
-  assert.match(panel.textContent, /My profile → Settings → Blocked meetup invitations/);
+  assert.match(panel.textContent, /My profile → Settings → Blocked players and game hosts/);
   assert.match(f.document.activeElement.textContent, /Could not confirm/);
   assert.equal(viewButton(panel, 'Retry same invitation update').hidden, true);
   assert.equal(block.hidden, true);
@@ -1206,10 +1210,11 @@ test('An ambiguous meetup invitation block sends the owner to settings and canno
   assert.match(panel.textContent, /You marked yourself interested/);
   viewButton(panel, 'Close invitation').click();
   viewButton(f.root, 'Private invitation').click(); await settleView();
-  viewButton(f.root, 'Block new meetup invitations').click(); await settleView();
+  viewButton(f.root, 'Block this host').click();
+  viewButton(f.root, 'Confirm block').click(); await settleView();
   assert.equal(blocks, 2);
   assert.equal(blocked, true);
-  assert.match(f.root.textContent, /New meetup invitations from this organizer are blocked/);
+  assert.match(f.root.textContent, /Host blocked/);
   mounted.close();
 });
 

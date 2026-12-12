@@ -19,8 +19,9 @@ const scanAfter = value => {
 // Only canonical source creation and the bounded worker call this driver. Reads
 // never repair delivery. Jobs contain routes, not content or account identities.
 export class CommunityReplyDelivery {
-  constructor({ registry, inbox, accountHistory, competitions, now = Date.now, acceptNew = true } = {}) {
-    if (!registry?.store || typeof inbox?.reserveDelivery !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
+  constructor({ registry, inbox, accountHistory, competitions, invitationBlocks, now = Date.now, acceptNew = true } = {}) {
+    this.blocks = invitationBlocks;
+    if (typeof this.blocks?.between !== 'function' || !registry?.store || typeof inbox?.reserveDelivery !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
       || typeof competitions?.identity !== 'function') throw new TypeError('Reply delivery requires the canonical private owners.');
     this.registry = registry; this.store = registry.store; this.inbox = inbox; this.accounts = accountHistory; this.competitions = competitions; this.now = now;
     this.acceptNew = acceptNew;
@@ -33,7 +34,7 @@ export class CommunityReplyDelivery {
       return source;
     } catch (error) { if (definitive(error)) return null; throw error; }
   }
-  async #recipient(route, expectedKey, admission) {
+  async #recipient(route, senderId, expectedKey, admission) {
     try {
       const parent = await this.registry.resolvePublished(route.podId, route.postId);
       if (!parent) return null;
@@ -48,6 +49,7 @@ export class CommunityReplyDelivery {
       if (member.kind !== 'member' || member.status !== 'active') return null;
       if (admission && (identityId !== admission.recipientIdentityId || member.id !== admission.recipientMemberId || revision !== admission.recipientMembershipRevision)) return null;
       if (await this.accounts.isAccountAvailable(accountId) !== true) return null;
+      if (await this.blocks.between(senderId, accountId)) return null;
       return { accountId, recipientKey, identityId, memberId: member.id, revision };
     } catch (error) { if (definitive(error)) return null; throw error; }
   }
@@ -57,7 +59,7 @@ export class CommunityReplyDelivery {
       || source.decision.workId !== job.workId || source.decision.recipientKey !== job.recipientKey
       || source.decision.reservationDigest !== job.reservationDigest || source.decision.noticeId !== noticeFor(job)) return null;
     if (await this.accounts.isAccountAvailable(source.scope.ownerId) !== true) return null;
-    return this.#recipient(job, job.recipientKey, slot.admission);
+    return this.#recipient(job, source.scope.ownerId, job.recipientKey, slot.admission);
   }
   async #close(job, source) { await closeReplyWork(this.store, job.workId, this.inbox, source?.decision ?? undefined); }
   async #job(route, expiresAt) {
@@ -77,7 +79,7 @@ export class CommunityReplyDelivery {
     if (!parent || parent.scope.ownerId === scope.ownerId) return undefined;
     const route = deliveryRoute({ workId: replyWorkId({ podId: scope.podId, replyId: source.placement.id }), podId: scope.podId,
       postId: scope.parentId, replyId: source.placement.id, replyKey: source.placement.key, parentKey: parent.placement.key });
-    const recipient = await this.#recipient(route);
+    const recipient = await this.#recipient(route, scope.ownerId);
     if (!recipient) return undefined;
     const prefs = await this.inbox.preferences(recipient.accountId);
     const pod = prefs.pods[scope.podId];
@@ -91,7 +93,7 @@ export class CommunityReplyDelivery {
     if (job.state !== 'preparing' || this.now() >= job.expiresAt) {
       await this.registry.cancelReplyDelivery(source.scope, route.workId, true); await this.#close({ ...route, ...job }, source); throw aborted();
     }
-    if (!recipient) recipient = await this.#recipient(route, job.recipientKey);
+    if (!recipient) recipient = await this.#recipient(route, source.scope.ownerId, job.recipientKey);
     if (!recipient) { await this.registry.cancelReplyDelivery(source.scope, route.workId); await this.#close(job, source); return undefined; }
     prefs ??= await this.inbox.preferences(recipient.accountId);
     const pod = prefs.pods[route.podId];
@@ -164,7 +166,7 @@ export class CommunityReplyDelivery {
     if (job.state === 'closing' || !source || ['cancelled', 'aborted'].includes(source.decision?.decision)) { await this.#close(job, source); return; }
     if (source.state !== 'published') {
       if (source.decision?.decision !== 'preparing' || source.decision.workId !== id) { await this.#close(job, source); return; }
-      if (this.now() >= job.expiresAt || !await this.#recipient(job, job.recipientKey)) {
+      if (this.now() >= job.expiresAt || !await this.#recipient(job, source.scope.ownerId, job.recipientKey)) {
         await this.registry.cancelReplyDelivery(source.scope, id, true);
         const after = await this.#source(job);
         if (after?.state === 'published') return this.resume(id);

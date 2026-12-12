@@ -327,7 +327,7 @@ test('settled reply conflict keeps a draft and requires a successful authorized 
   const unavailable = new Error('The request could not be refreshed.');
   const recover = Promise.withResolvers();
   const request = { id: 'nearby_request_fixture', role: 'sender', status: 'accepted', mode: 'arrange',
-    recipientLabel: 'Fixture player', revision: 2, replies: [], canReply: true };
+    recipientLabel: 'Fixture player', revision: 2, replies: [], canReply: true, canBlock: true };
   const latest = { ...request, revision: 3, replies: [{ isMine: false, text: 'Their concurrent reply.' }] };
   let reads = 0, generated = 0;
   const view = mountNearbyView({ root, createId: () => 'reply_fixture_' + ++generated, handle: {
@@ -362,6 +362,11 @@ test('settled reply conflict keeps a draft and requires a successful authorized 
   button('Open request').click(); await settle();
   field().value = draft;
   field().dispatchEvent({ type: 'input' });
+  button('Block').click();
+  assert.ok(button('Confirm block'));
+  button('Cancel block').click();
+  assert.equal(root.ownerDocument.activeElement, button('Block'));
+  assert.equal(field().value, draft);
   submit(); await settle();
   const retry = button('Retry same request');
   assert.equal(retry.hidden, false);

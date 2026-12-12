@@ -322,7 +322,7 @@ export class PodGroupService {
             const authorizeInvitation = organizer && operation === 'invite' && this.invitationBlocks
               ? async recipient => {
                   if (await this.competitions.identity(recipient) !== binding.memberIdentity) throw denied();
-                  if (await this.invitationBlocks.blocks(recipient, actor)) {
+                  if (await this.invitationBlocks.between(recipient, actor)) {
                     rejectedPreparedInvitation = Boolean(invitationUpdate);
                     throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
                   }
@@ -333,6 +333,8 @@ export class PodGroupService {
               return prepared;
             } : undefined;
             try {
+              if (!organizer && (operation === 'allow' || operation === 'interested')
+                && await this.invitationBlocks?.between(actor, literalScope.ownerId)) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
               const recipient = !organizer && operation === 'allow' ? actor : undefined;
               if (!change) saved = await this.registry.readPlanParticipant(context, placement);
               else if (prepare || authorizeInvitation) saved = await this.registry.changePlanParticipant(context, placement, recipient, prepare, authorizeInvitation);

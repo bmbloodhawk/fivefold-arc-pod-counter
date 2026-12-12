@@ -230,7 +230,7 @@ export class PodToPlayerChallenges {
       if (await this.registry.assertAccountLifetimesAvailable(actual) !== true) throw corrupt();
     }
     // Self was rejected before this helper (its self key is invalid).
-    if (recipient !== undefined && await this.blocks.blocks(recipient, organizer) !== false) throw missing();
+    if (recipient !== undefined && await this.blocks.between(recipient, organizer) !== false) throw missing();
   }
   async #active(input, options = {}) {
     const thread = options.thread !== undefined;

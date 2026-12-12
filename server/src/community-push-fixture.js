@@ -140,7 +140,9 @@ export function createCommunityPushFixture({ appEnv, enabled, manifest, fixture,
         if (!await eligible()) return false;
         const sourceCurrent = async () => {
           const selected = await groups.selectedReply(pair.providerSubject, owner, route);
-          return selected.targetAccountId === owner && !selected.data.parentRemoved && selected.data.root.isMine === true
+          const reply = await groups.registry.resolvePublished(route.podId, route.replyId, route.parentId);
+          return reply && !await groups.invitationBlocks.between(owner, reply.scope.ownerId)
+            && selected.targetAccountId === owner && !selected.data.parentRemoved && selected.data.root.isMine === true
             && selected.data.entries[0]?.id === notice.replyId && selected.data.entries[0].isMine === false;
         };
         const recipientCurrent = async () => await eligible() && isDeepStrictEqual(await inbox.get(owner, notice.id), notice);

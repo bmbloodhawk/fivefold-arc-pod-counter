@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
@@ -254,7 +255,7 @@ for (const loss of ['account', 'membership']) test(`Game story held source resol
 async function deliveryFixture() {
   const f = await fixture(), { PodGroupService } = await import('../src/pod-group-service.js');
   const inbox = new CommunityInboxStore({ store: f.store, now: () => 1000 });
-  const delivery = new CommunityReplyDelivery({ registry: f.registry, inbox, accountHistory: f.accountHistory, competitions: f.competitions, now: () => 1000 });
+  const delivery = new CommunityReplyDelivery({ invitationBlocks: new MeetupInvitationBlocks(f.accountHistory.store), registry: f.registry, inbox, accountHistory: f.accountHistory, competitions: f.competitions, now: () => 1000 });
   const service = new PodGroupService({ accountHistory: f.accountHistory, competitions: f.competitions, registry: f.registry, replyDelivery: delivery });
   const parent = (await service.createFeed('alice', f.accounts.alice, { podId: f.pod.id, kind: 'post', createRequestId: 'delivery_parent_01', content: { text: 'Parent' } })).data.entry;
   const reply = (request = 'delivery_reply_01', who = 'bob') => service.createFeed(who, f.accounts[who], { podId: f.pod.id, kind: 'comment', parentId: parent.id, createRequestId: request, content: { text: 'Actual reply' } });
@@ -296,7 +297,7 @@ test('quiet delivery acknowledges a published reply with durable pending work an
   f.inbox.materializeDelivery = async (...args) => { if (!failed) { failed = true; throw null; } return original(...args); };
   const saved = await f.reply(); assert.equal(saved.data.entry.content.text, 'Actual reply'); assert.equal(failed, true);
   assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
-  const driver = new CommunityReplyDelivery({ registry: f.registry, inbox: new CommunityInboxStore({ store: f.store }), accountHistory: f.accountHistory, competitions: f.competitions });
+  const driver = new CommunityReplyDelivery({ invitationBlocks: new MeetupInvitationBlocks(f.accountHistory.store), registry: f.registry, inbox: new CommunityInboxStore({ store: f.store }), accountHistory: f.accountHistory, competitions: f.competitions });
   assert.deepEqual(await driver.sweep(), { visited: 1 });
   const rows = (await f.inbox.list(f.accounts.alice)).items; assert.equal(rows.length, 1); assert.equal(rows[0].replyId, saved.data.entry.id);
 });
@@ -328,6 +329,34 @@ test('quiet delivery cancels pending work when parent closure is observed after 
   assert.equal(f.store.values.get(jobPath).state, 'closed'); assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
   assert.equal((await f.registry.inspectReplyDelivery(f.pod.id, saved.data.entry.id, f.parent.id)).state, 'published');
 });
+for (const [owner, other] of [['alice', 'bob'], ['bob', 'alice']]) {
+  test('a block by ' + owner + ' stops a pending reply notice and future alerts without hiding the thread', async () => {
+    const f = await deliveryFixture(), original = f.inbox.materializeDelivery.bind(f.inbox);
+    f.inbox.materializeDelivery = async () => { throw new Error('Delivery interrupted'); };
+    const saved = await f.reply();
+    await new MeetupInvitationBlocks(f.accountHistory.store).block(f.accounts[owner], f.accounts[other], 'Player');
+    f.inbox.materializeDelivery = original;
+    await f.delivery.sweep();
+    const later = await f.reply('delivery_reply_after_block');
+    assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+    for (const result of [saved, later]) {
+      assert.equal((await f.registry.resolvePublished(f.pod.id, result.data.entry.id, f.parent.id)).entry.content.text, 'Actual reply');
+    }
+  });
+}
+
+test('the device recheck drops a reply when the sender has since blocked the recipient', async () => {
+  const f = await deliveryFixture();
+  let recheck;
+  f.inbox.notifyDevice = async (owner, id, eligible, observe) => { recheck = observe; };
+  await f.reply();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(await recheck());
+  await new MeetupInvitationBlocks(f.accountHistory.store).block(f.accounts.bob, f.accounts.alice, 'Alice');
+  assert.equal(await recheck(), null);
+  assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+});
+
 test('quiet delivery pending work is suppressed by Off and re-enable while the canonical reply remains posted', async () => {
   const f = await deliveryFixture(), original = f.inbox.materializeDelivery.bind(f.inbox); let first = true;
   f.inbox.materializeDelivery = async (...args) => { if (first) { first = false; throw new Error('UNKNOWN'); } return original(...args); };
@@ -363,7 +392,7 @@ test('quiet recovery scans remain bounded and a stale worker cannot move the sha
   const update = f.store.update.bind(f.store), entered = deferred(), gate = deferred(); let held = false;
   f.store.update = async (path, change) => { if (!held && path === scan) { held = true; entered.resolve(); await gate.promise; } return update(path, change); };
   const first = f.delivery.sweep(); await entered.promise;
-  const other = new CommunityReplyDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions });
+  const other = new CommunityReplyDelivery({ invitationBlocks: new MeetupInvitationBlocks(f.accountHistory.store), registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions });
   try { await other.sweep(); await other.sweep(); } finally { gate.resolve(); }
   await first; assert.equal(f.store.values.get(scan).after, 'reply_' + (40).toString(16).padStart(64, '0'));
   assert.ok(f.store.pages.filter(page => page.path === 'community-reply-work-v1/jobs.json').every(page => page.limit === 20));
@@ -376,7 +405,7 @@ test('quiet recovery finds owed work beyond forty closed jobs through fresh boun
   for (let n = 1; n <= 41; n++) f.store.values.set('community-reply-work-v1/jobs/reply_' + n.toString(16).padStart(64, '0') + '.json', { schemaVersion: 1, state: 'closed' });
   f.store.pages = [];
   for (let pass = 0; pass < 3; pass++) {
-    const driver = new CommunityReplyDelivery({ registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions }); await driver.sweep();
+    const driver = new CommunityReplyDelivery({ invitationBlocks: new MeetupInvitationBlocks(f.accountHistory.store), registry: f.registry, inbox: f.inbox, accountHistory: f.accountHistory, competitions: f.competitions }); await driver.sweep();
   }
   assert.equal((await f.inbox.list(f.accounts.alice)).items[0].replyId, saved.data.entry.id);
   const pages = f.store.pages.filter(page => page.path === 'community-reply-work-v1/jobs.json'); assert.equal(pages.length, 3); assert.ok(pages.every(page => page.limit === 20));

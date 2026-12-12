@@ -482,12 +482,29 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       selected.blockNotice = node('p', '', 'sr-only');
       selected.blockNotice.setAttribute('role', 'status');
       selected.blockNotice.tabIndex = -1;
-      selected.blockButton = button('Block new meetup invitations', () => {
-        if (!here() || selected.blockButton.hidden) return;
+      const cancelBlock = button('Cancel block', () => {
+        resetBlock(); selected.blockButton.focus();
+      });
+      const resetBlock = () => {
+        selected.blockButton.textContent = 'Block this host';
+        selected.blockNotice.textContent = '';
+        cancelBlock.hidden = true;
+      };
+      selected.blockButton = button('Block this host', () => {
+        if (!here() || selected.blockButton.hidden || action || uncertain || reading) return;
+        if (cancelBlock.hidden) {
+          selected.blockNotice.className = '';
+          selected.blockNotice.textContent = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
+          selected.blockButton.textContent = 'Confirm block';
+          cancelBlock.hidden = false;
+          return;
+        }
+        resetBlock();
         run({ operation: 'blockMeetupInvitations', invitation: selected,
           send: () => handle.blockMeetupInvitations(row.id, { planRevision: row.revision }) });
       });
-      panel.append(selected.blockButton, selected.blockNotice);
+      cancelBlock.hidden = true;
+      panel.append(selected.blockNotice, selected.blockButton, cancelBlock);
     }
     if (!selectedInvitation) panel.append(button('Close invitation', () => {
       if (here() && !reading && !action && !uncertain) {
@@ -1067,7 +1084,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     uiEpoch++;
     if (keepOlderPage) physicalRead.epoch = uiEpoch;
     action = job; controls();
-    if (job.invitation) job.invitation.notice.textContent = job.operation === 'blockMeetupInvitations' ? 'Blocking new meetup invitations…'
+    if (job.invitation) job.invitation.notice.textContent = job.operation === 'blockMeetupInvitations' ? 'Blocking this host…'
       : again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
     if (job.seating) job.seating.notice.textContent = again ? 'Retrying seat update…' : 'Updating seats…';
     if (job.report === reportForm && reportForm) reportForm.notice.textContent = 'Sending report…';
@@ -1099,7 +1116,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       if (job.operation === 'blockMeetupInvitations') {
         if (invitation === job.invitation) invitation.notice.textContent =
-          'New meetup invitations from this organizer are blocked. You can unblock them in My profile → Settings.';
+          'Host blocked. You can unblock them in My profile → Settings → Blocked players and game hosts.';
         return;
       }
       if (job.operation === 'remove') {
@@ -1136,7 +1153,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         const { notice, blockNotice, blockButton } = job.invitation;
         notice.textContent = '';
         blockNotice.className = '';
-        blockNotice.textContent = 'Could not confirm the block. Check My profile → Settings → Blocked meetup invitations. Open this invitation again to start a new block.';
+        blockNotice.textContent = 'Could not confirm the block. Check My profile → Settings → Blocked players and game hosts. Open this invitation again to start a new block.';
         if (doc.activeElement === blockButton) blockNotice.focus({ preventScroll: true });
         blockButton.hidden = true;
         return;

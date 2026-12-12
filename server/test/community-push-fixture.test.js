@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
@@ -99,6 +100,14 @@ test('TEST push uses one owned device, one canonical unread reply, and a private
   assert.deepEqual(sink, [{ device: fixtureDevice, payload: { title: 'Fivefold Arc', body: 'You have an update.' } }]);
   assert.deepEqual(await inbox.get(owner, positive.id), positive);
 
+  const blocks = new MeetupInvitationBlocks(accountHistory.store);
+  for (const [from, to] of [[writer, owner], [owner, writer]]) {
+    const waiting = await notice();
+    await blocks.block(from, to, 'Player');
+    assert.equal(await deliver(waiting), false);
+    await blocks.unblock(from, (await blocks.list(from))[0].id);
+    assert.equal(await deliver(waiting), false);
+  }
   assert.equal(await deliver(await notice('quiet')), false);
   for (const suppression of [undefined, { quiet: true, playing: false }, { quiet: false, playing: true }]) {
     attention = suppression;

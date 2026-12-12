@@ -181,7 +181,7 @@ export class PodPlayerToPodChallenges {
     const { accountId, data } = await this.#run(subject, target, async account => {
       const context = await this.#handoff(account, podId, requestCode);
       const current = await this.#observe(context, account, 'recipient');
-      if (!current.eligible) throw friendlyMissing();
+      if (!current.eligible || await this.blocks.between(account, current.organizer)) throw friendlyMissing();
       return { plan: publicPlan(context.planId, context.planRevision, current.plan.entry.content),
         enabled: current.grant?.enabled === true && current.grant.authority === current.authority, revision: revision(this.#contactState(current)), ...this.#preview(context, current) };
     });
@@ -191,7 +191,7 @@ export class PodPlayerToPodChallenges {
   async #setRequest(subject, target, { podId, requestCode, expectedRevision }, enabled) {
     const { accountId, data: context } = await this.#run(subject, target, async account => {
       const current = await this.#handoff(account, podId, requestCode);
-      if (enabled && await this.blocks.blocks(account, (await this.#plan(current)).scope.ownerId)) throw friendlyMissing();
+      if (enabled && await this.blocks.between(account, (await this.#plan(current)).scope.ownerId)) throw friendlyMissing();
       return current;
     });
     const saved = await this.contact(subject, target, { podId, ...context, enabled, expectedRevision });
@@ -234,13 +234,13 @@ export class PodPlayerToPodChallenges {
       let grant = before.grant;
       if (Object.hasOwn(input, 'enabled')) {
         if (input.expectedRevision !== revision(this.#contactState(before), input.expectedRevision.slice(0, 32))) throw conflict();
-        if (input.enabled && !before.eligible) throw friendlyMissing();
+        if (input.enabled && (!before.eligible || await this.blocks.between(account, before.organizer))) throw friendlyMissing();
         if (input.enabled) {
           await this.registry.registerChallengePolicy(before.contact.recipient);
           await this.registry.bindChallengeContactAccount(before.contact.recipient, account);
         }
         const current = await this.#observe(context, account, 'recipient');
-        if (current.authority !== before.authority) throw friendlyMissing();
+        if (current.authority !== before.authority || input.enabled && await this.blocks.between(account, current.organizer)) throw friendlyMissing();
         if (before.grant?.authority !== before.authority || before.grant?.enabled !== input.enabled) {
           if (before.grant || input.enabled) {
             const generation = digest([nonce()]);
@@ -265,7 +265,7 @@ export class PodPlayerToPodChallenges {
     if (!admitted(before)) throw friendlyMissing();
     const recipient = await this.registry.challengeContactAccount(before.contact.recipient);
     if (!recipient || digest(recipient) !== before.contact.recipient.subjectKey || await this.accounts.isAccountAvailable(recipient) !== true
-      || await this.accounts.isAccountAvailable(before.organizer) !== true || await this.blocks.blocks(recipient, before.organizer)) throw friendlyMissing();
+      || await this.accounts.isAccountAvailable(before.organizer) !== true || await this.blocks.between(recipient, before.organizer)) throw friendlyMissing();
     const after = await this.#observe(context, account, role);
     const witness = digest(this.#contactState(after));
     if (!admitted(after) || after.authority !== before.authority || after.grant.generation !== before.grant.generation

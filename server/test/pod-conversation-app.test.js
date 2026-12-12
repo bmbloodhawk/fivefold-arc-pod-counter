@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import test from 'node:test';
@@ -493,6 +494,16 @@ test('a reply preference change does not erase a concurrently published and visi
   assert.equal((await winner).status, 201);
 });
 
+async function whileBlocked(f, owner, other, check) {
+  const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+  await blocks.block(owner, other, 'Player');
+  try { await check(); }
+  finally {
+    const [block] = await blocks.list(owner);
+    await blocks.unblock(owner, block.id);
+  }
+}
+
 test('Quiet Pod mentions freeze the opt-in and reopen the exact private post after a lost delivery acknowledgement', { timeout: 45000 }, async t => {
   const f = await fixture(t);
   const options = { appEnv: 'test', competitions: f.competitionEraser, podFeedEnabled: true, communityUpdatesEnabled: true };
@@ -520,6 +531,18 @@ test('Quiet Pod mentions freeze the opt-in and reopen the exact private post aft
   assert.equal((await updates(active, 'preferences')).data.data.preferences.pods[f.pod].mentions, true);
   assert.equal((await send(active, before)).status, 201);
   assert.deepEqual(await items(active, 'list'), []);
+
+  for (const [owner, other] of [[f.alice, f.bob], [f.bob, f.alice]]) {
+    const message = build(randomUUID());
+    await whileBlocked(f, owner, other, async () => {
+      const post = await send(active, message);
+      assert.equal(post.status, 201);
+      assert.equal((await f.registry.resolvePublished(f.pod, post.data.data.entry.id)).entry.content.text, message.content.text);
+      assert.equal(await f.competitionStore.read(`community-mention-work-v1/jobs/${post.data.data.entry.id}.json`), null);
+    });
+    assert.equal((await send(active, message)).status, 201);
+    assert.deepEqual(await items(active, 'list'), []);
+  }
 
   const fetchBefore = f.ledger.fetch;
   let lost = false;
@@ -1867,6 +1890,9 @@ test('same-Pod friendly challenge confines replies, decline and export to the tw
   assert.equal((await pendingRead).status, 404);
   const afterRejoin = await contact({});
   assert.equal((await contact({ enabled: true, expectedRevision: afterRejoin.data.data.revision })).status, 200);
+  await whileBlocked(f, f.alice, f.bob, async () => {
+    assert.equal((await challenge('create', 'alice', { ...source, requestId: 'friendly_host_block' })).status, 404);
+  });
   const third = await challenge('create', 'alice', { ...source, requestId: 'friendly_third_challenge' });
   assert.equal(third.status, 201);
   const revised = await http(conversation(f.pod, 'entries/' + planId), { method: 'PATCH', input: {
@@ -2192,6 +2218,9 @@ test('mounted player-to-Pod challenge keeps the survivor export until either Pod
   const first = await cross(receiving, 'contact', 'carol', consent);
   assert.equal(first.status, 200, JSON.stringify(first.data));
   assert.equal(first.data.data.enabled, false);
+  await whileBlocked(f, f.alice, carol, async () => {
+    assert.equal((await cross(receiving, 'contact', 'carol', { ...consent, enabled: true, expectedRevision: first.data.data.revision })).status, 404);
+  });
   const granted = await cross(receiving, 'contact', 'carol', { ...consent, enabled: true, expectedRevision: first.data.data.revision });
   assert.equal(granted.status, 200, JSON.stringify(granted.data));
   assert.equal(granted.data.data.enabled, true);
@@ -2200,6 +2229,9 @@ test('mounted player-to-Pod challenge keeps the survivor export until either Pod
   const id = created.data.data.id, sourcePointer = { sourcePodId: f.pod };
   assert.equal((await cross(f.pod, 'create', 'alice', create)).data.data.id, id);
   assert.deepEqual((await cross(receiving, 'pending', 'carol')).data.data.items.map(item => item.id), [id]);
+  await whileBlocked(f, f.alice, carol, async () => {
+    assert.equal((await cross(receiving, id + '/open', 'carol', sourcePointer)).status, 404);
+  });
   const opened = await cross(receiving, id + '/open', 'carol', sourcePointer);
   assert.equal(opened.status, 200, JSON.stringify(opened.data));
   assert.deepEqual(opened.data.data.plan.content, { title: 'Shared date', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' });
@@ -2370,6 +2402,9 @@ test('synthetic Pod-to-Pod handoff keeps representation distinct from personal c
   assert.notEqual(requestCode, old.data.data.requestCode);
   assert.equal((await cross(receiver, 'review-request', 'carol', { requestCode: old.data.data.requestCode })).status, 400);
   assert.equal((await personal(receiver, 'review-request', 'carol', { requestCode })).status, 400);
+  await whileBlocked(f, f.alice, carol, async () => {
+    assert.equal((await cross(receiver, 'review-request', 'carol', { requestCode })).status, 404);
+  });
   const reviewed = await cross(receiver, 'review-request', 'carol', { requestCode });
   assert.equal(reviewed.status, 200, JSON.stringify(reviewed.data));
   assert.deepEqual(reviewed.data.data.plan.content, { title: 'Pod match', startsAt: 1900000000000, timeZone: 'UTC', status: 'scheduled' });
