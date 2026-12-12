@@ -90,6 +90,7 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     return sessions.get(value);
   };
   const context = createContext({
+    gameAlerts: { reconnect() {} },
     awardProfileEpoch: 0, editingDeckId: 'deck_A', deckCommanderColors: [['R'], ['G']],
     deckCommanderName: element('Private Commander A'), deckCommanderNameTwo: element('Private Partner A'),
     deckCommanderNameTwoField: element(), deckName: element('Private A deck'), deckNotes: element('PRIVATE_A_NOTES'),

@@ -99,6 +99,9 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
       const saved = await handle.setPush(!!registration, pushDevice.generation, registration);
       if (!live()) return;
       pushDevice = saved;
+      // Recheck any game in this browser without sharing account or subscription data.
+      win.dispatchEvent?.(new Event('community-device-changed'));
+      try { win.localStorage.setItem('fivefold-arc:alert-change', win.crypto.randomUUID()); } catch { /* Storage may be disabled. */ }
       status.textContent = saved.enabled ? 'Device alerts saved.' : 'Device alerts are off.';
     } catch (cause) {
       if (cause?.code !== 'UPDATES_PUSH_CHANGED') throw cause;
@@ -109,7 +112,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   }
   function deviceChoices() {
     const group = node('fieldset'), choices = []; group.className = 'community-update-pod community-device-alerts';
-    group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” Your Pod settings and mutes still apply.'));
+    group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” Alerts pause during games on this device and while you share Playing Now. You can still read Updates.'));
     if (pushDevice.enabled) group.append(node('p', 'Alerts are on for one device. Saving here replaces the previous device.'));
     const unmuted = [...podNames.keys()].map(id => preferences.pods[id] ?? {}).filter(pod => !pod.muted);
     const eligible = new Set();

@@ -14,7 +14,8 @@ import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
 import { createCompetitionHub } from './competition-ui.js?v=50';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=23';
+import { createGameAlertPause } from './game-alert-pause.mjs?v=1';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=24';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=9';
@@ -33,8 +34,8 @@ import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlay
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=10';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=4';
-import { mountPlayingNow } from './playing-now-view.mjs?v=6';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=37';
+import { mountPlayingNow } from './playing-now-view.mjs?v=7';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=38';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=27';
 import { mountPodGroupView } from './pod-group-view.mjs?v=46';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
@@ -123,6 +124,15 @@ const privateChallengeOptions = {
   getAccountAccess: currentPersonalAccess, isAccountAccessCurrent: isPersonalLeaseCurrent,
   getAccountToken: personalAccountToken, fetchImpl: (path, init) => fetch(path, init),
 };
+const gameAlerts = createGameAlertPause({
+  openDevice: () => createCommunityInboxRequest(privateChallengeOptions).openDevice(),
+  getAccess: currentPersonalAccess,
+  getSubscription: async () => (await globalThis.navigator?.serviceWorker?.getRegistration?.())?.pushManager?.getSubscription(),
+  crypto: globalThis.crypto, timers: window, tab: () => window.sessionStorage,
+});
+window.addEventListener('online', () => gameAlerts.reconnect());
+window.addEventListener('community-device-changed', () => gameAlerts.reconnect());
+window.addEventListener('storage', event => { if (event.key === 'fivefold-arc:alert-change') gameAlerts.reconnect(); });
 const privateChallengeRequests = createPrivateChallengeRequest(privateChallengeOptions);
 const nearbyRequests = createNearbyRequest(privateChallengeOptions);
 const introductionRequests = createPublicIntroductionRequest(privateChallengeOptions);
@@ -587,6 +597,7 @@ function applyAccountObservation(state) {
     homeSignOutButton.disabled = !homeAccountSignedIn; homeSignOutButton.textContent = 'Sign out';
   }
   discoveredTarget = target; renderAccountRecovery();
+  if (target) gameAlerts.reconnect();
 }
 async function discoverPersonalAccount({ restore = false, session, fresh = false } = {}) {
   const epoch = accountHostEpoch;
@@ -2212,6 +2223,7 @@ function openMyProfile() {
 function tableViewForState() { if (state?.lifecycle?.status === 'intermission' || (state?.lifecycle?.status === 'complete' && tournamentTableFlow(state, tournamentTableContext)?.finished)) return dom.intermission; return state?.turn?.gameStarted ? dom.game : dom.lobby; }
 function syncGameWakeLock() {
   const active = Boolean(!appearancePreviewMode && !dom.game.hidden && state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing');
+  gameAlerts.update(active);
   const supported = gameWakeLock.supported;
   const label = keepScreenAwake ? ': on' : ': off';
   dom.toggleScreenAwakeButton.hidden = !active;

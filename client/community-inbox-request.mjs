@@ -109,37 +109,41 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
     }
   }
   return {
-    open(input = {}) {
-      retire(active); const state = { controller: new AbortController(), lease: null, notices: new Map() }; active = state;
-      const opened = (async () => {
-        try {
-          const page = pageInput(input), lease = getAccountAccess();
-          if (lease?.status !== 'authorized' || !targetId(lease.targetAccountId) || typeof lease.uid !== 'string' || !lease.uid
-            || !lease.sessionKey || typeof lease.sessionKey !== 'object'
-            || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(Number.isSafeInteger)) throw new UpdatesError('UPDATES_AUTH');
-          Object.assign(state, { lease, target: lease.targetAccountId, uid: lease.uid, sessionKey: lease.sessionKey,
-            hostEpoch: lease.hostEpoch, profileEpoch: lease.profileEpoch, viewGeneration: lease.viewGeneration });
-          return await send(state, 'list', page);
-        } catch (cause) { if (cause instanceof UpdatesError) throw cause; retire(state); throw new UpdatesError('UPDATES_UNAVAILABLE'); }
-      })();
-      return { opened, isCurrent: () => current(state), close: () => retire(state),
-        pinnedLease() { check(state); return state.lease; },
-        async preferences() { check(state); return send(state, 'preferences', {}); },
-        async pushState() { return send(state, 'push/state', {}); },
-        async setPush(enabled, expectedGeneration, registration) {
-          if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw invalid();
-          return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration, ...(enabled && registration ? { registration } : {}) });
-        },
-        async markAllRead() { check(state); return send(state, 'read-all', {}); },
-        async setPreferences(input) { const change = captureCommunityInboxPreferenceChange(input); check(state); return send(state, 'preferences/set', { change }); },
-        async openNotice(id) {
-          check(state); if (!state.notices.has(id)) throw invalid(); return send(state, 'open', { noticeId: id });
-        },
-        async history(input = {}) { const page = pageInput(input); check(state); return send(state, 'list', page); },
-        async markRead(id) {
-          if (typeof id !== 'string' || !/^notice_[a-f0-9]{64}$/.test(id)) throw invalid();
-          check(state); return send(state, 'read', { noticeId: id });
-        } };
-    },
+    open(input = {}) { return start(input, false); },
+    openDevice() { return start({}, true); },
   };
+  function start(input, deviceOnly) {
+    retire(active); const state = { controller: new AbortController(), lease: null, notices: new Map() }; active = state;
+    const opened = (async () => {
+      try {
+        const page = pageInput(input), lease = getAccountAccess();
+        if (lease?.status !== 'authorized' || !targetId(lease.targetAccountId) || typeof lease.uid !== 'string' || !lease.uid
+          || !lease.sessionKey || typeof lease.sessionKey !== 'object'
+          || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(Number.isSafeInteger)) throw new UpdatesError('UPDATES_AUTH');
+        Object.assign(state, { lease, target: lease.targetAccountId, uid: lease.uid, sessionKey: lease.sessionKey,
+          hostEpoch: lease.hostEpoch, profileEpoch: lease.profileEpoch, viewGeneration: lease.viewGeneration });
+        return deviceOnly ? await send(state, 'push/state', {}) : await send(state, 'list', page);
+      } catch (cause) { if (cause instanceof UpdatesError) throw cause; retire(state); throw new UpdatesError('UPDATES_UNAVAILABLE'); }
+    })();
+    if (deviceOnly) return { opened, close: () => retire(state),
+      quiet: (expectedGeneration, pause) => send(state, 'push/quiet', { expectedGeneration, pause }) };
+    return { opened, isCurrent: () => current(state), close: () => retire(state),
+      pinnedLease() { check(state); return state.lease; },
+      async preferences() { check(state); return send(state, 'preferences', {}); },
+      async pushState() { return send(state, 'push/state', {}); },
+      async setPush(enabled, expectedGeneration, registration) {
+        if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw invalid();
+        return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration, ...(enabled && registration ? { registration } : {}) });
+      },
+      async markAllRead() { check(state); return send(state, 'read-all', {}); },
+      async setPreferences(input) { const change = captureCommunityInboxPreferenceChange(input); check(state); return send(state, 'preferences/set', { change }); },
+      async openNotice(id) {
+        check(state); if (!state.notices.has(id)) throw invalid(); return send(state, 'open', { noticeId: id });
+      },
+      async history(input = {}) { const page = pageInput(input); check(state); return send(state, 'list', page); },
+      async markRead(id) {
+        if (typeof id !== 'string' || !/^notice_[a-f0-9]{64}$/.test(id)) throw invalid();
+        check(state); return send(state, 'read', { noticeId: id });
+      } };
+  }
 }

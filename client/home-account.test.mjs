@@ -29,6 +29,7 @@ function accountFixture(t, providerSignOut = async () => {}) {
   const storage = { get length() { return records.size; }, key: index => [...records.keys()][index] ?? null,
     getItem: key => records.get(key) ?? null, setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
   const context = createContext({
+    gameAlerts: { reconnect() {} },
     accountSignedInStatus: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     signInButton: element(), myGamesButton: element(), myDecksButton: element(), signOutButton: element(),
     myGamesStatus: element(), myGamesContent: element(), exportAccountButton: element(), deleteAccountButton: element(),

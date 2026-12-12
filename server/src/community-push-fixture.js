@@ -168,7 +168,7 @@ const reject = (status, code) => reply(status, { error: { code, message: 'Device
 
 export async function communityPushFixtureRoute({ req, url, service, verifySubject, admit, readBody }) {
   const operation = url.pathname.slice(prefix.length + 1);
-  if (!service || req.method !== 'POST' || req.url !== prefix + '/' + operation || !['state', 'enable', 'disable'].includes(operation)) {
+  if (!service || req.method !== 'POST' || req.url !== prefix + '/' + operation || !['state', 'enable', 'disable'].includes(operation) && !(service.web && operation === 'quiet')) {
     return reject(404, 'INBOX_PUSH_DISABLED');
   }
   if (!/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(String(req.headers['content-type'] ?? ''))) {
@@ -180,10 +180,11 @@ export async function communityPushFixtureRoute({ req, url, service, verifySubje
     if (!service.allowsSubject(subject)) return reject(403, 'INBOX_PUSH_FORBIDDEN');
     if (await admit({ req, subject, operation: operation === 'state' ? 'history' : 'markRead' }) !== true) return reject(429, 'INBOX_PUSH_RATE_LIMIT');
     const enrollment = service.web && operation === 'enable';
+    const quiet = operation === 'quiet';
     const input = await readBody(enrollment ? 3072 : 1024);
-    if (!exact(input, ['targetAccountId', ...(operation === 'state' ? [] : ['expectedGeneration']), ...(enrollment ? ['registration'] : [])]) || !accountId(input.targetAccountId)
+    if (!exact(input, ['targetAccountId', ...(operation === 'state' ? [] : ['expectedGeneration']), ...(enrollment ? ['registration'] : quiet ? ['pause'] : [])]) || !accountId(input.targetAccountId)
       || operation !== 'state' && !generation(input.expectedGeneration)) return reject(400, 'INBOX_PUSH_INPUT');
-    return reply(200, await service.device(subject, input.targetAccountId, operation, input.expectedGeneration, input.registration));
+    return reply(200, await service.device(subject, input.targetAccountId, operation, input.expectedGeneration, quiet ? input.pause : input.registration));
   } catch (cause) {
     if (cause?.status === 401) return reject(401, 'ACCOUNT_AUTH_REQUIRED');
     if ([400, 403, 409, 413].includes(cause?.status)) return reject(cause.status, cause.code);

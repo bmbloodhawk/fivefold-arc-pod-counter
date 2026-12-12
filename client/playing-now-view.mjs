@@ -43,7 +43,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   const actions = node('div');
   actions.className = 'nearby-actions';
   actions.append(start, withdraw, refresh, block, cancel, retry, discard);
-  if (own) panel.append(node('p', 'Share for two hours with signed-in testers who have the link. No name or location is shown. Renew to replace the link or stop at any time.'));
+  if (own) panel.append(node('p', 'Share for two hours with signed-in testers who have the link. No name or location is shown. Renew to replace the link or stop at any time. Device alerts pause while this status is active. You can still read Updates.'));
   panel.append(status, expiry, share, actions);
 
   const remaining = () => deadline === null ? 0 : deadline - clock.performance.now();

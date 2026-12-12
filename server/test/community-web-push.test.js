@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { communityPushFixtureRoute } from '../src/community-push-fixture.js';
 import { PlayingNow, capturePlayingNowChange } from '../src/playing-now.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -110,4 +112,94 @@ test('active playing and delayed reservations cannot interrupt with stale device
   for (const row of [delayed, next]) inbox.alertReply(owner, row.id, { ...row, admission }, async () => true);
   await new Promise(setImmediate); await Promise.all(jobs);
   assert.deepEqual(sent, [[endpoint]]);
+});
+
+const pauseFor = (paused = true, id = randomUUID()) => ({
+  id, paused, subscription: createHash('sha256').update(endpoint).digest('hex'),
+});
+async function enrolled() {
+  const fixture = await setup();
+  const { owner, device, inbox, service, tick } = fixture;
+  await device('enable', 0, { endpoint, categories });
+  const reply = () => inbox.append(owner, { kind: 'pod-reply', attention: 'quiet', podId, postId: post(1),
+    replyId: 'comment_' + String(tick()).padStart(64, '0') });
+  const notify = (row, check = async () => true) => service.notify(owner, row.id, () => true, check);
+  return { ...fixture, reply, notify };
+}
+
+test('each game pauses only this device and releasing one tab leaves other games quiet', async () => {
+  const { owner, device, devices, reply, notify, sent, tick, inbox } = await enrolled();
+  const first = pauseFor(), other = pauseFor();
+  const before = await devices.export(owner);
+  tick(); await device('quiet', 1, first);
+  await device('quiet', 1, other);
+  const missed = await reply();
+  await notify(missed);
+  await device('quiet', 1, pauseFor(false, first.id));
+  await notify(await reply());
+  tick(); await device('quiet', 1, pauseFor(false, other.id));
+  await notify(missed);
+  assert.deepEqual(await inbox.get(owner, missed.id), missed);
+  assert.deepEqual(await devices.export(owner), before);
+  assert.deepEqual(sent, []);
+  await notify(await reply());
+  assert.deepEqual(sent, [[endpoint]]);
+});
+
+test('a pause arriving during the final source check wins and a crashed tab eventually expires', async () => {
+  const { device, reply, notify, sent, tick } = await enrolled();
+  const pause = pauseFor();
+  let checks = 0;
+  await notify(await reply(), async () => {
+    if (++checks === 2) await device('quiet', 1, pause);
+    return true;
+  });
+  assert.equal(checks, 2);
+  tick(3600000); await device('quiet', 1, pause);
+  tick(3600000); await notify(await reply());
+  tick(3599990); const held = await reply();
+  tick(20); await notify(held);
+  assert.deepEqual(sent, []);
+  await notify(await reply());
+  assert.deepEqual(sent, [[endpoint]]);
+});
+
+test('category changes retain the game pause, device replacement and erasure discard it', async () => {
+  const { device, devices, owner, tick, reply, notify, sent } = await enrolled();
+  const pause = pauseFor();
+  await device('quiet', 1, pause);
+  tick(); await device('enable', 1, { endpoint, categories: ['pod-reply'] });
+  await assert.rejects(device('quiet', 1, pauseFor(false, pause.id)), { status: 409 });
+  await notify(await reply()); assert.deepEqual(sent, []);
+  tick(); await device('enable', 2, { endpoint: endpoint + 'new', categories });
+  await assert.rejects(device('quiet', 3, pause), { status: 409 });
+  await notify(await reply()); assert.deepEqual(sent, [[endpoint + 'new']]);
+  await device('disable', 3);
+  await assert.rejects(device('quiet', 4, pause));
+  await devices.erase(owner);
+  await assert.rejects(device('quiet', 4, pause));
+  assert.deepEqual(await devices.read(owner), { state: 'closed' });
+});
+
+test('only the enrolled account and current subscription can pause alerts through the web route', async () => {
+  const { owner, service, device, tick } = await enrolled();
+  const path = '/api/community/updates/push/quiet';
+  const req = { url: path, method: 'POST', headers: { 'content-type': 'application/json' } };
+  const body = { targetAccountId: owner, expectedGeneration: 1, pause: pauseFor() };
+  let verified = 0;
+  const run = options => communityPushFixtureRoute({ req, url: new URL(path, 'https://example.test'), service,
+    verifySubject: async () => { verified++; return 'alice'; }, admit: async () => true, readBody: async () => body, ...options });
+  assert.equal((await run({ service: { web: false } })).status, 404);
+  assert.equal(verified, 0);
+  assert.equal((await run({ verifySubject: async () => 'other' })).status, 403);
+  assert.notEqual((await run({ readBody: async () => ({ ...body, targetAccountId: 'acct_other' }) })).status, 200);
+  for (const patch of [{ id: 'game' }, { paused: 1 }, { table: 'extra' }, { subscription: endpoint }]) {
+    assert.equal((await run({ readBody: async () => ({ ...body, pause: { ...body.pause, ...patch } }) })).status, 400);
+  }
+  const saved = await run();
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.data.data, await device('state'));
+  for (let i = 0; i < 7; i++) await device('quiet', 1, pauseFor());
+  await assert.rejects(device('quiet', 1, pauseFor()), { status: 409 });
+  tick(7200001); await device('quiet', 1, pauseFor());
 });

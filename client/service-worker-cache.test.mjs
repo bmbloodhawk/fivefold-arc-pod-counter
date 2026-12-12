@@ -259,3 +259,15 @@ test('a restarted worker rediscovers its complete shell without network or a new
   assert.equal((await restarted.get('/connection-state.js?v=1')).status, 200);
   assert.deepEqual(await restarted.caches.keys(), [currentName]);
 });
+
+test('every delivered push displays a silent generic notification even in an open tab', async () => {
+  const handlers = new Map(), shown = [];
+  const self = { location: new URL(origin), addEventListener: (type, fn) => handlers.set(type, fn),
+    clients: { matchAll: async () => [{ visibilityState: 'visible' }] },
+    registration: { scope: origin, showNotification: async (...args) => shown.push(JSON.parse(JSON.stringify(args))) } };
+  vm.runInNewContext(source, { self, URL });
+  let pending;
+  handlers.get('push')({ data: { text: () => 'private' }, waitUntil: p => { pending = p; } });
+  await pending;
+  assert.deepEqual(shown, [['Fivefold Arc', { body: 'You have an update.', silent: true, tag: 'community-updates' }]]);
+});

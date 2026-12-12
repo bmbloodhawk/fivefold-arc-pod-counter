@@ -19,12 +19,22 @@ const validKinds = values => Array.isArray(values) && values.length >= 1 && valu
 export const validPushEndpoint = value => typeof value === 'string' && value.length <= 1536
   && /^https:\/\/(?:fcm\.googleapis\.com\/(?:fcm\/send|wp)|updates\.push\.services\.mozilla\.com\/wpush\/v[12]|web\.push\.apple\.com)\/[a-zA-Z0-9_:=.-]{16,1400}$/.test(value);
 
+// Pauses belong to this device generation. A crashed tab cannot mute it forever.
+const pauseMs = 2 * 60 * 60 * 1000;
+const pauseId = id => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
+const quietFor = (point, createdAt) => createdAt <= Math.max(point.changedAt, point.quietThrough ?? 0)
+  || Object.values(point.pauses ?? {}).some(until => createdAt <= until);
+
 function decode(row) {
   if (row === null || isDeepStrictEqual(row, terminal)) return row;
   const claims = row?.claims ?? {};
   if (!exact(row, ['state', 'generation', 'changedAt', ...(row?.endpoint !== undefined ? ['endpoint', 'categories'] : []),
-    ...(row?.claims !== undefined ? ['claims'] : [])]) || row.state !== 'active' || !version(row.generation) || !version(row.changedAt)
+    ...(row?.claims !== undefined ? ['claims'] : []), ...(row?.pauses !== undefined ? ['pauses'] : []),
+    ...(row?.quietThrough !== undefined ? ['quietThrough'] : [])]) || row.state !== 'active' || !version(row.generation) || !version(row.changedAt)
     || row.endpoint !== undefined && (!validPushEndpoint(row.endpoint) || !validKinds(row.categories))
+    || row.quietThrough !== undefined && (!row.endpoint || !version(row.quietThrough))
+    || row.pauses !== undefined && (!row.endpoint || !row.pauses || typeof row.pauses !== 'object' || Array.isArray(row.pauses)
+      || Object.keys(row.pauses).length > 8 || Object.entries(row.pauses).some(([id, until]) => !pauseId(id) || !version(until)))
     || !claims || Array.isArray(claims) || typeof claims !== 'object' || Object.keys(claims).length > 24
     || Object.entries(claims).some(([id, record]) => !/^notice_[a-f0-9]{64}$/.test(id)
       || !exact(record, ['time', 'token']) || !version(record.time) || typeof record.token !== 'string')) throw fail('UNAVAILABLE', 503);
@@ -54,17 +64,41 @@ export class CommunityWebPushDevices {
       if (current === generation + 1 && point.endpoint === registration?.endpoint
         && isDeepStrictEqual(point.categories, registration?.categories)) return raw;
       if (generation !== current || !version(current + 1)) throw fail('CONFLICT', 409);
-      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration };
+      const retained = registration && point?.endpoint === registration.endpoint && point.pauses ? { pauses: point.pauses } : {};
+      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration, ...retained };
     }, { beforeWrite: confirm }));
     if (saved?.generation !== generation + 1 || saved.endpoint !== registration?.endpoint
       || !isDeepStrictEqual(saved.categories, registration?.categories)) throw fail('CONFLICT', 409);
+    return saved;
+  }
+  async quiet(owner, generation, input, confirm) {
+    if (!exact(input, ['id', 'subscription', 'paused']) || !pauseId(input.id) || typeof input.paused !== 'boolean'
+      || typeof input.subscription !== 'string' || !/^[a-f0-9]{64}$/.test(input.subscription)) throw fail('INPUT', 400);
+    const { id, paused, subscription } = input;
+    const matches = row => row?.endpoint && row.generation === generation
+      && createHash('sha256').update(row.endpoint).digest('hex') === subscription;
+    const now = this.now();
+    const saved = decode(await this.store.update(path(owner), raw => {
+      const point = decode(raw);
+      if (!matches(point)) throw fail('CONFLICT', 409);
+      if (!paused && !point.pauses?.[id]) return raw;
+      const pauses = Object.fromEntries(Object.entries(point.pauses ?? {}).filter(([, until]) => until > now));
+      if (paused) pauses[id] = now + pauseMs;
+      else delete pauses[id];
+      if (Object.keys(pauses).length > 8) throw fail('CONFLICT', 409);
+      const next = { ...point, quietThrough: Math.max(now, point.quietThrough ?? 0) };
+      if (Object.keys(pauses).length) next.pauses = pauses;
+      else delete next.pauses;
+      return next;
+    }, { beforeWrite: confirm }));
+    if (!matches(saved) || Boolean(saved.pauses?.[id]) !== paused) throw fail('CONFLICT', 409);
     return saved;
   }
   async claim(owner, point, notice) {
     const now = this.now(), token = randomUUID();
     const saved = decode(await this.store.update(path(owner), raw => {
       const current = decode(raw);
-      if (current?.generation !== point.generation || current.endpoint !== point.endpoint || current.claims?.[notice.id]) return raw;
+      if (current?.generation !== point.generation || current.endpoint !== point.endpoint || quietFor(current, notice.createdAt) || current.claims?.[notice.id]) return raw;
       const claims = Object.fromEntries(Object.entries(current.claims ?? {}).filter(([, entry]) => entry.time > now - 60000));
       if (Object.keys(claims).length >= 24) return raw;
       claims[notice.id] = { time: now, token };
@@ -93,6 +127,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
           || !validPushEndpoint(registration.endpoint) || !validKinds(registration.categories))) throw fail('INPUT', 400);
         const confirm = async () => { if (!await available(owner)) throw fail('CONFLICT', 409); };
         const point = operation === 'state' ? await devices.read(owner)
+          : operation === 'quiet' ? await devices.quiet(owner, generation, registration, confirm)
           : await devices.change(owner, generation, operation === 'enable' ? registration : null, confirm);
         if (point?.state === 'closed') throw fail('CLOSED', 409);
         return { ...summary(point), publicKey: transport.publicKey };
@@ -108,7 +143,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const notice = await inbox.get(owner, id);
       const fresh = () => notice && notice.createdAt > point.changedAt && notice.createdAt <= devices.now()
         && devices.now() - notice.createdAt < 60000;
-      if (!fresh() || notice.read || !point.categories.includes(notice.kind)) return;
+      if (!fresh() || quietFor(point, notice.createdAt) || notice.read || !point.categories.includes(notice.kind)) return;
       const valid = async () => await available(owner) && await observe() && eligible(await inbox.preferences(owner))
         && !playingNowActive(await playing.read(playingNowIdFor(owner)), devices.now())
         && isDeepStrictEqual(notice, await inbox.get(owner, id));
@@ -116,7 +151,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const claim = await devices.claim(owner, point, notice);
       if (!claim || !await valid()) return;
       const current = await devices.read(owner);
-      if (!fresh() || current?.generation !== point.generation || current.claims?.[id]?.token !== claim) return;
+      if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt) || current.claims?.[id]?.token !== claim) return;
       try { await transport.send(current.endpoint); }
       catch (error) {
         if ([404, 410].includes(error?.statusCode)) await devices.change(owner, point.generation, null);

@@ -108,6 +108,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     registration: { hasCapturedSession: () => false, retire() {} },
     document: { createElement: () => element() },
     clears: 0, resetAwardProfile() { context.awardProfileEpoch++; }, clearPrivateDeckState() { context.clears++; }, clearAccountAppearance() {},
+    gameAlerts: { reconnect() {} },
     renderHomeAccount(value) { context.homeAccountSignedIn = value; }, applyAccountPreferences() {}, loadSetupDecks: async () => {},
     competitionHub: { authChanged() {} }, showView() {}, showJoinStep() {}, retireAccountExport() {},
     window: { confirm() { order.push('confirm'); return confirm; } },
@@ -305,10 +306,13 @@ test('completed profile sign-in does not hide a later real session loss', async 
 for (const observerFirst of [false, true]) test(`fresh sign-in discovers the current credential with observer first=${observerFirst}`, async t => {
   const f = await mounted(t, { guest: true }), accountId = await f.history.ensureAccount('owner');
   await f.context.restoreSavedAccountSession(); assert.equal(f.context.currentPersonalAccess().status, 'guest');
+  const restored = [];
+  f.context.gameAlerts.reconnect = () => restored.push(f.context.currentPersonalAccess().targetAccountId);
   f.setCredential(); if (observerFirst) f.notifyUser();
   const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
   await f.context.finishAccountSignIn(session);
   if (!observerFirst) f.notifyUser();
+  assert.deepEqual(restored, [accountId]);
   assert.equal(f.context.currentPersonalAccess().status, 'authorized');
   assert.equal(f.context.currentPersonalAccess().targetAccountId, accountId); assert.equal(f.context.myGamesDialog.open, false);
   assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context', '/api/account/preferences']);
