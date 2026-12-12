@@ -4,7 +4,7 @@ const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
 const invalid = (status, code) => reply(status, { error: { code, message: 'The public meetup card is unavailable.' } });
 const statusByCode = {
-  GROUP_CONTENT_LIMIT: 409, COME_PLAY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
+  GROUP_CONTENT_CONFLICT: 409, GROUP_CONTENT_LIMIT: 409, COME_PLAY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
   ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
   COME_PLAY_FORBIDDEN: 403, COME_PLAY_UNAVAILABLE: 404, COME_PLAY_CONFLICT: 409,
   COME_PLAY_STORAGE: 503, COME_PLAY_SAVE_UNKNOWN: 503, GROUP_REGISTRY_LIMIT: 409, GROUP_REGISTRY_STORAGE: 503,

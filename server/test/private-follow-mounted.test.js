@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRealtimeServer } from '../src/app.js';
@@ -140,4 +141,38 @@ for (const operation of ['saved', 'state']) test(`a follower closed during the f
   const result = await pending;
   assert.equal(result.status, 409, result.text); assert.equal(result.data.error.code, 'ACCOUNT_TARGET_CHANGED');
   assert.ok(!result.text.includes(profile.displayName)); assert.ok(!result.text.includes(profile.introduction));
+});
+
+test('an introduction block follows the current public revision and hides both sides without changing publication', async t => {
+  const f = await fixture(t), { call } = await f.open(), { introductionId } = f.published;
+  const base = '/api/community/introductions/', body = { introductionId, publicationRevision: 1 };
+  const block = (data, subject = 'follower') => call(base + 'block', { subject, body: data });
+  const saved = async () => ok(await call('saved', { body: { limit: 12, cursor: null } })).cards;
+  const blocks = new MeetupInvitationBlocks(f.personal);
+  ok(await call('follow', { body: { ...body, expectedRevision: 0, requestId: 'intro_block_test' } }));
+  assert.equal((await saved()).length, 1);
+  assert.equal((await block(body, 'publisher')).status, 404);
+  assert.equal((await block({ ...body, ownerId: f.accounts.other })).status, 400);
+  const updated = await f.points.save(f.accounts.publisher, { ...profile, expectedRevision: 1, introduction: 'Changed' });
+  assert.equal((await block(body)).status, 404);
+  assert.deepEqual(await blocks.list(f.accounts.follower), []);
+  const target = { introductionId, publicationRevision: updated.revision };
+  for (let i = 0; i < 2; i++) assert.deepEqual(ok(await block(target)), { introductionId, blocked: true });
+  const [entry] = await blocks.list(f.accounts.follower);
+  assert.equal(entry.label, 'Introduction ' + introductionId.slice(-8));
+  assert.equal((await blocks.list(f.accounts.follower)).length, 1);
+  assert.deepEqual(await saved(), []);
+  assert.equal((await call(base + 'open', { body: { introductionId } })).status, 404);
+  assert.equal(ok(await call(base + 'open', { subject: 'other', body: { introductionId } })).introduction.introduction, 'Changed');
+  const reverse = await f.points.save(f.accounts.follower, { ...profile, expectedRevision: 0 });
+  assert.equal((await call(base + 'open', { subject: 'publisher', body: { introductionId: reverse.introductionId } })).status, 404);
+  await blocks.unblock(f.accounts.follower, entry.id);
+  assert.equal((await saved()).length, 1);
+  assert.deepEqual(await f.points.own(f.accounts.publisher), updated);
+  assert.equal((await block(target)).status, 409);
+  assert.deepEqual(await blocks.list(f.accounts.follower), []);
+  const opened = ok(await call(base + 'open', { body: { introductionId } }));
+  assert.equal(opened.blockVersion, 1);
+  assert.equal((await block({ ...target, blockVersion: '1' })).status, 400);
+  ok(await block({ ...target, blockVersion: opened.blockVersion }));
 });

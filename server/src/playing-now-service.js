@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { MeetupInvitationBlocks, blockVersionFields } from './meetup-invitation-blocks.js';
 import {
   PlayingNow, capturePlayingNowChange, ownedPlayingNow, playingNowAccount, playingNowActive,
   playingNowError, playingNowId, playingNowIdFor, playingNowRevision, playingNowShape as shape,
@@ -59,12 +59,32 @@ class PlayingNowService {
     if (await this.history.isAccountAvailable(owner) !== true
       || await this.blocks.blocks(viewer, owner) || await this.blocks.blocks(owner, viewer)) throw unavailable();
   }
+  block(subject, target, input) {
+    if (!shape(input, ['id', 'revision', ...blockVersionFields(input)]) || !playingNowId(input.id) || !playingNowRevision(input.revision) || input.revision < 1) {
+      throw playingNowError('PLAYING_NOW_INPUT', 400);
+    }
+    const { id, revision } = input;
+    const blockVersion = input.blockVersion ?? 0;
+    return this.#run(subject, target, async viewer => {
+      const point = await this.points.read(id);
+      if (point?.state !== 'active' || point.ownerId === viewer || !this.manifest.accounts.has(point.ownerId)) throw unavailable();
+      if (!await this.blocks.blocks(viewer, point.ownerId)) {
+        if (point.revision !== revision || !playingNowActive(point, this.now())) throw unavailable();
+        await this.#eligible(viewer, point.ownerId);
+        if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
+        await this.blocks.block(viewer, point.ownerId, 'Playing Now ' + id.slice(-8), blockVersion);
+      }
+      return { id, blocked: true };
+    });
+  }
   async open(subject, target, input) {
     if (!shape(input, ['id', 'revision']) || !playingNowId(input.id) || !playingNowRevision(input.revision) || input.revision < 1) {
       throw playingNowError('PLAYING_NOW_INPUT', 400);
     }
     const { id, revision } = input;
-    const { accountId, data: point } = await this.#run(subject, target, () => this.points.read(id));
+    const { accountId, data: { point, version } } = await this.#run(subject, target, async viewer => ({
+      version: await this.blocks.publicVersion(viewer), point: await this.points.read(id),
+    }));
     if (point?.revision !== revision || !playingNowActive(point, this.now())) throw unavailable();
     await this.#eligible(accountId, point.ownerId);
     if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
@@ -76,7 +96,7 @@ class PlayingNowService {
     if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
     const observedAt = this.now();
     if (!playingNowActive(point, observedAt)) throw unavailable();
-    return { accountId, data: { declaration: { id, revision, expiresAt: point.expiresAt } }, observedAt };
+    return { accountId, data: { ...version, declaration: { id, revision, expiresAt: point.expiresAt }, ...(accountId === point.ownerId ? { canBlock: false } : {}) }, observedAt };
   }
 }
 

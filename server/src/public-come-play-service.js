@@ -1,4 +1,4 @@
-import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { MeetupInvitationBlocks, blockVersionFields } from './meetup-invitation-blocks.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanText, digest } from './competition-values.js';
@@ -291,18 +291,20 @@ class PublicComePlayService {
     if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();
     const { id } = input;
     return this.#run(subject, target, async (viewer, checks) => {
+      const version = await this.blocks.publicVersion(viewer);
       const point = await this.registry.readPublicComePlay(id);
       if (point?.state !== 'active' || !point.published) throw missing();
       const source = await this.#source(point.reference.ownerId, point.reference);
       if (!this.#isPublished(source, point)) throw missing();
       checks.push(() => this.#confirmPublic(viewer, source, point));
       const own = source.reference.ownerId === viewer;
-      return { card: source.card, ...(this.staged && own ? { canRequestSeat: false } : {}) };
+      return { ...version, card: source.card, ...(this.staged && own ? { canRequestSeat: false } : {}) };
     }, true);
   }
   block(subject, target, input) {
-    if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();
+    if (!comePlayShape(input, ['id', ...blockVersionFields(input)]) || !comePlayId(input.id)) throw inputError();
     const { id } = input;
+    const blockVersion = input.blockVersion ?? 0;
     return this.#run(subject, target, async viewer => {
       const point = await this.registry.readPublicComePlay(id);
       if (point?.state !== 'active' || point.reference.ownerId === viewer) throw missing();
@@ -310,7 +312,7 @@ class PublicComePlayService {
       // A retry can finish after the first write has hidden the card.
       if (!await this.blocks.blocks(viewer, host)) {
         await this.reportableCard(viewer, point);
-        await this.blocks.block(viewer, host, 'Game host ' + id.slice(-8));
+        await this.blocks.block(viewer, host, 'Game host ' + id.slice(-8), blockVersion);
       }
       return { id, blocked: true };
     }, true);

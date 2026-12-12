@@ -94,3 +94,18 @@ test('the Playing Now deadline spends delayed response time and rejects missing 
   for (let i = 0; i < 3; i++) assert.deepEqual(await handle.read(link), { declaration: card, deadline: null });
   assert.deepEqual(await handle.state(), { declaration: active, deadline: null });
 });
+
+test('a Playing Now block pins the viewer revision and stops retrying after an intervening unblock', async () => {
+  const input = { id, revision: 1, blockVersion: 2 };
+  const { handle, requests } = fixture(enabled, () => { throw Error('lost reply'); },
+    { error: { code: 'GROUP_CONTENT_CONFLICT', message: 'Changed' }, status: 409 },
+    { targetAccountId: target, data: { id, blocked: true } });
+  await handle.opened;
+  await assert.rejects(handle.block({ ...input, owner: 'acct_else' }), { code: 'PLAYING_NOW_INPUT' });
+  await assert.rejects(handle.block(input), { code: 'PLAYING_NOW_UNKNOWN' });
+  input.blockVersion++;
+  await assert.rejects(handle.retry(), { code: 'PLAYING_NOW_CONFLICT' });
+  assert.equal(requests[1].body, requests[2].body);
+  assert.equal(handle.hasUncertain(), false);
+  assert.deepEqual(await handle.block(input), { id, blocked: true });
+});

@@ -60,3 +60,18 @@ test('Follow conflict is definitive and Unfollow sends no publication revision',
   await handle.unfollow({ introductionId: id, expectedRevision: 1, requestId: 'unfollow_fixture_1' });
   assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { introductionId: id, expectedRevision: 1, requestId: 'unfollow_fixture_1' });
 });
+
+test('an introduction block retries the exact choice and cannot replay after unblock', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  const input = { introductionId: id, publicationRevision: 1, blockVersion: 2 };
+  await assert.rejects(handle.block({ ...input, blockVersion: null }), { code: 'INTRODUCTION_INPUT' });
+  f.respond(() => { throw Error('lost reply'); });
+  await assert.rejects(handle.block(input), { code: 'INTRODUCTION_UNKNOWN' });
+  input.blockVersion++;
+  f.respond(() => Response.json({ error: { code: 'GROUP_CONTENT_CONFLICT', message: 'Changed' } }, { status: 409 }));
+  await assert.rejects(handle.retry(), { code: 'INTRODUCTION_CONFLICT' });
+  assert.equal(f.calls[1].init.body, f.calls[2].init.body);
+  assert.equal(handle.hasUncertain(), false);
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { introductionId: id, blocked: true } }));
+  assert.deepEqual(await handle.block(input), { introductionId: id, blocked: true });
+});

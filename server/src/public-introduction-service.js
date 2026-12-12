@@ -1,4 +1,4 @@
-import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { MeetupInvitationBlocks, blockVersionFields } from './meetup-invitation-blocks.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
@@ -37,19 +37,38 @@ class PublicIntroductionService {
     checks.push(async () => { if (!isDeepStrictEqual(await this.points.own(account), profile)) throw fail('INTRODUCTION_CONFLICT', 409); });
     return { profile };
   }); }
+  block(subject, target, input) {
+    if (!shape(input, ['introductionId', 'publicationRevision', ...blockVersionFields(input)]) || !introductionId(input.introductionId)
+      || !Number.isSafeInteger(input.publicationRevision) || input.publicationRevision < 1) throw fail('INTRODUCTION_INPUT', 400);
+    const { introductionId: id, publicationRevision } = input;
+    const blockVersion = input.blockVersion ?? 0;
+    return this.#run(subject, target, async viewer => {
+      const point = await this.points.read(id);
+      if (point?.state !== 'active' || point.ownerId === viewer || !this.manifest.accounts.has(point.ownerId)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+      // A lost acknowledgement may be retried after the first write hid the card.
+      if (!await this.blocks.blocks(viewer, point.ownerId)) {
+        if (point.revision !== publicationRevision) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+        await this.#confirm(viewer, id, point);
+        await this.blocks.block(viewer, point.ownerId, 'Introduction ' + id.slice(-8), blockVersion);
+      }
+      return { introductionId: id, blocked: true };
+    });
+  }
+  async #confirm(viewer, id, point) {
+    if (point?.state !== 'active' || !point.published || !this.manifest.accounts.has(point.ownerId)
+      || await this.history.isAccountAvailable(viewer) !== true || await this.history.isAccountAvailable(point.ownerId) !== true
+      || await this.blocks.between(viewer, point.ownerId) || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+  }
   open(subject, target, input) {
     if (!shape(input, ['introductionId']) || !introductionId(input.introductionId)) throw fail('INTRODUCTION_INPUT', 400);
     const id = input.introductionId;
     return this.#run(subject, target, async (viewer, checks) => {
+      const version = await this.blocks.publicVersion(viewer);
       const point = await this.points.read(id);
-      const confirm = async () => {
-        if (!point || point.state !== 'active' || !point.published || !this.manifest.accounts.has(point.ownerId)
-          || await this.history.isAccountAvailable(viewer) !== true || await this.history.isAccountAvailable(point.ownerId) !== true
-          || await this.blocks.between(viewer, point.ownerId) || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
-      };
+      const confirm = () => this.#confirm(viewer, id, point);
       await confirm(); checks.push(confirm);
       const { displayName, introduction, locationLabel } = point;
-      return { introduction: { introductionId: id, publicationRevision: point.revision, displayName, introduction, locationLabel } };
+      return { ...version, introduction: { introductionId: id, publicationRevision: point.revision, displayName, introduction, locationLabel } };
     });
   }
 }

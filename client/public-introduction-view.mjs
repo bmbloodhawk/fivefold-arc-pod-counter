@@ -13,7 +13,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   const dirty = () => !!base && ['displayName', 'introduction', 'locationLabel'].some(key => draft[key] !== base[key]);
   const status = node('p'); status.setAttribute('role', 'status');
-  const body = node('div'), retry = button('Retry same change', () => { if (uncertain?.type === 'follow') void changeFollow(uncertain, true); else void save(uncertain?.body, true); }); retry.hidden = true;
+  const body = node('div'), retry = button('Retry same change', () => { if (uncertain?.type === 'contact') void changeContact(uncertain, true); else void save(uncertain?.body, true); }); retry.hidden = true;
   const nav = node('nav'); nav.className = 'nearby-actions'; nav.setAttribute('aria-label', 'Introduction views'); nav.hidden = true;
   const mine = button('My introduction', () => { if (!busy && !uncertain) { mode = 'owner'; fromSaved = false; if (dirty()) render(); else void loadOwner(); } });
   const followingButton = button('Following', () => { if (!busy && !uncertain) void loadFollowing(); }); nav.append(mine, followingButton);
@@ -89,7 +89,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
     const epoch = ++readEpoch; selectedId = id; fromSaved = origin; mode = 'public'; followNeedsRefresh = false;
     busy = true; refreshOnReturn = false; heading('Public introduction'); controls(); status.textContent = 'Opening introduction…';
     try {
-      let unavailable, row, state, followError, offered;
+      let unavailable, row, state, followError, offered, blockVersion;
       if (followsEnabled && id !== ownId) {
         try { offered = (await handle.read(id)).introduction; }
         catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followError = error; }
@@ -98,7 +98,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
         catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followError = error; }
       }
       if (!current() || epoch !== readEpoch || refreshOnReturn) return;
-      try { row = (await handle.read(id)).introduction; }
+      try { ({ introduction: row, blockVersion = 0 } = await handle.read(id)); }
       catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; unavailable = error; }
       if (!current() || epoch !== readEpoch || refreshOnReturn) return;
       viewerHasCards = !!row;
@@ -112,10 +112,24 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
         if (row) body.append(node('p', state.following ? 'Saved privately in Following.' : 'Not following this publication.'));
         const action = button(operation === 'follow' ? 'Follow' : 'Unfollow', () => {
           const input = { introductionId: id, expectedRevision: state.revision, requestId: createId(), ...(operation === 'follow' ? { publicationRevision: row.publicationRevision } : {}) };
-          void changeFollow({ type: 'follow', operation, input: Object.freeze(input), id });
+          void changeContact({ type: 'contact', operation, input: Object.freeze(input), id });
         }); action.dataset.followAction = 'true'; body.append(action);
       }
       body.append(button('Refresh introduction', () => void loadPublic(id, origin)));
+      if (row && ownId && id !== ownId && handle.block) {
+        body.append(button('Block player', () => {
+          if (!current() || busy || reporting || uncertain || epoch !== readEpoch) return;
+          readEpoch++; reportHandle?.close(); reportHandle = undefined;
+          heading('Block ' + row.displayName + '?');
+          status.textContent = '';
+          const input = Object.freeze({ introductionId: id, publicationRevision: row.publicationRevision, blockVersion });
+          const actions = node('div'); actions.className = 'nearby-actions';
+          actions.append(button('Cancel', () => void loadPublic(id, origin)),
+            button('Confirm block', () => void changeContact({ type: 'contact', operation: 'block', input, id })));
+          body.append(node('p', 'Hide each other in discovery and stop direct contact. Shared Pod discussions stay visible.'),
+            node('p', 'This player won’t appear in Following while blocked.'), actions);
+        }));
+      }
       if (row) void addReportAction(row, epoch, restoreReportFocus);
     } catch (error) { if (epoch === readEpoch) { viewerHasCards = false; failed(error); } }
     finally { finishViewerRead(epoch, () => loadPublic(id, origin, restoreReportFocus)); }
@@ -142,17 +156,22 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
     } catch (error) { if (epoch === readEpoch) { viewerHasCards = false; failed(error); } }
     finally { finishViewerRead(epoch, () => loadFollowing(cursor, true, focusId)); }
   }
-  async function changeFollow(job, retrying = false) {
+  async function changeContact(job, retrying = false) {
     if (!current() || busy || !job) return; const epoch = ++readEpoch; busy = true; writing = true; controls(); status.textContent = 'Saving your private choice…';
     try {
       await (retrying ? handle.retry() : handle[job.operation](job.input)); if (!current() || epoch !== readEpoch) return;
-      uncertain = null; busy = false; writing = false; await loadPublic(job.id, fromSaved);
+      uncertain = null; busy = false; writing = false;
+      if (job.operation === 'block') {
+        viewerHasCards = false; refreshOnReturn = false;
+        heading('Player blocked'); status.textContent = '';
+        body.append(node('p', 'You can unblock Introduction ' + job.id.slice(-8) + ' in your account settings.'));
+      } else await loadPublic(job.id, fromSaved);
     } catch (error) {
       if (epoch !== readEpoch) return;
-      if (error.code === 'INTRODUCTION_UNKNOWN') uncertain = job;
+      uncertain = error.code === 'INTRODUCTION_UNKNOWN' ? job : null;
       failed(error);
       if (current() && error.code !== 'INTRODUCTION_UNKNOWN') {
-        followNeedsRefresh = true; heading('Public introduction'); status.textContent = 'The saved choice or publication changed. Refresh introduction before choosing Follow again.';
+        followNeedsRefresh = true; heading('Public introduction'); status.textContent = 'Refresh the introduction before making another choice.';
         body.append(node('p', 'This introduction is unavailable or has changed.'), button('Refresh introduction', () => void loadPublic(job.id, fromSaved)));
       }
     } finally { if (epoch === readEpoch) { busy = false; writing = false; if (current()) controls(); } }
@@ -200,9 +219,9 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
   function canClose() {
     if (reporting?.canClose() === false) return false;
     if (allowClose || !dirty() && !writing && !uncertain) return true;
-    const followPending = uncertain?.type === 'follow' || writing && mode === 'public';
-    discard.textContent = followPending ? 'Discard pending change and close' : 'Discard draft and close';
-    status.textContent = followPending ? 'This Follow change may have worked. Retry the same change, or discard this pending local change and close. Reopen to check the saved state.'
+    const contactPending = uncertain?.type === 'contact' || writing && mode === 'public';
+    discard.textContent = contactPending ? 'Discard pending change and close' : 'Discard draft and close';
+    status.textContent = contactPending ? 'This change may have worked. Retry the same change, or discard this pending local change and close. Reopen to check the saved state.'
       : uncertain ? 'This change may have worked. Retry it, or discard this device’s draft and close.' : 'Your draft is still here. Use Back to keep editing, or discard it.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
@@ -226,7 +245,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
     try { followsEnabled = !!(await handle.followCapability())?.enabled; }
     catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followsEnabled = false; }
     if (!current()) return;
-    if (followsEnabled && introductionId) {
+    if (introductionId && (followsEnabled || handle.block)) {
       try { ownId = (await handle.profile()).profile.introductionId; }
       catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followsEnabled = false; }
       if (!current()) return;

@@ -730,4 +730,11 @@ test('public guests need a saved account, can report and request only, and retai
   const withdrawn = expectStatus(await seats({ operation: 'withdraw', termsRevision: hidden.termsRevision,
     expectedVersion: hidden.seat.version, requestId: 'guest_exit_once' }, recovery));
   assert.equal(withdrawn.seat.state, 'withdrawn');
+  const [blocked] = await blocks.list(f.accounts.guest);
+  await blocks.unblock(f.accounts.guest, blocked.id);
+  expectStatus(await request('come-play/block', { id }), 409);
+  assert.deepEqual(await blocks.list(f.accounts.guest), []);
+  const opened = expectStatus(await request('come-play/open', { id }));
+  assert.equal(opened.blockVersion, 1);
+  expectStatus(await request('come-play/block', { id, blockVersion: opened.blockVersion }));
 });

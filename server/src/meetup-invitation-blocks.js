@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from 'node:util';
 import { cleanText } from './competition-values.js';
 
 const limit = 64;
+export const blockVersionFields = input => Object.hasOwn(input ?? {}, 'blockVersion')
+  && Number.isSafeInteger(input.blockVersion) && input.blockVersion >= 0 ? ['blockVersion'] : [];
 const accountId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 export const isMeetupBlockId = value => typeof value === 'string' && /^block_[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(value);
@@ -25,7 +27,7 @@ function key(owner, organizer) {
 function decode(value) {
   if (value === null) return { state: 'active' };
   if (isDeepStrictEqual(value, terminal)) return terminal;
-  if (!plain(value) || value.state !== 'active' || Object.keys(value).some(field => !['state', 'blocks'].includes(field))) throw corrupt();
+  if (!plain(value) || value.state !== 'active' || Object.keys(value).some(field => !['state', 'blocks', ...blockVersionFields(value)].includes(field))) throw corrupt();
   if (!Object.hasOwn(value, 'blocks')) return value;
   if (!plain(value.blocks) || Object.keys(value.blocks).length > limit) throw corrupt();
   const ids = new Set();
@@ -58,6 +60,14 @@ export class MeetupInvitationBlocks {
     return expected;
   }
 
+  // Public links pin the viewer’s last unblock. A delayed retry must not
+  // restore a block the viewer has since removed on another device.
+  async publicVersion(owner) {
+    const value = await this.#read(owner);
+    if (value.state === 'closed') throw closed();
+    return value.blockVersion ? { blockVersion: value.blockVersion } : {};
+  }
+
   async list(owner) {
     const value = await this.#read(owner);
     if (value.state === 'closed') throw closed();
@@ -72,14 +82,17 @@ export class MeetupInvitationBlocks {
     return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);
   }
 
-  async block(owner, organizer, organizerAlias) {
+  async block(owner, organizer, organizerAlias, expectedVersion) {
     const id = key(owner, organizer), block = { id: 'block_' + randomUUID(), label: cleanText(organizerAlias, 'Organizer name') };
     await this.#update(owner, value => {
       if (value.state === 'closed') throw closed();
       const blocks = value.blocks ?? {};
       if (Object.hasOwn(blocks, id)) return value;
+      if (expectedVersion !== undefined && (value.blockVersion ?? 0) !== expectedVersion) {
+        throw failure('GROUP_CONTENT_CONFLICT', 409);
+      }
       if (Object.keys(blocks).length >= limit) throw failure('GROUP_CONTENT_LIMIT', 409);
-      return { state: 'active', blocks: { ...blocks, [id]: block } };
+      return { ...value, blocks: { ...blocks, [id]: block } };
     });
   }
 
@@ -90,7 +103,11 @@ export class MeetupInvitationBlocks {
       const selected = Object.keys(blocks).find(key => blocks[key].id === blockId);
       if (!selected) return current;
       delete blocks[selected];
-      return Object.keys(blocks).length ? { state: 'active', blocks } : { state: 'active' };
+      // The block may have originated in Nearby or on a previous build.
+      // Even when the last entry goes away, retain the new version.
+      const version = current.blockVersion ?? 0;
+      if (version === Number.MAX_SAFE_INTEGER) throw corrupt();
+      return { state: 'active', blockVersion: version + 1, ...(Object.keys(blocks).length ? { blocks } : {}) };
     });
     return Object.values(value.blocks ?? {});
   }

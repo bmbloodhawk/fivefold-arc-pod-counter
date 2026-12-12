@@ -67,14 +67,15 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
     const trigger = button(label, () => openChild(trigger, options => mountSeatView({ ...options, reference: { inviteId: id } })));
     body.append(trigger);
   }
-  function reviewBlock() {
+  function reviewBlock(blockVersion) {
     if (!current() || busy || childView || uncertain) return;
     epoch++; reportProbe?.close();
     heading('Block this host?');
+    const actions = node('div'); actions.className = 'nearby-actions';
+    actions.append(button('Cancel', () => void load()),
+      button('Confirm block', () => void save({ operation: 'block', body: { id, blockVersion } })));
     body.append(node('p', 'Hide each other in discovery and stop direct contact. Shared Pod discussions stay visible.'),
-      ...(tournament ? [] : [node('p', 'Blocking won’t cancel a seat. Use this link to withdraw it.')]),
-      button('Block host', () => void save({ operation: 'block', body: id })),
-      button('Cancel', () => void load()));
+      ...(tournament ? [] : [node('p', 'Blocking won’t cancel a seat. Use this link to withdraw it.')]), actions);
     showLink(id);
   }
   function openReport(context, trigger) {
@@ -132,7 +133,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
           showLink(data.card.id);
         }
         body.append(button('Refresh card', () => void load()));
-        if (seatsEnabled && data.canRequestSeat !== false && handle.block) body.append(button('Block host', reviewBlock));
+        if (seatsEnabled && data.canRequestSeat !== false && handle.block) body.append(button('Block host', () => reviewBlock(data.blockVersion ?? 0)));
         viewerOpen = true; cardUnavailable = false;
         void offerReport(data.card, visit, restoreReportFocus);
       }
@@ -169,7 +170,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
     } catch (error) {
       if (visit !== epoch) return;
       if (error.code === 'COME_PLAY_UNKNOWN') { uncertain = job; status.textContent = error.message; }
-      else fail(error);
+      else { uncertain = undefined; fail(error); }
     } finally { if (visit === epoch) { busy = writing = false; if (current()) controls(); } }
   }
   function canClose() {

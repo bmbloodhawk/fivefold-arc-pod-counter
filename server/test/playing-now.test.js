@@ -305,3 +305,48 @@ test('manual renewal starts a new two-hour window once and replaces the previous
   assert.deepEqual(await start(app, intent), renewed);
   status(await app.call(base + '/declare', { body: { ...intent, requestId: 'fixture_duplicate_renewal' } }), 409);
 });
+
+test('only a current Playing Now viewer can block the exact player, with quiet retry and account unblock', async t => {
+  const f = await fixture(t), app = await f.mount(), first = await start(app), blocks = new MeetupInvitationBlocks(f.store);
+  const block = (body, subject = 'viewer') => app.call(base + '/block', { subject, body });
+  const link = { id: first.id, revision: first.revision };
+  assert.equal(status(await open(app, first, { subject: 'owner' })).canBlock, false);
+  status(await block(link, 'owner'), 404); status(await block(link, 'outsider'), 403);
+  status(await block({ ...link, ownerId: f.accounts.owner }), 400);
+  f.setTime(first.expiresAt);
+  status(await block(link), 404);
+  const renewed = await start(app, { expectedRevision: first.revision, requestId: 'block_current_renewal' });
+  status(await block(link), 404);
+  assert.deepEqual(await blocks.list(f.accounts.viewer), []);
+  for (let i = 0; i < 2; i++) {
+    const response = await block({ ...link, revision: renewed.revision });
+    assert.deepEqual(status(response), { id: first.id, blocked: true });
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.has('x-playing-now-observed-at'), false);
+  }
+  const entries = await blocks.list(f.accounts.viewer);
+  assert.deepEqual(entries.map(row => row.label), ['Playing Now ' + first.id.slice(-8)]);
+  status(await open(app, renewed), 404);
+  assert.deepEqual(status(await app.call(base + '/state')).declaration, renewed);
+  await blocks.unblock(f.accounts.viewer, entries[0].id);
+  const visible = status(await open(app, renewed));
+  assert.deepEqual(visible.declaration, reference(renewed));
+  assert.equal(visible.blockVersion, 1);
+  status(await block({ ...link, revision: renewed.revision }), 409);
+  assert.deepEqual(await blocks.list(f.accounts.viewer), []);
+  status(await block({ ...link, revision: renewed.revision, blockVersion: visible.blockVersion }));
+});
+
+test('removing an existing Nearby block also invalidates older public link actions', async t => {
+  const f = await fixture(t), app = await f.mount(), point = await start(app);
+  const blocks = new MeetupInvitationBlocks(f.store);
+  const link = { id: point.id, revision: point.revision };
+  assert.equal(status(await open(app, point)).blockVersion, undefined);
+  await blocks.block(f.accounts.viewer, f.accounts.owner, 'Nearby peer');
+  const [entry] = await blocks.list(f.accounts.viewer);
+  await blocks.unblock(f.accounts.viewer, entry.id);
+  await blocks.unblock(f.accounts.viewer, entry.id);
+  status(await app.call(base + '/block', { subject: 'viewer', body: link }), 409);
+  assert.equal(status(await open(app, point)).blockVersion, 1);
+  assert.deepEqual(await blocks.list(f.accounts.viewer), []);
+});

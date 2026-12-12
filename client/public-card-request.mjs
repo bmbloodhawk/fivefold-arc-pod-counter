@@ -2,6 +2,8 @@ export const exactPublicObject = (value, keys) => value && typeof value === 'obj
   && [Object.prototype, null].includes(Object.getPrototypeOf(value)) && Reflect.ownKeys(value).length === keys.length
   && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
 
+export const blockVersionFields = data => Number.isSafeInteger(data?.blockVersion) && data.blockVersion >= 0 ? ['blockVersion'] : [];
+
 const leaseFields = ['uid', 'targetAccountId', 'sessionKey', 'hostEpoch', 'profileEpoch', 'viewGeneration'];
 const generation = value => Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
 const definitiveCodes = ['DISABLED', 'INPUT', 'FORBIDDEN', 'UNAVAILABLE', 'CONFLICT', 'RATE_LIMIT'];
@@ -46,7 +48,9 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       if (!response.ok) {
         const errorCode = exactPublicObject(value, ['error']) && exactPublicObject(value.error, ['code', 'message']) ? value.error.code : null;
         definitive = known.has(errorCode) && response.status >= 400 && response.status < 500;
-        settledConflict = resolveRetryConflict && response.status === 409 && errorCode === code('CONFLICT');
+        const changedBlock = call.operation === 'block' && response.status === 409 && errorCode === 'GROUP_CONTENT_CONFLICT';
+        if (changedBlock) definitive = true;
+        settledConflict = changedBlock || resolveRetryConflict && response.status === 409 && errorCode === code('CONFLICT');
         if (call.operation === 'capability' && response.status === 404 && errorCode === code('DISABLED')) return null;
         if (['ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED'].includes(errorCode)) {
           close(state);

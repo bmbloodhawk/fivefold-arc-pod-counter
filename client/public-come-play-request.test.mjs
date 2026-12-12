@@ -77,3 +77,13 @@ test('staging guest and owner restrictions stay explicit and reject extra fields
   f.respond(() => Response.json({ ...capability, accountId: 'acct_private' }));
   await assert.rejects(f.api.open().opened, { code: 'COME_PLAY_UNAVAILABLE' });
 });
+
+test('blocking a host uses only the version attached to the open card', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  f.respond(() => receipt({ card, blockVersion: 1 }));
+  const { blockVersion } = await handle.read(id);
+  f.respond(() => receipt({ id, blocked: true }));
+  await handle.block({ id, blockVersion });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { id, blockVersion: 1 });
+  await assert.rejects(handle.block({ id, blockVersion, hostId: 'acct_other' }), { code: 'COME_PLAY_INPUT' });
+});

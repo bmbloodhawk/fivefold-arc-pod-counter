@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=3';
+import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=4';
 import { nearbyFixtureAreas, validNearbyAreaId } from './nearby-areas.mjs?v=2';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',
@@ -55,14 +55,16 @@ export function createPublicComePlayRequest(options) {
       read: identifier => {
         if (!id(identifier)) return Promise.reject(fail('INPUT'));
         return call('open', { id: identifier }, data => {
-          if (!exact(data, ['card']) && !(exact(data, ['card', 'canRequestSeat']) && data.canRequestSeat === false)) throw fail('UNAVAILABLE');
+          const fields = ['card', ...blockVersionFields(data)];
+          if (!exact(data, fields) && !(exact(data, [...fields, 'canRequestSeat']) && data.canRequestSeat === false)) throw fail('UNAVAILABLE');
           validateComePlayCard(data.card, identifier);
         });
       },
-      block: identifier => {
-        if (!id(identifier)) return Promise.reject(fail('INPUT'));
-        return call('block', { id: identifier }, data => {
-          if (!exact(data, ['id', 'blocked']) || data.id !== identifier || data.blocked !== true) throw fail('UNAVAILABLE');
+      block: input => {
+        const body = structuredClone(input);
+        if (!exact(body, ['id', ...blockVersionFields(body)]) || !id(body.id)) return Promise.reject(fail('INPUT'));
+        return call('block', body, data => {
+          if (!exact(data, ['id', 'blocked']) || data.id !== body.id || data.blocked !== true) throw fail('UNAVAILABLE');
         }, true);
       },
       withdraw: input => {

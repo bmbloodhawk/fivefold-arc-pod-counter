@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=3';
+import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=4';
 
 const messages = { AUTH: 'Sign in to use Playing Now.', STALE: 'Your account changed. Reopen Playing Now.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh Playing Now before continuing.',
@@ -28,6 +28,7 @@ function ownerState(data, expectedId) {
 }
 
 function projectTiming(data, response, requestStartedAt) {
+  if (data.blocked) return data;
   const point = data.declaration, header = response.headers.get('x-playing-now-observed-at') ?? '';
   const observedAt = /^(?:0|[1-9][0-9]{0,15})$/.test(header) ? Number(header) : NaN;
   const active = point.active !== false && time(point.expiresAt) && time(observedAt)
@@ -39,7 +40,7 @@ function projectTiming(data, response, requestStartedAt) {
 
 export function createPlayingNowRequest(options) {
   const request = createPublicCardRequest(options, { route: '/api/community/playing-now', prefix: 'PLAYING_NOW', messages,
-    resolveRetryConflict: true, projectResponse: projectTiming });
+    resolveRetryConflict: true, otherDefinitive: ['GROUP_CONTENT_LIMIT'], projectResponse: projectTiming });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     const change = (operation, input, expectedId) => {
@@ -54,11 +55,21 @@ export function createPlayingNowRequest(options) {
     };
     return { ...handle, state: () => call('state', undefined, ownerState),
       declare: (input, expectedId) => change('declare', input, expectedId), withdraw: (input, expectedId) => change('withdraw', input, expectedId),
+      block(input) {
+        const body = structuredClone(input);
+        if (!exact(body, ['id', 'revision', ...blockVersionFields(body)]) || !id(body.id)
+          || !revision(body.revision) || body.revision < 1) return Promise.reject(fail('INPUT'));
+        return call('block', body, data => {
+          if (!exact(data, ['id', 'blocked']) || data.id !== body.id || data.blocked !== true) throw fail('UNAVAILABLE');
+        }, true);
+      },
       read(input) {
         const fixed = structuredClone(input);
         if (!reference(fixed)) return Promise.reject(fail('INPUT'));
         return call('open', fixed, data => {
-          const point = exact(data, ['declaration']) ? data.declaration : null;
+          const fields = ['declaration', ...blockVersionFields(data)];
+          if (!exact(data, fields) && !(exact(data, [...fields, 'canBlock']) && data.canBlock === false)) throw fail('UNAVAILABLE');
+          const point = data.declaration;
           if (!exact(point, ['id', 'revision', 'expiresAt']) || point.id !== fixed.id || point.revision !== fixed.revision || !time(point.expiresAt)) throw fail('UNAVAILABLE');
         });
       },
