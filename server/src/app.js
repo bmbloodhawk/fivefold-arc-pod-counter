@@ -2463,9 +2463,11 @@ export function createRealtimeServer(options = {}) {
     ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
   const mentionsConfigured = appEnv === 'staging' && options.communityMentionsEnabled === true
     || appEnv === 'test' && options.communityMentionsTestEnabled === true;
-  const mentionDelivery = mentionsConfigured && communityUpdatesDeliveryEnabled
-    && conversationEnabled && feedEnabled && nearbyPodDependenciesReady
+  // Read mode can recover committed notices while their posting surfaces are hidden.
+  const mentionRecovery = mentionsConfigured && nearbyPodDependenciesReady
+    && (communityUpdatesDeliveryPaused || communityUpdatesDeliveryEnabled && conversationEnabled && feedEnabled)
     ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+  const mentionDelivery = communityUpdatesDeliveryEnabled ? mentionRecovery : undefined;
   const readNearbyAttendanceInvite = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests
     ? (id, accountId) => nearbyRequests.readPlannedAttendanceInvite(id, accountId) : undefined;
   const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, cohortOnly: Boolean(stagingNearby),
@@ -3301,7 +3303,7 @@ export function createRealtimeServer(options = {}) {
   });
   let deliveryTimer;
   server.once('listening', () => {
-    const deliveries = [replyDelivery, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, mentionDelivery].filter(Boolean);
+    const deliveries = [replyDelivery, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, mentionRecovery].filter(Boolean);
     if (deliveries.length) {
       const recover = () => Promise.allSettled(deliveries.map(delivery => delivery.sweep()));
       void recover(); deliveryTimer = setInterval(recover, 10000); deliveryTimer.unref();

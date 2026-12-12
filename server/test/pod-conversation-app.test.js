@@ -595,7 +595,7 @@ test('Quiet Pod mentions freeze the opt-in and reopen the exact private post aft
   assert.deepEqual(await items(off, 'list'), []);
 });
 
-test('Startup recovers only the retained quiet mention after the original sender stops before inbox reservation', { timeout: 45000 }, async t => {
+test('Read-mode startup recovers only the retained quiet mention after the sender stops before inbox reservation', { timeout: 45000 }, async t => {
   const f = await fixture(t), sink = [];
   const options = { appEnv: 'test', competitions: f.competitionEraser, podFeedEnabled: true, communityUpdatesEnabled: true,
     communityMentionsTestEnabled: true,
@@ -646,13 +646,15 @@ test('Startup recovers only the retained quiet mention after the original sender
   await f.competitionStore.update(`community-mention-work-v1/jobs/${unreadable}.json`, () => ({ malformed: true }));
 
   const recoveryStart = f.databaseCalls.length;
-  const recovered = await f.open(options);
+  const recovered = await f.open({ ...options, communityUpdatesDeliveryEnabled: false,
+    podConversationEnabled: false, podFeedEnabled: false });
   const deadline = Date.now() + 8000;
   while (Date.now() < deadline) {
     if ((await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[0]}.json`))?.state === 'closed') break;
     await new Promise(resolve => setTimeout(resolve, 35));
   }
-  assert.deepEqual(await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[0]}.json`), { state: 'closed' });
+  assert.deepEqual(await f.competitionStore.read(`community-mention-work-v1/jobs/${ids[0]}.json`), { state: 'closed' },
+    'the read-mode worker settles the committed post without a sender retry');
   const calls = f.databaseCalls.slice(recoveryStart);
   const pages = calls.filter(call => call.path.endsWith('/community-mention-work-v1/jobs.json'));
   assert.ok(pages.length > 0);
@@ -661,14 +663,32 @@ test('Startup recovers only the retained quiet mention after the original sender
     return Number.isInteger(limit) && limit > 0 && limit <= 17;
   }));
   assert.ok(!calls.some(call => /\/(posts|entries)\.json$/.test(call.path)));
+  const flags = (await recovered(config)).data;
+  assert.equal(flags.communityUpdatesEnabled, true);
+  assert.equal(flags.podMentionsEnabled, undefined);
+  assert.equal(flags.podConversationEnabled, false);
+  assert.equal(flags.podFeedEnabled, false);
+  assert.equal((await updates(recovered, 'preferences')).data.data.mentionsAvailable, undefined);
+  assert.equal((await updates(recovered, 'preferences/set', { change: { podId: f.pod, mentions: true } })).status, 400);
+  assert.equal((await recovered(posts, { method: 'POST', input: {
+    targetAccountId: f.alice, createRequestId: 'mention_restart_not_admitted', content: { text: 'No new post' }, mentionMemberId: bobMember,
+  } })).status, 404);
   const notices = await list(recovered);
   assert.deepEqual(notices.map(item => [item.kind, item.postId, item.attention, item.read]), [['pod-mention', ids[0], 'quiet', false]]);
-  assert.equal(await recovered.communityPushFixture.deliver({ accountId: f.bob, noticeId: notices[0].id }), false);
+  assert.equal(recovered.communityPushFixture, undefined);
+  const opened = await updates(recovered, 'open', { noticeId: notices[0].id });
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.entry.id, ids[0]);
+  const exported = await recovered('/api/account/export/community-inbox', { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob }, headers: { 'x-community-updates-representation': '5' } });
+  assert.equal(exported.status, 200);
+  assert.deepEqual(exported.data.data.items, [{ ...notices[0], read: true }]);
   assert.deepEqual(sink, []);
   await recovered.close();
 
   const again = await f.open(options);
-  assert.deepEqual(await list(again), notices);
+  assert.deepEqual(await list(again), exported.data.data.items);
+  assert.equal(await again.communityPushFixture.deliver({ accountId: f.bob, noticeId: notices[0].id }), false);
   assert.deepEqual(sink, []);
 });
 

@@ -61,7 +61,7 @@ test('Community Updates executable opts in to staging on/read and fails closed b
   }
 });
 
-test('The executable exposes quiet Mentions only when explicitly enabled with all staging prerequisites', { timeout: 120_000 }, async t => {
+test('The executable separates quiet Mentions admission from read-mode recovery', { timeout: 120_000 }, async t => {
   const database = await startCompetitionRestFixture();
   t.after(() => database.close());
   const env = { ...process.env, NODE_OPTIONS: '', APP_ENV: 'staging', PORT: '0',
@@ -71,12 +71,19 @@ test('The executable exposes quiet Mentions only when explicitly enabled with al
     FIREBASE_SERVICE_ACCOUNT_FILE: '', FIREBASE_SERVICE_ACCOUNT_EMAIL: 'fixture',
     FIREBASE_SERVICE_ACCOUNT_PRIVATE_KEY: 'fixture', DURABLE_ROOM_RECOVERY_ENABLED: 'false',
   };
-  for (const [scenario, overrides, expected] of [
+  for (const [scenario, overrides, expected, workerExpected = expected] of [
     ['explicit staging opt-in', {}, true],
     ['unset', { POD_COMMUNITY_MENTIONS_MODE: undefined }, false],
     ['off', { POD_COMMUNITY_MENTIONS_MODE: 'off' }, false],
     ['invalid mode', { POD_COMMUNITY_MENTIONS_MODE: 'ON' }, false],
-    ['delivery paused', { POD_COMMUNITY_UPDATES_MODE: 'read' }, false],
+    ['delivery paused', { POD_COMMUNITY_UPDATES_MODE: 'read' }, false, true],
+    ['delivery paused with sources hidden', {
+      POD_COMMUNITY_UPDATES_MODE: 'read', POD_CONVERSATION_MODE: 'privacy', POD_FEED_MODE: 'privacy',
+    }, false, true],
+    ['Mentions explicitly off during read recovery', {
+      POD_COMMUNITY_UPDATES_MODE: 'read', POD_COMMUNITY_MENTIONS_MODE: 'off',
+      POD_CONVERSATION_MODE: 'privacy', POD_FEED_MODE: 'privacy',
+    }, false],
     ['Updates off', { POD_COMMUNITY_UPDATES_MODE: 'off' }, false],
     ['Conversation hidden', { POD_CONVERSATION_MODE: 'privacy' }, false],
     ['Feed hidden', { POD_FEED_MODE: 'privacy' }, false],
@@ -92,6 +99,6 @@ test('The executable exposes quiet Mentions only when explicitly enabled with al
     assert.ok(value, 'Missing Mentions startup probe result for ' + scenario + '\n' + stdout);
     assert.equal(JSON.parse(value).mentions, expected, scenario);
     const mentionCalls = database.calls.slice(before).filter(call => call.path.includes('/community-mention-work-v1/'));
-    assert.equal(mentionCalls.length > 0, expected, scenario + ' Mention worker');
+    assert.equal(mentionCalls.length > 0, workerExpected, scenario + ' Mention worker');
   }
 });
