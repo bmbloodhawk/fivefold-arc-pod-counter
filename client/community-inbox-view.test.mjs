@@ -220,3 +220,36 @@ test('device alerts check actual Pod choices before browser permission and alway
   button(f, 'Turn off device alerts').emit('click'); await flush();
   assert.deepEqual(changes, [{ enabled: false, generation: 1 }]); view.close();
 });
+
+test('quiet hours can be saved and cleared independently of alert enrollment and category drafts', async () => {
+  const f = fixture(), changes = [];
+  let device = { enabled: true, generation: 3, categories: ['pod-mention'], publicKey: 'fixture' };
+  f.handle.pushState = async () => device;
+  f.handle.preferences = async () => ({ data: { preferences: { mode: 'quiet', ownPostReplies: true, pods: {} } } });
+  f.handle.setQuietHours = async (generation, hours) => {
+    changes.push({ generation, hours });
+    device = { ...device, generation: generation + 1, quietHours: hours };
+    return device;
+  };
+  const view = await mount(f); await view.ready;
+  button(f, 'Load update settings').emit('click'); await flush();
+  const times = () => all(f.root).filter(el => el.type === 'time');
+  const [start, end] = times();
+  assert.equal(button(f, 'Turn off quiet hours').hidden, true);
+  const draft = all(f.root).find(el => el.value === 'pod-reply'); draft.checked = true;
+  start.value = end.value = '23:45';
+  button(f, 'Save quiet hours').emit('click'); await flush();
+  assert.match(f.root.textContent, /different start/); assert.deepEqual(changes, []);
+  end.value = '07:15';
+  button(f, 'Save quiet hours').emit('click'); await flush();
+  assert.deepEqual(changes, [{ generation: 3, hours: { start: '23:45', end: '07:15', timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone } }]);
+  assert.match(f.root.textContent, /Every day from/);
+  assert.equal(times()[0].value, '23:45'); assert.equal(times()[1].value, '07:15');
+  assert.equal(button(f, 'Turn off quiet hours').hidden, false);
+  assert.equal(all(f.root).find(el => el.value === 'pod-reply').checked, true);
+  button(f, 'Turn off quiet hours').emit('click'); await flush();
+  assert.deepEqual(changes.at(-1), { generation: 4, hours: null });
+  assert.equal(button(f, 'Turn off quiet hours').hidden, true);
+  assert.ok(button(f, 'Turn off device alerts'));
+  view.close();
+});

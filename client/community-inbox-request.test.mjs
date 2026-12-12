@@ -170,3 +170,24 @@ test('Updates request rejects mismatched metadata, unsafe receipts and nonempty 
   const handle = controller.open(); await handle.opened;
   await assert.rejects(handle.markRead(f.item.id), error => error.code === 'UPDATES_UNAVAILABLE');
 });
+
+test('quiet hours pin the signed-in account, validate the response and reject a stale save', async () => {
+  const f = fixture(), hours = { start: '20:30', end: '06:00', timeZone: 'America/Los_Angeles' };
+  const device = { enabled: true, generation: 3, categories: ['pod-mention'], publicKey: 'B' + 'a'.repeat(86) };
+  let stored = hours;
+  const pending = deferred();
+  f.fetch = async path => {
+    if (path.endsWith('/hours')) await pending.promise;
+    return Response.json(path.endsWith('/list') ? f.receipt : { targetAccountId: f.lease.targetAccountId, data: { ...device, quietHours: stored } });
+  };
+  const handle = (await load(f)).open(); await handle.opened;
+  assert.deepEqual((await handle.pushState()).quietHours, hours);
+  stored = { ...hours, privateNote: 'invalid' };
+  await assert.rejects(handle.pushState());
+  const second = (await load(f)).open(); await second.opened;
+  const change = second.setQuietHours(3, hours);
+  await new Promise(setImmediate);
+  assert.deepEqual(f.calls.at(-1).body, { targetAccountId: f.lease.targetAccountId, expectedGeneration: 3, quietHours: hours });
+  f.current = null; stored = hours; pending.release();
+  await assert.rejects(change, stale);
+});

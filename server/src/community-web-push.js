@@ -19,10 +19,29 @@ const validKinds = values => Array.isArray(values) && values.length >= 1 && valu
 export const validPushEndpoint = value => typeof value === 'string' && value.length <= 1536
   && /^https:\/\/(?:fcm\.googleapis\.com\/(?:fcm\/send|wp)|updates\.push\.services\.mozilla\.com\/wpush\/v[12]|web\.push\.apple\.com)\/[a-zA-Z0-9_:=.-]{16,1400}$/.test(value);
 
+const clock = input => typeof input === 'string' && /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(input);
+const formatter = timeZone => new Intl.DateTimeFormat('en-GB', { timeZone, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+function validHours(value) {
+  if (!exact(value, ['start', 'end', 'timeZone']) || !clock(value.start) || !clock(value.end) || value.start === value.end
+    || typeof value.timeZone !== 'string' || value.timeZone.length > 100
+    || !/^(?:UTC|GMT|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)$/.test(value.timeZone)) return false;
+  try { formatter(value.timeZone); return true; } catch { return false; }
+}
+// Convert each instant independently so skipped and repeated hours follow the saved local clock.
+function scheduledQuiet({ start, end, timeZone }, createdAt, now) {
+  const local = formatter(timeZone);
+  return [createdAt, now].some(instant => {
+    const time = local.format(instant);
+    return start < end ? start <= time && time < end : time >= start || time < end;
+  });
+}
+const hoursOf = row => row?.quietHours ? { quietHours: row.quietHours } : {};
+
 // Pauses belong to this device generation. A crashed tab cannot mute it forever.
 const pauseMs = 2 * 60 * 60 * 1000;
 const pauseId = id => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
-const quietFor = (point, createdAt) => createdAt <= Math.max(point.changedAt, point.quietThrough ?? 0)
+const quietFor = (point, createdAt, now) => point.quietHours && scheduledQuiet(point.quietHours, createdAt, now)
+  || createdAt <= Math.max(point.changedAt, point.quietThrough ?? 0)
   || Object.values(point.pauses ?? {}).some(until => createdAt <= until);
 
 function decode(row) {
@@ -30,8 +49,9 @@ function decode(row) {
   const claims = row?.claims ?? {};
   if (!exact(row, ['state', 'generation', 'changedAt', ...(row?.endpoint !== undefined ? ['endpoint', 'categories'] : []),
     ...(row?.claims !== undefined ? ['claims'] : []), ...(row?.pauses !== undefined ? ['pauses'] : []),
-    ...(row?.quietThrough !== undefined ? ['quietThrough'] : [])]) || row.state !== 'active' || !version(row.generation) || !version(row.changedAt)
+    ...(row?.quietHours !== undefined ? ['quietHours'] : []), ...(row?.quietThrough !== undefined ? ['quietThrough'] : [])]) || row.state !== 'active' || !version(row.generation) || !version(row.changedAt)
     || row.endpoint !== undefined && (!validPushEndpoint(row.endpoint) || !validKinds(row.categories))
+    || row.quietHours !== undefined && (!row.endpoint || !validHours(row.quietHours))
     || row.quietThrough !== undefined && (!row.endpoint || !version(row.quietThrough))
     || row.pauses !== undefined && (!row.endpoint || !row.pauses || typeof row.pauses !== 'object' || Array.isArray(row.pauses)
       || Object.keys(row.pauses).length > 8 || Object.entries(row.pauses).some(([id, until]) => !pauseId(id) || !version(until)))
@@ -40,7 +60,7 @@ function decode(row) {
       || !exact(record, ['time', 'token']) || !version(record.time) || typeof record.token !== 'string')) throw fail('UNAVAILABLE', 503);
   return row;
 }
-const summary = point => ({ enabled: Boolean(point?.endpoint), categories: point?.categories ?? [], generation: point?.generation ?? 0 });
+const summary = point => ({ enabled: Boolean(point?.endpoint), categories: point?.categories ?? [], generation: point?.generation ?? 0, ...hoursOf(point) });
 
 // One device per account. Replacing or disabling it clears the previous endpoint.
 export class CommunityWebPushDevices {
@@ -49,7 +69,7 @@ export class CommunityWebPushDevices {
   async pending(owner) { return (await this.read(owner))?.state === 'active'; }
   async export(owner) {
     const row = await this.read(owner);
-    return row?.state === 'active' ? { enabled: !!row.endpoint, changedAt: row.changedAt, categories: row.categories ?? [] } : undefined;
+    return row?.state === 'active' ? { enabled: !!row.endpoint, changedAt: row.changedAt, categories: row.categories ?? [], ...hoursOf(row) } : undefined;
   }
   async erase(owner) {
     const result = await this.store.update(path(owner), () => terminal);
@@ -65,10 +85,26 @@ export class CommunityWebPushDevices {
         && isDeepStrictEqual(point.categories, registration?.categories)) return raw;
       if (generation !== current || !version(current + 1)) throw fail('CONFLICT', 409);
       const retained = registration && point?.endpoint === registration.endpoint && point.pauses ? { pauses: point.pauses } : {};
-      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration, ...retained };
+      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration, ...retained, ...(registration ? hoursOf(point) : {}) };
     }, { beforeWrite: confirm }));
     if (saved?.generation !== generation + 1 || saved.endpoint !== registration?.endpoint
       || !isDeepStrictEqual(saved.categories, registration?.categories)) throw fail('CONFLICT', 409);
+    return saved;
+  }
+  async hours(owner, generation, input, confirm) {
+    if (input !== null && !validHours(input)) throw fail('INPUT', 400);
+    const hours = input && { ...input };
+    const saved = decode(await this.store.update(path(owner), raw => {
+      const point = decode(raw);
+      if (!point?.endpoint) throw fail('CONFLICT', 409);
+      if (point.generation === generation + 1 && isDeepStrictEqual(point.quietHours ?? null, hours)) return raw;
+      if (point.generation !== generation || !version(generation + 1)) throw fail('CONFLICT', 409);
+      const next = { ...point, generation: generation + 1, changedAt: Math.max(this.now(), point.changedAt) };
+      if (hours) next.quietHours = hours;
+      else delete next.quietHours;
+      return next;
+    }, { beforeWrite: confirm }));
+    if (!saved?.endpoint || saved.generation !== generation + 1 || !isDeepStrictEqual(saved.quietHours ?? null, hours)) throw fail('CONFLICT', 409);
     return saved;
   }
   async quiet(owner, generation, input, confirm) {
@@ -98,7 +134,7 @@ export class CommunityWebPushDevices {
     const now = this.now(), token = randomUUID();
     const saved = decode(await this.store.update(path(owner), raw => {
       const current = decode(raw);
-      if (current?.generation !== point.generation || current.endpoint !== point.endpoint || quietFor(current, notice.createdAt) || current.claims?.[notice.id]) return raw;
+      if (current?.generation !== point.generation || current.endpoint !== point.endpoint || quietFor(current, notice.createdAt, now) || current.claims?.[notice.id]) return raw;
       const claims = Object.fromEntries(Object.entries(current.claims ?? {}).filter(([, entry]) => entry.time > now - 60000));
       if (Object.keys(claims).length >= 24) return raw;
       claims[notice.id] = { time: now, token };
@@ -127,6 +163,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
           || !validPushEndpoint(registration.endpoint) || !validKinds(registration.categories))) throw fail('INPUT', 400);
         const confirm = async () => { if (!await available(owner)) throw fail('CONFLICT', 409); };
         const point = operation === 'state' ? await devices.read(owner)
+          : operation === 'hours' ? await devices.hours(owner, generation, registration, confirm)
           : operation === 'quiet' ? await devices.quiet(owner, generation, registration, confirm)
           : await devices.change(owner, generation, operation === 'enable' ? registration : null, confirm);
         if (point?.state === 'closed') throw fail('CLOSED', 409);
@@ -143,7 +180,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const notice = await inbox.get(owner, id);
       const fresh = () => notice && notice.createdAt > point.changedAt && notice.createdAt <= devices.now()
         && devices.now() - notice.createdAt < 60000;
-      if (!fresh() || quietFor(point, notice.createdAt) || notice.read || !point.categories.includes(notice.kind)) return;
+      if (!fresh() || quietFor(point, notice.createdAt, devices.now()) || notice.read || !point.categories.includes(notice.kind)) return;
       const valid = async () => await available(owner) && await observe() && eligible(await inbox.preferences(owner))
         && !playingNowActive(await playing.read(playingNowIdFor(owner)), devices.now())
         && isDeepStrictEqual(notice, await inbox.get(owner, id));
@@ -151,7 +188,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const claim = await devices.claim(owner, point, notice);
       if (!claim || !await valid()) return;
       const current = await devices.read(owner);
-      if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt) || current.claims?.[id]?.token !== claim) return;
+      if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt, devices.now()) || current.claims?.[id]?.token !== claim) return;
       try { await transport.send(current.endpoint); }
       catch (error) {
         if ([404, 410].includes(error?.statusCode)) await devices.change(owner, point.generation, null);

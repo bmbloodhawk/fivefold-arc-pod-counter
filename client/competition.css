@@ -65,7 +65,9 @@
 .community-update-settings summary { min-block-size: 44px; padding-block: 12px; cursor: pointer; }
 .community-device-alerts { min-inline-size: 0; padding: 0; }
 .community-device-alerts > * { width: 100%; }
-.community-device-alerts p { margin: 0; }
+.community-device-alerts p { margin: 0; overflow-wrap: anywhere; }
+.community-device-alerts label:has(input[type="time"]) { justify-content: space-between; }
+.community-device-alerts label input[type="time"] { inline-size: min(68%, 11rem); block-size: 44px; min-width: 0; }
 .community-device-alerts legend { margin-bottom: 8px; }
 .community-update-pod { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-block: 12px; }
 .community-update-pod label { display: inline-flex; align-items: center; gap: 8px; min-block-size: 44px; cursor: pointer; }

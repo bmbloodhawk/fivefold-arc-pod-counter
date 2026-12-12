@@ -108,7 +108,55 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
       const current = await handle.pushState(); if (!live()) return;
       pushDevice = current; status.textContent = cause.message;
     }
-    drawPreferences(); context.restore = () => preferenceControls.at(-1);
+    drawPreferences(); context.restore = () => preferenceControls.find(el => el.textContent === 'Save alerts on this device') ?? preferenceControls[0];
+  }
+  function quietHours() {
+    const saved = pushDevice.quietHours;
+    const timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
+    const group = node('fieldset'); group.className = 'community-update-pod community-device-alerts';
+    const note = node('p'); note.setAttribute('role', 'status');
+    const zone = node('p');
+    group.append(node('legend', 'Quiet hours'), note, zone, node('p', 'During quiet hours, updates go to your inbox only.'));
+    const time = (title, value) => {
+      const label = node('label', title), input = node('input');
+      input.type = 'time'; input.value = value; input.disabled = busy;
+      label.append(input); group.append(label); preferenceControls.push(input); return input;
+    };
+    const start = time('Start', saved?.start ?? '22:00'), end = time('End', saved?.end ?? '08:00');
+    async function change(hours, context) {
+      try {
+        const next = await handle.setQuietHours(pushDevice.generation, hours);
+        if (!live()) return;
+        pushDevice = next;
+        refreshHours();
+        context.restore = () => save;
+      } catch (cause) {
+        if (cause?.code !== 'UPDATES_PUSH_CHANGED') throw cause;
+        const current = await handle.pushState();
+        if (!live()) return;
+        pushDevice = current; drawPreferences(); status.textContent = cause.message;
+        context.restore = () => preferenceControls.at(-1);
+      }
+    }
+    const save = button('Save quiet hours', context => {
+      if (!start.value || !end.value || start.value === end.value) {
+        note.textContent = 'Choose different start and end times.';
+        context.restore = () => !start.value ? start : end; return;
+      }
+      return change({ start: start.value, end: end.value, timeZone }, context);
+    }, preferenceControls);
+    const clear = button('Turn off quiet hours', context => change(null, context), preferenceControls);
+    function refreshHours() {
+      const hours = pushDevice.quietHours;
+      clear.hidden = !hours;
+      const label = name => name.replaceAll('_', ' ');
+      const clock = value => new Date('2000-01-01T' + value + ':00Z').toLocaleTimeString(undefined, { timeZone: 'UTC', hour: 'numeric', minute: '2-digit' });
+      note.textContent = hours ? 'Every day from ' + clock(hours.start) + ' to ' + clock(hours.end) + '.' : 'Quiet hours are off.';
+      zone.textContent = hours && hours.timeZone !== timeZone
+        ? 'Saved in ' + label(hours.timeZone) + '. Saving here switches to ' + label(timeZone) + '.'
+        : 'Time zone: ' + label(timeZone) + '.';
+    }
+    refreshHours(); group.append(save, clear); settingsBody.append(group);
   }
   function deviceChoices() {
     const group = node('fieldset'), choices = []; group.className = 'community-update-pod community-device-alerts';
@@ -143,6 +191,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     }, preferenceControls));
     if (pushDevice.enabled) group.append(button('Turn off device alerts', context => saveAlerts(context, []), preferenceControls));
     settingsBody.append(group);
+    if (pushDevice.enabled && typeof handle.setQuietHours === 'function') quietHours();
   }
   async function changePush(context) {
     try {

@@ -10,7 +10,7 @@ import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.
 
 const mounted = new WeakMap();
 let composerSequence = 0;
-const places = { 'public-venue': 'Public venue', 'private-area': 'General area', remote: 'Remote service' };
+const places = { 'public-venue': 'Public venue or club', 'private-area': 'General area', remote: 'Remote service' };
 function formatter(zone) {
   if (typeof zone !== 'string' || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(zone)) {
     throw new Error('Enter an IANA time zone, such as America/Los_Angeles.');
@@ -327,7 +327,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       add('Repeated time', 'fold', select([['', 'Choose if the time occurs twice'], ['earlier', 'Earlier occurrence'], ['later', 'Later occurrence']]));
       add('Place type', 'placeKind', select(Object.entries(places)));
       input('Place', 'placeLabel', 'text').maxLength = 320;
-      form.append(node('p', 'For a private meetup, give a general area. For a remote meetup, give the service name.'));
+      form.append(node('p', 'Your Pod sees this place. Use a general area for a private meetup or the service name for a remote game. Put addresses and call links in Private meeting details.'));
       inputs.timeZone.value = row?.content.timeZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone ?? 'UTC';
       for (const key of ['date', 'time', 'timeZone']) inputs[key].addEventListener('input', () => { inputs.fold.value = ''; });
       if (row) {

@@ -203,3 +203,81 @@ test('only the enrolled account and current subscription can pause alerts throug
   await assert.rejects(device('quiet', 1, pauseFor()), { status: 409 });
   tick(7200001); await device('quiet', 1, pauseFor());
 });
+
+const overnight = { start: '22:00', end: '08:00', timeZone: 'America/Los_Angeles' };
+
+test('quiet hours use the saved zone, keep inbox items and never catch up after the morning boundary', async () => {
+  const { owner, device, devices, tick, reply, inbox, notify, sent } = await enrolled();
+  const saved = await device('hours', 1, overnight);
+  assert.deepEqual(saved.quietHours, overnight);
+  assert.deepEqual(await device('hours', 1, overnight), saved);
+  assert.deepEqual((await devices.export(owner)).quietHours, overnight);
+  const move = value => tick(Date.parse(value) - tick(0) - 1);
+  move('2026-01-01T05:59:59Z'); await notify(await reply());
+  assert.equal(sent.length, 1);
+  move('2026-01-01T06:00:00Z'); await notify(await reply());
+  move('2026-01-01T08:00:00Z'); await notify(await reply());
+  move('2026-01-01T15:59:59Z'); const held = await reply();
+  tick(1000); await notify(held);
+  assert.deepEqual(await inbox.get(owner, held.id), held);
+  assert.equal(sent.length, 1);
+  await notify(await reply());
+  assert.equal(sent.length, 2);
+  await device('enable', 2, { endpoint: endpoint + 'another', categories });
+  assert.deepEqual((await device('state')).quietHours, overnight);
+  await device('disable', 3);
+  assert.equal((await devices.export(owner)).quietHours, undefined);
+  await devices.erase(owner); assert.equal(await devices.export(owner), undefined);
+});
+
+test('quiet hours recheck dispatch time and handle both occurrences of a repeated hour', async () => {
+  const { device, tick, reply, notify, sent } = await enrolled();
+  await device('hours', 1, { ...overnight, start: '01:00', end: '02:00' });
+  const move = value => tick(Date.parse(value) - tick(0) - 1);
+  move('2026-11-01T07:59:59Z');
+  let checks = 0;
+  await notify(await reply(), async () => { if (++checks === 2) tick(1000); return true; });
+  assert.equal(checks, 2);
+  for (const instant of ['2026-11-01T08:15:00Z', '2026-11-01T09:15:00Z']) {
+    move(instant); await notify(await reply());
+  }
+  assert.deepEqual(sent, []);
+  move('2026-11-01T10:00:00Z'); await notify(await reply());
+  assert.deepEqual(sent, [[endpoint]]);
+});
+
+test('changing quiet hours preserves a game pause and retires old delivery work', async () => {
+  const { device, tick, reply, notify, sent } = await enrolled();
+  const pause = pauseFor();
+  await device('quiet', 1, pause);
+  await device('hours', 1, overnight);
+  await device('hours', 2, null);
+  await notify(await reply());
+  assert.equal(sent.length, 0);
+  await device('quiet', 3, pauseFor(false, pause.id));
+  await notify(await reply()); assert.equal(sent.length, 1);
+  const held = await reply(); tick();
+  await device('hours', 3, overnight); await device('hours', 4, null);
+  await notify(held); assert.equal(sent.length, 1);
+});
+
+test('web-only quiet hours reject malformed, stale, cross-account and disabled enrollment requests', async () => {
+  const { service, owner, device } = await enrolled();
+  const path = '/api/community/updates/push/hours';
+  const req = { url: path, method: 'POST', headers: { 'content-type': 'application/json' } };
+  const run = (quietHours, overrides) => communityPushFixtureRoute({ req, url: new URL(path, 'https://example.test'),
+    service, verifySubject: async () => 'alice', admit: async () => true,
+    readBody: async () => ({ targetAccountId: owner, expectedGeneration: 1, quietHours }), ...overrides });
+  assert.equal((await run(overnight, { service: { web: false } })).status, 404);
+  assert.equal((await run(overnight, { verifySubject: async () => 'other' })).status, 403);
+  for (const change of [{ end: '22:00' }, { start: '24:00' }, { start: '4:00' }, { end: '10:66' },
+    { timeZone: 'Fake/Town' }, { timeZone: 123 }, { label: 'extra' }]) {
+    assert.equal((await run({ ...overnight, ...change })).status, 400);
+  }
+  const result = await run(overnight);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data.data, await device('state'));
+  assert.equal((await run(null)).status, 409);
+  await device('disable', 2);
+  await assert.rejects(device('hours', 3, overnight), { status: 409 });
+});

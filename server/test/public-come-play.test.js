@@ -19,7 +19,7 @@ const content = {
   place: { kind: 'private-area', label: 'Private logistics must stay private' },
 };
 const now = () => 1000;
-async function fixture(t, dbOptions) {
+async function fixture(t, dbOptions, place = content.place) {
   const db = await startCompetitionRestFixture(dbOptions);
   t.after(() => db.close());
   const store = new FirebasePlaytestLedger({
@@ -34,7 +34,7 @@ async function fixture(t, dbOptions) {
   const pod = await competitions.createPod(accounts.host, { name: 'Private fixture Pod', displayName: 'Private fixture host' });
   const state = await competitions.observeScope('pod', pod.id);
   const scope = { kind: 'meetup', podId: pod.id, ownerId: accounts.host, createRequestId: 'come_play_plan_fixture' };
-  const staged = await registry.stage(scope, content, { id: state.ownerId, epoch: 0 });
+  const staged = await registry.stage(scope, { ...content, place }, { id: state.ownerId, epoch: 0 });
   await registry.publish(scope, staged.revision);
   const plan = { podId: pod.id, planId: staged.id, planRevision: staged.revision };
   const manifest = {
@@ -831,3 +831,16 @@ test('moderation list keeps each pilot scope separate and reopens an interrupted
   assert.equal((await send('introduction-reports/decide', { reportId, action: 'finish-hide' }, 'admin')).report.state, 'hidden');
   assert.deepEqual(await list('introduction'), []);
 });
+
+for (const [kind, venueCaption] of [['public-venue', 'Friday Games Club'], ['remote', 'Remote game'], ['private-area', 'General area']]) {
+  test('only the previewed caption reaches public guests for ' + kind, async t => {
+    const f = await fixture(t, undefined, { kind, label: 'Private Pod meeting location' });
+    const manifest = { ...f.manifest, plans: [{ ...f.manifest.plans[0], venueCaption }] };
+    const server = await f.mount({ publicComePlayTestManifest: manifest });
+    const offered = await preview(server, f.plan);
+    assert.equal(offered.card.venueCaption, venueCaption);
+    await publish(server, f.plan, offered);
+    const opened = expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }));
+    assert.deepEqual(opened, { card: { id: offered.card.id, title, startsAt: content.startsAt, timeZone: content.timeZone, venueCaption } });
+  });
+}

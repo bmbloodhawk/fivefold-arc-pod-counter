@@ -8,6 +8,12 @@ const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updat
 class UpdatesError extends Error { constructor(code) { super(messages[code]); this.code = code; } }
 const invalid = () => new UpdatesError('UPDATES_INPUT');
 const targetId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
+function validHours(hours) {
+  const clock = value => typeof value === 'string' && /^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value);
+  if (!hours || Object.keys(hours).length !== 3 || !clock(hours.start) || !clock(hours.end) || hours.start === hours.end
+    || typeof hours.timeZone !== 'string' || hours.timeZone.length > 100 || !/^(?:UTC|GMT|[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)+)$/.test(hours.timeZone)) return false;
+  try { new Intl.DateTimeFormat('en', { timeZone: hours.timeZone }); return true; } catch { return false; }
+}
 function pageInput(input) {
   if (input === null || typeof input !== 'object' || ![Object.prototype, null].includes(Object.getPrototypeOf(input))) throw invalid();
   const saved = {};
@@ -65,12 +71,15 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       if (operation.startsWith('push/')) {
         const device = receipt?.data;
         const web = typeof device?.publicKey === 'string' && /^B[\w-]{86}$/.test(device.publicKey);
-        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2 || Object.keys(device ?? {}).length !== (web ? 4 : 2)
+        const hours = device?.quietHours !== undefined;
+        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2 || Object.keys(device ?? {}).length !== (web ? 4 : 2) + Number(hours)
+          || hours && (!web || !device.enabled || !validHours(device.quietHours))
           || web && (!Array.isArray(device.categories) || new Set(device.categories).size !== device.categories.length
             || Boolean(device.categories.length) !== device.enabled || !device.categories.every(k =>
               ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'].includes(k)))
           || typeof device.enabled !== 'boolean' || !Number.isSafeInteger(device.generation) || device.generation < 0) throw invalid();
-        return { enabled: device.enabled, generation: device.generation, ...(web ? { publicKey: device.publicKey, categories: device.categories } : {}) };
+        return { enabled: device.enabled, generation: device.generation, ...(web ? { publicKey: device.publicKey, categories: device.categories } : {}),
+          ...(hours ? { quietHours: device.quietHours } : {}) };
       }
       if (operation === 'preferences') {
         const available = receipt?.data?.privateInvitationsAvailable === true;
@@ -131,6 +140,10 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       pinnedLease() { check(state); return state.lease; },
       async preferences() { check(state); return send(state, 'preferences', {}); },
       async pushState() { return send(state, 'push/state', {}); },
+      async setQuietHours(expectedGeneration, quietHours) {
+        if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1 || quietHours !== null && !validHours(quietHours)) throw invalid();
+        return send(state, 'push/hours', { expectedGeneration, quietHours: quietHours && { ...quietHours } });
+      },
       async setPush(enabled, expectedGeneration, registration) {
         if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw invalid();
         return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration, ...(enabled && registration ? { registration } : {}) });
