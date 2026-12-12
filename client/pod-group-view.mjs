@@ -1061,7 +1061,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   async function run(job, again = false) {
     if (!live() || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
-    uiEpoch++; action = job; controls();
+    // A reply changes only its thread. Keep a current older page eligible,
+    // without reviving a page invalidated by an earlier timeline change.
+    const keepOlderPage = job.reply && physicalRead?.mode === 'older' && physicalRead.epoch === uiEpoch;
+    uiEpoch++;
+    if (keepOlderPage) physicalRead.epoch = uiEpoch;
+    action = job; controls();
     if (job.invitation) job.invitation.notice.textContent = job.operation === 'blockMeetupInvitations' ? 'Blocking new meetup invitations…'
       : again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
     if (job.seating) job.seating.notice.textContent = again ? 'Retrying seat update…' : 'Updating seats…';

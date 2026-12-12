@@ -495,7 +495,7 @@ test('Discussions local root removal keeps the public reply thread and reply mut
   assert.equal(f.root.querySelector('.pod-replies'), panel); assert.equal(panel.hidden, false); assert.ok(f.root.textContent.includes('New reply')); mounted.close();
 });
 
-test('Discussions can open and send a reply while older messages load, then retry the same history cursor', async () => {
+test('Discussions appends the original older page after a reply without a second request', async () => {
   const parent = viewEntry('a', 'Current message');
   const f = viewFixture([parent], { nextCursor: 'older_cursor' });
   const history = deferredView(), sent = [];
@@ -524,18 +524,77 @@ test('Discussions can open and send a reply while older messages load, then retr
   assert.equal(input.value, '');
   input.focus();
   input.value = 'Second draft';
-  history.resolve(viewDTO([viewEntry('c', 'Stale page')]));
+  history.resolve(viewDTO([viewEntry('c', 'Earlier message')], 'next_cursor'));
   await settleView();
-  assert.doesNotMatch(f.root.textContent, /Stale page/);
+  assert.match(f.root.textContent, /Earlier message/);
+  assert.equal(f.calls.history.length, 1);
   assert.match(f.root.textContent, /I can play/);
   assert.equal(f.document.activeElement, input);
   assert.equal(input.value, 'Second draft');
-  f.behavior.history = async () => viewDTO([viewEntry('d', 'Earlier message')]);
+  f.behavior.history = async () => viewDTO([viewEntry('d', 'Oldest message')]);
   viewButton(f.root, 'Load older').click();
   await settleView();
-  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['older_cursor', 'older_cursor']);
-  assert.match(f.root.textContent, /Earlier message/);
+  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['older_cursor', 'next_cursor']);
+  assert.match(f.root.textContent, /Oldest message/);
   assert.equal(viewField(f.root, 'Reply'), input);
+  mounted.close();
+});
+
+test('older messages can arrive during a reply send without clearing the next draft or allowing a duplicate send', async () => {
+  const parent = viewEntry('a', 'Current message'), f = viewFixture([parent], { nextCursor: 'older_cursor' });
+  const history = deferredView(), send = deferredView();
+  f.behavior.history = () => history.promise;
+  f.handle.comments = async () => viewDTO([]);
+  let sends = 0;
+  f.handle.createComment = () => { sends++; return send.promise; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Load older').click();
+  viewButton(f.root, 'Replies').click();
+  await settleView();
+  const input = viewField(f.root, 'Reply');
+  input.value = 'First reply';
+  input.form.requestSubmit();
+  input.focus();
+  input.value = 'Next draft';
+  input.dispatchEvent({ type: 'input' });
+  history.resolve(viewDTO([viewEntry('b', 'Earlier message')]));
+  await settleView();
+  assert.match(f.root.textContent, /Earlier message/);
+  assert.equal(viewButton(f.root, 'Post reply').disabled, true);
+  input.form.requestSubmit();
+  assert.equal(sends, 1);
+  const entry = { ...viewEntry('c', 'First reply'), kind: 'comment', id: 'comment_' + 'c'.repeat(64), parentId: parent.id };
+  send.resolve({ data: { entry } });
+  await settleView();
+  assert.match(f.root.textContent, /First reply/);
+  assert.equal(f.document.activeElement, input);
+  assert.equal(input.value, 'Next draft');
+  assert.equal(f.calls.history.length, 1);
+  mounted.close();
+});
+
+test('a reply cannot restore an older request already invalidated by a root removal', async () => {
+  const parent = viewEntry('a', 'Removable message'), f = viewFixture([parent], { nextCursor: 'older_cursor' });
+  const history = deferredView();
+  const reply = { ...viewEntry('b', 'Independent reply'), kind: 'comment', id: 'comment_' + 'b'.repeat(64), parentId: parent.id };
+  f.behavior.history = () => history.promise;
+  f.handle.comments = async () => viewDTO([reply]);
+  f.handle.removeComment = async (parentId, id) => ({ data: { parentId, id, removed: true } });
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click();
+  await settleView();
+  viewButton(f.root, 'Load older').click();
+  viewButton(f.root, 'Remove').click();
+  await settleView();
+  viewButton(f.root, 'Remove reply').click();
+  await settleView();
+  history.resolve(viewDTO([viewEntry('c', 'Invalidated page')]));
+  await settleView();
+  assert.match(f.root.textContent, /Post removed/);
+  assert.doesNotMatch(f.root.textContent, /Invalidated page|Independent reply|Removable message/);
+  assert.equal(viewButton(f.root, 'Load older').hidden, false);
   mounted.close();
 });
 
