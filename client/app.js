@@ -168,6 +168,10 @@ const competitionHub = createCompetitionHub({
     openReport: () => introductionReportRequests.open() }),
   mountIntroductionReport: mountIntroductionReview,
   mountPublicReview: options => mountPublicReportReview({ ...options, handle: createPublicReviewRequest(privateChallengeOptions).open(),
+    onUnavailable() {
+      options.onUnavailable();
+      if (!document.hidden) refreshComePlayBrowseEntry(homeAccountSignedIn);
+    },
     reviewers: { introduction: mountIntroductionReview, 'come-play': mountComePlayReport,
       'nearby-player': mountNearbyPlayerReport, 'nearby-pod': mountNearbyPodReport } }),
   mountExternalAttendance: options => mountExternalAttendance({ ...options, handle: externalAttendanceRequests.open() }),

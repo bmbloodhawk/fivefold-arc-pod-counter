@@ -56,7 +56,8 @@ export function createCompetitionHub(adapter) {
     const current = stopConversation();
     if (current?.isScreenCurrent()) {
       back = current.back; backButton.hidden = false;
-      message(`${current.label || 'Conversation'} closed. Use Back to open it again.`);
+      message(current.surface === 'public-review' ? 'Public reports closed. Use Back to return Home.'
+        : `${current.label || 'Conversation'} closed. Use Back to open it again.`);
     }
   };
   const refresh = createTournamentRefresh({ visible: () => dialog.open && !document.hidden });
