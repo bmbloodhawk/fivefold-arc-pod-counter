@@ -1,3 +1,5 @@
+import { comePlayCaption } from './public-come-play.js';
+import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { readFileSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { nearbyFixtureAreas, validNearbyAreas } from '../../client/nearby-areas.mjs';
@@ -56,17 +58,43 @@ export async function readNearbyStagingArea(ids, areaId, read) {
 // Public posting is a separate opt-in. A private scheduled game is never
 // announced by configuration. Its current host must review and publish it.
 export function scopedPublicGames(cohort, value) {
-  if (!cohort || !bounded(value) || !value.every(row => exact(row, ['podId', 'planId', 'areaId'])
-    && cohort.areas.includes(row.areaId)
-    && cohort.plans.some(p => p.podId === row.podId && p.planId === row.planId))
-    || !unique(value.map(row => row.podId + '/' + row.planId))) return null;
-  const plans = value.map(({ podId, planId }) => ({ podId, planId }));
-  const areas = cohort.areas.map(areaId => ({ areaId, plans: plans.filter((_, i) => value[i].areaId === areaId) }));
-  return { accounts: cohort.accounts, plans, areas };
+  if (!cohort || !bounded(value)) return null;
+  const plans = [], links = [], areas = cohort.areas.map(areaId => ({ areaId, plans: [] }));
+  for (const row of value) {
+    const caption = Object.hasOwn(row ?? {}, 'venueCaption'), linked = Object.hasOwn(row ?? {}, 'eventId');
+    if (!exact(row, ['podId', 'planId', 'areaId', ...(caption ? ['venueCaption'] : []), ...(linked ? ['eventId'] : [])])
+      || caption && !comePlayCaption(row.venueCaption)
+      || linked && (typeof row.eventId !== 'string' || !/^event_[A-Za-z0-9_-]{1,94}$/.test(row.eventId))) return null;
+    const { podId, planId, areaId, venueCaption, eventId } = row, area = areas.find(a => a.areaId === areaId);
+    if (!area || !cohort.plans.some(p => p.podId === podId && p.planId === planId)) return null;
+    plans.push({ podId, planId, ...(caption ? { venueCaption } : {}) });
+    area.plans.push({ podId, planId });
+    if (linked) links.push({ podId, planId, eventId });
+  }
+  if (!unique(plans.map(row => row.podId + '/' + row.planId)) || !unique(links.map(row => row.eventId))) return null;
+  return { accounts: cohort.accounts, plans, areas, links };
 }
 
 export function publicGamesFromEnvironment(env) {
   const raw = env.POD_COMMUNITY_PUBLIC_GAMES;
   if (env.APP_ENV !== 'staging' || env.POD_COMMUNITY_PUBLIC_MODE !== 'on' || typeof raw !== 'string' || raw.length > 4096) return null;
   try { return JSON.parse(raw); } catch { return null; }
+}
+
+// A saved profile is the existing, available account behind the verified
+// provider. A preferred name and a public introduction are both optional.
+// Never let either half of a roster entry fall back to guest access.
+export function publicGameGuests(appEnv, scope, mode, accountHistory) {
+  if (appEnv !== 'staging' || !scope || !['on', 'withdraw-only'].includes(mode)) return null;
+  const authority = new ExistingAccountAuthority({ accountHistory });
+  const accepts = (subject, accountId) => !scope.accounts.some(pair =>
+    pair.providerSubject === subject || pair.accountId === accountId);
+  return {
+    enabled: mode === 'on',
+    accepts,
+    async verify(subject, target) {
+      const result = await authority.run(subject, target, {}, account => accepts(subject, account));
+      return result.data;
+    },
+  };
 }

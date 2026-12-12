@@ -33,15 +33,16 @@ function captureReview(input, decide) {
 }
 
 class ComePlayReports {
-  constructor({ accountHistory, registry, publications, reports, pairs, now }) {
+  constructor({ accountHistory, registry, publications, reports, pairs, guests, now }) {
     this.history = accountHistory; this.registry = registry; this.publications = publications; this.reports = reports;
-    this.pairs = pairs; this.now = now; this.authority = new ExistingAccountAuthority({ accountHistory });
+    this.pairs = pairs; this.guests = guests; this.now = now; this.authority = new ExistingAccountAuthority({ accountHistory });
   }
   allowsSubject(subject) { return this.pairs.has(subject); }
-  async #run(subject, target, action) {
-    if (!this.allowsSubject(subject)) throw forbidden();
+  async #run(subject, target, action, reporting = false) {
+    const guest = !this.allowsSubject(subject);
+    if (guest && !(reporting && this.guests?.enabled)) throw forbidden();
     const result = await this.authority.run(subject, target, {}, account => {
-      if (account !== this.pairs.get(subject)) throw conflict();
+      if (guest ? !this.guests.accepts(subject, account) : account !== this.pairs.get(subject)) throw conflict();
       return action(account);
     });
     await result.data.release();
@@ -73,7 +74,7 @@ class ComePlayReports {
       const card = await this.#currentCard(viewer, point);
       return { data: { card, publicationRevision: point.revision, canReport: viewer !== point.reference.ownerId },
         release: () => this.#currentCard(viewer, point) };
-    });
+    }, true);
   }
   submit(subject, target, value) {
     const input = captureSubmission(value), { comePlayId: id, publicationRevision } = input;
@@ -109,7 +110,7 @@ class ComePlayReports {
       try { point = await this.reports.create(reportId, point, () => check(false)); }
       catch (cause) { if (cause?.code === 'COME_PLAY_REPORT_SOURCE_CHANGED') throw conflict(); throw cause; }
       return { data: { report: { reportId } }, release: () => check(true) };
-    });
+    }, true);
   }
   detail(subject, target, value) {
     const { reportId } = captureReview(value);
@@ -202,7 +203,7 @@ class ComePlayReports {
   }
 }
 
-export function createComePlayReportService({ appEnv, cohortOnly = false, manifest, accountHistory, registry, publications, reports, now = Date.now }) {
+export function createComePlayReportService({ appEnv, cohortOnly = false, guests, manifest, accountHistory, registry, publications, reports, now = Date.now }) {
   if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !reports || !publications || !exact(manifest, ['accounts'])
     || !Array.isArray(manifest.accounts) || !manifest.accounts.length || manifest.accounts.length > 50) return null;
   const pairs = new Map(), accounts = new Set();
@@ -211,5 +212,5 @@ export function createComePlayReportService({ appEnv, cohortOnly = false, manife
       || pairs.has(pair.providerSubject) || accounts.has(pair.accountId) || !publications.allowsPair(pair.providerSubject, pair.accountId)) return null;
     pairs.set(pair.providerSubject, pair.accountId); accounts.add(pair.accountId);
   }
-  return new ComePlayReports({ accountHistory, registry, publications, reports, pairs, now });
+  return new ComePlayReports({ accountHistory, registry, publications, reports, pairs, guests, now });
 }

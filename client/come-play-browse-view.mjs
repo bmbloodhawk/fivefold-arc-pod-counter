@@ -32,10 +32,13 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   function open(card, trigger, article) {
     if (!current() || opened || busy) return;
     const scrollTop = scroller?.scrollTop;
-    const restore = (unavailable = false) => {
+    const restore = (unavailable = false, reload = false) => {
       opened?.close(); opened = undefined; panel.hidden = false;
       if (scroller) scroller.scrollTop = scrollTop;
       if (!current()) return;
+      // Other listings may belong to the same blocked host. The browser
+      // deliberately has no owner IDs, so ask for a fresh filtered list.
+      if (reload) { focus(area); void browse(); return; }
       if (!unavailable) { focus(trigger); return; }
       const sibling = article.nextElementSibling ?? article.previousElementSibling;
       article.remove();
@@ -68,8 +71,8 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
     article.append(openButton); results.append(article);
   }
   area.addEventListener('change', () => { if (area.value !== shownArea) clear(); });
-  form.addEventListener('submit', async event => {
-    event.preventDefault();
+  form.addEventListener('submit', event => { event.preventDefault(); void browse(); });
+  async function browse() {
     if (!current() || !available || busy || !area.value) return;
     const selected = area.value;
     busy = area.disabled = submit.disabled = true; clear(); status.textContent = 'Finding upcoming events…';
@@ -81,7 +84,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       status.textContent = data.cards.length ? '' : 'No upcoming events in this area.';
     } catch (error) { fail(error); }
     finally { busy = area.disabled = submit.disabled = false; }
-  });
+  }
   const ready = (async () => {
     try {
       const capability = await handle.opened;

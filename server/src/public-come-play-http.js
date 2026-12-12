@@ -1,10 +1,10 @@
 const base = '/api/community/come-play';
-const actions = ['preview', 'publish', 'open', 'withdraw'];
+const actions = ['preview', 'publish', 'open', 'withdraw', 'block'];
 const jsonType = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
 const invalid = (status, code) => reply(status, { error: { code, message: 'The public meetup card is unavailable.' } });
 const statusByCode = {
-  COME_PLAY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
+  GROUP_CONTENT_LIMIT: 409, COME_PLAY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,
   ACCOUNT_TARGET_REQUIRED: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_UNAVAILABLE: 503,
   COME_PLAY_FORBIDDEN: 403, COME_PLAY_UNAVAILABLE: 404, COME_PLAY_CONFLICT: 409,
   COME_PLAY_STORAGE: 503, COME_PLAY_SAVE_UNKNOWN: 503, GROUP_REGISTRY_LIMIT: 409, GROUP_REGISTRY_STORAGE: 503,
@@ -27,11 +27,16 @@ export async function publicComePlayRoute({ req, url, service, verifySubject, re
   try {
     const subject = await verifySubject(req);
     if (typeof subject !== 'string' || !subject.trim()) return invalid(401, 'ACCOUNT_AUTH_REQUIRED');
-    if (!service.allowsSubject(subject)) return invalid(403, 'COME_PLAY_FORBIDDEN');
-    if (!admit({ subject, operation: ['publish', 'withdraw'].includes(operation) ? 'saveNearbyProfile' : 'open' })) {
+    const guest = !service.allowsSubject(subject);
+    if (guest && (!service.guests || !['open', 'list', 'capability', 'block'].includes(operation)
+      || browsing && !service.guests.enabled)) return invalid(403, 'COME_PLAY_FORBIDDEN');
+    if (!admit({ subject, operation: ['publish', 'withdraw', 'block'].includes(operation) ? 'saveNearbyProfile' : 'open' })) {
       return invalid(429, 'COME_PLAY_RATE_LIMIT');
     }
-    if (capability) return reply(200, { enabled: true, syntheticOnly: true });
+    if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return invalid(403, 'COME_PLAY_FORBIDDEN');
+    if (capability) return reply(200, { enabled: true, syntheticOnly: true, ...(guest && !browsing ? { canPublish: false } : {}) });
+    // In recovery mode, the saved link can still offer the withdrawal form.
+    if (guest && !service.guests.enabled) return invalid(404, 'COME_PLAY_UNAVAILABLE');
     const result = await service[operation](subject, req.headers['x-account-target'], await readBody(4096));
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (cause) {

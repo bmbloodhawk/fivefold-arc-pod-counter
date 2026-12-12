@@ -18,8 +18,10 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit }
   try {
     const subject = await verifySubject(req);
     if (typeof subject !== 'string' || !subject.trim()) return error(401, 'ACCOUNT_AUTH_REQUIRED');
-    if (!service.allowsSubject(subject)) return error(403, prefix + '_FORBIDDEN');
+    const guest = !service.allowsSubject(subject);
+    if (guest && !(service.guests?.enabled && ['capability', 'context', 'submit'].includes(operation))) return error(403, prefix + '_FORBIDDEN');
     if (!admit({ subject, operation: ['submit', 'decide'].includes(operation) ? operation : 'open' })) return error(429, prefix + '_RATE_LIMIT');
+    if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return error(403, prefix + '_FORBIDDEN');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const result = await service[operation](subject, req.headers['x-account-target'], await readBody(1024));
     if (pendingRepresentation && operation === 'detail' && result.data.report?.hidePending === true

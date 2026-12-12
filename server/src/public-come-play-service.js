@@ -75,8 +75,8 @@ function capturePlan(input, publish = false) {
 
 class PublicComePlayService {
   #previewKey = randomBytes(32);
-  constructor({ manifest, browseAreas, tournamentLinks, accountHistory, competitions, registry, now }) {
-    this.manifest = manifest;
+  constructor({ manifest, guests, staged, browseAreas, tournamentLinks, accountHistory, competitions, registry, now }) {
+    this.manifest = manifest; this.guests = guests; this.staged = staged;
     this.history = accountHistory;
     this.competitions = competitions;
     this.registry = registry;
@@ -89,12 +89,13 @@ class PublicComePlayService {
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
   allowsPair(subject, account) { return this.manifest.subjects.get(subject) === account; }
   allowsBrowse() { return this.browseAreas !== null; }
-  async #run(subject, target, action) {
-    if (!this.allowsSubject(subject)) throw comePlayError('FORBIDDEN', 403);
+  async #run(subject, target, action, viewer = false) {
+    const guest = !this.allowsSubject(subject);
+    if (guest && !(viewer && this.guests?.enabled)) throw comePlayError('FORBIDDEN', 403);
     const checks = [];
     try {
       const result = await this.authority.run(subject, target, {}, account => {
-        if (account !== this.manifest.subjects.get(subject)) throw conflict();
+        if (guest ? !this.guests.accepts(subject, account) : account !== this.manifest.subjects.get(subject)) throw conflict();
         return action(account, checks);
       });
       for (const check of checks) await check();
@@ -232,14 +233,17 @@ class PublicComePlayService {
   // Recheck this exact card for both the applicant and the host. A retired
   // grant is only usable to withdraw its existing seat, never to read details.
   async readAttendanceGrant(id, accountId) {
-    if (!comePlayId(id) || !this.manifest.accounts.has(accountId)) return null;
+    if (!comePlayId(id) || !this.manifest.accounts.has(accountId) && !this.guests) return null;
     const point = await this.registry.readPublicComePlay(id);
     if (point?.state !== 'active') return null;
     const { ownerId, podId, planId, planRevision } = point.reference;
     if (ownerId === accountId || !this.manifest.accounts.has(ownerId)
-      || !this.manifest.plans.has(planKey(point.reference)) || this.tournamentLinks.has(planKey(point.reference))) return null;
+      || !this.manifest.plans.has(planKey(point.reference))) return null;
     const grant = { accountId, hostAccountId: ownerId, podId, planId, planRevision, active: false };
-    if (point.published) {
+    // Relinking a meetup to a tournament retires its old seat proof.
+    // Only a guest with a previously bound seat may still withdraw it.
+    if (this.tournamentLinks.has(planKey(point.reference))) return grant;
+    if (point.published && (this.manifest.accounts.has(accountId) || this.guests?.enabled)) {
       try {
         const card = await this.reportableCard(accountId, point);
         grant.active = card.startsAt > this.now();
@@ -281,7 +285,7 @@ class PublicComePlayService {
           .sort((a, b) => a.startsAt - b.startsAt || a.id.localeCompare(b.id));
       });
       return result;
-    });
+    }, true);
   }
   open(subject, target, input) {
     if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();
@@ -292,8 +296,24 @@ class PublicComePlayService {
       const source = await this.#source(point.reference.ownerId, point.reference);
       if (!this.#isPublished(source, point)) throw missing();
       checks.push(() => this.#confirmPublic(viewer, source, point));
-      return { card: source.card };
-    });
+      const own = source.reference.ownerId === viewer;
+      return { card: source.card, ...(this.staged && own ? { canRequestSeat: false } : {}) };
+    }, true);
+  }
+  block(subject, target, input) {
+    if (!comePlayShape(input, ['id']) || !comePlayId(input.id)) throw inputError();
+    const { id } = input;
+    return this.#run(subject, target, async viewer => {
+      const point = await this.registry.readPublicComePlay(id);
+      if (point?.state !== 'active' || point.reference.ownerId === viewer) throw missing();
+      const host = point.reference.ownerId;
+      // A retry can finish after the first write has hidden the card.
+      if (!await this.blocks.blocks(viewer, host)) {
+        await this.reportableCard(viewer, point);
+        await this.blocks.block(viewer, host, 'Game host ' + id.slice(-8));
+      }
+      return { id, blocked: true };
+    }, true);
   }
   withdraw(subject, target, input) {
     if (!comePlayShape(input, ['id', 'expectedRevision']) || !comePlayId(input.id)
@@ -323,10 +343,10 @@ function projectionDigest({ card, tournament }) {
   return digest(tournament ? ['tournament', card, tournament] : card);
 }
 
-export function createPublicComePlayService({ appEnv, cohortOnly = false, manifest, browseManifest, areasAllowed, tournamentManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
+export function createPublicComePlayService({ appEnv, cohortOnly = false, guests, manifest, browseManifest, areasAllowed, tournamentManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
   if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || podPrivacyReady !== true || !accountHistory || !competitions || !registry) return null;
   const captured = captureManifest(manifest);
-  return captured ? new PublicComePlayService({ manifest: captured, browseAreas: captureBrowseManifest(browseManifest, captured.plans, areasAllowed),
+  return captured ? new PublicComePlayService({ manifest: captured, guests, staged: appEnv === 'staging', browseAreas: captureBrowseManifest(browseManifest, captured.plans, areasAllowed),
     tournamentLinks: captureTournamentLinks(tournamentManifest, captured.plans),
     accountHistory, competitions, registry, now }) : null;
 }

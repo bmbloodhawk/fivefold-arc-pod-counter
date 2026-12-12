@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findPlayingAreas, nearestPlayingArea } from '../../client/nearby-areas.mjs';
-import { configuredNearbyAreas, nearbyStagingCohortFromEnvironment, readNearbyStagingArea } from '../src/community-nearby-staging.js';
+import { publicGameGuests, scopedPublicGames, configuredNearbyAreas, nearbyStagingCohortFromEnvironment, readNearbyStagingArea } from '../src/community-nearby-staging.js';
 
 const cohort = {
   accounts: [{ providerSubject: 'fixture-host', accountId: 'acct_host' }, { providerSubject: 'fixture-guest', accountId: 'acct_guest' }],
@@ -59,4 +59,24 @@ test('town matching chooses a nearby postal center and keeps the saved ID at tow
   assert.equal(nearestPlayingArea(areas, 45.00, -123.02), 'us-or-salem');
   assert.equal(nearestPlayingArea(areas, 44.99, -123.03), 'us-or-keizer');
   for (const [lat, lon] of [[47, -120], [NaN, 0], [45, 237], [44, null]]) assert.equal(nearestPlayingArea(areas, lat, lon), null);
+});
+
+test('optional public venue and tournament links are scoped to one approved game each', () => {
+  const first = cohort.plans[0], second = { ...first, planId: 'plan_' + 'b'.repeat(64) };
+  const two = { ...cohort, plans: [first, second] };
+  const game = { ...first, areaId: cohort.areas[0], venueCaption: 'Community hall', eventId: 'event_local' };
+  const scope = scopedPublicGames(two, [game]);
+  assert.deepEqual(scope.links, [{ ...first, eventId: game.eventId }]);
+  assert.deepEqual(scope.areas[0].plans, [first]);
+  assert.deepEqual(scope.plans, [{ ...first, venueCaption: game.venueCaption }]);
+  assert.equal(scopedPublicGames(two, [game, { ...game, ...second }]), null);
+  for (const change of [{ eventId: 'private' }, { venueCaption: '' }, { areaId: 'elsewhere' }, { logistics: 'unapproved' }]) {
+    assert.equal(scopedPublicGames(two, [{ ...game, ...change }]), null);
+  }
+  assert.equal(publicGameGuests('production', scope, 'on'), null);
+  assert.equal(publicGameGuests('staging', null, 'on'), null);
+  assert.equal(publicGameGuests('staging', scope, 'true'), null);
+  const access = publicGameGuests('staging', scope, 'on', { existingAccount() {}, isAccountAvailable() {} });
+  assert.equal(access.accepts('fixture-host', 'acct_guest_2'), false);
+  assert.equal(access.accepts('another', 'acct_host'), false);
 });

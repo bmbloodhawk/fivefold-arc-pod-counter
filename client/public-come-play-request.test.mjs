@@ -64,3 +64,16 @@ test('linked tournament cards accept canonical event titles but no tournament cr
     await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
   }
 });
+
+test('staging guest and owner restrictions stay explicit and reject extra fields', async () => {
+  const f = fixture(), capability = { enabled: true, syntheticOnly: false, canPublish: false };
+  f.respond(() => Response.json(capability));
+  const handle = f.api.open();
+  assert.deepEqual(await handle.opened, capability);
+  f.respond(() => receipt({ card, canRequestSeat: false }));
+  assert.equal((await handle.read(id)).canRequestSeat, false);
+  f.respond(() => receipt({ card, canRequestSeat: true }));
+  await assert.rejects(handle.read(id), { code: 'COME_PLAY_UNAVAILABLE' });
+  f.respond(() => Response.json({ ...capability, accountId: 'acct_private' }));
+  await assert.rejects(f.api.open().opened, { code: 'COME_PLAY_UNAVAILABLE' });
+});

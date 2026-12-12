@@ -111,17 +111,31 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     const group = node('fieldset'), choices = []; group.className = 'community-update-pod community-device-alerts';
     group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” Your Pod settings and mutes still apply.'));
     if (pushDevice.enabled) group.append(node('p', 'Alerts are on for one device. Saving here replaces the previous device.'));
-    for (const [kind, text] of [['pod-friendly-challenge', 'Challenges'], ['pod-invitation', 'Game invitations'],
-      ['pod-mention', 'Mentions'], ['pod-reply', 'Replies to my posts']]) {
+    const unmuted = [...podNames.keys()].map(id => preferences.pods[id] ?? {}).filter(pod => !pod.muted);
+    const eligible = new Set();
+    for (const [kind, text, ready] of [
+      ['pod-friendly-challenge', 'Challenges', friendlyChallengesAvailable && unmuted.some(pod => pod.friendlyChallenges)],
+      ['pod-invitation', 'Game invitations', privateInvitationsAvailable && unmuted.some(pod => pod.privateInvitations)],
+      ['pod-mention', 'Mentions', mentionsAvailable && unmuted.some(pod => pod.mentions)],
+      ['pod-reply', 'Replies to my posts', preferences.ownPostReplies && unmuted.some(pod => pod.ownPostReplies !== false)],
+    ]) {
+      if (ready) eligible.add(kind);
       const label = node('label'), input = node('input');
       input.type = 'checkbox'; input.value = kind; input.checked = pushDevice.categories.includes(kind);
       input.disabled = busy; choices.push(input); preferenceControls.push(input);
       label.append(input, node('span', text)); group.append(label);
+      if (!ready) group.append(node('small', 'No active Pod updates for ' + text.toLowerCase() + '.'));
     }
     group.append(button('Save alerts on this device', context => {
       const selected = choices.filter(input => input.checked).map(input => input.value);
       if (!selected.length) { status.textContent = 'Choose at least one type of alert.'; return; }
       if (preferences.mode === 'off') { status.textContent = 'Turn Updates on before enabling alerts.'; return; }
+      if (!selected.some(kind => eligible.has(kind))) {
+        status.textContent = podNames.size ? 'Enable a selected update in an unmuted Pod first.'
+          : 'Open your Pods and check your update settings first.';
+        status.scrollIntoView?.({ block: 'nearest' });
+        return;
+      }
       return saveAlerts(context, selected);
     }, preferenceControls));
     if (pushDevice.enabled) group.append(button('Turn off device alerts', context => saveAlerts(context, []), preferenceControls));

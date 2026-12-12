@@ -32,7 +32,12 @@ export function parseComePlayFragment(hash) {
   return [...params.keys()].length === 1 && id(value) ? value : null;
 }
 export function createPublicComePlayRequest(options) {
-  const request = createPublicCardRequest(options, { route: '/api/community/come-play', prefix: 'COME_PLAY', messages, otherDefinitive: ['GROUP_REGISTRY_LIMIT'] });
+  const request = createPublicCardRequest(options, { route: '/api/community/come-play', prefix: 'COME_PLAY', messages, otherDefinitive: ['GROUP_REGISTRY_LIMIT', 'GROUP_CONTENT_LIMIT'],
+    validateCapability(value) {
+      if (value.enabled !== true || !(exact(value, ['enabled', 'syntheticOnly'])
+        || exact(value, ['enabled', 'syntheticOnly', 'canPublish']) && value.canPublish === false)) throw fail('UNAVAILABLE');
+      return value;
+    } });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
     const planCall = (operation, input) => {
@@ -47,7 +52,19 @@ export function createPublicComePlayRequest(options) {
     };
     return { ...handle,
       preview: input => planCall('preview', input), publish: input => planCall('publish', input),
-      read: identifier => { if (!id(identifier)) return Promise.reject(fail('INPUT')); return call('open', { id: identifier }, data => { if (!exact(data, ['card'])) throw fail('UNAVAILABLE'); validateComePlayCard(data.card, identifier); }); },
+      read: identifier => {
+        if (!id(identifier)) return Promise.reject(fail('INPUT'));
+        return call('open', { id: identifier }, data => {
+          if (!exact(data, ['card']) && !(exact(data, ['card', 'canRequestSeat']) && data.canRequestSeat === false)) throw fail('UNAVAILABLE');
+          validateComePlayCard(data.card, identifier);
+        });
+      },
+      block: identifier => {
+        if (!id(identifier)) return Promise.reject(fail('INPUT'));
+        return call('block', { id: identifier }, data => {
+          if (!exact(data, ['id', 'blocked']) || data.id !== identifier || data.blocked !== true) throw fail('UNAVAILABLE');
+        }, true);
+      },
       withdraw: input => {
         const body = structuredClone(input); if (!exact(body, ['id', 'expectedRevision']) || !id(body.id) || !revision(body.expectedRevision) || body.expectedRevision < 1) return Promise.reject(fail('INPUT'));
         return call('withdraw', body, data => { if (!exact(data, ['id', 'revision']) || data.id !== body.id || data.revision !== body.expectedRevision + 1) throw fail('UNAVAILABLE'); }, true);

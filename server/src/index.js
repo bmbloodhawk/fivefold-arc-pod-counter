@@ -99,6 +99,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   nearbyStagingCohort: nearbyStagingCohortFromEnvironment(process.env),
   publicStagingGames: publicGamesFromEnvironment(process.env),
+  publicGuestMode: process.env.POD_COMMUNITY_PUBLIC_GUESTS,
   podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
   podScopedChallengeAccessEnabled: podFriendlyChallengesEnabled, podFriendlyChallengesEnabled,
   podPlayerToPodHandoffEnabled: podPlayerToPodHandoffFromEnvironment(process.env),

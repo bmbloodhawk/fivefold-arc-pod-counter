@@ -5,13 +5,14 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
   const fixedSource = source && Object.freeze(structuredClone(source));
   let closed = false, epoch = 0, busy = false, writing = false, uncertain, preview, revision, published = false, allowClose = false;
   let reportProbe, childView, seatsEnabled = false;
+  let tournament = false, hostBlocked = false;
   let viewerOpen = false, refreshOnReturn = false, cardUnavailable = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   const status = node('p'); status.id = 'come-play-status-' + ++sequence; status.setAttribute('role', 'status');
   const retry = button('Retry same change', () => void save(uncertain, true)); retry.hidden = true;
-  const discard = button('Discard pending change and go back', () => { allowClose = true; onBack?.(); }); discard.hidden = true; discard.setAttribute('aria-describedby', status.id);
+  const discard = button('Discard pending change and go back', () => { allowClose = true; onBack?.(false, uncertain?.operation === 'block'); }); discard.hidden = true; discard.setAttribute('aria-describedby', status.id);
   const body = node('div'); panel.append(status, retry, discard, body);
   function controls() { for (const el of body.querySelectorAll('button')) el.disabled = busy || !!uncertain; retry.hidden = !uncertain; retry.disabled = busy; if (!writing && !uncertain) discard.hidden = true; }
   function heading(title) { body.replaceChildren(); const el = node('h3', title); el.tabIndex = -1; body.append(el); if (!doc.hidden) el.focus({ preventScroll: true }); }
@@ -20,7 +21,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(error?.code); return; }
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); preview = undefined; published = false;
     status.textContent = error.message; body.append(node('p', 'The card is unavailable or has changed.'), button('Refresh card', () => void load()));
-    if (!fixedSource && cardUnavailable && seatsEnabled) offerSeats('Check an existing seat');
+    if (!fixedSource && cardUnavailable && seatsEnabled && !tournament) offerSeats('Check an existing seat');
     if (fixedSource) body.append(node('p', 'Return to Discussions and refresh the meetup before reopening its public card.'), button('Back to meetup', () => onBack?.()));
   }
   function showCard(card) {
@@ -65,6 +66,16 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
   function offerSeats(label) {
     const trigger = button(label, () => openChild(trigger, options => mountSeatView({ ...options, reference: { inviteId: id } })));
     body.append(trigger);
+  }
+  function reviewBlock() {
+    if (!current() || busy || childView || uncertain) return;
+    epoch++; reportProbe?.close();
+    heading('Block this host?');
+    body.append(node('p', 'Hide each other in discovery and stop direct contact. Shared Pod discussions stay visible.'),
+      ...(tournament ? [] : [node('p', 'Blocking won’t cancel a seat. Use this link to withdraw it.')]),
+      button('Block host', () => void save({ operation: 'block', body: id })),
+      button('Cancel', () => void load()));
+    showLink(id);
   }
   function openReport(context, trigger) {
     openChild(trigger, options => reports.mount({ ...options, source: { comePlayId: context.card.id, publicationRevision: context.publicationRevision } }));
@@ -113,13 +124,15 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
       } else {
         const data = await handle.read(id);
         if (!current() || visit !== epoch || refreshOnReturn) return;
+        tournament = data.card.kind === 'tournament';
         showCard(data.card);
-        if (seatsEnabled && data.card.kind !== 'tournament') {
+        if (seatsEnabled && data.canRequestSeat !== false && !tournament) {
           body.append(node('p', 'The host approves each request. Keep the game link to check or withdraw your seat.'));
           offerSeats('Check seats or request one');
           showLink(data.card.id);
         }
         body.append(button('Refresh card', () => void load()));
+        if (seatsEnabled && data.canRequestSeat !== false && handle.block) body.append(button('Block host', reviewBlock));
         viewerOpen = true; cardUnavailable = false;
         void offerReport(data.card, visit, restoreReportFocus);
       }
@@ -139,9 +152,16 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
     }
   }
   async function save(job, retrying = false) {
-    if (!current() || busy || !job) return; const visit = ++epoch; busy = writing = true; controls(); status.textContent = 'Saving public card…';
+    if (!current() || busy || !job) return; const visit = ++epoch; busy = writing = true; controls(); status.textContent = job.operation === 'block' ? 'Blocking host…' : 'Saving public card…';
     try {
       const data = await (retrying ? handle.retry() : handle[job.operation](job.body)); if (!current() || visit !== epoch) return;
+      if (job.operation === 'block') {
+        uncertain = undefined; viewerOpen = false; cardUnavailable = hostBlocked = true;
+        heading('Host blocked'); status.textContent = '';
+        body.append(node('p', 'You can unblock Game host ' + id.slice(-8) + ' in your account settings.'));
+        if (!tournament) offerSeats('Check an existing seat');
+        return;
+      }
       if (job.operation === 'publish' && !sameCard(data.card, preview.card)) throw Object.assign(new Error('The public card differs from the reviewed card. Refresh before continuing.'), { code: 'COME_PLAY_CONFLICT' });
       uncertain = undefined; revision = data.revision; published = job.operation === 'publish';
       if (published) { renderOwner(); status.textContent = 'Card published.'; }
@@ -171,5 +191,5 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
   }
   const ready = (async () => { try { const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.('COME_PLAY_UNAVAILABLE'); return; } seatsEnabled = capability.syntheticOnly === false && !!mountSeatView; await load(); } catch (error) { fail(error); } })();
   return { ready, close, canClose, hasDrafts: () => writing || !!uncertain, focusDraft: () => { canClose(); },
-    back() { if (childView) return childView.back(); if (canClose()) onBack?.(cardUnavailable); return true; } };
+    back() { if (childView) return childView.back(); if (canClose()) onBack?.(cardUnavailable, hostBlocked); return true; } };
 }

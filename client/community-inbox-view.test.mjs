@@ -189,3 +189,34 @@ test('an old selected-child unavailable callback cannot retire the returned Upda
   const previous = f.childOptions; f.flow.back(); await flush(); previous.onUnavailable(); await flush();
   assert.ok(button(f, 'Open reply')); assert.equal(f.current, true); f.flow.close();
 });
+
+test('device alerts check actual Pod choices before browser permission and always allow disabling', async () => {
+  const f = fixture(), changes = [], permissions = [];
+  const win = f.document.defaultView;
+  win.Notification = { requestPermission: async () => { permissions.push(true); return 'denied'; } };
+  win.PushManager = {}; win.navigator = { serviceWorker: {} };
+  const device = { enabled: true, generation: 1, categories: ['pod-mention'], publicKey: 'fixture' };
+  f.handle.pushState = async () => device;
+  f.handle.setPush = async (enabled, generation) => { changes.push({ enabled, generation }); return { ...device, enabled, categories: [] }; };
+  f.handle.preferences = async () => ({ data: { mentionsAvailable: true, friendlyChallengesAvailable: true,
+    privateInvitationsAvailable: false, podRepliesAvailable: true, preferences: { mode: 'quiet', ownPostReplies: true, pods: {
+      pod_friday: { muted: true, mentions: true },
+      pod_sunday: { muted: false, friendlyChallenges: true, ownPostReplies: false, privateInvitations: true },
+    } } } });
+  const { mountCommunityInboxView } = await import('./community-inbox-view.mjs');
+  const view = mountCommunityInboxView({ root: f.root, handle: f.handle,
+    podNames: new Map([['pod_friday', 'Friday Pod'], ['pod_sunday', 'Sunday Pod']]) });
+  await view.ready;
+  button(f, 'Load update settings').emit('click'); await flush();
+  const choice = kind => all(f.root).find(node => node.value === kind);
+  assert.equal(choice('pod-mention').checked, true);
+  choice('pod-reply').checked = choice('pod-invitation').checked = true;
+  button(f, 'Save alerts on this device').emit('click'); await flush();
+  assert.match(f.root.textContent, /unmuted Pod first/);
+  assert.equal(permissions.length, 0);
+  choice('pod-friendly-challenge').checked = true;
+  button(f, 'Save alerts on this device').emit('click'); await flush();
+  assert.equal(permissions.length, 1); assert.deepEqual(changes, []);
+  button(f, 'Turn off device alerts').emit('click'); await flush();
+  assert.deepEqual(changes, [{ enabled: false, generation: 1 }]); view.close();
+});

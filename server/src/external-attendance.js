@@ -28,8 +28,8 @@ export async function readExternalAttendanceInvite(store, id) {
 }
 
 class ExternalAttendance {
-  constructor({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites }) {
-    this.history = accountHistory; this.subjects = subjects; this.accounts = new Set(subjects.values());
+  constructor({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites, guests }) {
+    this.history = accountHistory; this.guests = guests; this.subjects = subjects; this.accounts = new Set(subjects.values());
     this.competitions = competitions; this.registry = registry;
     this.authority = new ExistingAccountAuthority({ accountHistory });
     this.readNearbyInvite = readNearbyInvite; this.allowFixtureInvites = allowFixtureInvites;
@@ -65,7 +65,8 @@ class ExternalAttendance {
       if (mutation ? !['request', 'withdraw', 'reconfirm'].includes(change.operation) : !exact(input, ['inviteId'])) throw invalid();
     } catch { throw invalid(); }
     const result = await this.authority.run(subject, target, {}, async owner => {
-      if (this.subjects.get(subject) !== owner) throw missing();
+      if (this.subjects.get(subject) !== owner
+        && !(id.startsWith('come_play_') && this.guests?.accepts(subject, owner))) throw missing();
       const invite = await this.#invite(id, owner);
       const found = await this.registry.resolvePublished(invite.podId, invite.planId, undefined, true);
       if (!found?.attendanceHost || found.scope.kind !== 'meetup' || found.scope.ownerId !== invite.hostAccountId
@@ -118,7 +119,7 @@ class ExternalAttendance {
   }
 }
 
-export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled, readNearbyInvite, cohortOnly = false }) {
+export function createExternalAttendance({ appEnv, manifest, accountHistory, competitions, registry, enabled, readNearbyInvite, guests, cohortOnly = false }) {
   const allowFixtureInvites = appEnv === 'test';
   if (!allowFixtureInvites && (appEnv !== 'staging' || cohortOnly !== true || typeof readNearbyInvite !== 'function')
     || !enabled || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
@@ -130,7 +131,7 @@ export function createExternalAttendance({ appEnv, manifest, accountHistory, com
       || subjects.has(row.providerSubject) || accounts.has(row.accountId)) return null;
     subjects.set(row.providerSubject, row.accountId); accounts.add(row.accountId);
   }
-  return new ExternalAttendance({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites });
+  return new ExternalAttendance({ accountHistory, subjects, competitions, registry, readNearbyInvite, allowFixtureInvites, guests });
 }
 
 export async function externalAttendanceRoute({ req, url, service, verifySubject, readBody, admit }) {
@@ -147,8 +148,10 @@ export async function externalAttendanceRoute({ req, url, service, verifySubject
   try {
     const subject = await verifySubject(req);
     if (typeof subject !== 'string' || !subject.trim()) return error(401, 'ACCOUNT_AUTH_REQUIRED');
-    if (!service.allowsSubject(subject)) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
+    const guest = !service.allowsSubject(subject);
+    if (guest && !service.guests) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
     if (!admit({ subject, operation: change ? 'changeAttendance' : 'open' })) return error(429, 'EXTERNAL_ATTENDANCE_RATE_LIMIT');
+    if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     return reply(200, await service.handle(subject, req.headers['x-account-target'], await readBody(1024), change));
   } catch (cause) {

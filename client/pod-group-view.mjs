@@ -1213,7 +1213,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     root.append(section);
     if (discussions && !selectedReply && !selectedInvitation && typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
       try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
-        if (live() && comePlayProbe.isCurrent()) { comePlayEnabled = capability?.enabled === true; offerComePlay(visibleRows()); }
+        if (live() && comePlayProbe.isCurrent()) { comePlayEnabled = capability?.enabled === true && capability.canPublish !== false; offerComePlay(visibleRows()); }
       }, () => {}); } catch { /* Optional capability never blocks Discussions. */ }
     }
     if (discussions && !selectedReply && !selectedInvitation && typeof privateChallenges?.probe === 'function' && typeof privateChallenges?.mount === 'function') {

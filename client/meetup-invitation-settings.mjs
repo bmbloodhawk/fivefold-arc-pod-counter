@@ -5,7 +5,7 @@ export function mountMeetupInvitationSettings(root, { targetAccountId, isCurrent
   const summary = doc.createElement('summary'), status = doc.createElement('p'), list = doc.createElement('ul');
   const retry = doc.createElement('button');
   let generation = 0, busy = false;
-  summary.textContent = 'Blocked meetup invitations';
+  summary.textContent = 'Blocked players and game hosts';
   status.setAttribute('role', 'status');
   retry.type = 'button'; retry.className = 'secondary-action'; retry.textContent = 'Try again'; retry.hidden = true;
   root.append(summary, status, list, retry);
@@ -28,22 +28,22 @@ export function mountMeetupInvitationSettings(root, { targetAccountId, isCurrent
       const items = blocks.map(block => {
         const item = doc.createElement('li'), button = doc.createElement('button');
         button.type = 'button'; button.className = 'secondary-action';
-        button.textContent = 'Unblock invitations from ' + block.label;
+        button.textContent = 'Unblock ' + block.label;
         button.addEventListener('click', () => void update(block, button));
         item.append(button);
         return item;
       });
       list.replaceChildren(...items);
       retry.hidden = true;
-      status.textContent = remove ? 'Unblocked meetup invitations from ' + remove.label + '.'
-        : blocks.length ? '' : 'No meetup invitations are blocked.';
+      status.textContent = remove ? 'Unblocked ' + remove.label + '.'
+        : blocks.length ? '' : 'No players or hosts are blocked.';
       if (focusedIndex !== -1 || retryFocused) {
         const following = items[Math.min(Math.max(focusedIndex, 0), items.length - 1)];
         (following?.firstElementChild ?? summary).focus({ preventScroll: true });
       }
     } catch {
       if (current()) {
-        status.textContent = remove ? 'Could not confirm the unblock. Check the list and try again.' : 'Could not load blocked meetup invitations.';
+        status.textContent = remove ? 'Could not confirm the unblock. Check the list and try again.' : 'Could not load blocked players and hosts.';
         retry.hidden = false;
       }
     } finally {

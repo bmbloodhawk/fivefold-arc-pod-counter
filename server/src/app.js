@@ -51,7 +51,7 @@ import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
-import { captureNearbyStagingCohort, configuredNearbyAreas, scopedPublicGames } from './community-nearby-staging.js';
+import { captureNearbyStagingCohort, configuredNearbyAreas, scopedPublicGames, publicGameGuests } from './community-nearby-staging.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
@@ -2397,17 +2397,18 @@ export function createRealtimeServer(options = {}) {
     accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now });
   const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
-  const publicComePlay = createPublicComePlayService({ ...publicOptions,
+  const guests = publicGameGuests(appEnv, publicScope, options.publicGuestMode, accountHistory);
+  const publicComePlay = createPublicComePlayService({ ...publicOptions, guests,
     manifest: publicScope ? { accounts: publicScope.accounts, plans: publicScope.plans } : options.publicComePlayTestManifest,
     browseManifest: publicScope ? { areas: publicScope.areas } : options.publicComePlayBrowseTestManifest,
     areasAllowed: publicScope ? stagingAreas.areas : undefined,
-    tournamentManifest: appEnv === 'test' ? options.publicComePlayTournamentTestManifest : undefined,
+    tournamentManifest: publicScope ? { links: publicScope.links } : appEnv === 'test' ? options.publicComePlayTournamentTestManifest : undefined,
     podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady,
     accountHistory, competitions, registry, now: options.now });
   // Retained reports must remain exportable and erasable in staging privacy mode.
   const comePlayReportRepository = podPrivacyReady && ['test', 'staging'].includes(appEnv)
     ? createComePlayReportRepository(accountHistory.store, registry) : null;
-  const comePlayReports = createComePlayReportService({ ...publicOptions, manifest: publicAccounts ?? options.publicComePlayReportTestManifest, accountHistory,
+  const comePlayReports = createComePlayReportService({ ...publicOptions, guests, manifest: publicAccounts ?? options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
   const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
     : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
@@ -2485,7 +2486,7 @@ export function createRealtimeServer(options = {}) {
     : nearbySeats ? nearbySeats.readPlannedAttendanceInvite(id, accountId) : null : undefined;
   const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, cohortOnly: Boolean(stagingNearby),
     manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
-    accountHistory, competitions, registry, readNearbyInvite: readNearbyAttendanceInvite });
+    accountHistory, competitions, registry, guests: publicSeats ? guests : null, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && nearbySeats) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
     replyDelivery, mentionDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
@@ -2651,7 +2652,7 @@ export function createRealtimeServer(options = {}) {
       const sendPublicResponse = result => {
         let data = result.data;
         if (publicScope && result.status === 200 && data?.syntheticOnly === true && req.url.endsWith('/capability')) {
-          data = { enabled: true, syntheticOnly: false };
+          data = { ...data, syntheticOnly: false };
           if (req.url === '/api/community/come-play/browse/capability') {
             data.areas = stagingAreas.areas.map(({ id, label }) => ({ id, label }));
           }
