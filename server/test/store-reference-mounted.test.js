@@ -105,11 +105,28 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
   const open = selected => call(route, { subject: 'host', body: selected, headers });
   const expected = await f.groups.liveEntry('host', f.accounts.host,
     { podId: f.pod.id, id: f.plan.id, kind: 'meetup', surface: 'discussions' });
+  const checks = [];
+  const readRepresentative = f.authority.readGrant.bind(f.authority);
+  const readRevision = f.registry.reportSourceRevision.bind(f.registry);
+  const representativeProbe = t.mock.method(f.authority, 'readGrant', async id => {
+    const value = await readRepresentative(id);
+    checks.push('representative');
+    return value;
+  });
+  const revisionProbe = t.mock.method(f.registry, 'reportSourceRevision', async witness => {
+    const revision = await readRevision(witness);
+    checks.push('revision');
+    return revision;
+  });
   const selected = await open(body);
+  representativeProbe.mock.restore();
+  revisionProbe.mock.restore();
   assert.equal(selected.status, 200, selected.text);
   assert.deepEqual(selected.data, { targetAccountId: f.accounts.host, data: {
     reference: { podId: f.pod.id, planId: f.plan.id, revision: f.plan.revision }, entry: expected.data.entry,
   } });
+  assert.ok(checks.includes('representative'));
+  assert.equal(checks.at(-1), 'revision', 'confirm the meetup after the final representative check');
   assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
   assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'), 'The selected meetup read must not write.');
 

@@ -127,6 +127,7 @@ class StoreReferences {
           throw cause;
         }));
       await confirmLink();
+      await this.#confirm(witness);
       return { accountId: completed.accountId, data: { reference: witness.reference, entry } };
     }
     await this.#confirm(witness);
