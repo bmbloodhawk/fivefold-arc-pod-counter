@@ -1,5 +1,5 @@
 import { mountCommunityInboxView } from './community-inbox-view.mjs?v=10';
-import { mountPodGroupView } from './pod-group-view.mjs?v=38';
+import { mountPodGroupView } from './pod-group-view.mjs?v=39';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=5';
 
@@ -88,7 +88,9 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
       return source.comments(parentId, page);
     } };
     try {
+      const { planId, postId, parentId } = selection.data;
       const candidate = mountDiscussion({ root: surface, handle: selectedHandle, discussions: !invitation, showBack: false,
+        updatesRootId: announcement ? planId : mention ? postId : parentId,
         ...(invitation ? { selectedInvitation: selection.data, challengeContext: { viewerMemberId: selection.data.participation.memberId } }
           : announcement ? {} : mention ? { selectedPost: selection.data.postId } : { selectedReply: selection.data }),
         isForeground: childCurrent, onUnavailable: () => {

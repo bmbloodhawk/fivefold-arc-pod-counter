@@ -67,7 +67,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -212,6 +212,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const lease = handle.subscribe(selected ? { parentId: selected.parentId } : {}, {
         onEntry(row) {
           if (!current() || removedIds.has(row.id)) return;
+          if (updatesRootId && row.kind !== 'comment' && row.id !== updatesRootId) return;
           if (row.kind === 'comment' && (!discussions || selectedReplies !== selected || selected?.parentId !== row.parentId)) return;
           if (physicalRead || reading) {
             const buffered = incoming.get(row.id);

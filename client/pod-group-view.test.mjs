@@ -1487,6 +1487,60 @@ test('Updates opens the selected meetup with its existing actions and returns to
   owner.close();
 });
 
+test('Updates announcement, mention and reply views keep their exact live source through Refresh and Back', async () => {
+  const { mountCommunityUpdatesFlow } = await import('./community-updates-flow.mjs');
+  for (const [kind, action] of [
+    ['pod-meetup-announcement', 'Open meetup'], ['pod-mention', 'Open post'], ['pod-reply', 'Open reply'],
+  ]) {
+    const meetup = kind === 'pod-meetup-announcement', reply = kind === 'pod-reply';
+    const entry = meetup ? viewEntry('a', 'Selected source', { kind: 'meetup', isMine: false })
+      : { ...viewEntry('a', 'Selected source', { isMine: false }), kind: 'post', id: 'post_' + 'a'.repeat(64) };
+    const f = viewFixture([entry]), streams = [];
+    const comment = (letter, text) => ({ ...viewEntry(letter, text, { isMine: false }), id: 'comment_' + letter.repeat(64),
+      kind: 'comment', parentId: entry.id });
+    const initial = comment('b', 'Selected reply');
+    const lease = { targetAccountId: 'acct_viewer' }, id = 'notice_' + 'a'.repeat(64), podId = 'pod_view';
+    const page = { targetAccountId: lease.targetAccountId, data: { items: [{ id, kind, podId, createdAt: 1000, read: false }], nextCursor: null } };
+    const data = reply ? { podId, parentId: entry.id, root: entry, selectedReplyId: initial.id, entries: [initial], parentRemoved: false, nextCursor: null }
+      : { kind, podId, ...(meetup ? { planId: entry.id } : { postId: entry.id }), entry };
+    f.handle.comments = async () => ({ data: { podId, parentId: entry.id, entries: [], parentRemoved: false, nextCursor: null } });
+    f.handle.subscribe = (scope, callbacks) => { streams.push({ scope, callbacks }); return { close() {} }; };
+    const owner = mountCommunityUpdatesFlow({ root: f.root, discussionsRequests: {
+      fromMeetupAnnouncement: () => f.handle, fromMention: () => f.handle, fromSelection: () => f.handle,
+    }, inboxRequests: { open: () => ({
+      opened: Promise.resolve(page), isCurrent: () => true, pinnedLease: () => lease, close() {},
+      history: async () => page, openNotice: async selected => {
+        assert.equal(selected, id);
+        return { targetAccountId: lease.targetAccountId, data };
+      },
+    }) } });
+    try {
+      await owner.ready;
+      viewButton(f.root, action).click(); await settleView();
+      const history = f.root.querySelector('.pod-group-history');
+      assert.match(history.textContent, /Selected source/);
+      const emit = row => streams.at(-1).callbacks.onEntry(row);
+      const unrelated = viewEntry('c', 'Other Pod discussion', { isMine: false });
+      emit(unrelated);
+      assert.doesNotMatch(history.textContent, /Other Pod discussion/, kind);
+
+      viewButton(f.root, 'Refresh').click(); await settleView();
+      emit(unrelated);
+      assert.doesNotMatch(history.textContent, /Other Pod discussion/, kind);
+      emit({ ...entry, revision: 2, content: { ...entry.content, [meetup ? 'title' : 'text']: 'Edited selected source' } });
+      assert.match(history.textContent, /Edited selected source/);
+      if (!reply) { viewButton(f.root, 'Replies').click(); await settleView(); }
+      assert.equal(streams.at(-1).scope.parentId, entry.id);
+      emit(comment('d', 'Live reply to the selected source'));
+      assert.match(history.textContent, /Live reply to the selected source/);
+      emit({ id: entry.id, kind: entry.kind, removed: true });
+      assert.match(history.textContent, /Post removed/);
+      viewButton(f.root, 'Back to Updates').click(); await settleView();
+      assert.ok(viewButton(f.root, action));
+    } finally { owner.close(); }
+  }
+});
+
 test('private live refresh preserves the reply composer and reconnects a queued manual refresh', async () => {
   const { root, document } = viewFixture();
   const discussions = document.createElement('section'), trigger = document.createElement('button');
