@@ -107,6 +107,67 @@ for (const kind of ['message', 'meetup']) test(`Discussions admits a captured ${
   assert.equal(admissionStateReads, 0); assert.ok(deliveryStateReads >= 2); assert.equal(result.data.nextCursor, null);
 });
 
+test('Discussions overlaps only enrolled heads while keeping both sides of each Pod bucket check', async () => {
+  const f = await fixture(), post = await f.post(), read = f.store.read.bind(f.store);
+  const active = new Set(), pairs = [], order = [];
+  f.store.read = async path => {
+    if (!path.startsWith('pod-group-registry-v1/')) return read(path);
+    const key = path.includes('/author_') ? 'author' : 'pod';
+    const label = key + (path.endsWith('/head.json') ? ' head' : ' bucket');
+    if (active.size) pairs.push([...active, label]);
+    order.push(label); active.add(label);
+    try { await new Promise(resolve => setImmediate(resolve)); return await read(path); }
+    finally { active.delete(label); }
+  };
+  const response = await f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });
+  assert.equal(response.data.entries[0].id, post.data.entry.id);
+  assert.deepEqual(pairs, Array.from({ length: 4 }, () => ['author head', 'pod head']));
+  for (const [index, label] of order.entries()) if (label.endsWith(' bucket')) {
+    const expected = label.split(' ')[0] + ' head';
+    assert.equal(order[index - 1], expected);
+    assert.equal(order[index + 1], expected);
+  }
+});
+
+for (const outcome of ['Pod closure during author lookup', 'Pod closure during Pod lookup', 'author read failure'])
+test('Discussions waits for both heads and honors ' + outcome, { timeout: 5000 }, async t => {
+  const f = await fixture(), read = f.store.read.bind(f.store);
+  await f.post();
+  const entered = deferred(), release = deferred();
+  const holdPod = outcome === 'Pod closure during Pod lookup';
+  let paired = false, authorWaiting = false, readBucket = false;
+  t.after(release.resolve);
+  f.store.read = async path => {
+    if (path.includes('/author_') && path.endsWith('/head.json') && !paired) {
+      authorWaiting = true;
+      await new Promise(resolve => setImmediate(resolve));
+      if (paired && !holdPod) {
+        await release.promise;
+        if (outcome === 'author read failure') throw new Error('PRIVATE author failure');
+      }
+      authorWaiting = false;
+    }
+    if (authorWaiting && path === 'pod-group-registry-v1/' + f.pod.id + '/head.json' && !paired) {
+      paired = true;
+      const podSnapshot = await read(path);
+      entered.resolve();
+      if (holdPod) await release.promise;
+      return outcome === 'author read failure' ? null : podSnapshot;
+    }
+    if (paired && path.includes('/buckets/')) readBucket = true;
+    return read(path);
+  };
+  const opened = f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });
+  const failed = assert.rejects(opened, outcome === 'author read failure' ? safeStatus(503) : { code: 'GROUP_REGISTRY_CLOSED' });
+  await Promise.race([entered.promise, opened.then(() => assert.fail('missing paired head read'))]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(readBucket, false);
+  if (outcome !== 'author read failure') await f.registry.closePod(f.pod.id);
+  release.resolve();
+  await failed;
+  if (outcome === 'author read failure') assert.equal(readBucket, false);
+});
+
 for (const certified of [false, true]) test(`Discussions admission preserves ${certified ? 'certified removal' : 'uncertified omission'} while its point read waits`, { timeout: 5000 }, async t => {
   const f = await fixture(), request = 'discussions_admit_remove', parent = (await f.service.create('alice', f.accounts.alice,
     { podId: f.pod.id, kind: 'message', createRequestId: request, content: { text: 'PRIVATE_ADMISSION_PARENT' } })).data.entry;

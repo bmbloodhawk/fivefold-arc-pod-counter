@@ -433,13 +433,18 @@ export class PodGroupRegistry {
     const id = refKey(value);
     await this.#assertReference(key, id, bucketKey(id));
   }
+  async #assertActiveHead(key, part) {
+    const current = await this.#head(key);
+    if (!current || current.state !== 'active' || !current.buckets[part]) throw closed();
+  }
   async #assertReference(key, id, part) {
-    const before = await this.#head(key);
-    if (!before || before.state !== 'active' || !before.buckets[part]) throw closed();
+    await this.#assertActiveHead(key, part);
+    await this.#confirmReference(key, id, part);
+  }
+  async #confirmReference(key, id, part) {
     const row = await this.#bucket(key, part);
     if (!row || row.state !== 'active' || !row.refs[id] || row.refs[id].state === 'erased') throw closed();
-    const after = await this.#head(key);
-    if (!after || after.state !== 'active' || !after.buckets[part]) throw closed();
+    await this.#assertActiveHead(key, part);
   }
   async #assertBoth(value) {
     if (value.kind === privateFollowKind) await this.#available(author(value.ownerId));
@@ -1707,22 +1712,28 @@ export class PodGroupRegistry {
     this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor, ...context });
     return handle;
   }
-  async #admitMemberRow({ scope, placement, entry }) {
+  async #admitMemberRow({ scope, placement, entry }, discussions = false) {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
     await this.#assertReference(authorKey, id, part);
     await this.#assertReference(scope.podId, id, part);
-    const enrollment = Object.freeze({ scope, placement, authorKey, id, part });
+    const enrollment = Object.freeze({ scope, placement, authorKey, id, part, discussions });
     let retained;
     try { retained = await this.#point.isMemberHistoryRetained(scope, placement); }
     finally { await this.#confirmMemberEnrollment(enrollment); }
     if (typeof retained !== 'boolean') throw corrupt();
     return retained ? { entry, enrollment } : null;
   }
-  async #confirmMemberEnrollment({ scope, authorKey, id, part }) {
+  async #confirmMemberEnrollment({ scope, authorKey, id, part, discussions }) {
     // Once enrolled, an author's tuple can retire only through author or Pod
     // cleanup. A completed author drain leaves its marker in the Pod bucket.
-    const head = await this.#head(authorKey);
-    if (!head || head.state !== 'active' || !head.buckets[part]) throw closed();
+    if (discussions) {
+      // Only overlap the two leading heads for this already enrolled row.
+      // Wait for both in author-first error order before reading the Pod bucket.
+      const checks = await Promise.allSettled([this.#assertActiveHead(authorKey, part), this.#assertActiveHead(scope.podId, part)]);
+      for (const check of checks) if (check.status === 'rejected') throw check.reason;
+      return this.#confirmReference(scope.podId, id, part);
+    }
+    await this.#assertActiveHead(authorKey, part);
     await this.#assertReference(scope.podId, id, part);
   }
   async prepareMemberHistory(requester, id, input = {}) {
@@ -1772,7 +1783,7 @@ export class PodGroupRegistry {
           // The bounded page captured this published body and exact placement.
           // Enroll it now; the unchanged finalizer owns fresh state/erasure gates.
           let admitted;
-          try { admitted = await this.#admitMemberRow(candidate); }
+          try { admitted = await this.#admitMemberRow(candidate, true); }
           catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
           if (admitted) { ready.push(admitted); continue; }
         }

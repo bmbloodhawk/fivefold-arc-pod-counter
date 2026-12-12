@@ -770,10 +770,29 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         } });
     } catch { section.hidden = false; planChild = undefined; if (live()) startStream(); status.textContent = 'The come-play card is unavailable.'; }
   }
+  const ownScheduledMeetup = row => !row.removed && row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled';
+  let planProbesStarted = false;
+  function checkPlanCapabilities(rows) {
+    if (planProbesStarted || !discussions || selectedReply || selectedInvitation || !live() || !rows.some(ownScheduledMeetup)) return;
+    planProbesStarted = true;
+    if (typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
+      try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
+        if (live() && comePlayProbe.isCurrent()) { comePlayEnabled = capability?.enabled === true && capability.canPublish !== false; offerComePlay(visibleRows()); }
+      }, () => {}); } catch { /* Optional capability never blocks Discussions. */ }
+    }
+    if (typeof privateChallenges?.probe === 'function' && typeof privateChallenges?.mount === 'function') {
+      try {
+        privateProbe = privateChallenges.probe();
+        void privateProbe.opened.then(capability => { if (live() && privateProbe.isCurrent()) { privateCapability = capability; queuePrivatePreflights(visibleRows()); } }, error => {
+          if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(error?.code)) unavailable();
+        });
+      } catch { /* Missing capability leaves no source entry. */ }
+    }
+  }
   function offerComePlay(rows) {
     if (!comePlayEnabled || !live() || planChild) return;
     for (const row of rows) {
-      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      if (!ownScheduledMeetup(row)) continue;
       const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
       if (!actions || actions.querySelector('[data-come-play-plan]')) continue;
       const trigger = button('Public come-play card', () => openComePlay(row, trigger)); trigger.dataset.comePlayPlan = row.id; trigger.dataset.entryId = row.id;
@@ -790,7 +809,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
     }
     for (const row of rows) {
-      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      if (!ownScheduledMeetup(row)) continue;
       let record = privatePreflights.get(row.id);
       if (!record) { record = { row, epoch: uiEpoch, state: 'waiting' }; privatePreflights.set(row.id, record); }
       const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
@@ -967,6 +986,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     const shown = new Set(rows.map(row => row.id));
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
+    checkPlanCapabilities(rows);
     queuePreflights(rows);
     queuePrivatePreflights(rows);
     offerComePlay(rows);
@@ -1228,19 +1248,6 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   mounted.set(root, owner); previous?.close();
   if (mounted.get(root) === owner) {
     root.append(section);
-    if (discussions && !selectedReply && !selectedInvitation && typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
-      try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
-        if (live() && comePlayProbe.isCurrent()) { comePlayEnabled = capability?.enabled === true && capability.canPublish !== false; offerComePlay(visibleRows()); }
-      }, () => {}); } catch { /* Optional capability never blocks Discussions. */ }
-    }
-    if (discussions && !selectedReply && !selectedInvitation && typeof privateChallenges?.probe === 'function' && typeof privateChallenges?.mount === 'function') {
-      try {
-        privateProbe = privateChallenges.probe();
-        void privateProbe.opened.then(capability => { if (live() && privateProbe.isCurrent()) { privateCapability = capability; queuePrivatePreflights(visibleRows()); } }, error => {
-          if (['PRIVATE_CHALLENGE_AUTH', 'PRIVATE_CHALLENGE_STALE'].includes(error?.code)) unavailable();
-        });
-      } catch { /* Missing capability leaves no source entry. */ }
-    }
     if (discussions && Array.isArray(friendlyChallengeMembers) && handle.friendly && !selectedReply && !selectedInvitation) {
       friendlyView = createPodFriendlyChallengesView({ root, discussions: section, api: handle.friendly, members: friendlyChallengeMembers, live, createId,
         playerToPod: playerToPodContext && handle.playerToPod ? { ...playerToPodContext, api: handle.playerToPod } : undefined,

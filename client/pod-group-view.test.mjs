@@ -2103,6 +2103,35 @@ test('private home permits draft discard after a challenge disappears from pendi
   f.answer('pending', { items: [], nextCursor: null }); f.view.back(); await settleView();
   viewButton(f.root, 'Discard reply drafts and leave').click(); assert.equal(f.backs(), 1);
 });
+for (const source of ['older history', 'live']) test('Discussions checks optional actions once when a scheduled meetup appears from ' + source, async () => {
+  const cancelled = viewEntry('b', 'Cancelled', { kind: 'meetup' });
+  cancelled.content.status = 'cancelled';
+  const f = viewFixture([viewEntry('a', 'Message'), cancelled, viewEntry('c', 'Peer meetup', { kind: 'meetup', isMine: false })],
+    { nextCursor: 'earlier' });
+  let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const probes = [], closed = [];
+  const option = kind => ({ probe() {
+    probes.push(kind);
+    return { opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true,
+      preflight: async () => ({}), close() { closed.push(kind); } };
+  }, mount() {} });
+  const mounted = f.mount({ discussions: true, privateChallenges: option('private'), comePlay: option('public') });
+  await mounted.ready; await settleView();
+  assert.deepEqual(probes, []);
+  const own = viewEntry('d', 'My game', { kind: 'meetup', createdAt: source === 'live' ? 2000 : 500 });
+  if (source === 'live') hooks.onEntry(own);
+  else { f.behavior.history = async () => viewDTO([own]); viewButton(f.root, 'Load older').click(); }
+  await settleView();
+  assert.deepEqual(probes.sort(), ['private', 'public']);
+  assert.ok(viewButton(f.root, 'Public come-play card'));
+  assert.equal(viewButton(f.root, 'Challenge a player as this Pod').hidden, false);
+  hooks.onEntry(viewEntry('e', 'Another game', { kind: 'meetup', createdAt: 3000 })); await settleView();
+  assert.equal(probes.length, 2);
+  mounted.close();
+  assert.deepEqual(closed.sort(), ['private', 'public']);
+});
+
 test('account private source entry waits for preflight and restores the mounted Discussions draft and anchor', async () => {
   const row = viewEntry('a', 'Source meetup', { kind: 'meetup' }), f = viewFixture([row]), gate = deferredView(), calls = [];
   let probeClosed = 0, childClosed = 0;
