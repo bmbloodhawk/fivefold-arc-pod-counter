@@ -1,3 +1,4 @@
+import { podListingId } from './community-nearby-pod-listings.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { introductionAccount, introductionId, introductionIdFor, introductionShape as exact } from './public-introductions.js';
@@ -10,13 +11,23 @@ const revision = value => Number.isSafeInteger(value) && value >= 0;
 const positive = value => revision(value) && value >= 1;
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const closed = { state: 'closed' };
+// Keep a player's introduction and each represented Pod independent, even for the same owner.
+export const podIntroductionId = id => typeof id === 'string' && /^pod_intro_[a-f0-9]{64}$/.test(id);
+export const podIntroductionIdFor = (publisher, pod) => 'pod_intro_' + hash([publisher, pod]);
+const targetId = id => introductionId(id) || podIntroductionId(id);
+const podFields = value => Object.hasOwn(value, 'podId') ? ['podId'] : [];
+const pairOf = value => ({ followerId: value.followerId, publisherId: value.publisherId,
+  introductionId: value.introductionId, ...(Object.hasOwn(value, 'podId') ? { podId: value.podId } : {}) });
 export function capturePrivateFollowPair(value) {
-  if (!exact(value, ['followerId', 'publisherId', 'introductionId']) || !introductionAccount(value.followerId) || !introductionAccount(value.publisherId)
-    || value.followerId === value.publisherId || introductionIdFor(value.publisherId) !== value.introductionId) throw invalid();
-  return { followerId: value.followerId, publisherId: value.publisherId, introductionId: value.introductionId };
+  if (!value || !exact(value, ['followerId', 'publisherId', 'introductionId', ...podFields(value)]) || !introductionAccount(value.followerId) || !introductionAccount(value.publisherId)
+    || value.followerId === value.publisherId) throw invalid();
+  const pod = Object.hasOwn(value, 'podId');
+  if (pod && !podListingId(value.podId)) throw invalid();
+  if ((pod ? podIntroductionIdFor(value.publisherId, value.podId) : introductionIdFor(value.publisherId)) !== value.introductionId) throw invalid();
+  return pairOf(value);
 }
 export function privateFollowId(follower, introduction) {
-  if (!introductionAccount(follower) || !introductionId(introduction)) throw invalid();
+  if (!introductionAccount(follower) || !targetId(introduction)) throw invalid();
   return 'follow_' + hash([follower, introduction]);
 }
 export const privateFollowPath = (follower, introduction) => 'private-follows-v1/' + privateFollowId(follower, introduction) + '.json';
@@ -26,14 +37,14 @@ export function privateFollowRoot(owner, role = 'outgoing') {
 }
 export const isPrivateFollowRoot = value => typeof value === 'string' && /^author_pf_[a-f0-9]{64}$/.test(value);
 export function capturePrivateFollowReference(value) {
-  if (!exact(value, ['kind', 'ownerId', 'role', 'followerId', 'publisherId', 'introductionId']) || value.kind !== privateFollowKind
+  if (!value || !exact(value, ['kind', 'ownerId', 'role', 'followerId', 'publisherId', 'introductionId', ...podFields(value)]) || value.kind !== privateFollowKind
     || !['outgoing', 'incoming'].includes(value.role)) throw invalid();
-  const pair = capturePrivateFollowPair({ followerId: value.followerId, publisherId: value.publisherId, introductionId: value.introductionId });
+  const pair = capturePrivateFollowPair(pairOf(value));
   if (value.ownerId !== pair[value.role === 'outgoing' ? 'followerId' : 'publisherId']) throw invalid();
   return { kind: privateFollowKind, ownerId: value.ownerId, role: value.role, ...pair };
 }
 export function privateFollowReferences(input) {
-  const pair = capturePrivateFollowPair({ followerId: input.followerId, publisherId: input.publisherId, introductionId: input.introductionId });
+  const pair = capturePrivateFollowPair(pairOf(input));
   return ['outgoing', 'incoming'].map(role => capturePrivateFollowReference({ kind: privateFollowKind, role,
     ownerId: pair[role === 'outgoing' ? 'followerId' : 'publisherId'], ...pair }));
 }
@@ -48,12 +59,12 @@ const intentDigest = (pair, intent, lifetime) => hash({ pair, intent, publicatio
 export function decodePrivateFollow(raw, follower, introduction) {
   if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
   try {
-    if (!exact(raw, ['schemaVersion', 'state', 'id', 'followerId', 'publisherId', 'introductionId', 'revision', 'following', 'publicationLifetime', 'receipts'])
+    if (!exact(raw, ['schemaVersion', 'state', 'id', 'followerId', 'publisherId', 'introductionId', 'revision', 'following', 'publicationLifetime', 'receipts', ...podFields(raw)])
       || raw.schemaVersion !== 1 || raw.state !== 'active' || raw.id !== privateFollowId(follower, introduction) || raw.followerId !== follower
       || raw.introductionId !== introduction || !positive(raw.revision) || typeof raw.following !== 'boolean' || !positive(raw.publicationLifetime)
       || !raw.receipts || ![Object.prototype, null].includes(Object.getPrototypeOf(raw.receipts))
       || Object.keys(raw.receipts).length < 1 || Object.keys(raw.receipts).length > 2) throw null;
-    const pair = capturePrivateFollowPair({ followerId: raw.followerId, publisherId: raw.publisherId, introductionId: raw.introductionId });
+    const pair = capturePrivateFollowPair(pairOf(raw));
     const ids = new Set(), revisions = new Set();
     for (const [operation, receipt] of Object.entries(raw.receipts)) {
       if (!['follow', 'unfollow'].includes(operation) || !exact(receipt, ['intent', 'publicationLifetime', 'appliedRevision', 'digest'])) throw null;
@@ -79,7 +90,7 @@ export function privateFollowReplay(point, input) {
 }
 export function captureOwnedPrivateFollow(value) {
   if (!exact(value, ['kind', 'introductionId', 'revision', 'following', 'publicationLifetime']) || value.kind !== privateFollowKind
-    || !introductionId(value.introductionId) || !positive(value.revision) || typeof value.following !== 'boolean' || !positive(value.publicationLifetime)) throw corrupt();
+    || !targetId(value.introductionId) || !positive(value.revision) || typeof value.following !== 'boolean' || !positive(value.publicationLifetime)) throw corrupt();
   return structuredClone(value);
 }
 export const ownedPrivateFollow = point => captureOwnedPrivateFollow({ kind: privateFollowKind, introductionId: point.introductionId,
@@ -121,7 +132,7 @@ export class PrivateFollows {
     } catch (cause) { if (['FOLLOW_CONFLICT', 'FOLLOW_STORAGE'].includes(cause?.code)) throw cause; throw followFailure('FOLLOW_SAVE_UNKNOWN'); }
   }
   async erase(reference) {
-    const pair = capturePrivateFollowPair({ followerId: reference.followerId, publisherId: reference.publisherId, introductionId: reference.introductionId });
+    const pair = capturePrivateFollowPair(pairOf(reference));
     const saved = await this.store.update(privateFollowPath(pair.followerId, pair.introductionId), raw => {
       const current = decodePrivateFollow(raw, pair.followerId, pair.introductionId);
       if (current?.state === 'active' && current.publisherId !== pair.publisherId) throw corrupt();

@@ -139,7 +139,10 @@ const threadKinds = [friendlyChallengeKind, podToPlayerChallengeKind];
 const authorOf = value => value.kind === privateFollowKind ? privateFollowRoot(value.ownerId, value.role)
   : value.kind === nearbyRequestKind ? nearbyRequestAuthorRoot(value.ownerId)
   : privateChallengeKinds.includes(value.kind) ? policyAuthor(value.subjectKey) : author(value.ownerId);
-const lifecyclePod = value => value.kind === privateFollowKind ? null
+// Only the outgoing reference needs a Pod cleanup entry. It belongs to
+// the existing private Nearby lifecycle, never the Pod discussion index.
+const lifecyclePod = value => value.kind === privateFollowKind
+  ? (value.podId && value.role === 'outgoing' ? nearbyRequestPodRoot(value.podId) : null)
   : value.kind === nearbyRequestKind ? (nearbyRequestReferencePod(value) ? nearbyRequestPodRoot(nearbyRequestReferencePod(value)) : null)
   : value.kind === podToPlayerContactKind
   ? value.role === 'recipient' ? value.sourcePodId : value.podId : challengeLifecyclePod(value);
@@ -233,7 +236,7 @@ function reference(raw, namespaceKey, bucket, key) {
   if (!referenceId(key) || bucketKey(key) !== bucket) throw corrupt();
   if (isPrivateFollowRoot(namespaceKey) || raw?.kind === privateFollowKind) {
     let value; try { value = capturePrivateFollowReference(raw); } catch { throw corrupt(); }
-    if (refKey(value) !== key || authorOf(value) !== namespaceKey) throw corrupt();
+    if (refKey(value) !== key || ![authorOf(value), lifecyclePod(value)].includes(namespaceKey)) throw corrupt();
     return value;
   }
   if (nearbyAuthorRoot(namespaceKey) || nearbyPodRoot(namespaceKey) || raw?.kind === nearbyRequestKind) {
@@ -447,7 +450,10 @@ export class PodGroupRegistry {
     await this.#assertActiveHead(key, part);
   }
   async #assertBoth(value) {
-    if (value.kind === privateFollowKind) await this.#available(author(value.ownerId));
+    if (value.kind === privateFollowKind) {
+      await this.#available(author(value.ownerId));
+      if (value.podId) await this.#available(value.podId);
+    }
     if (value.kind === nearbyRequestKind) {
       await this.#available(author(value.ownerId));
       const realPod = nearbyRequestReferencePod(value); if (realPod) await this.#available(realPod);
@@ -476,7 +482,10 @@ export class PodGroupRegistry {
     const value = scope(input);
     const key = authorOf(value), podRoot = lifecyclePod(value);
     if (value.kind === nearbyRequestKind) await this.assertNearbyRequestAvailable(value);
-    if (value.kind === privateFollowKind) await this.#available(author(value.ownerId));
+    if (value.kind === privateFollowKind) {
+      await this.#available(author(value.ownerId));
+      if (value.podId) await this.#available(value.podId);
+    }
     await this.#available(key); if (podRoot) await this.#available(podRoot);
     await this.#enroll(key, value); if (podRoot) await this.#enroll(podRoot, value);
     await this.#assertBoth(value);
@@ -519,10 +528,25 @@ export class PodGroupRegistry {
   }
   async changePrivateFollow(pair, input, lifetime) {
     const attempt = await this.#follows.prepare(pair, input, lifetime), refs = privateFollowReferences(attempt.next);
-    for (const ref of refs) await this.register(ref);
-    await this.assertPrivateFollowPair(attempt.next);
-    const result = await this.#follows.commit(pair, attempt);
-    await this.assertPrivateFollowPair(result); return result;
+    try {
+      for (const ref of refs) await this.register(ref);
+      await this.assertPrivateFollowPair(attempt.next);
+      const result = await this.#follows.commit(pair, attempt);
+      await this.assertPrivateFollowPair(result); return result;
+    } catch (cause) {
+      // A peer can finish erasing the pair while another registration is
+      // still in flight. Only permanent closure permits retiring late refs.
+      if (pair.podId && cause?.code === 'GROUP_REGISTRY_CLOSED') {
+        for (const root of [pair.podId, lifecyclePod(refs[0]), ...refs.flatMap(ref => [author(ref.ownerId), authorOf(ref)])]) {
+          const state = await this.#head(root);
+          if (!state || state.state === 'active') continue;
+          await io(() => this.#follows.erase(refs[0]));
+          await this.#forgetPrivateFollowPeer(null, refs[0]);
+          break;
+        }
+      }
+      throw cause;
+    }
   }
   async privateFollowRetained(point, shared = false) {
     if (shared) await this.assertPrivateFollowPair(point); else await this.#assertBoth(privateFollowReferences(point)[0]);
@@ -637,7 +661,7 @@ export class PodGroupRegistry {
         || !Number.isSafeInteger(source.version) || source.version < 1 || !plain(source.members)) throw corrupt();
       const point = await io(() => this.#podListings.read(value.podId));
       if (point?.state !== 'active' || !isDeepStrictEqual(point.ownerBinding, value.ownerBinding)) return null;
-      const { ownerBinding, browseAreaId, schemaVersion, state, moderationReceipt, ...profile } = point;
+      const { ownerBinding, browseAreaId, schemaVersion, state, moderationReceipt, publicationLifetime, ...profile } = point;
       return { entry: captureOwnedPodListing({ kind: podListingKind, podId: value.podId, ...profile }), revision: point.revision };
     });
   }
@@ -2356,19 +2380,18 @@ export class PodGroupRegistry {
     return { state: value.state };
   }
   async closePod(id) { const value = await this.#close(pod(id)); await this.#close(nearbyRequestPodRoot(id)); return { state: value.state }; }
-  async #forgetPrivateFollowPeer(value) {
-    const peerValue = privateFollowReferences(value).find(ref => ref.role !== value.role), peer = authorOf(peerValue), id = refKey(peerValue), part = bucketKey(id);
-    await this.#change(bucketPath(peer, part), current => {
-      const row = bucket(current, peer, part);
-      if (!row || row.state !== 'active' || !row.refs[id]) return current;
-      if (!isDeepStrictEqual(row.refs[id], peerValue)) throw corrupt();
-      const refs = { ...row.refs }; delete refs[id];
-      return Object.keys(refs).length ? { ...row, refs } : null;
-    }, raw => bucket(raw, peer, part));
+  async #forgetPrivateFollowPeer(key, value) {
+    for (const ref of privateFollowReferences(value)) {
+      for (const peer of [authorOf(ref), lifecyclePod(ref)]) {
+        if (peer && peer !== key) await this.#forgetReference(peer, ref);
+      }
+    }
   }
   async #forgetNearbyPeer(key, value) {
     const peer = key === authorOf(value) ? lifecyclePod(value) : authorOf(value);
-    if (!peer) return;
+    if (peer) await this.#forgetReference(peer, value);
+  }
+  async #forgetReference(peer, value) {
     const id = refKey(value), part = bucketKey(id);
     await this.#change(bucketPath(peer, part), current => {
       const row = bucket(current, peer, part);
@@ -2447,7 +2470,7 @@ export class PodGroupRegistry {
       if (value.kind === privateFollowKind) {
         const acknowledgement = await io(() => this.#follows.erase(value));
         if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
-        await this.#forgetPrivateFollowPeer(value); continue;
+        await this.#forgetPrivateFollowPeer(key, value); continue;
       }
       if (value.kind === nearbyRequestKind) {
         const acknowledgement = await io(() => this.#nearbyRequests.erase(value));

@@ -538,3 +538,120 @@ test('malformed canonical restriction fails own/save/browse closed without write
     assert.equal(f.database.calls.slice(before).some(call => call.method !== 'GET'), false);
   }
 });
+
+async function podFollowFixture(t, options) {
+  const f = await fixture(t, options), accounts = { accounts: f.manifest.accounts };
+  const app = await open(t, f, { privateFollowTestManifest: accounts, publicIntroductionTestManifest: accounts });
+  const api = (action, body, subject = 'viewer') => app.call('/api/community/follows/' + action,
+    { subject, body, headers: { 'x-community-pod-follows': '1' }, method: body === undefined ? 'GET' : 'POST' });
+  const send = async (action, body) => {
+    const response = await api(action, body);
+    assert.equal(response.status, 200, response.text); assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.data.targetAccountId, f.accounts.viewer); return response.data.data;
+  };
+  const saved = async () => (await send('saved', { limit: 12, cursor: null })).cards;
+  const listing = (await f.save()).data.profile;
+  const target = { kind: 'pod', listingId: listing.listingId, publicationRevision: listing.revision, areaId: listing.areaId };
+  const follow = { target, expectedRevision: 0, requestId: 'first_public_follow' };
+  return { ...f, app, api, send, saved, target, follow };
+}
+
+test('a Pod follow is private, repeatable and bound to one continuous publication', { timeout: 120000 }, async t => {
+  const f = await podFollowFixture(t);
+  assert.equal((await f.api('pod-capability')).status, 200);
+  assert.equal((await f.api('pod-state', { target: f.target }, 'owner')).status, 404);
+  const initial = (await f.send('pod-state', { target: f.target })).state;
+  assert.match(initial.introductionId, /^pod_intro_[a-f0-9]{64}$/);
+  assert.equal(initial.following, false);
+  const first = await f.send('pod-follow', f.follow);
+  assert.equal(first.state.following, true);
+  assert.deepEqual(await f.send('pod-follow', f.follow), first);
+  const cards = await f.saved();
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].introduction.displayName, desired.displayName);
+  const legacy = await f.app.call('/api/community/follows/saved', { subject: 'viewer', method: 'POST', body: { limit: 12, cursor: null } });
+  assert.deepEqual(legacy.data.data.cards, []);
+  assert.doesNotMatch(JSON.stringify(cards), /acct_|Private name|ownerId|podId|ownerBinding|availability|areaId|listingId/);
+  assert.deepEqual((await f.allExport(f.accounts.viewer)).map(e => e.kind), ['private-follow']);
+  assert.equal((await f.allExport(f.accounts.owner)).some(e => e.kind === 'private-follow'), false);
+  assert.equal(Object.keys((await f.competitions.observeScope('pod', f.pod.id)).members).length, 1);
+  await f.save({ ...desired, displayName: 'Updated public name' }, 1);
+  assert.equal((await f.saved())[0].introduction.displayName, 'Updated public name');
+  assert.equal((await f.api('pod-follow', f.follow)).status, 404);
+  const blocks = new MeetupInvitationBlocks(f.store);
+  await blocks.block(f.accounts.owner, f.accounts.viewer, 'Fixture');
+  assert.deepEqual(await f.saved(), []);
+  await blocks.unblock(f.accounts.owner, (await blocks.list(f.accounts.owner))[0].id);
+  assert.equal((await f.saved()).length, 1);
+  await f.save({ ...desired, discoverable: false }, 2);
+  await f.save(desired, 3);
+  assert.deepEqual(await f.saved(), []);
+  const target = { ...f.target, publicationRevision: 4 };
+  const after = (await f.send('pod-state', { target })).state;
+  assert.deepEqual(after, { ...initial, revision: 1 });
+  const next = await f.send('pod-follow', { target, expectedRevision: 1, requestId: 'follow_after_republish' });
+  assert.equal(next.state.following, true);
+  const end = { introductionId: initial.introductionId, expectedRevision: 2, requestId: 'explicit_unfollow' };
+  assert.equal((await f.send('unfollow', end)).state.following, false);
+  assert.deepEqual(await f.saved(), []);
+});
+
+for (const erased of ['pod', 'owner', 'viewer']) test('Pod follow cleanup after erasing ' + erased, { timeout: 90000 }, async t => {
+  const f = await podFollowFixture(t);
+  const { state } = await f.send('pod-follow', f.follow);
+  const { privateFollowPath, privateFollowRoot } = await import('../src/private-follows.js');
+  const { nearbyRequestPodRoot } = await import('../src/community-nearby-request-values.js');
+  const path = privateFollowPath(f.accounts.viewer, state.introductionId);
+  assert.equal((await f.store.read(path)).following, true);
+  const erase = () => erased === 'pod' ? f.registry.erasePod(f.pod.id, { limit: 1 }) : f.registry.eraseAuthor(f.accounts[erased], { limit: 1 });
+  for (let i = 0; i < 20; i++) { if ((await erase()).erased) break; }
+  assert.deepEqual(await f.store.read(path), { state: 'closed' });
+  if (erased !== 'viewer') assert.deepEqual(await f.saved(), []);
+  for (const key of [privateFollowRoot(f.accounts.viewer), privateFollowRoot(f.accounts.owner, 'incoming'), nearbyRequestPodRoot(f.pod.id)]) {
+    const refs = f.database.read('pod-group-registry-v1/' + key + '/buckets.json');
+    assert.equal(JSON.stringify(refs ?? {}).includes(state.introductionId), false);
+  }
+});
+
+test('Pod follow discards an incoming registration that lands after Pod cleanup', { timeout: 35000 }, async t => {
+  const { privateFollowRoot } = await import('../src/private-follows.js');
+  const entered = deferred(), release = deferred();
+  let incoming, held = false;
+  t.after(() => release.release());
+  const f = await podFollowFixture(t, { beforeConditionalPut: async call => {
+    if (!held && incoming && call.path.includes('/' + incoming + '/buckets/')) {
+      held = true; entered.release(); await release.promise;
+    }
+  } });
+  incoming = privateFollowRoot(f.accounts.owner, 'incoming');
+  const pending = f.api('pod-follow', f.follow);
+  await entered.promise;
+  while (!(await f.registry.erasePod(f.pod.id, { limit: 8 })).erased) {}
+  release.release();
+  assert.equal((await pending).status, 409);
+  assert.deepEqual(await f.saved(), []);
+  for (const root of [incoming, privateFollowRoot(f.accounts.viewer)]) {
+    assert.doesNotMatch(JSON.stringify(f.database.read('pod-group-registry-v1/' + root + '/buckets.json') ?? {}), /pod_intro_|private-follow/);
+  }
+});
+
+test('a Pod follow cannot transfer to a successor or revive after moderation', { timeout: 75000 }, async t => {
+  const f = await podFollowFixture(t);
+  const old = await f.send('pod-follow', f.follow);
+  const invite = await f.competitions.invite(f.accounts.owner, 'pod', f.pod.id);
+  const joined = await f.competitions.joinPod(f.accounts.successor, invite.token, { displayName: 'Successor' });
+  const successor = joined.members.find(row => row.name === 'Successor');
+  await f.competitions.podMemberAction(f.accounts.owner, f.pod.id, { action: 'admin', targetId: successor.id, enabled: true });
+  await f.competitions.podMemberAction(f.accounts.owner, f.pod.id, { action: 'leave' });
+  assert.deepEqual(await f.saved(), []);
+  const listing = (await f.save(desired, 1, 'successor')).data.profile;
+  assert.deepEqual(await f.saved(), []);
+  const renewed = await f.send('pod-follow', { ...f.follow, requestId: 'follow_new_owner',
+    target: { ...f.target, publicationRevision: listing.revision } });
+  assert.notEqual(renewed.state.introductionId, old.state.introductionId);
+  const current = await f.service.listings.read(f.pod.id);
+  await f.service.listings.hide(f.pod.id, current, 'nearby_pod_report_' + 'a'.repeat(64));
+  assert.deepEqual(await f.saved(), []);
+  await f.save(desired, current.revision + 1, 'successor');
+  assert.deepEqual(await f.saved(), []);
+});

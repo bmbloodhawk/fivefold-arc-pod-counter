@@ -111,6 +111,12 @@ class NearbyPodDiscovery {
       return points.map(([id, point]) => ({ id, point }));
     } catch { throw failure(); }
   }
+  async followedPod(viewer, id) {
+    if (!this.manifest.accounts.has(viewer) || !this.manifest.pods.has(id)) return null;
+    const point = await this.listings.read(id);
+    if (!point?.browseAreaId || !this.manifest.areas.has(point.browseAreaId)) return null;
+    return this.#candidate(viewer, { id, point });
+  }
   async resolveForRequest(viewer, input) {
     const target = captureNearbyTarget(input);
     if (target.kind !== 'pod' || !this.manifest.areas.has(target.areaId)) throw requestConflict();

@@ -89,6 +89,9 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
         node('p', 'Deck expectations: ' + labels('deckExpectations')), node('p', 'Usually free: ' + labels('availability')),
         node('p', draft.acceptChallenges ? 'Receive new challenges: on' : 'Receive new challenges: off'),
         node('p', 'Your private account details, Pod roster, history and precise location are not included.'));
+      if (podId && draft.discoverable && draft.acceptChallenges) {
+        body.append(node('p', 'Players can privately follow this public listing. Hiding the listing ends those follows.'));
+      }
       if (draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
       body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)), button('Back to edit', () => { preview = false; render(); })); controls(); return;

@@ -4,7 +4,8 @@ import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { PublicIntroductions, introductionShape as exact, introductionId, introductionAccount } from './public-introductions.js';
-import { followFailure as fail, captureFollowIntent, privateFollowReplay } from './private-follows.js';
+import { captureNearbyTarget } from './community-nearby-request-values.js';
+import { followFailure as fail, captureFollowIntent, privateFollowReplay, podIntroductionId, podIntroductionIdFor } from './private-follows.js';
 
 function manifestOf(value) {
   if (!exact(value, ['accounts']) || !Array.isArray(value.accounts) || value.accounts.length < 1 || value.accounts.length > 50) return null;
@@ -24,11 +25,15 @@ const missing = () => fail('FOLLOW_UNAVAILABLE', 404);
 const target = value => { if (!exact(value, ['introductionId']) || !introductionId(value.introductionId)) throw fail('FOLLOW_INPUT', 400); return value.introductionId; };
 
 class PrivateFollowService {
-  constructor(history, registry, manifest) {
+  constructor(history, registry, manifest, pods) {
+    this.pods = pods;
     this.history = history; this.blocks = new MeetupInvitationBlocks(history.store); this.registry = registry; this.manifest = manifest;
     this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.introductions = new PublicIntroductions({ store: history.store });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
+  allowsPodFollows(subject) {
+    return this.allowsSubject(subject) && this.pods?.allowsPair(subject, this.manifest.subjects.get(subject)) === true;
+  }
   async #assertFollower(owner) {
     if (await this.history.isAccountAvailable(owner) !== true) throw fail('ACCOUNT_TARGET_CHANGED', 409);
   }
@@ -46,6 +51,13 @@ class PrivateFollowService {
     catch (cause) { if (cause?.code === 'GROUP_REGISTRY_CLOSED') return null; throw cause; }
     await this.#assertFollower(point.followerId);
     if (await this.history.isAccountAvailable(point.publisherId) !== true || await this.blocks.between(point.followerId, point.publisherId)) return null;
+    if (point.podId) {
+      const candidate = await this.pods?.followedPod(point.followerId, point.podId);
+      if (!candidate || candidate.accountId !== point.publisherId
+        || (candidate.point.publicationLifetime ?? candidate.point.revision) !== point.publicationLifetime) return null;
+      return { introductionId: point.introductionId, revision: candidate.point.revision,
+        displayName: candidate.point.displayName, introduction: candidate.point.introduction, locationLabel: '' };
+    }
     const publication = await this.introductions.read(point.introductionId);
     if (!publication || publication.state !== 'active' || !publication.published || publication.ownerId !== point.publisherId
       || publication.publicationLifetime !== point.publicationLifetime) return null;
@@ -67,13 +79,38 @@ class PrivateFollowService {
     });
     return state;
   }
+  pod(subject, frozenTarget, value, follow) {
+    if (!this.allowsPodFollows(subject)) throw missing();
+    if (!exact(value, ['target', ...(follow ? ['requestId', 'expectedRevision'] : [])])) throw fail('FOLLOW_INPUT', 400);
+    let source;
+    try { source = captureNearbyTarget(value.target); } catch { throw fail('FOLLOW_INPUT', 400); }
+    if (source.kind !== 'pod') throw fail('FOLLOW_INPUT', 400);
+    const intent = follow && captureFollowIntent({ operation: 'follow', requestId: value.requestId,
+      expectedRevision: value.expectedRevision, publicationRevision: source.publicationRevision });
+    return this.#run(subject, frozenTarget, async (owner, checks) => {
+      let witness;
+      try { witness = await this.pods.resolveForRequest(owner, source); }
+      catch (cause) { if ([403, 404, 409].includes(cause?.status)) throw missing(); throw cause; }
+      const { accountId: publisherId, id: podId, point: listing } = witness;
+      if (!this.manifest.accounts.has(publisherId)) throw missing();
+      const id = podIntroductionIdFor(publisherId, podId);
+      const pair = { followerId: owner, publisherId, podId, introductionId: id };
+      const point = follow ? await this.registry.changePrivateFollow(pair, intent, listing.publicationLifetime ?? listing.revision)
+        : await this.registry.readPrivateFollow(owner, id);
+      const state = await this.#state(owner, id, point, checks);
+      checks.push(async () => {
+        if (!isDeepStrictEqual(await this.pods.followedPod(owner, podId), witness)) throw conflict();
+      });
+      return { state };
+    });
+  }
   state(subject, frozenTarget, value) {
     const id = target(value);
     return this.#run(subject, frozenTarget, async (owner, checks) => ({ state: await this.#state(owner, id, await this.registry.readPrivateFollow(owner, id), checks) }));
   }
   change(subject, frozenTarget, value, operation) {
     const follow = operation === 'follow';
-    if (!exact(value, ['introductionId', 'requestId', 'expectedRevision', ...(follow ? ['publicationRevision'] : [])]) || !introductionId(value.introductionId)) throw fail('FOLLOW_INPUT', 400);
+    if (!exact(value, ['introductionId', 'requestId', 'expectedRevision', ...(follow ? ['publicationRevision'] : [])]) || !(introductionId(value.introductionId) || !follow && podIntroductionId(value.introductionId))) throw fail('FOLLOW_INPUT', 400);
     const id = value.introductionId, intent = captureFollowIntent({ operation, requestId: value.requestId, expectedRevision: value.expectedRevision,
       ...(follow ? { publicationRevision: value.publicationRevision } : {}) });
     return this.#run(subject, frozenTarget, async (owner, checks) => {
@@ -90,7 +127,7 @@ class PrivateFollowService {
       }
       if (!publisher || !this.manifest.accounts.has(publisher) || await this.history.isAccountAvailable(publisher) !== true) throw missing();
       if (follow && await this.blocks.between(owner, publisher)) throw missing();
-      const pair = { followerId: owner, publisherId: publisher, introductionId: id };
+      const pair = { followerId: owner, publisherId: publisher, introductionId: id, ...(previous?.podId ? { podId: previous.podId } : {}) };
       const point = await this.registry.changePrivateFollow(pair, intent, lifetime);
       const state = await this.#state(owner, id, point, checks);
       if (publication) checks.push(async () => {
@@ -99,13 +136,14 @@ class PrivateFollowService {
       return { state };
     });
   }
-  saved(subject, frozenTarget, value) {
+  saved(subject, frozenTarget, value, includePods = false) {
     if (!exact(value, ['limit', 'cursor']) || !Number.isInteger(value.limit) || value.limit < 1 || value.limit > 12
       || value.cursor !== null && (typeof value.cursor !== 'string' || value.cursor.length > 512)) throw fail('FOLLOW_INPUT', 400);
     const options = { limit: value.limit, cursor: value.cursor };
     return this.#run(subject, frozenTarget, async (owner, checks) => {
       const page = await this.registry.listPrivateFollows(owner, options), candidates = [], result = { cards: [], nextCursor: page.nextCursor };
       for (const ref of page.items) {
+        if (ref.podId && (!includePods || !this.allowsPodFollows(subject))) continue;
         const point = await this.registry.readPrivateFollow(owner, ref.introductionId), publication = await this.#current(point);
         if (publication) candidates.push({ point, publication, card: { introductionId: point.introductionId, revision: point.revision, following: true, introduction: publicRow(publication) } });
       }
@@ -121,12 +159,12 @@ class PrivateFollowService {
     });
   }
 }
-export function createPrivateFollowService({ appEnv, cohortOnly = false, manifest, podPrivacyReady, accountHistory, registry, publicIntroductions } = {}) {
+export function createPrivateFollowService({ appEnv, cohortOnly = false, manifest, podPrivacyReady, accountHistory, registry, publicIntroductions, nearbyPodDiscovery } = {}) {
   if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
   const fixed = manifestOf(manifest); if (!fixed) return null;
   if (podPrivacyReady !== true || !(accountHistory instanceof AccountHistory) || !(registry instanceof PodGroupRegistry)
     || typeof accountHistory.store?.read !== 'function' || typeof accountHistory.store?.update !== 'function'
     || typeof publicIntroductions?.allowsPair !== 'function'
     || [...fixed.subjects].some(([subject, account]) => publicIntroductions.allowsPair(subject, account) !== true)) return null;
-  return new PrivateFollowService(accountHistory, registry, fixed);
+  return new PrivateFollowService(accountHistory, registry, fixed, nearbyPodDiscovery);
 }

@@ -40,11 +40,12 @@ export function podListingAreaQuery(areaId) {
 export function decodePodListing(raw) {
   if (raw === null || isDeepStrictEqual(raw, { state: 'closed' })) return raw;
   try {
-    const keys = ['schemaVersion', 'state', 'revision', 'listingId', 'ownerBinding', 'browseAreaId', 'moderationReceipt', ...fields];
+    const keys = ['schemaVersion', 'state', 'revision', 'listingId', 'ownerBinding', 'browseAreaId', 'moderationReceipt', 'publicationLifetime', ...fields];
     if (!raw || typeof raw !== 'object' || Array.isArray(raw) || ![Object.prototype, null].includes(Object.getPrototypeOf(raw))
       || Reflect.ownKeys(raw).some(key => !keys.includes(key))
       || !['schemaVersion', 'state', 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'displayName', 'introduction'].every(key => Object.hasOwn(raw, key))
       || raw.schemaVersion !== 1 || raw.state !== 'active' || !revision(raw.revision) || raw.revision < 1
+      || Object.hasOwn(raw, 'publicationLifetime') && (!revision(raw.publicationLifetime) || raw.publicationLifetime < 1 || raw.publicationLifetime > raw.revision)
       || Object.hasOwn(raw, 'moderationReceipt') && !reportReceipt(raw.moderationReceipt)
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw bad();
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
@@ -52,6 +53,7 @@ export function decodePodListing(raw) {
     const browseAreaId = desired.discoverable && desired.acceptChallenges ? desired.areaId : null;
     if ((raw.browseAreaId ?? null) !== browseAreaId || !ownerBinding && !isDeepStrictEqual(desired, defaults)) throw bad();
     return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, ownerBinding, browseAreaId,
+      ...(raw.publicationLifetime ? { publicationLifetime: raw.publicationLifetime } : {}),
       ...(raw.moderationReceipt ? { moderationReceipt: raw.moderationReceipt } : {}) };
   } catch { throw bad(); }
 }
@@ -87,6 +89,10 @@ export class PodPublicListings {
     if (baseRevision === Number.MAX_SAFE_INTEGER) throw bad();
     const next = { schemaVersion: 1, state: 'active', revision: baseRevision + 1, listingId: current?.listingId ?? 'nl_' + this.createId(),
       ...desired, ownerBinding, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null };
+    // Existing records start at their stored revision. A hidden card or a new
+    // owner starts a fresh lifetime, even if the opaque listing ID is reused.
+    if (next.browseAreaId) next.publicationLifetime = current?.browseAreaId && isDeepStrictEqual(current.ownerBinding, ownerBinding)
+      ? current.publicationLifetime ?? current.revision : next.revision;
     decodePodListing(next); return { baseRevision, next };
   }
   async commit(id, attempt) {

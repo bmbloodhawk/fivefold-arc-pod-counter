@@ -18,11 +18,11 @@ import { createGameAlertPause } from './game-alert-pause.mjs?v=1';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=25';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=9';
-import { mountNearbyView } from './nearby-view.mjs?v=20';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
-import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=4';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=10';
+import { createNearbyRequest } from './nearby-request.mjs?v=10';
+import { mountNearbyView } from './nearby-view.mjs?v=21';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=5';
+import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=5';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=11';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=1';
 import { createPublicReviewRequest, createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,

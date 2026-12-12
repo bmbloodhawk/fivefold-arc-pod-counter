@@ -146,6 +146,14 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
       viewerHasCards = data.cards.length > 0;
       for (const card of data.cards) {
         const item = node('article'); item.className = 'nearby-card'; item.dataset.introductionId = card.introductionId;
+        if (card.introductionId.startsWith('pod_intro_')) {
+          const unfollow = button('Unfollow Pod', () => {
+            const input = { introductionId: card.introductionId, expectedRevision: card.revision, requestId: createId() };
+            void changeContact({ type: 'contact', operation: 'unfollow', input: Object.freeze(input), id: card.introductionId, pod: true });
+          });
+          item.append(node('h4', card.introduction.displayName + ' · Pod'), node('p', card.introduction.introduction), unfollow);
+          body.append(item); continue;
+        }
         item.append(node('h4', card.introduction.displayName), node('p', card.introduction.introduction), button('Open introduction', () => void loadPublic(card.introductionId, true))); body.append(item);
       }
       if (!data.cards.length) body.append(node('p', 'No active followed introductions on this page.'));
@@ -165,12 +173,17 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
         viewerHasCards = false; refreshOnReturn = false;
         heading('Player blocked'); status.textContent = '';
         body.append(node('p', 'You can unblock Introduction ' + job.id.slice(-8) + ' in your account settings.'));
-      } else await loadPublic(job.id, fromSaved);
+      } else if (job.pod) await loadFollowing(pageCursor, true);
+      else await loadPublic(job.id, fromSaved);
     } catch (error) {
       if (epoch !== readEpoch) return;
       uncertain = error.code === 'INTRODUCTION_UNKNOWN' ? job : null;
       failed(error);
       if (current() && error.code !== 'INTRODUCTION_UNKNOWN') {
+        if (job.pod) {
+          heading('Following'); status.textContent = 'Refresh your saved Pods before making another choice.';
+          body.append(button('Refresh following', () => void loadFollowing(null, true))); return;
+        }
         followNeedsRefresh = true; heading('Public introduction'); status.textContent = 'Refresh the introduction before making another choice.';
         body.append(node('p', 'This introduction is unavailable or has changed.'), button('Refresh introduction', () => void loadPublic(job.id, fromSaved)));
       }

@@ -75,3 +75,19 @@ test('an introduction block retries the exact choice and cannot replay after unb
   f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { introductionId: id, blocked: true } }));
   assert.deepEqual(await handle.block(input), { introductionId: id, blocked: true });
 });
+
+test('Following requests Pod support, shows mixed cards and keeps Pod IDs out of player links', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  const pod = 'pod_intro_' + 'b'.repeat(64);
+  const cards = [id, pod].map(introductionId => ({ introductionId, revision: 1, following: true,
+    introduction: { introductionId, publicationRevision: 2, displayName: 'Friday', introduction: 'Precons', locationLabel: '' } }));
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { cards, nextCursor: null } }));
+  assert.deepEqual((await handle.following()).cards, cards);
+  assert.equal(f.calls.at(-1).init.headers['x-community-pod-follows'], '1');
+  assert.equal(parseIntroductionFragment('#introduction=' + pod), null);
+  const input = { introductionId: pod, expectedRevision: 1, requestId: 'unfollow_pod' };
+  await assert.rejects(handle.follow({ ...input, publicationRevision: 2 }));
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { state: { introductionId: pod, revision: 2, following: false } } }));
+  assert.equal((await handle.unfollow(input)).state.following, false);
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), input);
+});

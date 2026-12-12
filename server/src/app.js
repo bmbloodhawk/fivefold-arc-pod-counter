@@ -2388,11 +2388,11 @@ export function createRealtimeServer(options = {}) {
   const nearbyPlayerReports = createNearbyPlayerReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPlayerReportTestManifest,
     accountHistory, discovery: nearbyDiscovery, reports: (publicScope || appEnv === 'test') && podPrivacyReady ? new NearbyPlayerReports(accountHistory.store) : null,
     now: options.now });
-  const privateFollows = createPrivateFollowService({ ...publicOptions, manifest: publicAccounts ?? options.privateFollowTestManifest, podPrivacyReady,
-    accountHistory, registry, publicIntroductions });
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, cohortOnly: Boolean(stagingNearby),
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas, pods: stagingNearby.pods } : options.nearbyPodTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
+  const privateFollows = createPrivateFollowService({ ...publicOptions, manifest: publicAccounts ?? options.privateFollowTestManifest, podPrivacyReady,
+    accountHistory, registry, publicIntroductions, nearbyPodDiscovery });
   const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store) : null;
   const nearbyPodReports = createNearbyPodReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPodReportTestManifest,
     accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now });

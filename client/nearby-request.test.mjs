@@ -169,3 +169,24 @@ test('a reply requires refresh only for its exact documented revision conflict',
   await assert.rejects(handle.retry(), { code: 'NEARBY_UNKNOWN' });
   assert.equal(handle.hasUncertain(), true);
 });
+
+test('a Pod follow sends only the selected public target and retries the same private choice', async () => {
+  const f = fixture(), h = f.requests.open();
+  await h.opened; await h.podFollowCapability();
+  assert.equal(f.calls.at(-1).path, '/api/community/follows/pod-capability');
+  const target = { kind: 'pod', areaId: 'fixture-salem', listingId: 'nl_Pod', publicationRevision: 1 };
+  const state = { introductionId: 'pod_intro_' + 'a'.repeat(64), revision: 0, following: false };
+  const answer = () => Response.json({ targetAccountId: 'acct_viewer', data: { state } });
+  f.respond(answer);
+  assert.deepEqual(await h.podFollow(target), { state });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { target });
+  const change = { requestId: 'follow_this_pod', expectedRevision: 0 };
+  f.respond(async () => { throw Error('lost'); });
+  await assert.rejects(h.podFollow(target, change), { code: 'NEARBY_UNKNOWN' });
+  const first = f.calls.at(-1).init.body; target.listingId = 'nl_unrelated';
+  state.following = true; state.revision = 1; f.respond(answer);
+  assert.deepEqual(await h.retry(), { state });
+  assert.equal(f.calls.at(-1).init.body, first);
+  assert.equal(f.calls.at(-1).path, '/api/community/follows/pod-follow');
+  assert.equal(JSON.parse(first).target.listingId, 'nl_Pod');
+});

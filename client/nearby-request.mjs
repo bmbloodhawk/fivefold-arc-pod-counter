@@ -60,11 +60,11 @@ function request(value, summary = false) {
   return value;
 }
 const known = new Map(Object.entries({
-  400: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT', 'INVALID_JSON', 'ACCOUNT_INPUT', 'GROUP_CONTENT_INPUT'],
-  401: ['ACCOUNT_AUTH_REQUIRED'], 403: ['NEARBY_REQUEST_FORBIDDEN', 'NEARBY_FORBIDDEN', 'POD_OWNER_REQUIRED', 'COMPETITION_ACCESS', 'IDENTITY_CLOSED'],
-  404: ['NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_REQUEST_DISABLED', 'NEARBY_UNAVAILABLE', 'COMPETITION_NOT_FOUND', 'POD_DELETED'],
-  409: ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_LIMIT', 'NEARBY_CONFLICT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT', 'GROUP_CONTENT_LIMIT', 'POD_OWNERSHIP_REVIEW_REQUIRED'],
-  413: ['BODY_TOO_LARGE'], 415: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT'], 429: ['NEARBY_REQUEST_RATE_LIMIT', 'NEARBY_RATE_LIMIT'],
+  400: ['FOLLOW_INPUT', 'NEARBY_REQUEST_INPUT', 'NEARBY_INPUT', 'INVALID_JSON', 'ACCOUNT_INPUT', 'GROUP_CONTENT_INPUT'],
+  401: ['ACCOUNT_AUTH_REQUIRED'], 403: ['FOLLOW_FORBIDDEN', 'NEARBY_REQUEST_FORBIDDEN', 'NEARBY_FORBIDDEN', 'POD_OWNER_REQUIRED', 'COMPETITION_ACCESS', 'IDENTITY_CLOSED'],
+  404: ['FOLLOW_UNAVAILABLE', 'NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_REQUEST_DISABLED', 'NEARBY_UNAVAILABLE', 'COMPETITION_NOT_FOUND', 'POD_DELETED'],
+  409: ['FOLLOW_CONFLICT', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_LIMIT', 'NEARBY_CONFLICT', 'GROUP_REGISTRY_CLOSED', 'GROUP_REGISTRY_LIMIT', 'GROUP_CONTENT_LIMIT', 'POD_OWNERSHIP_REVIEW_REQUIRED'],
+  413: ['BODY_TOO_LARGE'], 415: ['NEARBY_REQUEST_INPUT', 'NEARBY_INPUT'], 429: ['FOLLOW_RATE_LIMIT', 'NEARBY_REQUEST_RATE_LIMIT', 'NEARBY_RATE_LIMIT'],
   503: ['NEARBY_REQUEST_STORAGE', 'NEARBY_REQUEST_SAVE_UNKNOWN', 'NEARBY_REQUEST_UNAVAILABLE', 'NEARBY_STORAGE', 'NEARBY_SAVE_UNKNOWN', 'NEARBY_UNAVAILABLE', 'ACCOUNT_UNAVAILABLE', 'GROUP_REGISTRY_STORAGE', 'GROUP_CONTENT_STORAGE'],
 }).map(([status, codes]) => [Number(status), new Set(codes)]));
 
@@ -152,6 +152,20 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           || data.nextCursor !== null && !text(data.nextCursor, 1600)) fail(); data.requests.forEach(row => request(row, true));
       } else { if (!exact(data, ['request'])) fail(); request(data.request); if (body.id && data.request.id !== body.id) fail(); }
     } }); };
+    function podFollow(target, change) {
+      if (!exact(target, ['kind', 'listingId', 'areaId', 'publicationRevision']) || target.kind !== 'pod'
+        || !listing(target.listingId) || !area(target.areaId) || !integer(target.publicationRevision) || target.publicationRevision < 1
+        || change && (!exact(change, ['expectedRevision', 'requestId']) || !integer(change.expectedRevision)
+          || typeof change.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(change.requestId))) throw failure('NEARBY_INPUT');
+      return call('/api/community/follows/' + (change ? 'pod-follow' : 'pod-state'), { target, ...change }, {
+        mutation: !!change, validate: data => {
+          const row = data?.state;
+          if (!exact(data, ['state']) || !exact(row, ['introductionId', 'revision', 'following'])
+            || typeof row.introductionId !== 'string' || !/^pod_intro_[a-f0-9]{64}$/.test(row.introductionId)
+            || !integer(row.revision) || typeof row.following !== 'boolean' || row.following && !row.revision) fail();
+        },
+      });
+    }
     const saveProfile = async (input, podId) => {
       const body = structuredClone(input), fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
       if (!exact(body, ['expectedRevision', ...fields]) || !integer(body.expectedRevision) || podId !== undefined && !pod(podId)) throw failure('NEARBY_INPUT');
@@ -167,6 +181,8 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       requestCapability: () => call('/api/community/nearby/requests/capability', undefined, { capability: true }),
       profile: () => call('/api/community/nearby/profile', undefined, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }),
       saveProfile: input => saveProfile(input), savePodProfile: (podId, input) => saveProfile(input, podId),
+      podFollowCapability: () => call('/api/community/follows/pod-capability', undefined, { capability: true }),
+      podFollow,
       podCapability: () => call('/api/community/nearby/pods/capability', undefined, { capability: true }),
       ownPod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/community/nearby/pods/own', { podId }, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }); },
       browse(kind, areaId, preferences, limit = 12) {

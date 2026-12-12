@@ -1,5 +1,5 @@
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=5';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
@@ -13,7 +13,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
   let readEpoch = 0, memberships, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
-  let areas = nearbyFixtureAreas, fictional = true;
+  let areas = nearbyFixtureAreas, fictional = true, podFollows = false;
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const replyDrafts = new Map();
@@ -208,6 +208,16 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
               actions.append(challenge, block);
             } else actions.append(challenge);
           }
+          if (type === 'pod' && typeof handle.podFollow === 'function') {
+            const follow = button('Follow Pod', () => {
+              if (!podFollows || !current(view) || locked()) return;
+              const target = { kind: 'pod', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
+              const restore = { listingId: row.listingId, podFollow: true, scrollTop: (root.closest('.competition-content') ?? root).scrollTop };
+              void run({ send: () => handle.podFollow(target), done: data => showPodFollow(target, row.displayName, data.state, restore) });
+            }, 'secondary-action');
+            follow.dataset.podFollow = 'yes'; follow.hidden = !podFollows;
+            actions.append(follow);
+          }
           const mountReport = type === 'player' ? mountPlayerReport : mountPodReport;
           if (mountReport) {
             const source = { areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
@@ -222,7 +232,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
         if (returning && restoreBlock) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === restoreBlock.listingId);
-          const trigger = card && [...card.querySelectorAll('button')].find(el => el.dataset.blockPlayer === 'yes');
+          const trigger = card && [...card.querySelectorAll('button')].find(el => (restoreBlock.podFollow ? el.dataset.podFollow : el.dataset.blockPlayer) === 'yes');
           if (!doc.hidden) trigger?.focus({ preventScroll: true });
           (root.closest('.competition-content') ?? root).scrollTop = trigger ? restoreBlock.scrollTop : 0;
         } else if (expanding && firstNewCard && !doc.hidden) {
@@ -239,6 +249,26 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       finally { if (current(view) && epoch === readEpoch) { list.removeAttribute('aria-busy'); more.disabled = false; } }
     }
     if (!doc.hidden) await load(browseLimit, { returning: true });
+  }
+  function showPodFollow(target, name, state, restore) {
+    const back = () => void showList(false, restore);
+    const view = draw(name, back);
+    (root.closest('.competition-content') ?? root).scrollTop = 0;
+    const actions = node('div', undefined, 'nearby-actions');
+    if (state.following) content.append(node('p', 'Saved privately. Open Public introduction → Following to see this Pod or unfollow it.'));
+    else {
+      content.append(node('p', 'Save this public Pod in Following? Only you see your list. Following does not join the Pod or turn on alerts.'));
+      actions.append(button('Follow', () => {
+        if (!current(view) || locked()) return;
+        const change = { expectedRevision: state.revision, requestId: createId() };
+        void run({ send: () => handle.podFollow(target, change), done: data => {
+          if (data.state.following) showPodFollow(target, name, data.state, restore);
+          else back();
+        } });
+      }, 'secondary-action'));
+    }
+    actions.append(button('Back to Pods', back, 'secondary-action'));
+    content.append(actions);
   }
   function showBlockPlayer(target, name) {
     const scroller = root.closest('.competition-content') ?? root;
@@ -527,6 +557,10 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       if (current() && capability?.enabled === true) {
         pods.hidden = false;
         void revealReports('pod', probePodReport);
+        if ((await handle.podFollowCapability?.())?.enabled && current()) {
+          podFollows = true;
+          for (const el of content.querySelectorAll('[data-pod-follow]')) el.hidden = false;
+        }
       }
     } catch { /* Keep Pods hidden when their capability check fails. */ }
   }
