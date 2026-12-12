@@ -1716,7 +1716,7 @@ test('compose screen confirmed Post reveals its canonical row without a history 
   mounted.close();
 });
 
-for (const returnToCompose of [false, true]) test('compose screen late ACK after Back' + (returnToCompose ? ' and reopening' : '') + ' keeps the original draft and current view', async () => {
+for (const returnToCompose of [false, true]) test('compose screen late ACK after Back' + (returnToCompose ? ' and reopening' : '') + ' clears the confirmed draft without moving the current view', async () => {
   const held = deferredView(), f = viewFixture(); f.behavior.create = () => held.promise;
   const mounted = f.mount({ discussions: true }); await mounted.ready;
   viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Same draft';
@@ -1724,7 +1724,7 @@ for (const returnToCompose of [false, true]) test('compose screen late ACK after
   if (returnToCompose) viewButton(f.root, 'Share a post').click();
   const active = f.document.activeElement;
   held.resolve(confirmedPost('Same draft')); await settleView();
-  assert.equal(field.value, 'Same draft'); assert.equal(postScreen(f).hidden, !returnToCompose);
+  assert.equal(field.value, ''); assert.equal(postScreen(f).hidden, !returnToCompose);
   assert.equal(f.document.activeElement, active); assert.equal(f.calls.create.length, 1);
   mounted.close();
 });
@@ -1755,15 +1755,17 @@ test('compose screen keeps unknown delivery and same-request retry with the form
   mounted.close();
 });
 
-test('compose screen unknown retry after Back and reopening retains the original visit and draft', async () => {
+test('compose screen unknown retry after Back and reopening clears the confirmed draft in place', async () => {
   const f = viewFixture(); f.behavior.create = async () => { throw Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' }); };
   f.behavior.retry = async () => confirmedPost('Original uncertain draft');
   const mounted = f.mount({ discussions: true }); await mounted.ready;
   viewButton(f.root, 'Share a post').click(); const field = viewField(f.root, 'Post'); field.value = 'Original uncertain draft';
   field.form.requestSubmit(); await settleView(); screenBack(f).click(); viewButton(f.root, 'Share a post').click();
+  const active = f.document.activeElement;
   viewButton(postScreen(f), 'Retry same request').click(); await settleView();
   assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 1);
-  assert.equal(postScreen(f).hidden, false); assert.equal(field.value, 'Original uncertain draft');
+  assert.equal(postScreen(f).hidden, false); assert.equal(field.value, '');
+  assert.equal(f.document.activeElement, active);
   assert.equal(f.root.querySelectorAll('article').filter(el => el.textContent.includes('Original uncertain draft')).length, 1);
   mounted.close();
 });

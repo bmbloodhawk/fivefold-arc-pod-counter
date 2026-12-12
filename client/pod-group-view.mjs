@@ -379,7 +379,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     run({ send, operation: row ? 'edit' : 'create', composer: model, composeVisit: visit, preview: row ? undefined : (body.text ?? body.title),
       canReveal: () => currentVisit() && unchanged() && (visit === null ? model.form.contains(doc.activeElement) : ownsPostFocus(model)), done: saved => {
       if (!forms.has(model)) return;
-      if (!currentVisit() || !unchanged()) {
+      if (!unchanged()) {
         if (row) {
           model.row = saved;
           model.originalDate = submittedDate;
