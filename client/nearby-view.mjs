@@ -67,7 +67,8 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   }
   async function run(job, retrying = false) {
     if (!job || !current() || busy || uncertain && !retrying && !job.reducing) return;
-    const view = screen, retryHadFocus = retrying && doc.activeElement === retry;
+    const view = screen, replyAction = retrying ? retry : view?.replySubmit;
+    const replyActionHadFocus = replyAction && doc.activeElement === replyAction;
     busy = true; controls(); status.textContent = retrying ? 'Checking the same request…' : 'Checking…';
     let focusRefresh = false;
     try {
@@ -80,7 +81,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       if (error?.code === 'NEARBY_UNKNOWN') { uncertain = job; retry.hidden = false; }
       else if (error?.code === 'NEARBY_REPLY_CONFLICT') {
         uncertain = null; view.replyNeedsRefresh = true;
-        focusRefresh = retryHadFocus && (doc.activeElement === retry || doc.activeElement === doc.body);
+        focusRefresh = replyActionHadFocus && (doc.activeElement === replyAction || doc.activeElement === doc.body);
         retry.hidden = true;
       }
       status.textContent = error?.message || 'Nearby is unavailable. Try again.';

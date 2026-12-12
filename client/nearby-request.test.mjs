@@ -133,13 +133,13 @@ test('Pod own and PUT keep actual Pod ID and exact account envelope; conflict st
   await assert.rejects(handle.saveProfile(desired()), { code: 'NEARBY_CONFLICT' }); assert.equal(handle.hasUncertain(), false);
 });
 
-test('an uncertain reply settles only its own exact documented revision conflict', async () => {
+test('a reply requires refresh only for its exact documented revision conflict', async () => {
   const f = fixture(), handle = f.requests.open();
   await handle.opened;
   const reply = { id: row.id, expectedRevision: 2, operationId: 'reply_fixture_1', text: 'Keep this draft.' };
   const conflict = () => Response.json({ error: { code: 'NEARBY_REQUEST_CONFLICT', message: 'Changed' } }, { status: 409 });
   f.respond(conflict);
-  await assert.rejects(handle.reply(reply), { code: 'NEARBY_CONFLICT' });
+  await assert.rejects(handle.reply(reply), { code: 'NEARBY_REPLY_CONFLICT' });
   assert.equal(handle.hasUncertain(), false);
 
   f.respond(() => { throw new Error('lost reply ACK'); });

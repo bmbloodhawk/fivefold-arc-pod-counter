@@ -97,7 +97,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         if (call.capability && response.status === 404 && code) return null;
         if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED'].includes(code)) { retire(state); throw failure(code === 'ACCOUNT_AUTH_REQUIRED' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
         // The reply route checks its exact receipt before reporting a revision conflict.
-        replyConflict = wasUncertain && call.path === '/api/community/nearby/requests/reply'
+        replyConflict = call.path === '/api/community/nearby/requests/reply'
           && code === 'NEARBY_REQUEST_CONFLICT' && typeof result.error.message === 'string';
         throw failure(response.status === 409 ? code === 'NEARBY_REQUEST_LIMIT' ? 'NEARBY_FULL' : 'NEARBY_CONFLICT' : 'NEARBY_UNAVAILABLE');
       }
