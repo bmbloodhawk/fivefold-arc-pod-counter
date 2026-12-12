@@ -1,3 +1,4 @@
+import { availabilityIds } from './nearby-preferences.mjs?v=1';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
   NEARBY_INPUT: 'Check the request details.', NEARBY_BUSY: 'Finish or retry the current request first.',
   NEARBY_CONFLICT: 'The details changed. Go Back and review them again.', NEARBY_FULL: 'This request has reached its reply limit.',
@@ -8,18 +9,18 @@ const fail = () => { throw failure('NEARBY_UNAVAILABLE'); };
 const plain = value => value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const exact = (value, keys) => plain(value) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-const area = value => typeof value === 'string' && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value) && value.length <= 64;
+import { validNearbyAreaId as area, validNearbyAreas } from './nearby-areas.mjs?v=2';
 const listing = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
 const pod = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
 const id = value => typeof value === 'string' && /^nearby_request_[a-f0-9]{64}$/.test(value);
 const text = (value, max, empty = false) => typeof value === 'string' && (empty || !!value.trim()) && value.length <= max;
 const tags = (value, allowed) => Array.isArray(value) && value.length <= allowed.length && new Set(value).size === value.length && value.every(tag => allowed.includes(tag));
-const decks = ['precon', 'upgraded', 'high-power'], times = ['fri-evening', 'sat-afternoon', 'sun-afternoon'];
+const decks = ['precon', 'upgraded', 'high-power'];
 function profile(value) {
   if (!exact(value, ['revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
     || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
     || value.areaId !== null && !area(value.areaId) || !text(value.displayName, 64, true) || !text(value.introduction, 160, true)
-    || !tags(value.deckExpectations, decks) || !tags(value.availability, times)) fail();
+    || !tags(value.deckExpectations, decks) || !tags(value.availability, availabilityIds)) fail();
   return value;
 }
 function publicRows(value, limit) {
@@ -104,7 +105,10 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       if (response.status !== 200) fail();
       let data = result;
       if (call.capability) {
-        if (!exact(result, ['enabled', 'syntheticOnly']) || result.enabled !== true || result.syntheticOnly !== true) fail();
+        const configured = call.path === '/api/community/nearby/capability' && Object.hasOwn(result ?? {}, 'areas');
+        if (!(configured ? exact(result, ['enabled', 'syntheticOnly', 'areas']) && validNearbyAreas(result.areas, result.syntheticOnly)
+          : exact(result, ['enabled', 'syntheticOnly']) && typeof result.syntheticOnly === 'boolean'
+            && (call.path !== '/api/community/nearby/capability' || result.syntheticOnly)) || result.enabled !== true) fail();
         if (call.path === '/api/community/nearby/capability' && response.headers.get('x-nearby-native-location') === '1') {
           data = { ...result, nativeLocation: true };
         }

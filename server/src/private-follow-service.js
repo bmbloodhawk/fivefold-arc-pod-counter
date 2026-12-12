@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
@@ -24,7 +25,7 @@ const target = value => { if (!exact(value, ['introductionId']) || !introduction
 
 class PrivateFollowService {
   constructor(history, registry, manifest) {
-    this.history = history; this.registry = registry; this.manifest = manifest;
+    this.history = history; this.blocks = new MeetupInvitationBlocks(history.store); this.registry = registry; this.manifest = manifest;
     this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.introductions = new PublicIntroductions({ store: history.store });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
@@ -44,7 +45,7 @@ class PrivateFollowService {
     try { await this.registry.assertPrivateFollowPair(point); }
     catch (cause) { if (cause?.code === 'GROUP_REGISTRY_CLOSED') return null; throw cause; }
     await this.#assertFollower(point.followerId);
-    if (await this.history.isAccountAvailable(point.publisherId) !== true) return null;
+    if (await this.history.isAccountAvailable(point.publisherId) !== true || await this.blocks.between(point.followerId, point.publisherId)) return null;
     const publication = await this.introductions.read(point.introductionId);
     if (!publication || publication.state !== 'active' || !publication.published || publication.ownerId !== point.publisherId
       || publication.publicationLifetime !== point.publicationLifetime) return null;
@@ -88,11 +89,12 @@ class PrivateFollowService {
         publisher = publication.ownerId; lifetime = publication.publicationLifetime;
       }
       if (!publisher || !this.manifest.accounts.has(publisher) || await this.history.isAccountAvailable(publisher) !== true) throw missing();
+      if (follow && await this.blocks.between(owner, publisher)) throw missing();
       const pair = { followerId: owner, publisherId: publisher, introductionId: id };
       const point = await this.registry.changePrivateFollow(pair, intent, lifetime);
       const state = await this.#state(owner, id, point, checks);
       if (publication) checks.push(async () => {
-        if (await this.history.isAccountAvailable(publisher) !== true || !isDeepStrictEqual(await this.introductions.read(id), publication)) throw conflict();
+        if (await this.history.isAccountAvailable(publisher) !== true || await this.blocks.between(owner, publisher) || !isDeepStrictEqual(await this.introductions.read(id), publication)) throw conflict();
       });
       return { state };
     });
@@ -119,8 +121,8 @@ class PrivateFollowService {
     });
   }
 }
-export function createPrivateFollowService({ appEnv, manifest, podPrivacyReady, accountHistory, registry, publicIntroductions } = {}) {
-  if (appEnv !== 'test' || !manifest) return null;
+export function createPrivateFollowService({ appEnv, cohortOnly = false, manifest, podPrivacyReady, accountHistory, registry, publicIntroductions } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
   const fixed = manifestOf(manifest); if (!fixed) return null;
   if (podPrivacyReady !== true || !(accountHistory instanceof AccountHistory) || !(registry instanceof PodGroupRegistry)
     || typeof accountHistory.store?.read !== 'function' || typeof accountHistory.store?.update !== 'function'

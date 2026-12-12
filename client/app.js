@@ -13,29 +13,29 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=48';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=22';
+import { createCompetitionHub } from './competition-ui.js?v=49';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=23';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=8';
-import { mountNearbyView } from './nearby-view.mjs?v=18';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=3';
-import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=2';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=8';
+import { createNearbyRequest } from './nearby-request.mjs?v=9';
+import { mountNearbyView } from './nearby-view.mjs?v=19';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
+import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=3';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=9';
 import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
-  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=7';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=7';
-import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=3';
-import { mountExternalAttendance } from './external-attendance-view.mjs?v=2';
-import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=7';
-import { mountPublicComePlay } from './public-come-play-view.mjs?v=7';
-import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=3';
-import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=2';
-import { mountPlayingNow } from './playing-now-view.mjs?v=4';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=32';
+  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=9';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=8';
+import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=4';
+import { mountExternalAttendance } from './external-attendance-view.mjs?v=3';
+import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=9';
+import { mountPublicComePlay } from './public-come-play-view.mjs?v=8';
+import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=4';
+import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=3';
+import { mountPlayingNow } from './playing-now-view.mjs?v=5';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=33';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=27';
-import { mountPodGroupView } from './pod-group-view.mjs?v=42';
+import { mountPodGroupView } from './pod-group-view.mjs?v=43';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=1';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -135,7 +135,9 @@ const nearbyPodReportRequests = createNearbyPodReportRequest(privateChallengeOpt
 const mountNearbyPlayerReport = options => mountIntroductionReport({ ...options, nearbyPlayer: true, handle: nearbyPlayerReportRequests.open() });
 const mountNearbyPodReport = options => mountIntroductionReport({ ...options, nearbyPod: true, handle: nearbyPodReportRequests.open() });
 const mountComePlayReport = options => mountIntroductionReport({ ...options, comePlay: true, handle: comePlayReportRequests.open() });
-const mountComePlayCard = options => mountPublicComePlay({ ...options, handle: comePlayRequests.open(), reports: {
+const mountComePlayCard = options => mountPublicComePlay({ ...options, handle: comePlayRequests.open(),
+  mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
+  reports: {
   probe: () => createComePlayReportRequest(privateChallengeOptions).open(), mount: mountComePlayReport,
 } });
 const playingNowRequests = createPlayingNowRequest(privateChallengeOptions);
@@ -183,7 +185,7 @@ const competitionHub = createCompetitionHub({
   queueExternalAttendanceForSignIn(reference) { pendingIntroductionLink = reference; startupIntroductionPending = false; },
   nearbyPodCapability: async () => {
     const probe = createNearbyRequest(privateChallengeOptions).open();
-    try { await probe.opened; return !!(await probe.podCapability())?.syntheticOnly; } finally { probe.close(); }
+    try { await probe.opened; return !!(await probe.podCapability())?.enabled; } finally { probe.close(); }
   },
   mountNearbyPublication: options => {
     const handle = nearbyRequests.open(), mounted = mountNearbyPublication({ ...options, handle });
@@ -488,6 +490,9 @@ function retirePersonalAccount({ clearPrivate = true } = {}) {
   accountHostEpoch++; accountDiscovery = null; accountAdmission = null; personalSession = null;
   retireAccountView(); accountRecovery.retire(); resetAwardProfile();
   if (clearPrivate) {
+    // Includes provider sign-out, account switching and account erasure.
+    void globalThis.navigator?.serviceWorker?.getRegistration?.().then(worker => worker?.pushManager?.getSubscription())
+      .then(subscription => subscription?.unsubscribe()).catch(() => {});
     if (signOutAttempt) signOutAttempt.retiredEpoch = accountHostEpoch;
     discoveredTarget = null; signOutAttempt = null; signOutInFlight = false;
     clearPrivateDeckState(); clearAccountAppearance(); myGamesContent.hidden = true;

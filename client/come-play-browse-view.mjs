@@ -1,4 +1,4 @@
-import { nearbyFixtureAreas } from './nearby-areas.mjs?v=1';
+import { nearbyFixtureAreas } from './nearby-areas.mjs?v=2';
 
 export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
@@ -11,9 +11,6 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   area.name = 'areaId'; area.required = true;
   const prompt = node('option', 'Choose an area'); prompt.value = ''; prompt.disabled = true; prompt.selected = true;
   area.append(prompt);
-  for (const choice of nearbyFixtureAreas) {
-    const option = node('option', choice.label); option.value = choice.id; area.append(option);
-  }
   field.append(label, area); form.append(field, submit);
   status.setAttribute('role', 'status'); status.textContent = 'Opening Come Play…';
   results.className = 'nearby-cards';
@@ -87,8 +84,12 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   });
   const ready = (async () => {
     try {
-      available = !!await handle.opened;
+      const capability = await handle.opened;
       if (!current()) return;
+      available = !!capability;
+      for (const choice of capability?.areas ?? nearbyFixtureAreas) {
+        const option = node('option', choice.label); option.value = choice.id; area.append(option);
+      }
       form.hidden = !available;
       status.textContent = available ? '' : 'Upcoming event browsing is unavailable.';
     } catch (error) { fail(error); }

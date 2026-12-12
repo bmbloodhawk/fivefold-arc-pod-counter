@@ -11,7 +11,7 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 
 const base = '/api/community/playing-now';
-const ttl = 5 * 60_000;
+const ttl = 2 * 60 * 60_000;
 const firstIntent = { expectedRevision: 0, requestId: 'fixture_playing_start_001' };
 const erasure = { state: 'closed' };
 const pathFor = id => 'account-history/playing-now-v1/' + id + '.json';
@@ -85,7 +85,7 @@ test('only explicit declare creates one point, exact retry does not extend it, a
   assert.doesNotMatch(JSON.stringify(opened.data.data), /acct_|declaredAt|requestDigest|Table|Pod/);
   f.setTime(first.expiresAt - 1);
   assert.deepEqual(await start(app), first);
-  status(await app.call(base + '/declare', { body: { expectedRevision: 1, requestId: 'fixture_unexpired_extend_001' } }), 409);
+  status(await app.call(base + '/declare', { body: { expectedRevision: 0, requestId: 'fixture_stale_extend_001' } }), 409);
   assert.equal(writes(f), afterFirst);
   f.setTime(first.expiresAt);
   status(await open(app, first), 404);
@@ -292,4 +292,16 @@ test('producer-off account erasure wins a native held first declare CAS', { time
   status(response, 409);
   assert.ok(f.db.conflicts > 0);
   assert.deepEqual(await f.store.read(pathFor(declaration.id)), erasure);
+});
+
+test('manual renewal starts a new two-hour window once and replaces the previous link', async t => {
+  const f = await fixture(t), app = await f.mount(), first = await start(app);
+  f.setTime(first.declaredAt + 60000);
+  const intent = { expectedRevision: first.revision, requestId: 'fixture_manual_renewal' };
+  const renewed = await start(app, intent);
+  assert.equal(renewed.expiresAt, f.now() + ttl);
+  assert.equal(renewed.revision, first.revision + 1);
+  f.setTime(first.expiresAt);
+  assert.deepEqual(await start(app, intent), renewed);
+  status(await app.call(base + '/declare', { body: { ...intent, requestId: 'fixture_duplicate_renewal' } }), 409);
 });

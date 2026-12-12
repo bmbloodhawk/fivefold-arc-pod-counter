@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { nearbyStagingCohortFromEnvironment, readNearbyStagingArea } from '../src/community-nearby-staging.js';
+import { findPlayingAreas, nearestPlayingArea } from '../../client/nearby-areas.mjs';
+import { configuredNearbyAreas, nearbyStagingCohortFromEnvironment, readNearbyStagingArea } from '../src/community-nearby-staging.js';
 
 const cohort = {
   accounts: [{ providerSubject: 'fixture-host', accountId: 'acct_host' }, { providerSubject: 'fixture-guest', accountId: 'acct_guest' }],
@@ -39,4 +40,23 @@ test('staging area reads exactly the fixed points and only returns currently pub
   });
   assert.deepEqual(reads, ids);
   assert.deepEqual(result, [['allowed', captured]]);
+});
+
+test('town matching chooses a nearby postal center and keeps the saved ID at town granularity', () => {
+  const ids = ['us-or-keizer', 'us-or-salem', 'us-ma-salem'];
+  const configured = { ...cohort, areas: ids };
+  const settings = { ...env, POD_NEARBY_STAGING_COHORT: JSON.stringify(configured) };
+  assert.deepEqual(nearbyStagingCohortFromEnvironment(settings), configured);
+  assert.equal(nearbyStagingCohortFromEnvironment({ ...settings, APP_ENV: 'production' }), null);
+  assert.equal(configuredNearbyAreas(['us-or-salem', 'fixture-salem']), null);
+  assert.equal(configuredNearbyAreas(['us-or-unknown']), null);
+  const { areas, syntheticOnly } = configuredNearbyAreas(ids);
+  assert.equal(syntheticOnly, false);
+  for (const key of ['97301', ' Salem, OR ', 'salem or']) assert.deepEqual(findPlayingAreas(areas, key).map(a => a.id), ['us-or-salem']);
+  assert.equal(findPlayingAreas(areas, 'Salem').length, 2);
+  assert.equal(nearestPlayingArea(areas, 44.94, -123.03), 'us-or-salem');
+  // Neighboring postal areas overlap city limits. Choose the closer ZIP center.
+  assert.equal(nearestPlayingArea(areas, 45.00, -123.02), 'us-or-salem');
+  assert.equal(nearestPlayingArea(areas, 44.99, -123.03), 'us-or-keizer');
+  for (const [lat, lon] of [[47, -120], [NaN, 0], [45, 237], [44, null]]) assert.equal(nearestPlayingArea(areas, lat, lon), null);
 });

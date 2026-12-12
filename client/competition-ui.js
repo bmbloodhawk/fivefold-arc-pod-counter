@@ -4,7 +4,7 @@ import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTabl
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
 import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=1';
-import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=2';
+import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=3';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;

@@ -33,7 +33,7 @@ import { nearbyRequestKind, nearbyRequestId, captureNearbyRequestReference, near
   nearbyRequestReferencePod, nearbyRequestReferences, classifyNearbyRequestReference, ownedNearbyRequest } from './community-nearby-request-values.js';
 import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
-import { PublicComePlay, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
+import { PublicComePlay, comePlayId, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -1339,9 +1339,9 @@ export class PodGroupRegistry {
       const point = await this.#point.inspectPlanAttendance(input, placement);
       const slot = change.operation === 'confirm' ? point.attendance?.slots[participation.key(change.externalId ?? change.memberId)]
         : this.#point.ownAttendanceSlot(point, authority);
-      const nearbyRequest = change.operation === 'request' && nearbyRequestId(authority.inviteId);
+      const nearbyRequest = change.operation === 'request' && (nearbyRequestId(authority.inviteId) || comePlayId(authority.inviteId));
       // An existing member slot has no external proof field. Keep its ordinary
-      // member flow instead of dropping the proof from a new Nearby request.
+      // member flow instead of dropping the proof from a new external request.
       if (nearbyRequest && slot?.memberId) throw closed();
       const proof = { planScope: found.scope, placement };
       let binding;
@@ -1372,7 +1372,8 @@ export class PodGroupRegistry {
         // Exact replay of an already confirmed seat has no pending invitation
         // to authorize. The point's terms and receipt still decide that retry.
         const pendingInvite = change.externalId && slot?.state === 'requested' ? slot.inviteId : undefined;
-        const admittingNearby = nearbyRequest || nearbyRequestId(pendingInvite);
+        const admittingNearby = nearbyRequest || nearbyRequestId(pendingInvite) || comePlayId(pendingInvite)
+          || change.operation === 'reconfirm' && comePlayId(authority.inviteId);
         const canonical = admittingNearby ? { ...input, planRevision: found.entry.revision } : input;
         const verify = () => observe(proof.recipientScope?.ownerId, pendingInvite);
         if (await verify() === false) throw closed();
@@ -1397,7 +1398,7 @@ export class PodGroupRegistry {
       }
       const pendingNearby = projection.isHost && authority.externalEnabled ? projection.requests.flatMap(row => {
         const slot = row.externalId && point.attendance.slots[participation.key(row.externalId)];
-        return nearbyRequestId(slot?.inviteId) ? [slot] : [];
+        return nearbyRequestId(slot?.inviteId) || comePlayId(slot?.inviteId) ? [slot] : [];
       }) : [];
       return { projection, revision: point.revision, digest: hash(point.attendance ?? null), recipientScope, inviteId: own?.inviteId, pendingNearby };
     });

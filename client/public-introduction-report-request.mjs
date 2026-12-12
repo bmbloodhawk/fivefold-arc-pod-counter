@@ -1,5 +1,5 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
-import { validateComePlayCard } from './public-come-play-request.mjs?v=7';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=3';
+import { validateComePlayCard } from './public-come-play-request.mjs?v=9';
 
 export const introductionReportReasons = Object.freeze({ spam: 'Spam', harassment: 'Harassment', other: 'Something else' });
 const introductionId = value => typeof value === 'string' && /^introduction_[a-f0-9]{64}$/.test(value);
@@ -9,7 +9,7 @@ const comePlayReportId = value => typeof value === 'string' && /^come_play_repor
 const nearbyListingId = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
 const nearbyReportId = value => typeof value === 'string' && /^nearby_player_report_[a-f0-9]{64}$/.test(value);
 const nearbyPodReportId = value => typeof value === 'string' && /^nearby_pod_report_[a-f0-9]{64}$/.test(value);
-const areaId = value => typeof value === 'string' && value.length <= 64 && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+import { validNearbyAreaId as areaId } from './nearby-areas.mjs?v=2';
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const revision = value => Number.isSafeInteger(value) && value > 0;
 const timestamp = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;

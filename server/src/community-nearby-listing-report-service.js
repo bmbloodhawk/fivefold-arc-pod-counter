@@ -291,8 +291,8 @@ class NearbyListingReportService {
   }
 }
 
-function createNearbyReportService({ appEnv, manifest, accountHistory, discovery, reports, now = Date.now }, kind, podSource) {
-  if (appEnv !== 'test' || !reports || typeof discovery?.allowsPair !== 'function' || typeof now !== 'function'
+function createNearbyReportService({ appEnv, cohortOnly = false, manifest, accountHistory, discovery, reports, now = Date.now }, kind, podSource) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !reports || typeof discovery?.allowsPair !== 'function' || typeof now !== 'function'
     || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts) || manifest.accounts.length < 1 || manifest.accounts.length > 50) return null;
   const subjects = new Map(), accounts = new Set();
   for (const pair of manifest.accounts) {

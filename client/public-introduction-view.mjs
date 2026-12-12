@@ -177,7 +177,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
       const change = { expectedRevision: base.revision, ...structuredClone(draft), published: true };
       body.append(button('Publish introduction', () => void save(change)), button('Back to edit', () => { review = false; render(); })); controls(); return;
     }
-    body.append(node('p', 'Fictional local preview. Choose what to publish. City or region is optional and entered manually; no device location is requested.'),
+    body.append(node('p', 'Choose what to share with other players. Enter a city or region only if you want it shown. This page does not use device location.'),
       node('p', base.published ? 'Currently published.' : 'Currently private.'));
     const form = node('form'); form.setAttribute('aria-label', 'Public introduction draft'); body.append(form);
     const name = field(form, 'Public name', 'displayName', 64); name.required = true;
@@ -223,7 +223,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
   }
   const ready = (async () => { try {
     const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.(); return; }
-    try { followsEnabled = !!(await handle.followCapability())?.syntheticOnly; }
+    try { followsEnabled = !!(await handle.followCapability())?.enabled; }
     catch (error) { if (['INTRODUCTION_AUTH', 'INTRODUCTION_STALE'].includes(error.code)) throw error; followsEnabled = false; }
     if (!current()) return;
     if (followsEnabled && introductionId) {

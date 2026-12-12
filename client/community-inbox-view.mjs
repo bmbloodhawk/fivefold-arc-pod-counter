@@ -67,6 +67,66 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     await handle.setPreferences(change); if (!live()) return; await loadPreferences();
     if (live()) { status.textContent = 'Update setting saved. Your past updates stay here.'; context.restore = () => preferenceControls[index]; }
   }
+  async function saveAlerts(context, categories) {
+    let registration;
+    if (categories.length) {
+      if (!win.Notification || !win.PushManager || !win.navigator.serviceWorker) {
+        status.textContent = 'Device alerts are unavailable here. Updates still work in the app.'; return;
+      }
+      try {
+        const permission = await win.Notification.requestPermission();
+        if (!live()) return;
+        if (permission !== 'granted') { status.textContent = 'Alerts were not enabled. You can still check Updates.'; return; }
+        const worker = await win.navigator.serviceWorker.getRegistration();
+        if (!live()) return;
+        // A browser may have belonged to a different account. Never reuse
+        // its endpoint for a new enrollment.
+        const previous = await worker.pushManager.getSubscription();
+        if (!live()) return;
+        if (previous) {
+          await previous.unsubscribe();
+          if (await worker.pushManager.getSubscription()) throw new Error('Previous registration is still active.');
+          if (!live()) return;
+        }
+        const key = win.atob(pushDevice.publicKey.replaceAll('-', '+').replaceAll('_', '/') + '=');
+        const subscription = await worker.pushManager.subscribe({ userVisibleOnly: true,
+          applicationServerKey: Uint8Array.from(key, char => char.charCodeAt(0)) });
+        if (!live()) { await subscription.unsubscribe(); return; }
+        registration = { endpoint: subscription.endpoint, categories };
+      } catch { status.textContent = 'Could not connect device alerts. Check Updates in the app.'; return; }
+    }
+    try {
+      const saved = await handle.setPush(!!registration, pushDevice.generation, registration);
+      if (!live()) return;
+      pushDevice = saved;
+      status.textContent = saved.enabled ? 'Device alerts saved.' : 'Device alerts are off.';
+    } catch (cause) {
+      if (cause?.code !== 'UPDATES_PUSH_CHANGED') throw cause;
+      const current = await handle.pushState(); if (!live()) return;
+      pushDevice = current; status.textContent = cause.message;
+    }
+    drawPreferences(); context.restore = () => preferenceControls.at(-1);
+  }
+  function deviceChoices() {
+    const group = node('fieldset'), choices = []; group.className = 'community-update-pod community-device-alerts';
+    group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” Your Pod settings and mutes still apply.'));
+    if (pushDevice.enabled) group.append(node('p', 'Alerts are on for one device. Saving here replaces the previous device.'));
+    for (const [kind, text] of [['pod-friendly-challenge', 'Challenges'], ['pod-invitation', 'Game invitations'],
+      ['pod-mention', 'Mentions'], ['pod-reply', 'Replies to my posts']]) {
+      const label = node('label'), input = node('input');
+      input.type = 'checkbox'; input.value = kind; input.checked = pushDevice.categories.includes(kind);
+      input.disabled = busy; choices.push(input); preferenceControls.push(input);
+      label.append(input, node('span', text)); group.append(label);
+    }
+    group.append(button('Save alerts on this device', context => {
+      const selected = choices.filter(input => input.checked).map(input => input.value);
+      if (!selected.length) { status.textContent = 'Choose at least one type of alert.'; return; }
+      if (preferences.mode === 'off') { status.textContent = 'Turn Updates on before enabling alerts.'; return; }
+      return saveAlerts(context, selected);
+    }, preferenceControls));
+    if (pushDevice.enabled) group.append(button('Turn off device alerts', context => saveAlerts(context, []), preferenceControls));
+    settingsBody.append(group);
+  }
   async function changePush(context) {
     try {
       const next = await handle.setPush(!pushDevice.enabled, pushDevice.generation);
@@ -119,7 +179,8 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
         settingsBody.append(group);
       }
     }
-    if (pushDevice) settingsBody.append(node('p', pushDevice.enabled ? 'Test push is on.' : 'Test push is off.'),
+    if (pushDevice?.publicKey) deviceChoices();
+    else if (pushDevice) settingsBody.append(node('p', pushDevice.enabled ? 'Test push is on.' : 'Test push is off.'),
       button(pushDevice.enabled ? 'Disable test push' : 'Enable test push', changePush, preferenceControls));
   }
   function render(focusId) {

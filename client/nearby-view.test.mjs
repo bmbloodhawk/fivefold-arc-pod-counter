@@ -400,3 +400,25 @@ test('settled reply conflict keeps a draft and requires a successful authorized 
   ]);
   assert.equal(field().value, '');
 });
+
+test('rapid weekly selections use one ranking request for the final choices', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const root = createRoot(), calls = [], enabled = { enabled: true, syntheticOnly: true };
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve(enabled), isCurrent: () => true, close() {},
+    profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+    requestCapability: async () => null, podCapability: async () => null,
+    async browse(type, area, prefs) { calls.push(prefs.availability); return { players: [], hasMore: false }; },
+  } });
+  await view.ready;
+  const toggle = id => {
+    const input = root.querySelectorAll('input').find(node => node.value === id);
+    input.checked = !input.checked; input.change();
+  };
+  toggle('thu-evening'); toggle('tue-morning'); toggle('wed-afternoon'); toggle('wed-afternoon');
+  assert.deepEqual(calls, [[]]);
+  t.mock.timers.tick(400);
+  assert.deepEqual(calls, [[], ['tue-morning','thu-evening']]);
+  toggle('fri-evening'); view.close(); t.mock.timers.tick(400);
+  assert.equal(calls.length, 2);
+});

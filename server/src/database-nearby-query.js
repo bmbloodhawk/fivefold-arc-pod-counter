@@ -1,7 +1,8 @@
 import { databaseKeyCompare } from './database-key-page.js';
 
 const invalid = () => new TypeError('Invalid bounded Nearby area query.');
-export const nearbyAreaId = value => typeof value === 'string' && value.length <= 64 && /^fixture-[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value);
+import { validNearbyAreaId } from '../../client/nearby-areas.mjs';
+export const nearbyAreaId = validNearbyAreaId;
 export const nearbyAccountId = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 export const nearbyCollectionPath = 'account-history/nearby-profiles-v1.json';
 export function nearbyAreaQueryRequest(path, areaId) {

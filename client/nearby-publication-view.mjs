@@ -1,12 +1,9 @@
-import { nearbyFixtureAreas, fixtureAreaFromCoordinates } from './nearby-areas.mjs?v=1';
+import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=1';
+import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const desired = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
 const clean = value => value.normalize('NFC').trim();
-const preferenceOptions = {
-  deckExpectations: [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']],
-  availability: [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Saturday afternoon'], ['sun-afternoon', 'Sunday afternoon']],
-};
 let fieldSequence = 0;
 
 // One editor owns one observed profile revision and one frozen uncertain PUT.
@@ -14,7 +11,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   const doc = root.ownerDocument, win = doc.defaultView, panel = doc.createElement('section');
   panel.className = 'nearby-view nearby-publication'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, locationEpoch = 0, locationPending = false, locationReady = false, preview = false, allowLeave = false;
-  let nativeLocation = false;
+  let nativeLocation = false, areas = nearbyFixtureAreas, fictional = true, manual = Boolean(podId);
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (text, action) => { const el = node('button', text); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent();
@@ -25,7 +22,8 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     return false;
   };
   const changed = () => !!base && JSON.stringify(desired(base)) !== JSON.stringify(draft);
-  const message = node('p'); message.setAttribute('role', 'status');
+  const message = node('p'); message.setAttribute('role', 'status'); message.tabIndex = -1;
+  function showError(text) { message.textContent = text; if (!doc.hidden) message.focus(); }
   const body = node('div'), retry = button('Retry same change', () => void save(uncertain, true)); retry.hidden = true;
   const leave = button('Discard draft and return', () => {
     locationEpoch++; allowLeave = true;
@@ -39,7 +37,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     }
     retry.hidden = !uncertain; retry.disabled = busy;
   }
-  function heading(text) { const el = node('h3', text); el.tabIndex = -1; body.append(el); if (!doc.hidden) el.focus({ preventScroll: true }); }
+  function heading(text) { const el = node('h3', text); el.tabIndex = -1; body.append(el); if (!doc.hidden) el.focus(); }
   function field(form, label, key, max, multiline = false) {
     const holder = node('label', label), input = node(multiline ? 'textarea' : 'input'); holder.className = 'select-field';
     input.id = 'nearby-public-' + ++fieldSequence; holder.htmlFor = input.id; input.maxLength = max; input.value = draft[key];
@@ -68,6 +66,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       busy = false; render(); message.textContent = base.discoverable ? base.acceptChallenges ? 'Listing published. Visible in Nearby.' : 'Listing saved. Hidden from Nearby while receiving challenges is off.' : 'Saved privately. Your listing is withdrawn.'; onSaved?.(structuredClone(base));
     } catch (error) {
       if (retired(error)) return;
+      message.focus();
       uncertain = error.code === 'NEARBY_UNKNOWN' ? change : previous;
       message.textContent = error.message;
       if (error.code === 'NEARBY_CONFLICT') {
@@ -84,26 +83,28 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
     if (preview) {
-      const labels = key => preferenceOptions[key].filter(([tag]) => draft[key].includes(tag)).map(([, label]) => label).join(', ') || 'None';
+      const labels = key => nearbyOptions[key].filter(([tag]) => draft[key].includes(tag)).map(([, label]) => label).join(', ') || 'None';
       body.append(node('p', draft.discoverable ? 'Public fields chosen for this listing:' : 'These settings stay private.'), node('h4', draft.displayName || 'No public name'),
-        node('p', draft.introduction), node('p', 'Area: ' + (nearbyFixtureAreas.find(row => row.id === draft.areaId)?.label ?? 'None')),
-        node('p', 'Deck expectations: ' + labels('deckExpectations')), node('p', 'Usually free (provisional): ' + labels('availability')),
+        node('p', draft.introduction), node('p', 'Area: ' + (areas.find(row => row.id === draft.areaId)?.label ?? 'None')),
+        node('p', 'Deck expectations: ' + labels('deckExpectations')), node('p', 'Usually free: ' + labels('availability')),
         node('p', draft.acceptChallenges ? 'Receive new challenges: on' : 'Receive new challenges: off'),
         node('p', 'Your private account details, Pod roster, history and precise location are not included.'));
       if (draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
       body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)), button('Back to edit', () => { preview = false; render(); })); controls(); return;
     }
-    body.append(node('p', 'Fictional local preview. Only your chosen public name, short introduction, coarse playing area, deck expectations and usual times are published. Receiving challenges is a separate choice.'));
+    body.append(node('p', (fictional ? 'Fictional playtest. ' : '') + 'Only your chosen public name, short introduction, coarse playing area, deck expectations and usual times are published. Receiving challenges is a separate choice.'));
     body.append(node('p', base.discoverable ? base.acceptChallenges ? 'Currently visible in Nearby.' : 'Publication is on. Hidden from Nearby while receiving challenges is off.' : 'Currently private. Your listing is withdrawn.'));
     const form = node('form'); form.setAttribute('aria-label', 'Public listing settings'); body.append(form);
-    if (!podId) form.append(node('p', 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.'));
+    if (!manual) form.append(node('p', fictional ? 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.'
+      : 'Turning on discoverability checks your location once. Only the nearest supported town is shared. Check it before publishing.'));
+    if (!fictional) appendAreaCredit(form);
     const discoverable = checkbox(form, 'Be discoverable', 'discoverable', input => {
       locationEpoch++; locationPending = false;
       if (!input.checked) {
         if (base.discoverable) void save({ expectedRevision: base.revision, ...desired(base), discoverable: false });
         else message.textContent = '';
-      } else if (!podId) {
+      } else if (!manual) {
         locationReady = false;
         requestLocation();
       }
@@ -111,49 +112,41 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     const areaLabel = node('p');
     function requestLocation() {
       if (!current()) return;
-      const epoch = locationEpoch; locationPending = true; message.textContent = 'Finding a fictional coarse area…';
+      const epoch = locationEpoch; locationPending = true; message.textContent = fictional ? 'Finding a fictional coarse area…' : 'Finding the nearest playing area…';
       const valid = () => current() && epoch === locationEpoch && locationPending && draft.discoverable;
       const denied = () => { if (!valid()) return; locationPending = false; locationReady = false; draft.discoverable = false; discoverable.checked = false; updateLocation(); message.textContent = 'A usable area was not found. You remain private. Choose a city or ZIP in Nearby to browse privately.'; };
       const { hostname, pathname, search } = win.location;
       // Fictional coordinates are for the loopback app only.
-      if (!nativeLocation || hostname !== '127.0.0.1' || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
+      if (!nativeLocation || (fictional ? hostname !== '127.0.0.1' : !win.isSecureContext) || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
       try {
         win.navigator.geolocation.getCurrentPosition(position => {
           if (!valid()) return;
-          const areaId = fixtureAreaFromCoordinates(position?.coords?.latitude, position?.coords?.longitude);
+          const { latitude, longitude } = position?.coords ?? {};
+          const areaId = fictional ? fixtureAreaFromCoordinates(latitude, longitude) : nearestPlayingArea(areas, latitude, longitude);
           if (!areaId) { denied(); return; }
           draft.areaId = areaId; locationPending = false; locationReady = true; updateLocation(); message.textContent = 'Coarse area selected. Preview your public fields before publishing.';
         }, denied, { enableHighAccuracy: false, maximumAge: 0, timeout: 10000 });
       } catch { denied(); }
     }
     function updateLocation() {
-      areaLabel.textContent = 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === draft.areaId)?.label ?? 'Not selected');
+      areaLabel.textContent = 'Playing area: ' + (areas.find(row => row.id === draft.areaId)?.label ?? 'Not selected');
     }
-    if (podId) {
+    if (manual) {
       const holder = node('label', 'Public playing area'), select = node('select'); holder.className = 'select-field'; select.setAttribute('aria-label', 'Public playing area');
-      select.append(new Option('Choose a fictional area', '')); for (const area of nearbyFixtureAreas) select.append(new Option(area.label, area.id)); select.value = draft.areaId ?? '';
+      select.append(new Option(fictional ? 'Choose a fictional area' : 'Choose a playing area', '')); for (const area of areas) select.append(new Option(area.label, area.id)); select.value = draft.areaId ?? '';
       select.addEventListener('change', () => { draft.areaId = select.value || null; }); holder.append(select); form.append(holder);
     } else {
       form.append(areaLabel); updateLocation();
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
     field(form, 'Public name', 'displayName', 64); field(form, 'Short introduction', 'introduction', 160, true);
-    for (const [key, title] of [['deckExpectations', 'Deck expectations'], ['availability', 'Usually free (provisional)']]) {
-      const options = preferenceOptions[key];
-      const group = node('fieldset'); group.append(node('legend', title));
-      for (const [value, label] of options) {
-        const holder = node('label'), input = node('input'); input.type = 'checkbox'; input.checked = draft[key].includes(value);
-        input.addEventListener('change', () => { draft[key] = options.map(([tag]) => tag).filter(tag => tag === value ? input.checked : draft[key].includes(tag)); });
-        holder.append(input, doc.createTextNode(label)); group.append(holder);
-      }
-      form.append(group);
-    }
+    appendNearbyPreferences(form, draft);
     let composing = false; form.addEventListener('compositionstart', () => { composing = true; }); form.addEventListener('compositionend', () => { composing = false; });
     form.addEventListener('submit', event => {
       event.preventDefault(); if (composing || busy || uncertain || !current()) return;
       draft.displayName = clean(draft.displayName); draft.introduction = clean(draft.introduction);
-      if (draft.discoverable && (!draft.displayName || !draft.areaId || !podId && !locationReady)) { message.textContent = 'Choose a public name and a usable playing area before Preview.'; return; }
-      if (/[\p{Cc}\p{Cf}]/u.test(draft.displayName + draft.introduction)) { message.textContent = 'Use plain text without hidden formatting in public fields.'; return; }
+      if (draft.discoverable && (!draft.displayName || !areas.some(area => area.id === draft.areaId) || !manual && !locationReady)) { showError(!draft.displayName ? 'Enter a public name before Preview.' : 'Choose a playing area before Preview.'); return; }
+      if (/[\p{Cc}\p{Cf}]/u.test(draft.displayName + draft.introduction)) { showError('Use plain text without hidden formatting in public fields.'); return; }
       preview = true; locationEpoch++; locationPending = false; render();
     });
     const submit = node('button', 'Preview listing'); submit.type = 'submit'; form.append(submit);
@@ -170,7 +163,11 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     try {
       const playerCapability = await handle.opened;
       const capability = podId ? await handle.podCapability() : playerCapability; if (!current()) return;
-      if (!capability?.syntheticOnly) { onUnavailable?.(); return; }
+      if (!capability?.enabled || !playerCapability?.enabled) { onUnavailable?.(); return; }
+      areas = playerCapability.areas ?? nearbyFixtureAreas;
+      fictional = playerCapability.syntheticOnly !== false;
+      // A scoped staging exercise uses fictional towns without reading the participant's location.
+      manual = Boolean(podId) || Boolean(fictional && playerCapability.areas);
       nativeLocation = !podId && playerCapability?.nativeLocation === true;
       await reload();
     } catch (error) { if (!retired(error)) { message.textContent = error.message; onUnavailable?.(); } }

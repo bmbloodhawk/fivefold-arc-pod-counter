@@ -135,8 +135,10 @@ const defaults = () => ({ mode: 'quiet', ownPostReplies: true, globalEpoch: 0, r
 const epoch = value => Number.isSafeInteger(value) && value >= 0;
 function preferences(value) {
   const hasPods = Object.hasOwn(value ?? {}, 'pods');
+  const hasReplyTime = Object.hasOwn(value ?? {}, 'replyChangedAt');
   const hasModeTime = Object.hasOwn(value ?? {}, 'modeChangedAt');
-  if (!exact(value, ['mode', 'ownPostReplies', 'globalEpoch', 'replyEpoch', ...(hasPods ? ['pods'] : []), ...(hasModeTime ? ['modeChangedAt'] : [])])
+  if (!exact(value, ['mode', 'ownPostReplies', 'globalEpoch', 'replyEpoch', ...(hasPods ? ['pods'] : []), ...(hasModeTime ? ['modeChangedAt'] : []), ...(hasReplyTime ? ['replyChangedAt'] : [])])
+    || hasReplyTime && !time(value.replyChangedAt)
     || hasModeTime && !time(value.modeChangedAt)
     || !['quiet', 'off'].includes(value.mode) || typeof value.ownPostReplies !== 'boolean' || !epoch(value.globalEpoch) || !epoch(value.replyEpoch)) throw corrupt();
   const rawPods = hasPods ? value.pods : {};
@@ -172,7 +174,7 @@ function preferences(value) {
       ...(hasMuteTime ? { muteChangedAt: value.muteChangedAt } : {}) };
   }
   return { mode: value.mode, ownPostReplies: value.ownPostReplies, globalEpoch: value.globalEpoch, replyEpoch: value.replyEpoch, pods,
-    ...(hasModeTime ? { modeChangedAt: value.modeChangedAt } : {}) };
+    ...(hasModeTime ? { modeChangedAt: value.modeChangedAt } : {}), ...(hasReplyTime ? { replyChangedAt: value.replyChangedAt } : {}) };
 }
 export function captureInboxPreferences(value, includeInvitations = true) {
   const saved = preferences(value);
@@ -182,6 +184,7 @@ export function captureInboxPreferences(value, includeInvitations = true) {
 export function publicInboxPreferences(input, includeInvitations, isCurrent = () => true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false, includePodReplies = false) {
   const saved = preferences(input);
   delete saved.modeChangedAt;
+  delete saved.replyChangedAt;
   for (const [id, pod] of Object.entries(saved.pods)) {
     const { invitations, announcements, challenges, mentions, replies } = pod;
     delete pod.invitations;
@@ -418,6 +421,7 @@ export class CommunityInboxStore {
       }
       if (!patch.podId && Object.hasOwn(patch, 'ownPostReplies') && saved.ownPostReplies !== patch.ownPostReplies) {
         saved.ownPostReplies = patch.ownPostReplies; saved.replyEpoch = advance(saved.replyEpoch);
+        saved.replyChangedAt = Math.max(saved.replyChangedAt ?? 0, now);
       }
       if (patch.podId) {
         const before = saved.pods[patch.podId] ?? { muted: false, epoch: 0 };
@@ -573,6 +577,20 @@ export class CommunityInboxStore {
       const notices = { ...current.notices }; delete notices[id]; return { ...current, notices };
     }, head);
   }
+  // An optional, separate device alert must never hold up the inbox or replay
+  // old quiet notices. Delivery rechecks the live source and the same opt-ins.
+  alert(owner, id, eligible, observe) {
+    if (!this.notifyDevice) return;
+    setImmediate(() => this.notifyDevice(owner, id, eligible, observe).catch(() => {}));
+  }
+  alertReply(owner, id, slot, observe) {
+    this.alert(owner, id, prefs => {
+      const pod = prefs.pods[slot.podId], witness = slot.admission;
+      return prefs.mode === 'quiet' && prefs.ownPostReplies && !pod?.muted && allowsPodReply(pod, slot.createdAt)
+        && Math.max(prefs.modeChangedAt ?? -1, prefs.replyChangedAt ?? -1, pod?.muteChangedAt ?? -1) < slot.createdAt
+        && witness.globalEpoch === prefs.globalEpoch && witness.replyEpoch === prefs.replyEpoch && witness.podEpoch === podReplyEpoch(pod);
+    }, observe);
+  }
   async deliverInvitation(accountId, input, createdAt, membership, witness, observe) {
     const value = intent(input);
     if (value.kind !== 'pod-invitation') throw invalid();
@@ -601,7 +619,7 @@ export class CommunityInboxStore {
     const key = recipient(accountId), id = idFor(key, value), podNotice = podQuietKind(value.kind);
     if (!time(createdAt) || typeof observe !== 'function') throw invalid();
     const retired = current => podNotice && current?.retiredAnnouncementPods?.[hash(value.podId)];
-    return this.#run(key, async before => {
+    const visible = await this.#run(key, async before => {
       const generation = before?.challengeReservationGeneration ?? 0;
       const fenceSource = phase === 'challengePhase' || phase === 'mentionPhase';
       // Exact erasure advances this generation even when no slot exists.
@@ -634,10 +652,11 @@ export class CommunityInboxStore {
           return { ...current, notices: { ...current.notices,
             [id]: { ...current.notices[id], [phase]: allowed && eligible(current.preferences) ? 'visible' : 'cancelled' } } };
         }, head);
-        if (final.notices[id]?.[phase] !== 'cancelled') return;
+        if (final.notices[id]?.[phase] !== 'cancelled') return final.notices[id]?.[phase] === 'visible';
       }
       await this.#removeCancelledQuiet(key, id, slot, phase);
     });
+    if (visible && phase !== 'announcementPhase') this.alert(accountId, id, eligible, observe);
   }
   async #closeQuietRow(key, id, slot) {
     await this.#change(rowPath(key, id, slot), () => terminal(), raw => { if (!isDeepStrictEqual(raw, terminal())) throw corrupt(); return terminal(); });

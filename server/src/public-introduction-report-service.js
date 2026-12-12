@@ -155,8 +155,8 @@ class PublicIntroductionReportService {
   }
 }
 
-export function createPublicIntroductionReportService({ appEnv, manifest, accountHistory, publicIntroductions, now = Date.now } = {}) {
-  if (appEnv !== 'test' || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
+export function createPublicIntroductionReportService({ appEnv, cohortOnly = false, manifest, accountHistory, publicIntroductions, now = Date.now } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !exact(manifest, ['accounts']) || !Array.isArray(manifest.accounts)
     || manifest.accounts.length < 1 || manifest.accounts.length > 50) return null;
   if (!(accountHistory instanceof AccountHistory) || typeof publicIntroductions?.allowsPair !== 'function'
     || typeof accountHistory.store?.read !== 'function' || typeof accountHistory.store?.update !== 'function') return null;

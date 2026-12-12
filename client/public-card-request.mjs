@@ -8,7 +8,7 @@ const definitiveCodes = ['DISABLED', 'INPUT', 'FORBIDDEN', 'UNAVAILABLE', 'CONFL
 const accountCodes = ['ACCOUNT_AUTH_REQUIRED', 'ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_INPUT', 'INVALID_JSON', 'BODY_TOO_LARGE'];
 
 export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurrent, getAccountToken, fetchImpl }, {
-  route, prefix, messages, otherDefinitive = [], resolveRetryConflict = false, projectResponse,
+  route, prefix, messages, otherDefinitive = [], resolveRetryConflict = false, projectResponse, validateCapability,
 }) {
   let active;
   const code = name => prefix + '_' + name;
@@ -56,7 +56,9 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       }
       if (response.status !== 200) throw fail('UNAVAILABLE');
       if (call.operation === 'capability') {
-        if (!exactPublicObject(value, ['enabled', 'syntheticOnly']) || value.enabled !== true || value.syntheticOnly !== true) throw fail('UNAVAILABLE');
+        if (validateCapability && value?.syntheticOnly === false) return validateCapability(value);
+        if (!exactPublicObject(value, ['enabled', 'syntheticOnly']) || value.enabled !== true
+          || (value.syntheticOnly !== true && !(value.syntheticOnly === false && ['COME_PLAY', 'PLAYING_NOW', 'INTRODUCTION_REPORT', 'NEARBY_PLAYER_REPORT', 'NEARBY_POD_REPORT', 'COME_PLAY_REPORT'].includes(prefix)))) throw fail('UNAVAILABLE');
         return value;
       }
       if (!exactPublicObject(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.pinned.targetAccountId) throw fail('UNAVAILABLE');

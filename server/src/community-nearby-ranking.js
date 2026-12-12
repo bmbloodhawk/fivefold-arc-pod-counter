@@ -1,7 +1,5 @@
+import { availabilityLabels } from '../../client/nearby-preferences.mjs';
 const deckLabels = { precon: 'precon games', upgraded: 'upgraded decks', 'high-power': 'high-power games' };
-const availabilityLabels = {
-  'fri-evening': 'Friday evening', 'sat-afternoon': 'Saturday afternoon', 'sun-afternoon': 'Sunday afternoon',
-};
 const invalid = () => { throw new TypeError('Invalid nearby ranking input.'); };
 function record(value, keys) {
   if (!value || typeof value !== 'object' || Array.isArray(value)
@@ -10,7 +8,7 @@ function record(value, keys) {
   return value;
 }
 function tags(value, labels) {
-  if (!Array.isArray(value) || value.length > 3 || new Set(value).size !== value.length) invalid();
+  if (!Array.isArray(value) || value.length > Object.keys(labels).length || new Set(value).size !== value.length) invalid();
   for (const tag of value) if (typeof tag !== 'string' || !Object.hasOwn(labels, tag)) invalid();
   return Object.keys(labels).filter(tag => value.includes(tag));
 }
@@ -19,7 +17,7 @@ const text = (value, maximum, empty = false) => typeof value === 'string'
 
 export const validNearbyBrowseLimitHeader = value => typeof value === 'string' && /^(?:[1-9]|[1-4][0-9]|50)$/.test(value);
 
-// Source-only trial: the caller must supply already eligible public projections
+// The caller must supply already eligible public projections
 // from one coarse area/common time zone, after current account/contact checks.
 // This ranks only that supplied window; it authorizes nothing and stores nothing.
 // The default shows twelve results. Expanded browsing may show the full bounded window.
@@ -42,7 +40,8 @@ export function rankNearbyPlayers(input) {
     const times = tags(candidate.availability, availabilityLabels).filter(tag => viewerTimes.includes(tag));
     const reasons = [];
     if (decks.length) reasons.push('Both open to ' + decks.map(tag => deckLabels[tag]).join(', '));
-    if (times.length) reasons.push('Both usually free ' + times.map(tag => availabilityLabels[tag]).join(', '));
+    if (times.length) reasons.push('Both usually free ' + times.slice(0, 3).map(tag => availabilityLabels[tag]).join(', ')
+      + (times.length > 3 ? ' and ' + (times.length - 3) + ' more times' : ''));
     const row = { listingId, displayName, ...(Object.hasOwn(candidate, 'introduction') ? { introduction } : {}), reasons };
     groups[Number(decks.length > 0) * 2 + Number(times.length > 0)].push(row);
   }

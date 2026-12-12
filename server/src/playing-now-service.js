@@ -80,8 +80,8 @@ class PlayingNowService {
   }
 }
 
-export function createPlayingNowService({ appEnv, manifest, accountHistory, now = Date.now } = {}) {
-  if (appEnv !== 'test' || !manifest) return null;
+export function createPlayingNowService({ appEnv, cohortOnly = false, manifest, accountHistory, now = Date.now } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
   const captured = captureManifest(manifest);
   if (!captured || !(accountHistory instanceof AccountHistory) || typeof now !== 'function'
     || typeof accountHistory.store?.read !== 'function' || typeof accountHistory.store?.update !== 'function') return null;

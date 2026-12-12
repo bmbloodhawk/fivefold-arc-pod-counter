@@ -35,7 +35,7 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
     const actions = node('div'); actions.className = 'nearby-actions';
     if (data?.status === 'withdraw-only') {
       if (data.seat.state !== 'withdrawn') {
-        body.append(node('p', 'Withdraw the earlier seat request before requesting again.'));
+        body.append(node('p', 'The listing changed or is unavailable. You can withdraw your seat here.'));
         actions.append(button('Withdraw seat', () => change('withdraw')));
       }
     } else if (data) {

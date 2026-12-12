@@ -13,7 +13,7 @@ const noticeId = value => typeof value === 'string' && /^notice_[a-f0-9]{64}$/.t
 const generation = value => Number.isSafeInteger(value) && value >= 0;
 const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const timestamp = value => generation(value) && value <= 8_640_000_000_000_000;
-const failure = (suffix, status) => Object.assign(new Error('Test push is unavailable.'), { code: 'INBOX_PUSH_' + suffix, status });
+const failure = (suffix, status) => Object.assign(new Error('Device alerts are unavailable.'), { code: 'INBOX_PUSH_' + suffix, status });
 const conflict = () => failure('CONFLICT', 409), unavailable = () => failure('UNAVAILABLE', 503);
 const closed = Object.freeze({ state: 'closed' });
 const disabled = Object.freeze({ enabled: false, generation: 0 });
@@ -134,7 +134,8 @@ export function createCommunityPushFixture({ appEnv, enabled, manifest, fixture,
         const eligible = async () => {
           const settings = await inbox.preferences(owner);
           const pod = settings.pods[notice.podId];
-          return settings.mode === 'quiet' && settings.ownPostReplies === true && !pod?.muted && allowsPodReply(pod, notice.createdAt);
+          return settings.mode === 'quiet' && settings.ownPostReplies === true && !pod?.muted && allowsPodReply(pod, notice.createdAt)
+            && Math.max(settings.modeChangedAt ?? -1, settings.replyChangedAt ?? -1, pod?.muteChangedAt ?? -1) < notice.createdAt;
         };
         if (!await eligible()) return false;
         const sourceCurrent = async () => {
@@ -161,7 +162,7 @@ export function createCommunityPushFixture({ appEnv, enabled, manifest, fixture,
 const normalReply = notice => notice?.kind === 'pod-reply' && notice.attention === 'normal' && notice.read === false;
 const prefix = '/api/community/updates/push';
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
-const reject = (status, code) => reply(status, { error: { code, message: 'Test push is unavailable.' } });
+const reject = (status, code) => reply(status, { error: { code, message: 'Device alerts are unavailable.' } });
 
 export async function communityPushFixtureRoute({ req, url, service, verifySubject, admit, readBody }) {
   const operation = url.pathname.slice(prefix.length + 1);
@@ -176,10 +177,11 @@ export async function communityPushFixtureRoute({ req, url, service, verifySubje
     if (typeof subject !== 'string' || !subject.trim()) return reject(401, 'ACCOUNT_AUTH_REQUIRED');
     if (!service.allowsSubject(subject)) return reject(403, 'INBOX_PUSH_FORBIDDEN');
     if (await admit({ req, subject, operation: operation === 'state' ? 'history' : 'markRead' }) !== true) return reject(429, 'INBOX_PUSH_RATE_LIMIT');
-    const input = await readBody(1024);
-    if (!exact(input, ['targetAccountId', ...(operation === 'state' ? [] : ['expectedGeneration'])]) || !accountId(input.targetAccountId)
+    const enrollment = service.web && operation === 'enable';
+    const input = await readBody(enrollment ? 3072 : 1024);
+    if (!exact(input, ['targetAccountId', ...(operation === 'state' ? [] : ['expectedGeneration']), ...(enrollment ? ['registration'] : [])]) || !accountId(input.targetAccountId)
       || operation !== 'state' && !generation(input.expectedGeneration)) return reject(400, 'INBOX_PUSH_INPUT');
-    return reply(200, await service.device(subject, input.targetAccountId, operation, input.expectedGeneration));
+    return reply(200, await service.device(subject, input.targetAccountId, operation, input.expectedGeneration, input.registration));
   } catch (cause) {
     if (cause?.status === 401) return reject(401, 'ACCOUNT_AUTH_REQUIRED');
     if ([400, 403, 409, 413].includes(cause?.status)) return reject(cause.status, cause.code);

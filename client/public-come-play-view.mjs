@@ -1,10 +1,10 @@
 let sequence = 0;
 const sameCard = (left, right) => ['id', 'kind', 'title', 'startsAt', 'timeZone', 'venueCaption'].every(key => left[key] === right[key]);
-export function mountPublicComePlay({ root, handle, source, id, reports, isCurrent = () => true, onBack, onUnavailable }) {
+export function mountPublicComePlay({ root, handle, source, id, reports, mountSeatView, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, panel = doc.createElement('section'); panel.className = 'nearby-view come-play-view'; root.append(panel);
   const fixedSource = source && Object.freeze(structuredClone(source));
   let closed = false, epoch = 0, busy = false, writing = false, uncertain, preview, revision, published = false, allowClose = false;
-  let reportProbe, reportView;
+  let reportProbe, childView, seatsEnabled = false;
   let viewerOpen = false, refreshOnReturn = false, cardUnavailable = false;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -20,6 +20,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(error?.code); return; }
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); preview = undefined; published = false;
     status.textContent = error.message; body.append(node('p', 'The card is unavailable or has changed.'), button('Refresh card', () => void load()));
+    if (!fixedSource && cardUnavailable && seatsEnabled) offerSeats('Check an existing seat');
     if (fixedSource) body.append(node('p', 'Return to Discussions and refresh the meetup before reopening its public card.'), button('Back to meetup', () => onBack?.()));
   }
   function showCard(card) {
@@ -32,13 +33,18 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       if (!fixedSource) body.append(node('p', 'To enter, use an invite from the tournament host in Tournaments.'));
     } else body.append(node('p', disclosure + ' The host and confirmed players see private logistics in the meetup.'));
   }
+  function showLink(cardId) {
+    const label = node('label', 'Come-play link'), link = node('input'); label.className = 'select-field'; link.readOnly = true; link.setAttribute('aria-label', 'Come-play link');
+    link.value = doc.defaultView.location.origin + doc.defaultView.location.pathname + '#come-play=' + cardId;
+    link.addEventListener('focus', () => link.select());
+    label.append(link); body.append(label);
+  }
   function renderOwner() {
     heading('Review come-play card'); showCard(preview.card);
     body.append(node('p', published ? 'Currently published.' : 'Review these public fields before publishing.'));
     if (published) {
       body.append(button('Withdraw card', () => void save({ operation: 'withdraw', body: Object.freeze({ id: preview.card.id, expectedRevision: revision }) })));
-      const label = node('label', 'Come-play link'), link = node('input'); label.className = 'select-field'; link.readOnly = true; link.setAttribute('aria-label', 'Come-play link');
-      link.value = doc.defaultView.location.origin + doc.defaultView.location.pathname + '#come-play=' + preview.card.id; label.append(link); body.append(label);
+      showLink(preview.card.id);
     } else body.append(button('Publish card', () => void save({ operation: 'publish', body: Object.freeze({ ...fixedSource, expectedRevision: preview.expectedRevision, previewDigest: preview.previewDigest }) })));
     body.append(button('Refresh card', () => void load())); controls();
   }
@@ -56,28 +62,34 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     } catch { /* The optional report lookup leaves ordinary card access available. */ }
     finally { probe?.close(); if (reportProbe === probe) reportProbe = undefined; }
   }
+  function offerSeats(label) {
+    const trigger = button(label, () => openChild(trigger, options => mountSeatView({ ...options, reference: { inviteId: id } })));
+    body.append(trigger);
+  }
   function openReport(context, trigger) {
-    if (!current() || busy || reportView) return;
+    openChild(trigger, options => reports.mount({ ...options, source: { comePlayId: context.card.id, publicationRevision: context.publicationRevision } }));
+  }
+  function openChild(trigger, mount) {
+    if (!current() || busy || childView) return;
     const child = node('div'), visit = epoch;
     const scroller = root.closest('#competitionContent'), scrollTop = scroller?.scrollTop;
     body.hidden = status.hidden = true; panel.append(child);
     const here = () => current() && child.parentNode === panel && visit === epoch;
     const restore = () => {
       if (!here()) return;
-      reportView?.close(); reportView = undefined; child.remove(); body.hidden = status.hidden = false;
+      childView?.close(); childView = undefined; child.remove(); body.hidden = status.hidden = false;
       if (scroller) scroller.scrollTop = scrollTop;
       if (refreshOnReturn) void load(true);
       else if (!doc.hidden) trigger.focus({ preventScroll: true });
     };
     if (scroller) scroller.scrollTop = 0;
     try {
-      const mounted = reports.mount({ root: child, source: { comePlayId: context.card.id, publicationRevision: context.publicationRevision },
-        isCurrent: here, onBack: restore, onUnavailable: restore });
-      if (here()) reportView = mounted; else mounted.close();
+      const mounted = mount({ root: child, isCurrent: here, onBack: restore, onUnavailable: restore });
+      if (here()) childView = mounted; else mounted.close();
     } catch { restore(); }
   }
   async function load(restoreReportFocus = false) {
-    if (!current() || busy || uncertain || reportView) return; const visit = ++epoch; busy = true;
+    if (!current() || busy || uncertain || childView) return; const visit = ++epoch; busy = true;
     refreshOnReturn = false;
     reportProbe?.close(); reportProbe = undefined;
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); status.textContent = 'Opening card…'; controls();
@@ -101,7 +113,13 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
       } else {
         const data = await handle.read(id);
         if (!current() || visit !== epoch || refreshOnReturn) return;
-        showCard(data.card); body.append(button('Refresh card', () => void load()));
+        showCard(data.card);
+        if (seatsEnabled && data.card.kind !== 'tournament') {
+          body.append(node('p', 'The host approves each request. Keep the game link to check or withdraw your seat.'));
+          offerSeats('Check seats or request one');
+          showLink(data.card.id);
+        }
+        body.append(button('Refresh card', () => void load()));
         viewerOpen = true; cardUnavailable = false;
         void offerReport(data.card, visit, restoreReportFocus);
       }
@@ -135,23 +153,23 @@ export function mountPublicComePlay({ root, handle, source, id, reports, isCurre
     } finally { if (visit === epoch) { busy = writing = false; if (current()) controls(); } }
   }
   function canClose() {
-    if (reportView) return reportView.canClose();
+    if (childView) return childView.canClose();
     if (allowClose || !writing && !uncertain) return true;
     status.textContent = 'This change may have worked. Retry the same change, or discard this pending local change and go back. Reopen to check the public state.';
     discard.hidden = false; discard.focus({ preventScroll: true }); return false;
   }
   function onVisibility() {
     if (doc.hidden || !current()) return;
-    if (busy || reportView) refreshOnReturn = true;
+    if (busy || childView) refreshOnReturn = true;
     else if (viewerOpen || refreshOnReturn) void load();
   }
   if (!fixedSource) doc.addEventListener('visibilitychange', onVisibility);
   function close() {
     if (closed) return; closed = true; epoch++; preview = uncertain = undefined;
     if (!fixedSource) doc.removeEventListener('visibilitychange', onVisibility);
-    reportProbe?.close(); reportView?.close(); handle.close(); panel.remove();
+    reportProbe?.close(); childView?.close(); handle.close(); panel.remove();
   }
-  const ready = (async () => { try { const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.('COME_PLAY_UNAVAILABLE'); return; } await load(); } catch (error) { fail(error); } })();
+  const ready = (async () => { try { const capability = await handle.opened; if (!attached()) return; if (!capability) { close(); onUnavailable?.('COME_PLAY_UNAVAILABLE'); return; } seatsEnabled = capability.syntheticOnly === false && !!mountSeatView; await load(); } catch (error) { fail(error); } })();
   return { ready, close, canClose, hasDrafts: () => writing || !!uncertain, focusDraft: () => { canClose(); },
-    back() { if (reportView) return reportView.back(); if (canClose()) onBack?.(cardUnavailable); return true; } };
+    back() { if (childView) return childView.back(); if (canClose()) onBack?.(cardUnavailable); return true; } };
 }

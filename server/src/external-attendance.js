@@ -73,16 +73,23 @@ class ExternalAttendance {
       let authority = await this.#observe(found, invite, owner), state = await this.registry.readPlanAttendance(found, authority, owner);
       const currentInvite = grant => grant.active && (grant.planRevision === undefined || grant.planRevision === found.entry.revision);
       const before = state.projection.mySeat, storedInvite = state.inviteId;
-      const withdrawing = change?.operation === 'withdraw' && (pendingSeat(before) || before?.state === 'withdrawn');
+      const publicSeat = storedInvite?.startsWith('come_play_');
+      const recoverable = seat => pendingSeat(seat) || publicSeat && retainedSeat(seat);
+      const withdrawing = change?.operation === 'withdraw' && (recoverable(before) || before?.state === 'withdrawn');
       const canRecover = grant => !fixture && storedInvite && (storedInvite === id || currentInvite(grant));
-      const recover = (pendingSeat(before) || withdrawing) && canRecover(invite) && (!currentInvite(invite) || storedInvite !== id);
+      // A newly published version of this same plan can present updated terms
+      // for a held seat. The previous link can only withdraw it.
+      const updatedCard = publicSeat && id.startsWith('come_play_') && currentInvite(invite) && retainedSeat(before);
+      const recover = !updatedCard && (recoverable(before) || withdrawing) && canRecover(invite)
+        && (!currentInvite(invite) || storedInvite !== id);
       if (recover && change) {
         if (change.operation !== 'withdraw') throw missing();
         const observedVersion = before.state === 'withdrawn' ? before.version - 1 : before.version;
         if (change.expectedVersion !== observedVersion) throw conflict();
       }
       const permits = (grant, seat) => recover ? canRecover(grant)
-        : currentInvite(grant) || change?.operation !== 'request' && (retainedSeat(seat) || fixture && withdrawing);
+        : currentInvite(grant) || !publicSeat && !id.startsWith('come_play_')
+          && change?.operation !== 'request' && (retainedSeat(seat) || fixture && withdrawing);
       if (!permits(invite, before)) throw missing();
       const matches = async ({ version, hostId, hostIdentity }, seat) => {
         const grant = await this.#invite(id, owner);
@@ -100,7 +107,7 @@ class ExternalAttendance {
       }
       const { projection, revision } = state;
       if (revision !== found.entry.revision || projection.status === 'closed' || projection.isHost) throw conflict();
-      if (recover && (state.inviteId !== storedInvite || !(change ? projection.mySeat?.state === 'withdrawn' : pendingSeat(projection.mySeat)))) throw conflict();
+      if (recover && (state.inviteId !== storedInvite || !(change ? projection.mySeat?.state === 'withdrawn' : recoverable(projection.mySeat)))) throw conflict();
       const { title, startsAt, timeZone } = found.entry.content;
       return { data: { meetup: recover ? null : { title, startsAt, timeZone, revision }, status: recover ? 'withdraw-only' : projection.status,
         termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: recover ? null : projection.logistics },

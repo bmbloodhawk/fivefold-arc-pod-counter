@@ -202,8 +202,8 @@ class ComePlayReports {
   }
 }
 
-export function createComePlayReportService({ appEnv, manifest, accountHistory, registry, publications, reports, now = Date.now }) {
-  if (appEnv !== 'test' || !reports || !publications || !exact(manifest, ['accounts'])
+export function createComePlayReportService({ appEnv, cohortOnly = false, manifest, accountHistory, registry, publications, reports, now = Date.now }) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !reports || !publications || !exact(manifest, ['accounts'])
     || !Array.isArray(manifest.accounts) || !manifest.accounts.length || manifest.accounts.length > 50) return null;
   const pairs = new Map(), accounts = new Set();
   for (const pair of manifest.accounts) {

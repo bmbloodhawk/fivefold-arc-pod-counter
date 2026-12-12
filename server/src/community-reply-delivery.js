@@ -185,8 +185,10 @@ export class CommunityReplyDelivery {
     await this.inbox.materializeDelivery(job.recipientKey, noticeId, id, job.reservationDigest);
     if (!await this.#observe(job, slot)) { await this.#close(job, source); return; }
     if (!await this.inbox.makeDeliveryVisible(job.recipientKey, noticeId, id, job.reservationDigest)) { await this.#close(job, source); return; }
-    if (!await this.#observe(job, slot)) { await this.#close(job, source); return; }
+    const recipient = await this.#observe(job, slot);
+    if (!recipient) { await this.#close(job, source); return; }
     await deliveryChange(this.store, replyWorkPath(id), () => ({ schemaVersion: 1, state: 'closed' }), workRecord);
+    this.inbox.alertReply?.(recipient.accountId, noticeId, slot, () => this.#observe(job, slot));
   }
   #sweep;
   sweep() {

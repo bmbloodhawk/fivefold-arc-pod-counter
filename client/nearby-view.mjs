@@ -1,8 +1,7 @@
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=3';
-import { nearbyFixtureAreas, resolveFixtureArea } from './nearby-areas.mjs?v=1';
+import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
+import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
-const deckOptions = [['precon', 'Precons'], ['upgraded', 'Upgraded'], ['high-power', 'High power']];
-const timeOptions = [['fri-evening', 'Friday evening'], ['sat-afternoon', 'Saturday afternoon'], ['sun-afternoon', 'Sunday afternoon']];
 const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
@@ -13,6 +12,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
   let readEpoch = 0, memberships, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
+  let areas = nearbyFixtureAreas, fictional = true;
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const replyDrafts = new Map();
@@ -113,30 +113,29 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     const view = draw(kind === 'pod' ? 'Pods nearby' : 'Players nearby', onBack);
     const picker = node('details'), summary = node('summary', 'Choose a browsing area'); picker.append(summary);
     const inputLabel = node('label', 'City or ZIP', 'select-field'), areaInput = node('input'); areaInput.setAttribute('aria-label', 'City or ZIP'); inputLabel.append(areaInput);
-    const choices = node('div'); picker.append(node('p', 'Fictional areas only. Browsing privately does not publish a listing.'), inputLabel,
+    const choices = node('div'); picker.append(node('p', (fictional ? 'Fictional areas only. ' : '') + 'Browsing privately does not publish a listing.'), inputLabel,
       button('Find area', () => {
-        choices.replaceChildren(); const found = resolveFixtureArea(areaInput.value);
-        if (!found.length) choices.append(node('p', 'No fictional area found. Try Salem, 00001 or 00002.'));
+        choices.replaceChildren(); const found = findPlayingAreas(areas, areaInput.value);
+        if (!found.length) choices.append(node('p', fictional ? 'No fictional area found. Try Salem, 00001 or 00002.' : 'That town is outside the available playing areas.'));
         for (const area of found) choices.append(button(area.label, () => {
           if (areaId !== area.id) browseLimit = browseStep;
           areaId = area.id; void showList();
         }));
       }), choices); content.append(picker);
+    if (!fictional) appendAreaCredit(picker);
     if (!areaId) { picker.open = true; content.append(node('p', 'Choose a playing area to browse privately.')); return; }
-    content.append(node('p', 'Playing area: ' + (nearbyFixtureAreas.find(row => row.id === areaId)?.label ?? areaId) + ' · Fictional Nearby playtest', 'nearby-help'));
+    content.append(node('p', 'Playing area: ' + (areas.find(row => row.id === areaId)?.label ?? areaId) + (fictional ? ' · Fictional Nearby playtest' : ''), 'nearby-help'));
     const filters = node('div', undefined, 'nearby-filters');
-    for (const [key, legend, options] of [['deckExpectations', 'Deck expectations', deckOptions], ['availability', 'Usually free', timeOptions]]) {
-      const group = node('fieldset'); group.append(node('legend', legend));
-      for (const [value, label] of options) {
-        const holder = node('label'), input = node('input'); input.type = 'checkbox'; input.checked = preferences[key].includes(value);
-        input.addEventListener('change', () => {
-          preferences[key] = options.map(([tag]) => tag).filter(tag => [...group.querySelectorAll('input')].find(el => el.value === tag)?.checked);
-          browseLimit = browseStep; more.hidden = true; void load();
-        });
-        input.value = value; holder.append(input, doc.createTextNode(label)); group.append(holder);
-      }
-      filters.append(group);
-    }
+    let scheduleTimer;
+    appendNearbyPreferences(filters, preferences, key => {
+      clearTimeout(scheduleTimer);
+      browseLimit = browseStep; more.hidden = true;
+      if (key !== 'availability') { void load(); return; }
+      // Collapse consecutive grid taps into one ranking read. Retire the old
+      // cards immediately so neither a stale result nor a stale action wins.
+      readEpoch++; list.replaceChildren(); list.setAttribute('aria-busy', 'true');
+      scheduleTimer = setTimeout(() => { if (current(view) && !doc.hidden) void load(); }, 350);
+    });
     const disclosure = node('details');
     disclosure.open = filtersExpanded;
     disclosure.append(node('summary', 'Match preferences'), filters);
@@ -160,12 +159,13 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     function onVisibility() {
       if (!current(view)) return;
       if (doc.hidden) {
+        clearTimeout(scheduleTimer);
         refreshOnReturn = true;
         readEpoch++;
       } else view.resumeBrowse();
     }
     doc.addEventListener('visibilitychange', onVisibility);
-    release = () => doc.removeEventListener('visibilitychange', onVisibility);
+    release = () => { clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
     async function load(limit = browseLimit, { expanding = false, returning = false, restoreScroll } = {}) {
       const epoch = ++readEpoch, type = kind, area = areaId;
       const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;
@@ -258,7 +258,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };
     const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
     publication = mountNearbyPublication({ root: content, handle, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
-      onSaved: value => { profile = value; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
+      onSaved: value => { profile = value; preferences = { deckExpectations: [...value.deckExpectations], availability: [...value.availability] }; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
       onUnavailable: () => { close(); onUnavailable?.(); } });
   }
   function showChoices(mode) {
@@ -530,7 +530,9 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     try {
       const capability = await handle.opened; if (!current() || !capability) { onUnavailable?.(); return; }
       const data = await handle.profile(); if (!current()) return;
-      profile = data.profile; areaId = profile.areaId; preferences = { deckExpectations: [...profile.deckExpectations], availability: [...profile.availability] };
+      areas = capability.areas ?? nearbyFixtureAreas;
+      fictional = capability.syntheticOnly !== false;
+      profile = data.profile; areaId = areas.some(area => area.id === profile.areaId) ? profile.areaId : null; preferences = { deckExpectations: [...profile.deckExpectations], availability: [...profile.availability] };
       const requestCapability = await handle.requestCapability(); if (!current()) return;
       requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled;
       const initialList = showList();

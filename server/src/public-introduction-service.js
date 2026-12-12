@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
@@ -15,7 +16,7 @@ function manifestOf(value) {
   return { subjects, accounts };
 }
 class PublicIntroductionService {
-  constructor(history, manifest) { this.history = history; this.manifest = manifest; this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.points = new PublicIntroductions({ store: history.store }); }
+  constructor(history, manifest) { this.history = history; this.blocks = new MeetupInvitationBlocks(history.store); this.manifest = manifest; this.authority = new ExistingAccountAuthority({ accountHistory: history }); this.points = new PublicIntroductions({ store: history.store }); }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
   allowsPair(subject, account) { return this.manifest.subjects.get(subject) === account; }
   async #run(subject, target, action) {
@@ -44,7 +45,7 @@ class PublicIntroductionService {
       const confirm = async () => {
         if (!point || point.state !== 'active' || !point.published || !this.manifest.accounts.has(point.ownerId)
           || await this.history.isAccountAvailable(viewer) !== true || await this.history.isAccountAvailable(point.ownerId) !== true
-          || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+          || await this.blocks.between(viewer, point.ownerId) || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
       };
       await confirm(); checks.push(confirm);
       const { displayName, introduction, locationLabel } = point;
@@ -52,8 +53,8 @@ class PublicIntroductionService {
     });
   }
 }
-export function createPublicIntroductionService({ appEnv, manifest, accountHistory } = {}) {
-  if (appEnv !== 'test' || !manifest) return null;
+export function createPublicIntroductionService({ appEnv, cohortOnly = false, manifest, accountHistory } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || !manifest) return null;
   const captured = manifestOf(manifest); if (!captured) return null;
   if (!(accountHistory instanceof AccountHistory) || typeof accountHistory.store?.read !== 'function' || typeof accountHistory.store?.update !== 'function') return null;
   return new PublicIntroductionService(accountHistory, captured);

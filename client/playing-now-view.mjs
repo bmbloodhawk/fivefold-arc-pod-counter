@@ -24,6 +24,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   link.id = 'playing-now-link-' + suffix;
   share.htmlFor = link.id;
   link.readOnly = true;
+  link.addEventListener('focus', () => link.select());
   share.append(link);
   const start = button('Start playing now', () => change('declare'));
   const withdraw = button('Withdraw status', () => change('withdraw'));
@@ -35,6 +36,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   const actions = node('div');
   actions.className = 'nearby-actions';
   actions.append(start, withdraw, refresh, retry, discard);
+  if (own) panel.append(node('p', 'Share for two hours. Renew to start another two hours and replace the previous link, or stop at any time.'));
   panel.append(status, expiry, share, actions);
 
   const remaining = () => deadline === null ? 0 : deadline - clock.performance.now();
@@ -56,7 +58,8 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     }
     share.hidden = !canShare;
     link.value = canShare ? clock.location.origin + clock.location.pathname + '#playing-now=' + point.id + '&revision=' + point.revision : '';
-    start.hidden = !own || !point || canWithdraw();
+    start.hidden = !own || !point || timingUnknown();
+    start.textContent = active ? 'Renew for two hours' : 'Start playing now';
     withdraw.hidden = !own || !canWithdraw();
     refresh.hidden = !available;
     for (const action of [start, withdraw, refresh]) action.disabled = busy || !!pending;
@@ -107,7 +110,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     }
   }
   function change(operation) {
-    if (!own || !point || !current() || busy || pending || (operation === 'withdraw') !== canWithdraw()) return;
+    if (!own || !point || !current() || busy || pending || (operation === 'withdraw' ? !canWithdraw() : timingUnknown())) return;
     const job = { operation, id: point.id, body: Object.freeze({ expectedRevision: point.revision, requestId: clock.crypto.randomUUID() }) };
     void save(job);
   }

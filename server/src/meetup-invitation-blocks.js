@@ -64,6 +64,9 @@ export class MeetupInvitationBlocks {
     return Object.values(value.blocks ?? {});
   }
 
+  async between(a, b) {
+    return a !== b && (await this.blocks(a, b) || await this.blocks(b, a));
+  }
   async blocks(owner, organizer) {
     const id = key(owner, organizer), value = await this.#read(owner);
     return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);

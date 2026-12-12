@@ -158,3 +158,12 @@ test('requires a nonnegative safe rotation day and a result limit within the bou
   }
   assert.deepEqual(rankNearbyPlayers(request([], { rotationDay: Number.MAX_SAFE_INTEGER })), []);
 });
+
+test('the full week is accepted in a stable order with short shared reasons', () => {
+  const availability = ['mon','tue','wed','thu','fri','sat','sun'].flatMap(day => ['morning','afternoon','evening'].map(p => day + '-' + p));
+  const [match] = rankNearbyPlayers(request([candidate('nl_week', ['precon'], availability.toReversed())], { viewer: { ...viewer, availability } }));
+  assert.deepEqual(match.reasons, ['Both open to precon games', 'Both usually free Monday morning, Monday afternoon, Monday evening and 18 more times']);
+  for (const times of [['tue-morning', 'tue-morning'], ['wed-midday'], [...availability, 'mon-evening']]) {
+    assert.throws(() => rankNearbyPlayers(request([candidate('nl_bad', [], times)])), invalid);
+  }
+});

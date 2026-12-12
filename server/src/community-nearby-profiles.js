@@ -1,3 +1,4 @@
+import { availabilityIds } from '../../client/nearby-preferences.mjs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
@@ -23,7 +24,7 @@ export function nearbyDesiredProfile(input) {
   return { discoverable: input.discoverable, acceptChallenges: input.acceptChallenges, areaId: input.areaId,
     displayName: input.displayName, introduction: input.introduction,
     deckExpectations: tags(input.deckExpectations, ['precon', 'upgraded', 'high-power']),
-    availability: tags(input.availability, ['fri-evening', 'sat-afternoon', 'sun-afternoon']) };
+    availability: tags(input.availability, availabilityIds) };
 }
 export function nearbyProfilePath(accountId) {
   if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');

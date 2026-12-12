@@ -107,7 +107,8 @@ export function createPlanAttendance({ hash, participants, corrupt, conflict, er
     const previous = configure ? settings : value.slots[key(selected)];
     if (previous?.state === 'erased') throw erased();
     if (!configure && !settings) throw conflict();
-    const inviteId = operation === 'request' ? authority.inviteId ?? previous?.inviteId : previous?.inviteId;
+    const renewPublicSeat = operation === 'reconfirm' && previous?.inviteId?.startsWith('come_play_') && authority.inviteId?.startsWith('come_play_');
+    const inviteId = operation === 'request' || renewPublicSeat ? authority.inviteId ?? previous?.inviteId : previous?.inviteId;
     if (accountBound && !externalAttendanceProofId(inviteId)) throw denied();
     const fingerprint = hash({ ...input, selected, epoch: authority.members.get(selected), ...(accountBound ? { inviteId } : {}) });
     if (previous?.last?.requestId === requestId) {

@@ -1,4 +1,4 @@
-import { exactPublicObject as exact } from './public-card-request.mjs?v=2';
+import { exactPublicObject as exact } from './public-card-request.mjs?v=3';
 
 export const storeReferenceRoute = '/api/community/store-references';
 export const storeReferenceUnavailable = 'That venue event link is unavailable.';

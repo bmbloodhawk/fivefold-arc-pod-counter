@@ -1,3 +1,4 @@
+import { sendNotification } from 'web-push';
 import { createHostedStudioReleases } from './studio-release-registry.js';
 import { createRealtimeServer, podFriendlyChallengesFromEnvironment, podPlayerToPodHandoffFromEnvironment, podToPodHandoffFromEnvironment,
   podToPlayerConfigurationFromEnvironment } from "./app.js";
@@ -16,7 +17,7 @@ import { CompetitionRecovery } from './competition-recovery.js';
 import { liveStreamLimitsFromEnv } from './live-stream-limits.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
-import { nearbyStagingCohortFromEnvironment } from './community-nearby-staging.js';
+import { nearbyStagingCohortFromEnvironment, publicGamesFromEnvironment } from './community-nearby-staging.js';
 
 const port = Number(process.env.PORT ?? 8787);
 const appEnv = process.env.APP_ENV ?? "production";
@@ -84,12 +85,20 @@ for (const [name, achievement, load] of rewards) {
 const studioReleaseRegistry = createHostedStudioReleases({
   environment: appEnv === 'staging' ? 'staging' : 'public', ledger, accountHistory, accountVerifier,
 });
+const vapid = { publicKey: process.env.POD_WEB_PUSH_PUBLIC_KEY, privateKey: process.env.POD_WEB_PUSH_PRIVATE_KEY,
+  subject: process.env.POD_WEB_PUSH_CONTACT };
+const webPushTransport = appEnv === 'staging' && process.env.POD_COMMUNITY_WEB_PUSH_MODE === 'on'
+  && /^mailto:[^\s@]+@[^\s@]+$/.test(vapid.subject ?? '') && /^[\w-]{43}$/.test(vapid.privateKey ?? '')
+  ? { publicKey: vapid.publicKey, send: endpoint => sendNotification({ endpoint }, null, { TTL: 30, timeout: 5000, vapidDetails: vapid }) }
+  : null;
 const { server, service, competitions, competitionTables, closePrivateChallengeLive } = createRealtimeServer({
+  webPushTransport,
   studioReleaseRegistry, studioRewardSkins: studioReleaseRegistry.rewardSkins, studioReservedSkins: studioReleaseRegistry.reservedSkins,
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   nearbyStagingCohort: nearbyStagingCohortFromEnvironment(process.env),
+  publicStagingGames: publicGamesFromEnvironment(process.env),
   podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
   podScopedChallengeAccessEnabled: podFriendlyChallengesEnabled, podFriendlyChallengesEnabled,
   podPlayerToPodHandoffEnabled: podPlayerToPodHandoffFromEnvironment(process.env),

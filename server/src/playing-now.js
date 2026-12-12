@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 
-// A synthetic fixture interval, independent of planned games and live Tables.
-export const playingNowTtl = 5 * 60_000;
+// A new explicit declaration or renewal grants two hours. Retain existing deadlines.
+export const playingNowTtl = 2 * 60 * 60_000;
 export const playingNowAccount = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 export const playingNowId = value => typeof value === 'string' && /^playing_now_[a-f0-9]{64}$/.test(value);
 export const playingNowRevision = value => Number.isSafeInteger(value) && value >= 0;
@@ -34,7 +34,7 @@ function decode(value, id) {
     || !playingNowRevision(value.revision) || value.revision === 0 || playingNowIdFor(value.ownerId) !== id
     || !['declare', 'withdraw'].includes(value.lastOperation) || typeof value.requestDigest !== 'string'
     || !/^[a-f0-9]{64}$/.test(value.requestDigest) || !time(value.declaredAt) || !time(value.expiresAt)
-    || value.expiresAt - value.declaredAt !== playingNowTtl) throw storage();
+    || ![5 * 60_000, playingNowTtl].includes(value.expiresAt - value.declaredAt)) throw storage();
   return value;
 }
 export function playingNowActive(point, now) {
@@ -74,7 +74,7 @@ export class PlayingNow {
           return raw;
         }
         if ((current?.revision ?? 0) !== expectedRevision) throw conflict();
-        if (operation === 'declare' && playingNowActive(current, now)) throw conflict();
+        if (operation === 'declare' && playingNowActive(current, now) && now <= current.declaredAt) throw conflict();
         if (operation === 'withdraw' && (!current || current.lastOperation === 'withdraw')) {
           expected = current;
           return raw;

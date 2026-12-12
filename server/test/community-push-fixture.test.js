@@ -110,10 +110,13 @@ test('TEST push uses one owned device, one canonical unread reply, and a private
   }
   for (const [block, restore] of [[{ mode: 'off' }, { mode: 'quiet' }],
     [{ ownPostReplies: false }, { ownPostReplies: true }], [{ podId: pod.id, muted: true }, { podId: pod.id, muted: false }]]) {
+    const delayed = await notice();
     await inbox.setPreferences(owner, block);
     const row = await notice();
     assert.equal(await deliver(row), false);
     await inbox.setPreferences(owner, restore);
+    assert.equal(await deliver(delayed), false, 'first attempt after restoring preferences cannot send old alerts');
+    assert.deepEqual(await inbox.get(owner, delayed.id), delayed);
     assert.equal(await deliver(row), false);
     assert.deepEqual(await inbox.get(owner, row.id), row);
   }

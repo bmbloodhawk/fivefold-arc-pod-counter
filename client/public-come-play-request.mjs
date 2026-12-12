@@ -1,5 +1,5 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=2';
-import { nearbyFixtureAreas } from './nearby-areas.mjs?v=1';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=3';
+import { nearbyFixtureAreas, validNearbyAreaId } from './nearby-areas.mjs?v=2';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh the meetup before continuing.',
@@ -57,11 +57,19 @@ export function createPublicComePlayRequest(options) {
 }
 
 export function createComePlayBrowseRequest(options) {
-  const request = createPublicCardRequest(options, { route: '/api/community/come-play/browse', prefix: 'COME_PLAY', messages });
+  const request = createPublicCardRequest(options, { route: '/api/community/come-play/browse', prefix: 'COME_PLAY', messages,
+    validateCapability(value) {
+      if (!exact(value, ['enabled', 'syntheticOnly', 'areas']) || value.enabled !== true || !Array.isArray(value.areas)
+        || !value.areas.length || value.areas.length > 8 || !value.areas.every(a => exact(a, ['id', 'label']) && validNearbyAreaId(a.id)
+          && typeof a.label === 'string' && a.label.length > 0 && a.label.length <= 80)) throw fail('UNAVAILABLE');
+      return value;
+    } });
   return { close: request.close, open() {
     const { call, ...handle } = request.open();
-    return { ...handle, list(areaId) {
-      if (!nearbyFixtureAreas.some(row => row.id === areaId)) throw fail('INPUT');
+    let areas = nearbyFixtureAreas;
+    const opened = handle.opened.then(capability => { areas = capability?.areas ?? nearbyFixtureAreas; return capability; });
+    return { ...handle, opened, list(areaId) {
+      if (!areas.some(row => row.id === areaId)) throw fail('INPUT');
       return call('list', { areaId }, data => {
         if (!exact(data, ['areaId', 'cards']) || data.areaId !== areaId || !Array.isArray(data.cards) || data.cards.length > 8) throw fail('UNAVAILABLE');
         data.cards.forEach(item => validateComePlayCard(item));

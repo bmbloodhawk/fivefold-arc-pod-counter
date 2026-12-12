@@ -54,7 +54,7 @@ export function createPublicIntroductionRequest({ getAccountAccess, isAccountAcc
         throw fail(response.status === 409 ? 'INTRODUCTION_CONFLICT' : 'INTRODUCTION_UNAVAILABLE');
       }
       if (response.status !== 200) throw fail('INTRODUCTION_UNAVAILABLE');
-      if (call.operation === 'capability') { if (!exact(value, ['enabled', 'syntheticOnly']) || value.enabled !== true || value.syntheticOnly !== true) throw fail('INTRODUCTION_UNAVAILABLE'); return value; }
+      if (call.operation === 'capability') { if (!exact(value, ['enabled', 'syntheticOnly']) || value.enabled !== true || typeof value.syntheticOnly !== 'boolean') throw fail('INTRODUCTION_UNAVAILABLE'); return value; }
       if (!exact(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.pinned.targetAccountId) throw fail('INTRODUCTION_UNAVAILABLE');
       call.validate(value.data); if (call.mutation) state.attempt = null; return structuredClone(value.data);
     } catch (error) {

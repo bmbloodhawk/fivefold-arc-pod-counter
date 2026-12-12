@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
@@ -574,4 +575,81 @@ test('Pod erasure fences a native first-publish conditional write before the car
   const off = await f.mount({ enabled: false });
   assert.deepEqual(await owned(off, f), []);
   expectStatus(await server.request(base + '/open', { subject: 'guest', body: { id: offered.card.id } }), 404);
+});
+
+test('scoped public games use canonical seats, host confirmation, two-way blocking and withdrawal', async t => {
+  const f = await fixture(t), { podId, planId } = f.plan, areaId = 'us-or-salem';
+  const options = { appEnv: 'staging', podConversationEnabled: true, podFeedEnabled: true,
+    nearbyStagingCohort: { accounts: f.manifest.accounts, pods: [podId], plans: [{ podId, planId }], areas: [areaId] } };
+  const disabled = await f.mount(options);
+  expectStatus(await disabled.request(base + '/capability'), 404);
+  const signals = [];
+  const server = await f.mount({ ...options, publicStagingGames: [{ podId, planId, areaId }], communityUpdatesEnabled: true,
+    webPushTransport: { publicKey: 'B' + 'x'.repeat(86), send: endpoint => signals.push(endpoint) } });
+  const alerts = (action, props = {}, subject = 'guest') => server.request('/api/community/updates/push/' + action,
+    { subject, body: { targetAccountId: f.accounts.guest, ...props } });
+  assert.equal(expectStatus(await alerts('state')).enabled, false);
+  const registration = { endpoint: 'https://fcm.googleapis.com/fcm/send/fictional_endpoint_123', categories: ['pod-reply'] };
+  assert.equal(expectStatus(await alerts('enable', { expectedGeneration: 0, registration })).enabled, true);
+  expectStatus(await alerts('state', {}, 'outside'), 403);
+  assert.equal(expectStatus(await alerts('disable', { expectedGeneration: 1 })).enabled, false);
+  assert.deepEqual(signals, []);
+  const capability = async path => {
+    const r = await server.request('/api/community/' + path + '/capability');
+    assert.equal(r.status, 200, path + ' ' + r.raw); return r.data;
+  };
+  assert.deepEqual((await capability('nearby')).areas.map(a => a.id), [areaId]);
+  for (const path of ['introductions','follows','playing-now','come-play','introduction-reports','nearby/player-reports','nearby/pod-reports','come-play-reports']) {
+    assert.deepEqual(await capability(path), { enabled: true, syntheticOnly: false });
+  }
+  assert.deepEqual((await capability('come-play/browse')).areas, [{ id: areaId, label: 'Salem, OR' }]);
+  assert.notEqual((await server.request(base + '/capability', { subject: 'outside' })).status, 200);
+  const hostPath = '/api/competitions/pods/' + podId + '/conversation/plans/' + planId + '/attendance/';
+  const host = async (op, props = {}) => expectStatus(await server.request(hostPath + op, { body: { targetAccountId: f.accounts.host, externalAttendance: true, ...props } }));
+  const logistics = 'Private host directions';
+  await host('change', { operation: 'configure', termsRevision: 0, expectedVersion: 0, requestId: 'public_configure', capacity: 1, logistics });
+  const saved = await publish(server, f.plan, await preview(server, f.plan));
+  let id = saved.card.id;
+  const seats = (subject, props) => server.request('/api/community/external-attendance/' + (props ? 'change' : 'open'),
+    { subject, body: { inviteId: id, ...props } });
+  const list = async subject => expectStatus(await server.request(base + '/browse/list', { subject, body: { areaId } })).cards;
+  assert.deepEqual(await list('guest'), [saved.card]);
+  const before = expectStatus(await seats('guest'));
+  assert.equal(before.logistics, null);
+  const ask = { operation: 'request', termsRevision: before.termsRevision, expectedVersion: 0, requestId: 'public_guest_ask' };
+  const pending = expectStatus(await seats('guest', ask));
+  assert.equal(pending.seat.state, 'requested'); assert.equal(pending.logistics, null);
+  const state = await host('state'), [seat] = state.requests;
+  await host('change', { operation: 'confirm', termsRevision: state.termsRevision, expectedVersion: seat.version,
+    externalId: seat.externalId, requestId: 'public_guest_approved' });
+  assert.equal(expectStatus(await seats('guest')).logistics, logistics);
+  expectStatus(await server.request('/api/competitions/pods/' + podId + '/conversation/entries/' + planId, { method: 'PATCH',
+    body: { targetAccountId: f.accounts.host, expectedRevision: f.plan.planRevision, requestId: 'public_change_time',
+      content: { ...content, startsAt: content.startsAt + 3600000 } } }));
+  const changed = { ...f.plan, planRevision: f.plan.planRevision + 1 };
+  assert.equal(expectStatus(await seats('guest')).status, 'withdraw-only');
+  const next = await publish(server, changed, await preview(server, changed));
+  assert.notEqual(next.card.id, id); id = next.card.id;
+  const held = expectStatus(await seats('guest'));
+  assert.equal(held.seat.state, 'held'); assert.equal(held.logistics, null);
+  const again = expectStatus(await seats('guest', { operation: 'reconfirm', termsRevision: held.termsRevision,
+    expectedVersion: held.seat.version, requestId: 'public_renew_after_change' }));
+  assert.equal(again.seat.state, 'confirmed'); assert.equal(again.logistics, logistics);
+  const blocks = new MeetupInvitationBlocks(f.store);
+  ask.termsRevision = held.termsRevision;
+  expectStatus(await seats('admin', { ...ask, requestId: 'public_admin_ask' }));
+  assert.equal((await host('state')).requests.length, 1);
+  await blocks.block(f.accounts.host, f.accounts.guest, 'Guest');
+  await blocks.block(f.accounts.admin, f.accounts.host, 'Host');
+  assert.equal((await host('state')).requests.length, 0);
+  for (const subject of ['guest', 'admin']) {
+    assert.deepEqual(await list(subject), []);
+    expectStatus(await server.request(base + '/open', { subject, body: { id } }), 404);
+    expectStatus(await seats(subject, ask), 404);
+  }
+  const restricted = expectStatus(await seats('guest'));
+  assert.equal(restricted.status, 'withdraw-only'); assert.equal(restricted.logistics, null); assert.equal(restricted.meetup, null);
+  const removed = expectStatus(await seats('guest', { operation: 'withdraw', expectedVersion: restricted.seat.version,
+    termsRevision: restricted.termsRevision, requestId: 'public_guest_withdraw' }));
+  assert.equal(removed.seat.state, 'withdrawn');
 });

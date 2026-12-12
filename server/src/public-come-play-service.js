@@ -1,3 +1,4 @@
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanText, digest } from './competition-values.js';
@@ -37,11 +38,11 @@ function captureManifest(input) {
   }
   return { subjects, accounts, plans };
 }
-function captureBrowseManifest(input, publishingPlans) {
-  if (!comePlayShape(input, ['areas']) || !Array.isArray(input.areas) || input.areas.length !== nearbyFixtureAreas.length) return null;
+function captureBrowseManifest(input, publishingPlans, areasAllowed = nearbyFixtureAreas) {
+  if (!comePlayShape(input, ['areas']) || !Array.isArray(input.areas) || input.areas.length !== areasAllowed.length) return null;
   const areas = new Map(), mapped = new Set();
   for (const area of input.areas) {
-    if (!comePlayShape(area, ['areaId', 'plans']) || !nearbyFixtureAreas.some(row => row.id === area.areaId) || areas.has(area.areaId)
+    if (!comePlayShape(area, ['areaId', 'plans']) || !areasAllowed.some(row => row.id === area.areaId) || areas.has(area.areaId)
       || !Array.isArray(area.plans) || area.plans.length > 8) return null;
     const plans = [];
     for (const plan of area.plans) {
@@ -82,6 +83,7 @@ class PublicComePlayService {
     this.browseAreas = browseAreas;
     this.tournamentLinks = tournamentLinks;
     this.now = now;
+    this.blocks = new MeetupInvitationBlocks(accountHistory.store);
     this.authority = new ExistingAccountAuthority({ accountHistory });
   }
   allowsSubject(subject) { return this.manifest.subjects.has(subject); }
@@ -219,12 +221,33 @@ class PublicComePlayService {
     await this.#confirmPodVersion(source, version);
     await this.#confirmPlan(source);
     await this.#confirmTournament(source);
-    if (!isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw missing();
+    if (await this.blocks.between(viewer, source.reference.ownerId)
+      || !isDeepStrictEqual(await this.registry.readPublicComePlay(source.card.id), point)) throw missing();
     if (source.tournament && source.card.startsAt <= this.now()) throw missing();
   }
   #isPublished(source, point) {
     return point?.state === 'active' && point.published && isDeepStrictEqual(point.reference, source.reference)
       && projectionDigest(source) === point.projectionDigest;
+  }
+  // Recheck this exact card for both the applicant and the host. A retired
+  // grant is only usable to withdraw its existing seat, never to read details.
+  async readAttendanceGrant(id, accountId) {
+    if (!comePlayId(id) || !this.manifest.accounts.has(accountId)) return null;
+    const point = await this.registry.readPublicComePlay(id);
+    if (point?.state !== 'active') return null;
+    const { ownerId, podId, planId, planRevision } = point.reference;
+    if (ownerId === accountId || !this.manifest.accounts.has(ownerId)
+      || !this.manifest.plans.has(planKey(point.reference)) || this.tournamentLinks.has(planKey(point.reference))) return null;
+    const grant = { accountId, hostAccountId: ownerId, podId, planId, planRevision, active: false };
+    if (point.published) {
+      try {
+        const card = await this.reportableCard(accountId, point);
+        grant.active = card.startsAt > this.now();
+      } catch (cause) {
+        if (!listingUnavailable(cause)) throw cause;
+      }
+    }
+    return grant;
   }
   async reportableCard(viewer, point) {
     if (point?.state !== 'active' || !point.published) throw missing();
@@ -300,10 +323,10 @@ function projectionDigest({ card, tournament }) {
   return digest(tournament ? ['tournament', card, tournament] : card);
 }
 
-export function createPublicComePlayService({ appEnv, manifest, browseManifest, tournamentManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
-  if (appEnv !== 'test' || podPrivacyReady !== true || !accountHistory || !competitions || !registry) return null;
+export function createPublicComePlayService({ appEnv, cohortOnly = false, manifest, browseManifest, areasAllowed, tournamentManifest, podPrivacyReady, accountHistory, competitions, registry, now = Date.now } = {}) {
+  if (appEnv !== 'test' && (appEnv !== 'staging' || cohortOnly !== true) || podPrivacyReady !== true || !accountHistory || !competitions || !registry) return null;
   const captured = captureManifest(manifest);
-  return captured ? new PublicComePlayService({ manifest: captured, browseAreas: captureBrowseManifest(browseManifest, captured.plans),
+  return captured ? new PublicComePlayService({ manifest: captured, browseAreas: captureBrowseManifest(browseManifest, captured.plans, areasAllowed),
     tournamentLinks: captureTournamentLinks(tournamentManifest, captured.plans),
     accountHistory, competitions, registry, now }) : null;
 }

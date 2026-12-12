@@ -34,6 +34,7 @@ import { CommunityInboxStore } from './community-inbox-store.js';
 import { CommunityInboxOwnedExportService } from './community-inbox-owned-export-service.js';
 import { communityInboxExportRoute } from './community-inbox-export-http.js';
 import { CommunityInboxService } from './community-inbox-service.js';
+import { CommunityWebPushDevices, createCommunityWebPush } from './community-web-push.js';
 import { CommunityPushFixtureDevices, communityPushFixtureRoute, createCommunityPushFixture } from './community-push-fixture.js';
 import { CommunityReplyDelivery } from './community-reply-delivery.js';
 import { CommunityInvitationDelivery } from './community-invitation-delivery.js';
@@ -50,7 +51,7 @@ import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
-import { captureNearbyStagingCohort } from './community-nearby-staging.js';
+import { captureNearbyStagingCohort, configuredNearbyAreas, scopedPublicGames } from './community-nearby-staging.js';
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
@@ -2356,12 +2357,6 @@ export function createRealtimeServer(options = {}) {
   };
   const accountHistory = options.accountHistory ?? null;
   const accountVerifier = options.accountVerifier ?? null;
-  const publicIntroductions = typeof accountVerifier?.verify === 'function' ? createPublicIntroductionService({ appEnv,
-    manifest: options.publicIntroductionTestManifest, accountHistory }) : null;
-  const introductionReports = createPublicIntroductionReportService({ appEnv, manifest: options.publicIntroductionReportTestManifest,
-    accountHistory, publicIntroductions, now: options.now });
-  const playingNow = typeof accountVerifier?.verify === 'function' ? createPlayingNowService({ appEnv,
-    manifest: options.playingNowTestManifest, accountHistory, now: options.now }) : null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
   const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
@@ -2374,33 +2369,48 @@ export function createRealtimeServer(options = {}) {
   const stagingNearby = appEnv === 'staging' && options.podConversationEnabled === true && options.podFeedEnabled === true
     && podPrivacyReady && nearbyPodDependenciesReady && competitions.podOwnershipEnabled
     ? captureNearbyStagingCohort(options.nearbyStagingCohort) : null;
+  const publicScope = scopedPublicGames(stagingNearby, options.publicStagingGames);
+  const publicOptions = { appEnv, cohortOnly: Boolean(publicScope) };
+  const publicAccounts = publicScope ? { accounts: publicScope.accounts } : null;
+  const publicIntroductions = typeof accountVerifier?.verify === 'function' ? createPublicIntroductionService({ ...publicOptions,
+    manifest: publicAccounts ?? options.publicIntroductionTestManifest, accountHistory }) : null;
+  const introductionReports = createPublicIntroductionReportService({ ...publicOptions, manifest: publicAccounts ?? options.publicIntroductionReportTestManifest,
+    accountHistory, publicIntroductions, now: options.now });
+  const playingNow = typeof accountVerifier?.verify === 'function' ? createPlayingNowService({ ...publicOptions,
+    manifest: publicAccounts ?? options.playingNowTestManifest, accountHistory, now: options.now }) : null;
   const nearbyDiscovery = typeof accountVerifier?.verify === 'function' ? createNearbyDiscovery({ appEnv,
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas } : options.nearbyTestManifest,
     cohortOnly: Boolean(stagingNearby), accountHistory, now: options.now }) : null;
+  const stagingAreas = stagingNearby && nearbyDiscovery ? configuredNearbyAreas(stagingNearby.areas) : null;
+  const useTownLocation = stagingAreas?.syntheticOnly === false;
   const nativeNearbyLocationTest = appEnv === 'test' && options.nearbyNativeLocationTestEnabled === true && Boolean(nearbyDiscovery);
-  const nearbyPlayerReports = createNearbyPlayerReportService({ appEnv, manifest: options.nearbyPlayerReportTestManifest,
-    accountHistory, discovery: nearbyDiscovery, reports: appEnv === 'test' && podPrivacyReady ? new NearbyPlayerReports(accountHistory.store) : null,
+  const nearbyPlayerReports = createNearbyPlayerReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPlayerReportTestManifest,
+    accountHistory, discovery: nearbyDiscovery, reports: (publicScope || appEnv === 'test') && podPrivacyReady ? new NearbyPlayerReports(accountHistory.store) : null,
     now: options.now });
-  const privateFollows = createPrivateFollowService({ appEnv, manifest: options.privateFollowTestManifest, podPrivacyReady,
+  const privateFollows = createPrivateFollowService({ ...publicOptions, manifest: publicAccounts ?? options.privateFollowTestManifest, podPrivacyReady,
     accountHistory, registry, publicIntroductions });
   const nearbyPodDiscovery = createNearbyPodDiscovery({ appEnv, cohortOnly: Boolean(stagingNearby),
     manifest: stagingNearby ? { accounts: stagingNearby.accounts, areas: stagingNearby.areas, pods: stagingNearby.pods } : options.nearbyPodTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store) : null;
-  const nearbyPodReports = createNearbyPodReportService({ appEnv, manifest: options.nearbyPodReportTestManifest,
+  const nearbyPodReports = createNearbyPodReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPodReportTestManifest,
     accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now });
   const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
-  const publicComePlay = createPublicComePlayService({ appEnv, manifest: options.publicComePlayTestManifest,
-    browseManifest: options.publicComePlayBrowseTestManifest, tournamentManifest: options.publicComePlayTournamentTestManifest,
+  const publicComePlay = createPublicComePlayService({ ...publicOptions,
+    manifest: publicScope ? { accounts: publicScope.accounts, plans: publicScope.plans } : options.publicComePlayTestManifest,
+    browseManifest: publicScope ? { areas: publicScope.areas } : options.publicComePlayBrowseTestManifest,
+    areasAllowed: publicScope ? stagingAreas.areas : undefined,
+    tournamentManifest: appEnv === 'test' ? options.publicComePlayTournamentTestManifest : undefined,
     podPrivacyReady: podPrivacyReady && nearbyPodDependenciesReady,
     accountHistory, competitions, registry, now: options.now });
   // Retained reports must remain exportable and erasable in staging privacy mode.
   const comePlayReportRepository = podPrivacyReady && ['test', 'staging'].includes(appEnv)
     ? createComePlayReportRepository(accountHistory.store, registry) : null;
-  const comePlayReports = createComePlayReportService({ appEnv, manifest: options.publicComePlayReportTestManifest, accountHistory,
+  const comePlayReports = createComePlayReportService({ ...publicOptions, manifest: publicAccounts ?? options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
-  const pushDevices = appEnv === 'test' && podPrivacyReady ? new CommunityPushFixtureDevices(registry.store, options.now) : null;
+  const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
+    : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
   const exportPersonal = async accountId => {
     const personal = await accountHistory.export(accountId);
     const [reports, podReports, push] = await Promise.all([comePlayReportRepository?.export(accountId) ?? [],
@@ -2468,12 +2478,15 @@ export function createRealtimeServer(options = {}) {
     && (communityUpdatesDeliveryPaused || communityUpdatesDeliveryEnabled && conversationEnabled && feedEnabled)
     ? new CommunityMentionDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
   const mentionDelivery = communityUpdatesDeliveryEnabled ? mentionRecovery : undefined;
-  const readNearbyAttendanceInvite = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests
-    ? (id, accountId) => nearbyRequests.readPlannedAttendanceInvite(id, accountId) : undefined;
+  const nearbySeats = (stagingNearby || options.nearbyPlannedAttendanceTestEnabled === true) && nearbyRequests;
+  const publicSeats = (publicScope || appEnv === 'test' && options.publicAttendanceTestEnabled === true) && publicComePlay;
+  const readNearbyAttendanceInvite = nearbySeats || publicSeats ? (id, accountId) => id.startsWith('come_play_')
+    ? publicSeats ? publicSeats.readAttendanceGrant(id, accountId) : null
+    : nearbySeats ? nearbySeats.readPlannedAttendanceInvite(id, accountId) : null : undefined;
   const externalAttendance = createExternalAttendance({ appEnv, enabled: conversationEnabled, cohortOnly: Boolean(stagingNearby),
     manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
     accountHistory, competitions, registry, readNearbyInvite: readNearbyAttendanceInvite });
-  if (externalAttendance && readNearbyAttendanceInvite) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
+  if (externalAttendance && nearbySeats) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
     replyDelivery, mentionDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
@@ -2488,7 +2501,10 @@ export function createRealtimeServer(options = {}) {
     groups: feedEnabled && conversationEnabled ? podConversation : null }) : null;
   const communityUpdates = communityUpdatesEnabled ? new CommunityInboxService({ accountHistory, inbox: communityInbox,
     groups: podConversation, competitions, invitationDelivery, meetupAnnouncementDelivery, challengeDelivery, friendlyChallenges, mentionDelivery }) : null;
-  const communityPush = createCommunityPushFixture({ appEnv, enabled: communityUpdatesDeliveryEnabled, manifest: options.communityPushTestManifest,
+  const webPush = stagingNearby && communityUpdatesDeliveryEnabled ? createCommunityWebPush({
+    accounts: stagingNearby.accounts, devices: pushDevices, inbox: communityInbox, accountHistory, transport: options.webPushTransport }) : null;
+  if (webPush) communityInbox.notifyDevice = webPush.notify;
+  const communityPush = webPush ?? createCommunityPushFixture({ appEnv, enabled: communityUpdatesDeliveryEnabled, manifest: options.communityPushTestManifest,
     fixture: options.communityPushTestFixture, devices: pushDevices, accountHistory, inbox: communityInbox, groups: podConversation });
   const admitPodConversation = createPodConversationAdmission(options.now);
   const admitMeetupBlocks = createPodConversationAdmission(options.now);
@@ -2632,30 +2648,40 @@ export function createRealtimeServer(options = {}) {
           readBody: limit => readJson(req, limit), admit: admitExternalAttendance });
         return json(res, attendance.status, attendance.data, attendance.headers);
       }
+      const sendPublicResponse = result => {
+        let data = result.data;
+        if (publicScope && result.status === 200 && data?.syntheticOnly === true && req.url.endsWith('/capability')) {
+          data = { enabled: true, syntheticOnly: false };
+          if (req.url === '/api/community/come-play/browse/capability') {
+            data.areas = stagingAreas.areas.map(({ id, label }) => ({ id, label }));
+          }
+        }
+        return json(res, result.status, data, result.headers);
+      };
       if (url.pathname.startsWith('/api/community/introduction-reports') || req.url.startsWith('/api/community/introduction-reports')) {
         const report = await publicIntroductionReportRoute({ req, url, service: introductionReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitIntroductionReports });
-        return json(res, report.status, report.data, report.headers);
+        return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/playing-now') || req.url.startsWith('/api/community/playing-now')) {
         const declaration = await playingNowRoute({ req, url, service: playingNow, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPlayingNow });
-        if (declaration) return json(res, declaration.status, declaration.data, declaration.headers);
+        if (declaration) return sendPublicResponse(declaration);
       }
       if (url.pathname.startsWith('/api/community/come-play-reports') || req.url.startsWith('/api/community/come-play-reports')) {
         const report = await publicComePlayReportRoute({ req, url, service: comePlayReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPublicComePlay });
-        return json(res, report.status, report.data, report.headers);
+        return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/come-play') || req.url.startsWith('/api/community/come-play')) {
         const announcement = await publicComePlayRoute({ req, url, service: publicComePlay, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPublicComePlay });
-        if (announcement) return json(res, announcement.status, announcement.data, announcement.headers);
+        if (announcement) return sendPublicResponse(announcement);
       }
       if (url.pathname.startsWith('/api/community/follows') || req.url.startsWith('/api/community/follows')) {
         const follow = await privateFollowRoute({ req, url, service: privateFollows, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitPrivateFollows });
-        if (follow) return json(res, follow.status, follow.data, follow.headers);
+        if (follow) return sendPublicResponse(follow);
       }
       if (url.pathname.startsWith('/api/community/store-references') || req.url.startsWith('/api/community/store-references')) {
         const storeReference = await storeReferenceRoute({ req, url, service: storeReferences, verifySubject: verifyPodSubject,
@@ -2675,34 +2701,41 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/community/introductions') || req.url.startsWith('/api/community/introductions')) {
         const introduction = await publicIntroductionRoute({ req, url, service: publicIntroductions, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
-        if (introduction) return json(res, introduction.status, introduction.data, introduction.headers);
+        if (introduction) return sendPublicResponse(introduction);
       }
       if (url.pathname.startsWith('/api/community/nearby/player-reports') || req.url.startsWith('/api/community/nearby/player-reports')) {
         const report = await nearbyPlayerReportRoute({ req, url, service: nearbyPlayerReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearbyPlayerReports });
-        return json(res, report.status, report.data, report.headers);
+        return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/nearby/pod-reports') || req.url.startsWith('/api/community/nearby/pod-reports')) {
         const report = await nearbyPodReportRoute({ req, url, service: nearbyPodReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearbyPodReports });
-        return json(res, report.status, report.data, report.headers);
+        return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
         const nearby = await nearbyRequestRoute({ req, url, service: nearbyRequests, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
-        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
+        if (nearby) {
+          if (useTownLocation && nearby.data?.syntheticOnly === true) nearby.data = { enabled: true, syntheticOnly: false };
+          return json(res, nearby.status, nearby.data, nearby.headers);
+        }
       }
       if (url.pathname.startsWith('/api/community/nearby/pods') || req.url.startsWith('/api/community/nearby/pods')) {
         const nearby = await nearbyPodRoute({ req, url, service: nearbyPodDiscovery, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
-        if (nearby) return json(res, nearby.status, nearby.data, nearby.headers);
+        if (nearby) {
+          if (useTownLocation && nearby.data?.syntheticOnly === true) nearby.data = { enabled: true, syntheticOnly: false };
+          return json(res, nearby.status, nearby.data, nearby.headers);
+        }
       }
       if (url.pathname.startsWith('/api/community/nearby') || req.url.startsWith('/api/community/nearby')) {
         const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby });
         if (nearby) {
-          if (localNearbyLocationFixture && req.method === 'GET' && req.url === '/api/community/nearby/capability' && nearby.status === 200) {
-            nearby.headers['x-nearby-native-location'] = '1';
+          if (req.method === 'GET' && req.url === '/api/community/nearby/capability' && nearby.status === 200) {
+            if (stagingAreas) nearby.data = { enabled: true, ...stagingAreas };
+            if (localNearbyLocationFixture || useTownLocation) nearby.headers['x-nearby-native-location'] = '1';
           }
           return json(res, nearby.status, nearby.data, nearby.headers);
         }
@@ -3277,7 +3310,7 @@ export function createRealtimeServer(options = {}) {
         // Worker-forwarded navigations may have an empty destination, while
         // worker precache requests use CORS mode and keep the deny policy.
         const fetchDestination = req.headers['sec-fetch-dest'];
-        const allowNearbyLocation = localNearbyLocationFixture && (req.url === '/' || req.url === '/index.html')
+        const allowNearbyLocation = (localNearbyLocationFixture || useTownLocation) && (req.url === '/' || req.url === '/index.html')
           && req.headers['sec-fetch-mode'] === 'navigate' && (fetchDestination === 'document' || fetchDestination === 'empty');
         if (await serveStatic(res, staticDir, url.pathname, allowNearbyLocation)) return;
       }
@@ -3311,5 +3344,5 @@ export function createRealtimeServer(options = {}) {
   });
   server.once("close", () => { clearInterval(deliveryTimer); service.clearEliminationTimers(); });
   return { server, service, competitions, competitionTables, tournaments, closePrivateChallengeLive: () => friendlyLive.close(),
-    ...(communityPush ? { communityPushFixture: { deliver: communityPush.deliver } } : {}) };
+    ...(communityPush && !webPush ? { communityPushFixture: { deliver: communityPush.deliver } } : {}) };
 }

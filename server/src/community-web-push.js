@@ -1,0 +1,126 @@
+import { PlayingNow, playingNowIdFor, playingNowActive } from './playing-now.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
+import { ExistingAccountAuthority } from './existing-account-authority.js';
+
+const kinds = ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'];
+const terminal = Object.freeze({ state: 'closed' });
+// Registration is an account preference. Its export and deletion stay
+// independent of inbox paging, delivery records and Pod storage.
+const path = owner => 'account-history/push-devices-v1/' + createHash('sha256').update(owner).digest('hex') + '.json';
+const fail = (code, status) => Object.assign(new Error('Device alerts are unavailable.'), { code: 'INBOX_PUSH_' + code, status });
+const exact = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
+  && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
+const version = value => Number.isSafeInteger(value) && value >= 0;
+const validKinds = values => Array.isArray(values) && values.length >= 1 && values.length <= kinds.length
+  && new Set(values).size === values.length && values.every(kind => kinds.includes(kind));
+// Only browser push services. The origin and path are both fixed, including
+// when re-reading a stored registration. No endpoints in logs or exports.
+export const validPushEndpoint = value => typeof value === 'string' && value.length <= 1536
+  && /^https:\/\/(?:fcm\.googleapis\.com\/(?:fcm\/send|wp)|updates\.push\.services\.mozilla\.com\/wpush\/v[12]|web\.push\.apple\.com)\/[a-zA-Z0-9_:=.-]{16,1400}$/.test(value);
+
+function decode(row) {
+  if (row === null || isDeepStrictEqual(row, terminal)) return row;
+  const claims = row?.claims ?? {};
+  if (!exact(row, ['state', 'generation', 'changedAt', ...(row?.endpoint !== undefined ? ['endpoint', 'categories'] : []),
+    ...(row?.claims !== undefined ? ['claims'] : [])]) || row.state !== 'active' || !version(row.generation) || !version(row.changedAt)
+    || row.endpoint !== undefined && (!validPushEndpoint(row.endpoint) || !validKinds(row.categories))
+    || !claims || Array.isArray(claims) || typeof claims !== 'object' || Object.keys(claims).length > 24
+    || Object.entries(claims).some(([id, record]) => !/^notice_[a-f0-9]{64}$/.test(id)
+      || !exact(record, ['time', 'token']) || !version(record.time) || typeof record.token !== 'string')) throw fail('UNAVAILABLE', 503);
+  return row;
+}
+const summary = point => ({ enabled: Boolean(point?.endpoint), categories: point?.categories ?? [], generation: point?.generation ?? 0 });
+
+// One device per account. Replacing or disabling it clears the previous endpoint.
+export class CommunityWebPushDevices {
+  constructor(store, now = Date.now) { this.store = store; this.now = now; }
+  async read(owner) { return decode(await this.store.read(path(owner))); }
+  async pending(owner) { return (await this.read(owner))?.state === 'active'; }
+  async export(owner) {
+    const row = await this.read(owner);
+    return row?.state === 'active' ? { enabled: !!row.endpoint, changedAt: row.changedAt, categories: row.categories ?? [] } : undefined;
+  }
+  async erase(owner) {
+    const result = await this.store.update(path(owner), () => terminal);
+    if (!isDeepStrictEqual(result, terminal)) throw fail('UNAVAILABLE', 503);
+  }
+  async change(owner, generation, registration, confirm) {
+    const now = this.now();
+    const saved = decode(await this.store.update(path(owner), raw => {
+      const point = decode(raw);
+      if (point?.state === 'closed') throw fail('CLOSED', 409);
+      const current = point?.generation ?? 0;
+      if (current === generation + 1 && point.endpoint === registration?.endpoint
+        && isDeepStrictEqual(point.categories, registration?.categories)) return raw;
+      if (generation !== current || !version(current + 1)) throw fail('CONFLICT', 409);
+      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration };
+    }, { beforeWrite: confirm }));
+    if (saved?.generation !== generation + 1 || saved.endpoint !== registration?.endpoint
+      || !isDeepStrictEqual(saved.categories, registration?.categories)) throw fail('CONFLICT', 409);
+    return saved;
+  }
+  async claim(owner, point, notice) {
+    const now = this.now(), token = randomUUID();
+    const saved = decode(await this.store.update(path(owner), raw => {
+      const current = decode(raw);
+      if (current?.generation !== point.generation || current.endpoint !== point.endpoint || current.claims?.[notice.id]) return raw;
+      const claims = Object.fromEntries(Object.entries(current.claims ?? {}).filter(([, entry]) => entry.time > now - 60000));
+      if (Object.keys(claims).length >= 24) return raw;
+      claims[notice.id] = { time: now, token };
+      return { ...current, claims };
+    }));
+    return saved?.claims?.[notice.id]?.token === token ? token : null;
+  }
+}
+
+export function createCommunityWebPush({ accounts, devices, inbox, accountHistory, transport }) {
+  if (!accounts?.length || !devices || !inbox || !transport || typeof transport.send !== 'function'
+    || !/^B[\w-]{86}$/.test(transport.publicKey)) return null;
+  const playing = new PlayingNow(accountHistory.store);
+  const subjects = new Map(accounts.map(p => [p.providerSubject, p.accountId]));
+  const owners = new Map(accounts.map(p => [p.accountId, p.providerSubject]));
+  const authority = new ExistingAccountAuthority({ accountHistory });
+  const available = async owner => owners.has(owner) && await accountHistory.isAccountAvailable(owner) === true
+    && await accountHistory.existingAccount(owners.get(owner)) === owner;
+  return {
+    web: true,
+    allowsSubject: subject => subjects.has(subject),
+    async device(subject, target, operation, generation, registration) {
+      const result = await authority.run(subject, target, { capture: false }, async owner => {
+        if (subjects.get(subject) !== owner) throw fail('CONFLICT', 409);
+        if (operation === 'enable' && (!exact(registration, ['endpoint', 'categories'])
+          || !validPushEndpoint(registration.endpoint) || !validKinds(registration.categories))) throw fail('INPUT', 400);
+        const confirm = async () => { if (!await available(owner)) throw fail('CONFLICT', 409); };
+        const point = operation === 'state' ? await devices.read(owner)
+          : await devices.change(owner, generation, operation === 'enable' ? registration : null, confirm);
+        if (point?.state === 'closed') throw fail('CLOSED', 409);
+        return { ...summary(point), publicKey: transport.publicKey };
+      });
+      return { targetAccountId: result.accountId, data: result.data };
+    },
+    // Only triggered by a fresh transition into the inbox. No history scan,
+    // delayed catch-up, or private content in the push payload.
+    async notify(owner, id, eligible, observe) {
+      if (!owners.has(owner)) return;
+      const point = await devices.read(owner);
+      if (!point?.endpoint) return;
+      const notice = await inbox.get(owner, id);
+      const fresh = () => notice && notice.createdAt > point.changedAt && notice.createdAt <= devices.now()
+        && devices.now() - notice.createdAt < 60000;
+      if (!fresh() || notice.read || !point.categories.includes(notice.kind)) return;
+      const valid = async () => await available(owner) && await observe() && eligible(await inbox.preferences(owner))
+        && !playingNowActive(await playing.read(playingNowIdFor(owner)), devices.now())
+        && isDeepStrictEqual(notice, await inbox.get(owner, id));
+      if (!await valid()) return;
+      const claim = await devices.claim(owner, point, notice);
+      if (!claim || !await valid()) return;
+      const current = await devices.read(owner);
+      if (!fresh() || current?.generation !== point.generation || current.claims?.[id]?.token !== claim) return;
+      try { await transport.send(current.endpoint); }
+      catch (error) {
+        if ([404, 410].includes(error?.statusCode)) await devices.change(owner, point.generation, null);
+      }
+    },
+  };
+}

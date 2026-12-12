@@ -3,7 +3,7 @@ import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelect
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
   UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',
-  UPDATES_PUSH_CHANGED: 'Test push changed. Review the current setting.',
+  UPDATES_PUSH_CHANGED: 'Device alerts changed. Review the current setting.',
   UPDATES_UNAVAILABLE: 'Updates are unavailable. Try again.' };
 class UpdatesError extends Error { constructor(code) { super(messages[code]); this.code = code; } }
 const invalid = () => new UpdatesError('UPDATES_INPUT');
@@ -64,9 +64,13 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       const receipt = JSON.parse(raw); check(state);
       if (operation.startsWith('push/')) {
         const device = receipt?.data;
-        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2 || Object.keys(device ?? {}).length !== 2
+        const web = typeof device?.publicKey === 'string' && /^B[\w-]{86}$/.test(device.publicKey);
+        if (receipt?.targetAccountId !== state.target || Object.keys(receipt).length !== 2 || Object.keys(device ?? {}).length !== (web ? 4 : 2)
+          || web && (!Array.isArray(device.categories) || new Set(device.categories).size !== device.categories.length
+            || Boolean(device.categories.length) !== device.enabled || !device.categories.every(k =>
+              ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'].includes(k)))
           || typeof device.enabled !== 'boolean' || !Number.isSafeInteger(device.generation) || device.generation < 0) throw invalid();
-        return { enabled: device.enabled, generation: device.generation };
+        return { enabled: device.enabled, generation: device.generation, ...(web ? { publicKey: device.publicKey, categories: device.categories } : {}) };
       }
       if (operation === 'preferences') {
         const available = receipt?.data?.privateInvitationsAvailable === true;
@@ -122,9 +126,9 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         pinnedLease() { check(state); return state.lease; },
         async preferences() { check(state); return send(state, 'preferences', {}); },
         async pushState() { return send(state, 'push/state', {}); },
-        async setPush(enabled, expectedGeneration) {
+        async setPush(enabled, expectedGeneration, registration) {
           if (typeof enabled !== 'boolean' || !Number.isSafeInteger(expectedGeneration) || expectedGeneration < 0) throw invalid();
-          return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration });
+          return send(state, enabled ? 'push/enable' : 'push/disable', { expectedGeneration, ...(enabled && registration ? { registration } : {}) });
         },
         async markAllRead() { check(state); return send(state, 'read-all', {}); },
         async setPreferences(input) { const change = captureCommunityInboxPreferenceChange(input); check(state); return send(state, 'preferences/set', { change }); },
