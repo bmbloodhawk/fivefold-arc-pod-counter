@@ -12,7 +12,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
-  let readEpoch = 0, memberships, planReader, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
+  let readEpoch = 0, memberships, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const replyDrafts = new Map();
@@ -283,8 +283,14 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     if (focusLabel) focusButton(focusLabel);
   }
   async function choosePlan(previous = () => showCompose(compose.plan ? 'Change planned game' : 'Choose a planned game')) {
-    planReader?.close(); planReader = null;
     const view = draw('Choose a planned game', previous), choices = node('div'); content.append(choices);
+    let planReader;
+    function closeReader() {
+      const previousReader = planReader;
+      planReader = undefined;
+      previousReader?.close();
+    }
+    release = closeReader;
     try {
       const rows = await getPods(); if (!current(view)) return;
       if (!rows.length) { choices.append(node('p', 'You have no Pod plans to choose from. Go Back to set up a game instead.')); return; }
@@ -294,22 +300,40 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       for (const row of rows.filter(row => compose.sender.kind !== 'pod' || row.id === compose.sender.podId)) select.append(new Option(row.name, row.id));
       const plans = node('div', undefined, 'nearby-cards'); choices.append(plans);
       async function load(podId, cursor = null) {
-        if (!podId) return; const epoch = ++readEpoch; plans.setAttribute('aria-busy', 'true');
+        if (!current(view)) return;
+        const epoch = ++readEpoch;
+        if (cursor === null) {
+          closeReader();
+          plans.replaceChildren();
+          status.textContent = '';
+        }
+        if (!podId) { plans.removeAttribute('aria-busy'); return; }
+        const currentRead = () => current(view) && epoch === readEpoch && select.value === podId;
+        plans.setAttribute('aria-busy', 'true');
         try {
-          let data;
-          if (cursor === null) { planReader?.close(); planReader = createPlanReader(podId); data = await planReader.opened; }
-          else data = await planReader.history({ cursor, limit: 20 });
-          if (!current(view) || epoch !== readEpoch) return;
+          if (cursor === null) planReader = createPlanReader(podId);
+          const reader = planReader;
+          const currentSelection = () => current(view) && planReader === reader && select.value === podId;
+          const data = await (cursor === null ? reader.opened : reader.history({ cursor, limit: 20 }));
+          if (!currentRead()) return;
           plans.replaceChildren();
           const candidates = data.data.entries.filter(row => row.kind === 'meetup' && row.isMine && !row.removed && row.content.status === 'scheduled');
           for (const row of candidates) {
             const item = node('article', undefined, 'nearby-card'); showTime(item, row.content);
-            item.append(button(row.content.title, () => { compose.plan = { podId, planId: row.id, planRevision: row.revision }; compose.planLabel = row.content.title; showCompose(); })); plans.append(item);
+            item.append(button(row.content.title, () => {
+              if (!currentSelection()) return;
+              compose.plan = { podId, planId: row.id, planRevision: row.revision };
+              compose.planLabel = row.content.title;
+              showCompose();
+            }));
+            plans.append(item);
           }
           if (!candidates.length) plans.append(node('p', 'No scheduled games of yours on this page.'));
-          if (data.data.nextCursor) plans.append(button('Load older plans', () => void load(podId, data.data.nextCursor)));
-        } catch (error) { if (current(view)) status.textContent = error.message; }
-        finally { if (current(view)) plans.removeAttribute('aria-busy'); }
+          if (data.data.nextCursor) plans.append(button('Load older plans', () => {
+            if (currentSelection()) void load(podId, data.data.nextCursor);
+          }));
+        } catch (error) { if (currentRead()) status.textContent = error.message; }
+        finally { if (currentRead()) plans.removeAttribute('aria-busy'); }
       }
       select.addEventListener('change', () => void load(select.value));
       if (select.options.length === 2) { select.selectedIndex = 1; void load(select.value); }
@@ -435,7 +459,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     if (closed) return;
     closed = true; readEpoch++; release(); closeChild();
     for (const probe of reportProbes) probe.close();
-    publication?.close(); planReader?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove();
+    publication?.close(); handle.close(); replyDrafts.clear(); compose = null; panel.remove();
   }
   async function revealPods() {
     try {

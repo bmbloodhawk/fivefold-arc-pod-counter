@@ -5,13 +5,16 @@ import { mountNearbyView } from './nearby-view.mjs';
 function createRoot() {
   const doc = {
     createElement(tagName) {
-      const listeners = new Map();
+      const listeners = new Map(), attributes = new Map();
       return {
         tagName: tagName.toUpperCase(), ownerDocument: doc, textContent: '', hidden: false, children: [], dataset: {}, scrollTop: 0,
         append(...nodes) { for (const child of nodes) { child.parentNode = this; this.children.push(child); } },
         replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
         remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
-        setAttribute() {}, removeAttribute() {},
+        setAttribute(name, value) { attributes.set(name, value); },
+        getAttribute(name) { return attributes.get(name) ?? null; },
+        removeAttribute(name) { attributes.delete(name); },
+        get options() { return this.children; },
         focus() { doc.activeElement = this; },
         closest() { return null; },
         querySelectorAll(selector) {
@@ -62,6 +65,79 @@ test('changing match preferences supersedes an in-flight expansion and resets th
   assert.equal(showMore.hidden, true);
   assert.equal(showMore.disabled, false);
   assert.deepEqual(calls.map(call => call.limit), [12, 24, 12]);
+});
+
+test('the planned-game picker retires stale Pod choices and reads when changed or cleared', async t => {
+  const root = createRoot();
+  const option = Object.getOwnPropertyDescriptor(globalThis, 'Option');
+  Object.defineProperty(globalThis, 'Option', { configurable: true, value: function (label, value) {
+    const element = root.ownerDocument.createElement('option');
+    element.textContent = label;
+    element.value = value;
+    return element;
+  } });
+  t.after(() => {
+    if (option) Object.defineProperty(globalThis, 'Option', option);
+    else delete globalThis.Option;
+  });
+  const enabled = { enabled: true, syntheticOnly: true }, readers = [], closed = [];
+  const view = mountNearbyView({ root, createId: () => 'plan_picker_check',
+    createPlanReader(podId) {
+      const response = Promise.withResolvers();
+      const read = { podId, ...response };
+      readers.push(read);
+      return { opened: response.promise, close() { closed.push(read); } };
+    },
+    handle: {
+      opened: Promise.resolve(enabled), isCurrent: () => true, close() {},
+      profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+      requestCapability: async () => enabled, podCapability: async () => null,
+      browse: async () => ({ players: [{ listingId: 'nl_player', publicationRevision: 1, displayName: 'Fixture player', introduction: '', reasons: [] }] }),
+      memberships: async () => ({ pods: [{ id: 'pod_first', name: 'First Pod' }, { id: 'pod_second', name: 'Second Pod' }] }),
+    },
+  });
+  t.after(() => view.close());
+  await view.ready;
+  const button = name => root.querySelectorAll('button').find(node => node.textContent === name);
+  const nodeText = name => root.querySelectorAll('p').find(node => node.textContent === name);
+  const settle = () => new Promise(setImmediate);
+  const page = (id, title) => ({ data: { entries: [{ id, revision: 1, kind: 'meetup', isMine: true,
+    content: { status: 'scheduled', title, startsAt: 1900000000000, timeZone: 'UTC' } }], nextCursor: null } });
+  button('Challenge').click();
+  button('Invite to a planned game').click();
+  await settle();
+  const select = root.querySelector('select');
+  function choose(id) { select.value = id; select.change(); }
+
+  choose('pod_first');
+  readers[0].resolve(page('plan_first', 'Earlier Pod plan'));
+  await settle();
+  const stale = button('Earlier Pod plan');
+  assert.ok(stale);
+  const plans = stale.parentNode.parentNode;
+  choose('pod_second');
+  assert.equal(Boolean(button('Earlier Pod plan')), false, 'the old Pod plan must disappear before the new read resolves');
+  assert.deepEqual(closed, [readers[0]]);
+  stale.click();
+  assert.equal(root.querySelector('select'), select);
+  assert.equal(plans.getAttribute('aria-busy'), 'true');
+
+  choose('');
+  assert.deepEqual(closed, readers);
+  assert.equal(plans.getAttribute('aria-busy'), null);
+  choose('pod_second');
+  readers[1].resolve(page('plan_stale', 'Cleared Pod plan'));
+  await settle();
+  assert.equal(Boolean(button('Cleared Pod plan')), false, 'the response from a cleared Pod must remain retired');
+  assert.equal(plans.getAttribute('aria-busy'), 'true');
+
+  readers[2].resolve(page('plan_current', 'Current Pod plan'));
+  await settle();
+  assert.equal(plans.getAttribute('aria-busy'), null);
+  button('Current Pod plan').click();
+  assert.ok(nodeText('Selected game: Current Pod plan'));
+  assert.deepEqual(readers.map(reader => reader.podId), ['pod_first', 'pod_second', 'pod_second']);
+  assert.deepEqual(closed, readers);
 });
 
 test('report Back retains its trigger when an expansion settles while the report is open', async () => {
