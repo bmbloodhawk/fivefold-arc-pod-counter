@@ -10,6 +10,9 @@ export function createGameAlertPause({ openDevice, getAccess, getSubscription, c
     if (saved) tab().removeItem(tabKey);
     if (/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(saved)) id = saved;
   } catch { /* Optional session storage. */ }
+  // Sign-in and table recovery run in parallel. Do not interpret the initial
+  // landing screen as an ended game while its seat is being restored.
+  let restoring = Boolean(id);
   timers.addEventListener('pagehide', event => {
     if (id && !event.persisted) {
       try { tab?.()?.setItem(tabKey, id); } catch { /* The pause will expire. */ }
@@ -22,7 +25,7 @@ export function createGameAlertPause({ openDevice, getAccess, getSubscription, c
   async function sync() {
     if (busy) { pending = true; return; }
     timers.clearTimeout(timer);
-    if (!active && !id) return;
+    if (!active && (restoring || !id)) return;
     busy = true;
     let handle, timeout;
     try {
@@ -57,7 +60,13 @@ export function createGameAlertPause({ openDevice, getAccess, getSubscription, c
     }
   }
   return {
+    tableReady() {
+      if (!restoring) return;
+      restoring = false;
+      if (!active) void sync();
+    },
     update(playing) {
+      if (playing) restoring = false;
       if (active === playing) return;
       active = playing;
       retries = 0;

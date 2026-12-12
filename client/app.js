@@ -4493,9 +4493,11 @@ const deepIntroduction = parsePublicLink(location.hash);
 pendingIntroductionLink = deepIntroduction;
 startupIntroductionPending = !!deepIntroduction;
 if (!appearancePreviewMode) {
+  let restoringTable;
   if (/^[A-Z0-9]{6}$/i.test(deepJoinCode || '')) void openJoinCode(deepJoinCode);
   else if (deepCompetitionFragment) { if (!deepCompetitionFragment.viewerToken) clearActiveTable(); }
-  else void recoverActiveTable();
+  else restoringTable = recoverActiveTable();
+  void Promise.resolve(restoringTable).finally(() => gameAlerts.tableReady());
   window.addEventListener('online', recoverActiveTable);
   window.addEventListener('hashchange', () => {
     const introduction = parsePublicLink(location.hash);

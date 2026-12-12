@@ -74,10 +74,23 @@ test('a duplicate tab gets a different ID and a normal reload releases the origi
   assert.notEqual(copy.pauses()[0].id, first.id);
   original.listeners.get('pagehide')({ persisted: false });
   const reload = setup(original.storage);
-  reload.controller.update(true); await settle();
+  reload.controller.reconnect(); await settle();
+  assert.deepEqual(reload.requests, []);
+  reload.controller.update(true); reload.controller.tableReady(); await settle();
   reload.controller.update(false); await settle();
   assert.deepEqual(reload.pauses(), [first, { ...first, paused: false }]);
   assert.equal(original.storage.size, 0);
+});
+
+test('a reload without a recoverable seat releases only once after table recovery finishes', async () => {
+  const original = setup();
+  original.controller.update(true); await settle();
+  original.listeners.get('pagehide')({ persisted: false });
+  const reload = setup(original.storage);
+  reload.controller.reconnect(); await settle();
+  assert.deepEqual(reload.requests, []);
+  reload.controller.tableReady(); await settle();
+  assert.deepEqual(reload.pauses(), [{ ...original.pauses()[0], paused: false }]);
 });
 
 test('a lost response retries with the same ID and a pending finish releases it in order', async () => {

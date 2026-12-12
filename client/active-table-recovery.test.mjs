@@ -71,6 +71,7 @@ function startPage({ active = target, activeRaw, legacy, legacyRaw, history = [p
     location: { search, hash, pathname: '/' }, transport, state: null,
     pendingIntroductionLink: null, startupIntroductionPending: false,
     history: { replaceState() {} }, openPendingIntroduction() {},
+    gameAlerts: { ready: false, tableReady() { this.ready = true; } },
     activeTableRecoveryEpoch: null, awaitingConfirmedResync: false, appearancePreviewMode: false,
     pendingTableCreation: null, backgroundTableEpoch: null, joinSetupRevision: 0, joinSubmitAttempt: null,
     dom: { landing, create, join, game, views: [landing, create, join, game, registrationView], gameMenu: {}, moreButton: { setAttribute() {} } }, registrationView,
@@ -97,7 +98,10 @@ test('newer Come Play and Playing Now links preserve pending active Table recove
   const playing = { id: 'playing_now_' + 'c'.repeat(64), revision: 3 };
   page.context.location.hash = '#playing-now=' + playing.id + '&revision=3'; page.listeners.get('hashchange')();
   assert.deepEqual(page.context.pendingIntroductionLink, playing);
+  await setImmediate();
+  assert.equal(page.context.gameAlerts.ready, false);
   release(confirmed); await setImmediate();
+  assert.equal(page.context.gameAlerts.ready, true);
   assert.deepEqual(page.shown, [confirmed]); assert.deepEqual(JSON.parse(page.stored.get(activeKey)), target);
 });
 
