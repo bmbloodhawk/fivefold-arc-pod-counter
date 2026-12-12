@@ -3,7 +3,12 @@ import test from 'node:test';
 import { mountNearbyView } from './nearby-view.mjs';
 
 function createRoot() {
+  const docListeners = new Map();
   const doc = {
+    hidden: false,
+    addEventListener(event, listener) { docListeners.set(event, listener); },
+    removeEventListener(event, listener) { if (docListeners.get(event) === listener) docListeners.delete(event); },
+    setHidden(hidden) { this.hidden = hidden; docListeners.get('visibilitychange')?.(); },
     createElement(tagName) {
       const listeners = new Map(), attributes = new Map();
       return {
@@ -17,6 +22,7 @@ function createRoot() {
         get options() { return this.children; },
         focus() { doc.activeElement = this; },
         closest() { return null; },
+        contains(node) { return this === node || this.children.some(child => child.contains?.(node)); },
         querySelectorAll(selector) {
           const tags = selector.toUpperCase().split(',');
           return this.children.flatMap(child => [...(tags.includes(child.tagName) ? [child] : []), ...(child.querySelectorAll?.(selector) ?? [])]);
@@ -65,6 +71,69 @@ test('changing match preferences supersedes an in-flight expansion and resets th
   assert.equal(showMore.hidden, true);
   assert.equal(showMore.disabled, false);
   assert.deepEqual(calls.map(call => call.limit), [12, 24, 12]);
+});
+
+test('returning to Players or Pods rechecks the same results and supersedes a held expansion', async () => {
+  const enabled = { enabled: true, syntheticOnly: true };
+  const preferences = { deckExpectations: ['precon'], availability: ['sat-afternoon'] };
+  const row = displayName => ({ listingId: 'nl_' + displayName, publicationRevision: 1, displayName, introduction: '', reasons: [] });
+  const settle = () => new Promise(setImmediate);
+  for (const kind of ['player', 'pod']) {
+    const root = createRoot(), doc = root.ownerDocument, calls = [];
+    const expansion = Promise.withResolvers(), refresh = Promise.withResolvers();
+    const field = kind === 'pod' ? 'pods' : 'players';
+    const view = mountNearbyView({ root,
+      probePodReport: () => ({ opened: Promise.resolve(enabled), close() {} }),
+      mountPodReport: ({ onBack }) => ({ back: onBack, close() {} }),
+      handle: {
+        opened: Promise.resolve(enabled), isCurrent: () => true, close() {},
+        profile: async () => ({ profile: { areaId: 'fixture-salem', ...preferences } }),
+        requestCapability: async () => null, podCapability: async () => enabled,
+        browse(type, area, filters, limit) {
+          calls.push({ type, area, filters, limit });
+          if (type !== kind) return Promise.resolve({ players: [], hasMore: false });
+          if (limit === 36) return expansion.promise;
+          if (limit === 24 && calls.filter(call => call.type === kind && call.limit === 24).length > 1) return refresh.promise;
+          return Promise.resolve({ [field]: [row('Retained')], hasMore: true });
+        },
+      },
+    });
+    try {
+      await view.ready;
+      const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+      const cards = () => root.querySelectorAll('h4').map(node => node.textContent);
+      if (kind === 'pod') { button('Pods').click(); await settle(); }
+      button('Show more').click(); await settle(); // Keep 24 as the current result limit.
+      button('Show more').click();
+      assert.deepEqual(cards(), ['Retained']);
+      const filters = root.querySelectorAll('input').find(node => node.value === 'precon');
+      root.scrollTop = 73;
+      if (kind === 'pod') button('Report').click();
+
+      doc.setHidden(true);
+      doc.setHidden(false);
+      if (kind === 'pod') {
+        assert.equal(calls.at(-1).limit, 36, 'wait for the open report to close');
+        view.back();
+      }
+      assert.deepEqual(cards(), [], 'remove the old cards while the foreground read waits');
+      assert.deepEqual(calls.at(-1), { type: kind, area: 'fixture-salem', filters: preferences, limit: 24 });
+      assert.equal(root.querySelectorAll('input').includes(filters), true, 'retain the displayed filter controls');
+
+      expansion.resolve({ [field]: [row('Stale')], hasMore: true }); await settle();
+      assert.deepEqual(cards(), [], 'the earlier expansion must not publish after return');
+      if (kind === 'pod') {
+        refresh.reject(new Error('Fixture browse unavailable')); await settle();
+        assert.deepEqual(cards(), []);
+        assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Fixture browse unavailable'));
+      } else {
+        refresh.resolve({ [field]: [row('Current')], hasMore: false }); await settle();
+        assert.deepEqual(cards(), ['Current']);
+        assert.equal(root.scrollTop, 73);
+      }
+      assert.deepEqual(calls.filter(call => call.type === kind).map(call => call.limit), [12, 24, 36, 24]);
+    } finally { view.close(); }
+  }
 });
 
 test('the planned-game picker retires stale Pod choices and reads when changed or cleared', async t => {

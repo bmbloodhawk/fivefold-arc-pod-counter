@@ -128,18 +128,39 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     disclosure.addEventListener('toggle', () => { if (current(view)) filtersExpanded = disclosure.open; });
     const list = node('div', undefined, 'nearby-cards');
     const more = button('Show more', () => {
-      if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), true);
+      if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), { expanding: true });
     }, 'secondary-action');
     more.hidden = true;
     content.append(disclosure, list, more);
-    async function load(limit = browseLimit, expanding = false, returning = false) {
+    let refreshOnReturn = !!doc.hidden;
+    view.resumeBrowse = () => {
+      if (!refreshOnReturn || !current(view) || doc.hidden || childView) return;
+      refreshOnReturn = false;
+      const restoreScroll = (root.closest('.competition-content') ?? root).scrollTop;
+      if (list.contains(doc.activeElement) || doc.activeElement === more) content.querySelector('h3')?.focus({ preventScroll: true });
+      list.replaceChildren();
+      more.hidden = true;
+      void load(browseLimit, { restoreScroll });
+    };
+    function onVisibility() {
+      if (!current(view)) return;
+      if (doc.hidden) {
+        refreshOnReturn = true;
+        readEpoch++;
+      } else view.resumeBrowse();
+    }
+    doc.addEventListener('visibilitychange', onVisibility);
+    release = () => doc.removeEventListener('visibilitychange', onVisibility);
+    async function load(limit = browseLimit, { expanding = false, returning = false, restoreScroll } = {}) {
       const epoch = ++readEpoch, type = kind, area = areaId;
       const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;
       list.setAttribute('aria-busy', 'true'); more.disabled = true;
-      status.textContent = '';
+      status.textContent = restoreScroll === undefined ? '' : 'Checking Nearby…';
+      const currentRead = () => current(view) && epoch === readEpoch && !doc.hidden && !childView;
       try {
         const data = await handle.browse(type, area, structuredClone(preferences), limit);
-        if (!current(view) || epoch !== readEpoch || childView) return;
+        if (!currentRead()) return;
+        status.textContent = '';
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
         more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
@@ -195,11 +216,13 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         } else if (returning && restore) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
           card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = card ? listScroll : 0;
+        } else if (restoreScroll !== undefined) {
+          (root.closest('.competition-content') ?? root).scrollTop = restoreScroll;
         }
-      } catch (error) { if (current(view) && epoch === readEpoch && !childView) status.textContent = error.message; }
+      } catch (error) { if (currentRead()) status.textContent = error.message; }
       finally { if (current(view) && epoch === readEpoch) { list.removeAttribute('aria-busy'); more.disabled = false; } }
     }
-    await load(browseLimit, false, true);
+    if (!doc.hidden) await load(browseLimit, { returning: true });
   }
   function showBlockPlayer(target, name) {
     const scroller = root.closest('.competition-content') ?? root;
@@ -432,6 +455,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       nav.hidden = content.hidden = false;
       scroller.scrollTop = scrollTop;
       if (!doc.hidden) trigger.focus({ preventScroll: true });
+      view.resumeBrowse?.();
     };
     scroller.scrollTop = 0;
     if (!doc.hidden) heading?.focus({ preventScroll: true });
