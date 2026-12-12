@@ -48,6 +48,9 @@ class ComePlayReports {
     await result.data.release();
     return { accountId: result.accountId, data: result.data.data };
   }
+  async confirmReview(id, point) {
+    await this.#participants(id, point);
+  }
   async #participants(id, point, retained = true) {
     if (!(await Promise.all([this.history.isAccountAvailable(point.reporterId), this.history.isAccountAvailable(point.authorId),
       retained ? this.reports.retained(id, point) : true])).every(value => value === true)) throw missing();

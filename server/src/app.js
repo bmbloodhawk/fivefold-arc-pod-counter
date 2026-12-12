@@ -62,6 +62,7 @@ import { nearbyPlayerReportRoute, nearbyPodReportRoute, publicComePlayReportRout
 import { createComePlayReportRepository, createComePlayReportService } from './public-come-play-report-service.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
+import { createPublicReportReview, publicReportReviewRoute } from './public-report-review.js';
 import { createPublicComePlayService } from './public-come-play-service.js';
 import { publicComePlayRoute } from './public-come-play-http.js';
 import { createPlayingNowService } from './playing-now-service.js';
@@ -2410,6 +2411,10 @@ export function createRealtimeServer(options = {}) {
     ? createComePlayReportRepository(accountHistory.store, registry) : null;
   const comePlayReports = createComePlayReportService({ ...publicOptions, guests, manifest: publicAccounts ?? options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
+  const publicReview = createPublicReportReview({ appEnv, publicScope, accountHistory, services: {
+    introduction: introductionReports, 'come-play': comePlayReports,
+    'nearby-player': nearbyPlayerReports, 'nearby-pod': nearbyPodReports,
+  } });
   const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
     : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
   const exportPersonal = async accountId => {
@@ -2513,6 +2518,7 @@ export function createRealtimeServer(options = {}) {
   const admitNearby = createPodConversationAdmission(options.now);
   const admitStoreReferences = createPodConversationAdmission(options.now);
   const admitPrivateFollows = createPodConversationAdmission(options.now);
+  const admitPublicReview = createPodConversationAdmission(options.now);
   const admitPublicComePlay = createPodConversationAdmission(options.now);
   const admitPlayingNow = createPodConversationAdmission(options.now);
   const admitExternalAttendance = createPodConversationAdmission(options.now);
@@ -2648,6 +2654,11 @@ export function createRealtimeServer(options = {}) {
         const attendance = await externalAttendanceRoute({ req, url, service: externalAttendance, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitExternalAttendance });
         return json(res, attendance.status, attendance.data, attendance.headers);
+      }
+      if (url.pathname.startsWith('/api/community/report-review') || req.url.startsWith('/api/community/report-review')) {
+        const result = await publicReportReviewRoute({ req, url, review: publicReview, verifySubject: verifyPodSubject,
+          readBody: limit => readJson(req, limit), admit: admitPublicReview });
+        return json(res, result.status, result.data, result.headers);
       }
       const sendPublicResponse = result => {
         let data = result.data;

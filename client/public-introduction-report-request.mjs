@@ -127,3 +127,41 @@ export const createIntroductionReportRequest = options => createReportRequest(op
 export const createComePlayReportRequest = options => createReportRequest(options, 'come-play');
 export const createNearbyPlayerReportRequest = options => createReportRequest(options, 'nearby-player');
 export const createNearbyPodReportRequest = options => createReportRequest(options, 'nearby-pod');
+
+const reviewValidators = { introduction: introductionReportId, 'come-play': comePlayReportId,
+  'nearby-player': nearbyReportId, 'nearby-pod': nearbyPodReportId };
+const validOffset = value => Number.isSafeInteger(value) && value >= 0 && value < 192 && value % 6 === 0;
+const reviewUnavailable = () => Object.assign(new Error('Report review is unavailable.'), { code: 'REPORT_REVIEW_UNAVAILABLE' });
+
+export function createPublicReviewRequest(options) {
+  const request = createPublicCardRequest(options, {
+    route: '/api/community/report-review', prefix: 'REPORT_REVIEW',
+    messages: { AUTH: 'Sign in to review reports.', STALE: 'Reopen report review.', UNAVAILABLE: 'Report review is unavailable.' },
+    validateCapability(value) {
+      if (!exact(value, ['enabled', 'syntheticOnly', 'scopes']) || value.enabled !== true
+        || !Array.isArray(value.scopes) || !value.scopes.length || value.scopes.length > 4
+        || value.scopes.some(key => typeof key !== 'string' || !Object.hasOwn(reviewValidators, key))
+        || new Set(value.scopes).size !== value.scopes.length) throw reviewUnavailable();
+      return value;
+    },
+  });
+  return { close: request.close, open() {
+    const { call, ...handle } = request.open();
+    return { ...handle, async list(scope, offset = 0) {
+      const allowed = await handle.opened;
+      if (!allowed?.scopes?.includes(scope) || !validOffset(offset)) throw reviewUnavailable();
+      return call('list', { scope, offset }, data => {
+        if (!exact(data, ['scope', 'offset', 'items', 'more']) || data.scope !== scope || data.offset !== offset
+          || typeof data.more !== 'boolean' || data.more && !validOffset(offset + 6)
+          || !Array.isArray(data.items) || data.items.length > 6) throw reviewUnavailable();
+        const seen = new Set();
+        for (const item of data.items) {
+          if (!exact(item, ['reportId', 'submittedAt', 'reason', 'pendingHide']) || !reviewValidators[scope](item.reportId)
+            || !timestamp(item.submittedAt) || typeof item.reason !== 'string' || !Object.hasOwn(introductionReportReasons, item.reason)
+            || typeof item.pendingHide !== 'boolean' || seen.has(item.reportId)) throw reviewUnavailable();
+          seen.add(item.reportId);
+        }
+      });
+    } };
+  } };
+}

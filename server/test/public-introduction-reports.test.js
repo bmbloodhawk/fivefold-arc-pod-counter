@@ -293,3 +293,31 @@ for (const target of ['reporter', 'author']) test(`producer-off download and ter
   assert.deepEqual(await f.store.read(path(reportId)), { state: 'closed' });
   readStatus(await detail(app, reportId), 404);
 });
+
+test('review paging bounds reads, skips completed rows and checks retention after parallel work', async () => {
+  const { PublicIntroductionReports, reportIdFor } = await import('../src/public-introduction-reports.js');
+  const { introductionIdFor } = await import('../src/public-introductions.js');
+  const author = 'acct_author', introductionId = introductionIdFor(author);
+  const records = new Map(), reads = [];
+  const reports = new PublicIntroductionReports({ read: async path => { reads.push(path); return records.get(path) ?? null; } });
+  const ids = Array.from({ length: 7 }, (_, i) => {
+    const reporter = 'acct_fictional' + i, id = reportIdFor(reporter, introductionId, 1);
+    const point = reports.submission(id, { requestId: 'request_review_' + i, introductionId, publicationRevision: 1, reason: 'spam' },
+      reporter, author, 1000);
+    records.set('account-history/introduction-reports-v1/' + id + '.json', point);
+    return id;
+  }).sort((a, b) => a.localeCompare(b));
+  const refs = Object.fromEntries(ids.map(id => [id, { role: 'author' }]));
+  records.set('account-history/introduction-report-refs-v1/' + author + '.json', { state: 'active', generation: 1, reports: refs });
+  for (const id of ids.slice(0, 6)) Object.assign(records.get('account-history/introduction-reports-v1/' + id + '.json'),
+    { state: 'declined', decisionKey: 'a'.repeat(64) });
+  const unexpected = () => assert.fail('No report detail or decision should run here');
+  assert.deepEqual(await reports.reviewPage([author], 0, unexpected, unexpected), { more: true, items: [] });
+  assert.equal(reads.length, 7);
+  const second = await reports.reviewPage([author], 6, unexpected, async (id, point) => {
+    assert.equal(id, ids[6]); assert.equal(point.state, 'open');
+  });
+  assert.deepEqual(second, { more: false, items: [{ reportId: ids[6], pendingHide: false, reason: 'spam', submittedAt: 1000 }] });
+  assert.deepEqual(await reports.reviewPage([author], 6, unexpected, async () => { throw { status: 404 }; }),
+    { more: false, items: [] });
+});

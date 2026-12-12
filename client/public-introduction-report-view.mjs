@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=11';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=12';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE',
@@ -31,7 +31,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
   root.append(panel);
   if (source) focus(panel.querySelector('h3'));
 
-  let closed = false, available = false, loading = false, writing = false, confirming = false;
+  let closed = false, available = false, publicReview = false, loading = false, writing = false, confirming = false;
   let selectedReason, pending, report, publication, receipt, reader;
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   function back() {
@@ -90,7 +90,12 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       const label = node('label', 'Report review link'), link = node('input');
       label.className = 'select-field'; link.type = 'url'; link.readOnly = true;
       link.value = win.location.origin + win.location.pathname + fragment + receipt.reportId;
-      label.append(link); body.append(label);
+      label.append(link);
+      if (publicReview) {
+        const details = node('details');
+        details.append(node('summary', 'Review link'), label);
+        body.append(node('p', 'Designated moderators can find your report in the app. You don’t need to send the link.'), details);
+      } else body.append(label);
     } else if (available && source) {
       body.append(submissionForm());
     } else if (report) {
@@ -185,7 +190,8 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
   }
   const ready = (async () => {
     try {
-      available = !!await handle.opened;
+      const capability = await handle.opened;
+      available = !!capability; publicReview = capability?.syntheticOnly === false;
       if (!current()) return;
       if (!available) { status.textContent = unavailable; render(); }
       else if (source) { status.textContent = ''; render(); }

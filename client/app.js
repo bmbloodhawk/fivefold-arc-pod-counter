@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=49';
+import { createCompetitionHub } from './competition-ui.js?v=50';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=23';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
@@ -22,10 +22,11 @@ import { mountNearbyView } from './nearby-view.mjs?v=19';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=4';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=4';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=10';
-import { createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
+import { mountPublicReportReview } from './public-report-review-view.mjs?v=1';
+import { createPublicReviewRequest, createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
-  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=11';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=10';
+  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=12';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=11';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=4';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=3';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=11';
@@ -135,6 +136,8 @@ const nearbyPodReportRequests = createNearbyPodReportRequest(privateChallengeOpt
 const mountNearbyPlayerReport = options => mountIntroductionReport({ ...options, nearbyPlayer: true, handle: nearbyPlayerReportRequests.open() });
 const mountNearbyPodReport = options => mountIntroductionReport({ ...options, nearbyPod: true, handle: nearbyPodReportRequests.open() });
 const mountComePlayReport = options => mountIntroductionReport({ ...options, comePlay: true, handle: comePlayReportRequests.open() });
+const mountIntroductionReview = options => mountIntroductionReport({ ...options, handle: introductionReportRequests.open(),
+  openIntroduction: () => introductionRequests.open() });
 const mountComePlayCard = options => mountPublicComePlay({ ...options, handle: comePlayRequests.open(),
   mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
   reports: {
@@ -163,8 +166,10 @@ const competitionHub = createCompetitionHub({
     createPlanReader: podId => createPodDiscussionsRequest(privateChallengeOptions).open(podId, { limit: 20 }) }),
   mountPublicIntroduction: options => mountPublicIntroduction({ ...options, handle: introductionRequests.open(),
     openReport: () => introductionReportRequests.open() }),
-  mountIntroductionReport: options => mountIntroductionReport({ ...options, handle: introductionReportRequests.open(),
-    openIntroduction: () => introductionRequests.open() }),
+  mountIntroductionReport: mountIntroductionReview,
+  mountPublicReview: options => mountPublicReportReview({ ...options, handle: createPublicReviewRequest(privateChallengeOptions).open(),
+    reviewers: { introduction: mountIntroductionReview, 'come-play': mountComePlayReport,
+      'nearby-player': mountNearbyPlayerReport, 'nearby-pod': mountNearbyPodReport } }),
   mountExternalAttendance: options => mountExternalAttendance({ ...options, handle: externalAttendanceRequests.open() }),
   mountPublicComePlay: mountComePlayCard,
   mountComePlayBrowse: options => mountComePlayBrowse({ ...options, handle: comePlayBrowseRequests.open(),
@@ -465,7 +470,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     externalAttendanceRequests.close(); competitionHub.retireExternalAttendance?.();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
     comePlayBrowseHomeProbe?.close(); comePlayBrowseHomeProbe = undefined;
-    comePlayBrowseRequests.close(); $('#comePlayBrowseButton').hidden = true;
+    comePlayBrowseRequests.close(); $('#comePlayBrowseButton').hidden = true; $('#publicReviewButton').hidden = true;
     playingNowProbeEpoch++; playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; playingNowRequests.close();
     $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
     $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
@@ -2159,14 +2164,21 @@ function refreshPlayingNowEntry(signedIn) {
   } catch { /* A missing capability or retired account leaves the entry hidden. */ }
 }
 function refreshComePlayBrowseEntry(signedIn) {
-  const button = $('#comePlayBrowseButton');
+  const button = $('#comePlayBrowseButton'), review = $('#publicReviewButton'); review.hidden = true;
   comePlayBrowseHomeProbe?.close(); comePlayBrowseHomeProbe = undefined; button.hidden = true;
   if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
   try {
     const probe = createComePlayBrowseRequest(privateChallengeOptions).open(); comePlayBrowseHomeProbe = probe;
-    void probe.opened.then(capability => {
-      if (comePlayBrowseHomeProbe === probe && probe.isCurrent()) button.hidden = !capability?.enabled;
-    }, () => {}).finally(() => { probe.close(); if (comePlayBrowseHomeProbe === probe) comePlayBrowseHomeProbe = undefined; });
+    void probe.opened.then(async capability => {
+      if (comePlayBrowseHomeProbe !== probe || !probe.isCurrent()) return;
+      button.hidden = !capability?.enabled;
+      if (capability?.syntheticOnly !== false) return;
+      const check = createPublicReviewRequest(privateChallengeOptions).open();
+      try {
+        const access = await check.opened;
+        if (comePlayBrowseHomeProbe === probe && probe.isCurrent() && check.isCurrent() && access?.scopes?.length) review.hidden = false;
+      } finally { check.close(); }
+    }).catch(() => {}).finally(() => { probe.close(); if (comePlayBrowseHomeProbe === probe) comePlayBrowseHomeProbe = undefined; });
   } catch { /* A missing capability or retired account leaves the entry hidden. */ }
 }
 function refreshNearbyEntry(signedIn) {
@@ -4339,6 +4351,7 @@ $('#privateChallengesButton').addEventListener('click', () => competitionHub.ope
 $('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
 $('#publicIntroductionButton').addEventListener('click', () => { pendingIntroductionLink = null; competitionHub.openPublicIntroduction(); });
 $('#playingNowButton').addEventListener('click', event => { pendingIntroductionLink = null; competitionHub.openPlayingNow(undefined, event.currentTarget); });
+$('#publicReviewButton').addEventListener('click', event => { pendingIntroductionLink = null; competitionHub.openPublicReview(event.currentTarget); });
 $('#comePlayBrowseButton').addEventListener('click', event => { pendingIntroductionLink = null; competitionHub.openComePlayBrowse(event.currentTarget); });
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);

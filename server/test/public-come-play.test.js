@@ -738,3 +738,96 @@ test('public guests need a saved account, can report and request only, and retai
   assert.equal(opened.blockVersion, 1);
   expectStatus(await request('come-play/block', { id, blockVersion: opened.blockVersion }));
 });
+
+test('public moderators discover pending guest reports under current separate grants, with no identity or source data', async t => {
+  const f = await fixture(t), { podId, planId } = f.plan, areaId = 'us-or-salem';
+  const accounts = f.manifest.accounts.filter(row => row.accountId !== f.accounts.guest);
+  const options = { appEnv: 'staging', podConversationEnabled: true, podFeedEnabled: true,
+    nearbyStagingCohort: { accounts, pods: [podId], plans: [{ podId, planId }], areas: [areaId] } };
+  const route = '/api/community/report-review/', reports = '/api/community/come-play-reports/';
+  const off = await f.mount(options), previous = f.db.calls.length;
+  expectStatus(await off.request(route + 'capability'), 404);
+  expectStatus(await off.request(route + 'list', { body: {} }), 404);
+  assert.equal(off.verificationCount(), 0); assert.equal(f.db.calls.length, previous);
+  const server = await f.mount({ ...options, publicStagingGames: [{ podId, planId, areaId }], publicGuestMode: 'on' });
+  const probe = (subject = 'admin') => server.request(route + 'capability', { subject });
+  const list = (body = { scope: 'come-play', offset: 0 }, subject = 'admin') => server.request(route + 'list', { subject, body });
+  expectStatus(await probe('guest'), 403);
+  expectStatus(await probe('host'), 403);
+  expectStatus(await probe(), 403);
+  const grantPath = 'account-history/come-play-report-grants-v1/' + f.accounts.admin + '.json';
+  const grant = { scope: 'public-come-play', revision: 1, active: true };
+  await f.store.update(grantPath, () => grant);
+  assert.deepEqual((await probe()).data, { enabled: true, syntheticOnly: false, scopes: ['come-play'] });
+  expectStatus(await list({ scope: 'introduction', offset: 0 }), 403);
+  expectStatus(await list({ scope: 'come-play', offset: 1 }), 400);
+  expectStatus(await list({ scope: 'come-play', offset: 0, accountId: f.accounts.host }), 400);
+  expectStatus(await list(undefined, 'guest'), 403);
+  expectStatus(await server.request(route + 'capability', { subject: 'admin', headers: { 'x-account-target': f.accounts.host } }), 409);
+  const card = await publish(server, f.plan, await preview(server, f.plan));
+  const { reportId } = expectStatus(await server.request(reports + 'submit', { subject: 'guest', body: {
+    comePlayId: card.card.id, publicationRevision: card.revision, reason: 'spam', requestId: 'guest_public_queue' } })).report;
+  const result = await list();
+  assert.equal(result.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(expectStatus(result), { scope: 'come-play', offset: 0, more: false, items: [
+    { reportId, submittedAt: now(), reason: 'spam', pendingHide: false }] });
+  const read = f.store.read.bind(f.store);
+  let revoke = true;
+  f.store.read = async key => {
+    const value = await read(key);
+    if (revoke && key.endsWith('/' + reportId + '.json')) {
+      revoke = false;
+      await f.store.update(grantPath, () => ({ ...grant, revision: 2 }));
+    }
+    return value;
+  };
+  const refused = await list();
+  expectStatus(refused, 403); assert.equal(revoke, false);
+  assert.equal(refused.raw.includes(reportId), false);
+  f.store.read = read;
+  expectStatus(await server.request(reports + 'decide', { subject: 'admin', body: {
+    reportId, action: 'decline', requestId: 'close_guest_public_queue' } }));
+  assert.deepEqual(expectStatus(await list()).items, []);
+  await f.store.update(grantPath, () => ({ ...grant, revision: 3, active: false }));
+  expectStatus(await probe(), 403); expectStatus(await list(), 403);
+});
+
+test('moderation list keeps each pilot scope separate and reopens an interrupted introduction Hide', async t => {
+  const f = await fixture(t), { podId, planId } = f.plan, areaId = 'us-or-salem';
+  const app = await f.mount({ appEnv: 'staging', podConversationEnabled: true, podFeedEnabled: true,
+    nearbyStagingCohort: { accounts: f.manifest.accounts, pods: [podId], plans: [{ podId, planId }], areas: [areaId] },
+    publicStagingGames: [{ podId, planId, areaId }] });
+  const send = async (route, body, subject = 'host', method) =>
+    expectStatus(await app.request('/api/community/' + route, { body, subject, method }));
+  const profiles = { discoverable: true, acceptChallenges: true, areaId, displayName: 'Fixture host',
+    introduction: 'Fixture only', deckExpectations: ['precon'], availability: ['sat-evening'], expectedRevision: 0 };
+  const grants = [
+    ['account-history/introduction', 'public-introduction'],
+    ['account-history/nearby-player', 'nearby-player-listing'],
+    ['nearby-pod', 'nearby-pod-listing'],
+  ];
+  for (const [prefix, scope] of grants) await f.store.update(prefix + '-report-grants-v1/' + f.accounts.admin + '.json',
+    () => ({ scope, revision: 1, active: true }));
+  const probe = await app.request('/api/community/report-review/capability', { subject: 'admin' });
+  assert.deepEqual(probe.data.scopes, ['introduction', 'nearby-player', 'nearby-pod']);
+  const list = async scope => (await send('report-review/list', { scope, offset: 0 }, 'admin')).items;
+  const profile = (await send('introductions/profile', { published: true, displayName: 'Fixture host',
+    introduction: 'Only the submitted introduction', locationLabel: '', expectedRevision: 0 }, 'host', 'PUT')).profile;
+  const { reportId } = (await send('introduction-reports/submit', { introductionId: profile.introductionId,
+    publicationRevision: profile.revision, reason: 'spam', requestId: 'intro_for_review' }, 'guest')).report;
+  for (const kind of ['player', 'pod']) {
+    const card = (await send(kind === 'pod' ? 'nearby/pods/profile' : 'nearby/profile',
+      { ...profiles, ...(kind === 'pod' ? { podId, displayName: 'Fixture Pod' } : {}) }, 'host', 'PUT')).profile;
+    const type = 'nearby-' + kind;
+    const result = await send('nearby/' + kind + '-reports/submit', { areaId, listingId: card.listingId, publicationRevision: card.revision,
+      reason: 'harassment', requestId: 'listing_for_review_' + kind }, 'guest');
+    assert.deepEqual(await list(type), [{ reportId: result.report.reportId, reason: 'harassment', submittedAt: now(), pendingHide: false }]);
+  }
+  assert.deepEqual(await list('introduction'), [{ reportId, reason: 'spam', submittedAt: now(), pendingHide: false }]);
+  const path = 'account-history/introduction-reports-v1/' + reportId + '.json';
+  await f.store.update(path, previous => ({ ...previous, state: 'hiding', decisionKey: 'a'.repeat(64) }));
+  assert.deepEqual(await list('introduction'), [{ reportId, reason: 'spam', submittedAt: now(), pendingHide: true }]);
+  assert.equal((await f.store.read(path)).state, 'hiding');
+  assert.equal((await send('introduction-reports/decide', { reportId, action: 'finish-hide' }, 'admin')).report.state, 'hidden');
+  assert.deepEqual(await list('introduction'), []);
+});

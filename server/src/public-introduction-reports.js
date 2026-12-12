@@ -211,6 +211,38 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
       }));
       return isDeepStrictEqual(await this.#refs(account), root) ? entries.filter(Boolean) : [];
     }
+    // Review the current pilot’s publishers, never a global report tree. An
+    // author reference also covers a report filed by a non-roster guest.
+    async reviewPage(authors, offset, inspect, confirm) {
+      const refs = await Promise.all(authors.map(async account => {
+        const root = await this.#refs(account);
+        if (root?.state !== 'active') return [];
+        return Object.entries(records(root)).filter(([, ref]) => ref.role === 'author')
+          .map(([id, ref]) => ({ id, ref, account }));
+      }));
+      const ordered = refs.flat().sort((a, b) => a.id.localeCompare(b.id));
+      const selected = ordered.slice(offset, offset + 6);
+      const checked = await Promise.all(selected.map(async ({ id, ref, account }) => {
+        const point = await this.read(id);
+        if (!active(point) || point.state === 'declined' || point.authorId !== account
+          || !isDeepStrictEqual(ref, authorRef(point))) return null;
+        if (point.state === 'open') return { id, point, pendingHide: false };
+        // Only a Hide in progress or its receipt requires detailed recovery checks.
+        let detail;
+        try { detail = await inspect(id); }
+        catch (cause) { if (cause?.status === 404) return null; throw cause; }
+        const { report } = detail.data;
+        const pendingHide = !!(detail.canFinishHide || report.canFinishHide || report.hidePending);
+        if (report.state !== 'open' && !pendingHide) return null;
+        return { id, point, pendingHide };
+      }));
+      const items = await Promise.all(checked.filter(Boolean).map(async ({ id, point, pendingHide }) => {
+        try { await confirm(id, point); }
+        catch (cause) { if ([404, 409].includes(cause?.status)) return null; throw cause; }
+        return { reportId: id, reason: point.reason, submittedAt: point.submittedAt, pendingHide };
+      }));
+      return { items: items.filter(Boolean), more: ordered.length > offset + 6 };
+    }
     async pending(account) {
       const root = await this.#refs(account);
       return Boolean(root && root.state !== 'closed' || await this.store.read(accountPath(account, 'grants')) !== null);

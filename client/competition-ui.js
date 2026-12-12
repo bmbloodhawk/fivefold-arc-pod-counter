@@ -69,7 +69,7 @@ export function createCompetitionHub(adapter) {
   const message = text => { status.textContent = text; };
   const open = () => { if (!dialog.open) dialog.showModal(); };
   const blocksDismissal = () => (['nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now',
-    'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface)
+    'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'public-review', 'external-attendance'].includes(conversation?.surface)
     || conversation?.hasComePlay?.()) && conversation.canClose?.() === false;
   const close = next => {
     if (blocksDismissal()) return;
@@ -173,6 +173,11 @@ export function createCompetitionHub(adapter) {
     const navigation = navigationEpoch; const signedIn = await token();
     if (navigation !== navigationEpoch) return false;
     if (signedIn) return true;
+    if (kind === 'public-review') {
+      draw('Sign in to review reports', '<p>Use your moderator profile.</p>' + button('hubSignIn', 'Sign in', true));
+      bind('#hubSignIn', () => signInThen(resume));
+      return false;
+    }
     if (kind === 'come-play-browse') {
       draw('Sign in for Come Play', '<p>Sign in with your saved profile to see upcoming events.</p>' + button('hubSignIn', 'Sign in', true));
       bind('#hubSignIn', () => signInThen(resume));
@@ -416,6 +421,7 @@ export function createCompetitionHub(adapter) {
       'come-play-report': ['Report review', 'comePlayReportSurface', adapter.mountComePlayReport, adapter.queueComePlayReportForSignIn],
       'playing-now': ['Playing Now', 'playingNowSurface', adapter.mountPlayingNow, adapter.queuePlayingNowForSignIn],
       'come-play': ['Come-play card', 'comePlaySurface', adapter.mountPublicComePlay, adapter.queuePublicComePlayForSignIn],
+      'public-review': ['Public reports', 'publicReviewSurface', adapter.mountPublicReview],
       'come-play-browse': ['Come Play', 'comePlayBrowseSurface', adapter.mountComePlayBrowse],
       'external-attendance': ['Meetup invitation', 'externalAttendanceSurface', adapter.mountExternalAttendance, adapter.queueExternalAttendanceForSignIn],
     }[surface];
@@ -1432,7 +1438,7 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'public-review', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });
@@ -1504,6 +1510,11 @@ export function createCompetitionHub(adapter) {
       const opener = !dialog.open && document.activeElement?.id === 'publicIntroductionButton' ? document.activeElement : null;
       void run(() => publicLinkScreen('come-play', id, opener));
     },
+    openPublicReview: opener => {
+      if (conversation?.canClose?.() === false) return;
+      if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft before reviewing reports.'); return; }
+      void run(() => publicLinkScreen('public-review', undefined, opener));
+    },
     openComePlayBrowse: opener => {
       if (conversation?.canClose?.() === false) return;
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen Come Play.'); return; }
@@ -1535,7 +1546,7 @@ export function createCompetitionHub(adapter) {
       if (conversation?.hasDrafts?.()) { conversation.focusDraft?.(); message('Finish your draft, then reopen the meetup invitation.'); return; }
       void run(() => publicLinkScreen('external-attendance', reference));
     },
-    retireComePlay: () => { if (['come-play', 'come-play-browse', 'come-play-report'].includes(conversation?.surface) || conversation?.hasComePlay?.()) retireConversation(); },
+    retireComePlay: () => { if (['public-review', 'come-play', 'come-play-browse', 'come-play-report'].includes(conversation?.surface) || conversation?.hasComePlay?.()) retireConversation(); },
     retirePlayingNow: () => { if (conversation?.surface === 'playing-now') retireConversation(); },
     retirePublicIntroduction: () => { if (conversation?.surface === 'public-introduction') retireConversation(); },
     retireIntroductionReport: () => { if (conversation?.surface === 'introduction-report') retireConversation(); },

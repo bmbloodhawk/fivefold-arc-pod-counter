@@ -115,6 +115,10 @@ class NearbyListingReportService {
     return point;
   }
 
+  async confirmReview(id, point) {
+    await this.#participants(id, point);
+    await this.#source(point);
+  }
   async #participants(id, point, retained = true) {
     if (!(await Promise.all([this.history.isAccountAvailable(point.reporterId), this.history.isAccountAvailable(point.authorId),
       this.reports.retained(id, point)])).every(value => value === true)) throw this.#missing();
