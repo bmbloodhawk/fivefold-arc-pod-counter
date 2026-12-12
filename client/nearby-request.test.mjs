@@ -132,3 +132,40 @@ test('Pod own and PUT keep actual Pod ID and exact account envelope; conflict st
   f.respond(() => new Response(JSON.stringify({ error: { code: 'NEARBY_CONFLICT', message: 'Changed' } }), { status: 409 }));
   await assert.rejects(handle.saveProfile(desired()), { code: 'NEARBY_CONFLICT' }); assert.equal(handle.hasUncertain(), false);
 });
+
+test('an uncertain reply settles only its own exact documented revision conflict', async () => {
+  const f = fixture(), handle = f.requests.open();
+  await handle.opened;
+  const reply = { id: row.id, expectedRevision: 2, operationId: 'reply_fixture_1', text: 'Keep this draft.' };
+  const conflict = () => Response.json({ error: { code: 'NEARBY_REQUEST_CONFLICT', message: 'Changed' } }, { status: 409 });
+  f.respond(conflict);
+  await assert.rejects(handle.reply(reply), { code: 'NEARBY_CONFLICT' });
+  assert.equal(handle.hasUncertain(), false);
+
+  f.respond(() => { throw new Error('lost reply ACK'); });
+  await assert.rejects(handle.reply(reply), { code: 'NEARBY_UNKNOWN' });
+  const frozen = f.calls.at(-1).init.body;
+  for (const [status, code, message] of [
+    [429, 'NEARBY_REQUEST_RATE_LIMIT', 'Try later'],
+    [409, 'NEARBY_REQUEST_LIMIT', 'Full'],
+    [409, 'NEARBY_REQUEST_CONFLICT', null],
+    [503, 'NEARBY_REQUEST_CONFLICT', 'Changed'],
+  ]) {
+    f.respond(() => Response.json({ error: { code, message } }, { status }));
+    await assert.rejects(handle.retry(), { code: 'NEARBY_UNKNOWN' });
+    assert.equal(handle.hasUncertain(), true);
+    assert.equal(f.calls.at(-1).init.body, frozen);
+  }
+  f.respond(conflict);
+  await assert.rejects(handle.retry(), { code: 'NEARBY_REPLY_CONFLICT' });
+  assert.equal(handle.hasUncertain(), false);
+  assert.equal(f.calls.at(-1).init.body, frozen);
+  assert.equal(f.calls.at(-1).path, '/api/community/nearby/requests/reply');
+  assert.throws(() => handle.retry(), { code: 'NEARBY_INPUT' });
+
+  f.respond(() => { throw new Error('lost request ACK'); });
+  await assert.rejects(handle.send(input()), { code: 'NEARBY_UNKNOWN' });
+  f.respond(conflict);
+  await assert.rejects(handle.retry(), { code: 'NEARBY_UNKNOWN' });
+  assert.equal(handle.hasUncertain(), true);
+});

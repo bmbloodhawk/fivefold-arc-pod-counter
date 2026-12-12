@@ -49,7 +49,8 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     for (const el of panel.querySelectorAll('button,input,textarea,select')) {
       if (el === retry) { el.disabled = busy; continue; }
       if (el === discard) continue;
-      if (el.tagName === 'BUTTON') el.disabled = busy || !!uncertain && !el.dataset.reducing;
+      if (el.tagName === 'BUTTON') el.disabled = busy || !!uncertain && !el.dataset.reducing
+        || !!screen?.replyNeedsRefresh && el === screen.replySubmit;
       else if (el.tagName === 'SELECT' || el.type === 'checkbox') el.disabled = busy || !!uncertain;
       else el.readOnly = busy || !!uncertain;
     }
@@ -66,7 +67,9 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   }
   async function run(job, retrying = false) {
     if (!job || !current() || busy || uncertain && !retrying && !job.reducing) return;
-    const view = screen; busy = true; controls(); status.textContent = retrying ? 'Checking the same request…' : 'Checking…';
+    const view = screen, retryHadFocus = retrying && doc.activeElement === retry;
+    busy = true; controls(); status.textContent = retrying ? 'Checking the same request…' : 'Checking…';
+    let focusRefresh = false;
     try {
       const data = await (retrying ? handle.retry() : job.send());
       if (!current(view)) return;
@@ -75,8 +78,19 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       if (!current() || ['NEARBY_AUTH', 'NEARBY_STALE'].includes(error?.code)) { close(); onUnavailable?.(error?.code); return; }
       if (!current(view)) return;
       if (error?.code === 'NEARBY_UNKNOWN') { uncertain = job; retry.hidden = false; }
+      else if (error?.code === 'NEARBY_REPLY_CONFLICT') {
+        uncertain = null; view.replyNeedsRefresh = true;
+        focusRefresh = retryHadFocus && (doc.activeElement === retry || doc.activeElement === doc.body);
+        retry.hidden = true;
+      }
       status.textContent = error?.message || 'Nearby is unavailable. Try again.';
-    } finally { busy = false; if (current()) controls(); }
+    } finally {
+      busy = false;
+      if (current()) {
+        controls();
+        if (focusRefresh && screen === view && !doc.hidden) view.refreshRequest?.focus({ preventScroll: true });
+      }
+    }
   }
   function field(form, label, value = '', multiline = false, maxLength) {
     const group = node('label', label, 'select-field'), input = node(multiline ? 'textarea' : 'input');
@@ -417,13 +431,16 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     if (request.canBlock) { const block = button('Block', () => void run({ reducing: true, send: () => handle.block(request.id), done: () => {
       replyDrafts.delete(request.id); void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
     } })); block.dataset.reducing = 'yes'; actions.append(block); }
-    actions.append(button('Refresh request', () => void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) })));
+    view.refreshRequest = button('Refresh request', () => void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }));
+    actions.append(view.refreshRequest);
     if (request.canReply) {
       const entry = form('Reply privately', 'Reply', () => {
+        if (view.replyNeedsRefresh) return;
         const text = input.value; if (!text.trim() || new TextEncoder().encode(text).length > 8192) { status.textContent = 'A reply can contain at most 8192 bytes.'; return; }
         const body = { id: request.id, expectedRevision: request.revision, operationId: createId(), text };
         void run({ send: () => handle.reply(body), done: data => { replyDrafts.delete(request.id); showRequest(data.request); } });
       });
+      view.replySubmit = entry.submit;
       const input = field(entry.el, 'Reply', replyDrafts.get(request.id) ?? '', true, 8192); input.addEventListener('input', () => replyDrafts.set(request.id, input.value)); entry.el.append(entry.submit);
       const viewport = win?.visualViewport, scroller = root.closest('.competition-content') ?? root;
       const anchor = () => { if (!current(view) || doc.activeElement !== input || doc.hidden) return;

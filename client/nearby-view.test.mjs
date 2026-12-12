@@ -29,6 +29,8 @@ function createRoot() {
         },
         querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; },
         addEventListener(event, listener) { listeners.set(event, listener); },
+        removeEventListener(event, listener) { if (listeners.get(event) === listener) listeners.delete(event); },
+        dispatchEvent(event) { listeners.get(event.type)?.(event); },
         click() { listeners.get('click')?.(); },
         change() { listeners.get('change')?.(); }
       };
@@ -318,4 +320,83 @@ test('Nearby offers personal block only on eligible player cards and restores fo
     assert.equal(root.scrollTop, 0);
     assert.equal(Boolean(view.hasDrafts()), false);
   }
+});
+
+test('settled reply conflict keeps a draft and requires a successful authorized refresh before posting', async t => {
+  const enabled = { enabled: true, syntheticOnly: true }, root = createRoot(), sent = [];
+  const unavailable = new Error('The request could not be refreshed.');
+  const recover = Promise.withResolvers();
+  const request = { id: 'nearby_request_fixture', role: 'sender', status: 'accepted', mode: 'arrange',
+    recipientLabel: 'Fixture player', revision: 2, replies: [], canReply: true };
+  const latest = { ...request, revision: 3, replies: [{ isMine: false, text: 'Their concurrent reply.' }] };
+  let reads = 0, generated = 0;
+  const view = mountNearbyView({ root, createId: () => 'reply_fixture_' + ++generated, handle: {
+    opened: Promise.resolve(enabled), isCurrent: () => true, close() {},
+    profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+    requestCapability: async () => enabled, podCapability: async () => null, browse: async () => ({ players: [] }),
+    pending: async () => ({ requests: [latest] }),
+    openRequest: async id => {
+      assert.equal(id, request.id);
+      reads++;
+      if (reads === 1) return { request };
+      if (reads === 2) throw unavailable;
+      if (reads === 3) return recover.promise;
+      return { request: latest };
+    },
+    reply: async body => {
+      sent.push(body);
+      if (sent.length === 1) throw Object.assign(new Error('Delivery unknown'), { code: 'NEARBY_UNKNOWN' });
+      return { request: { ...latest, revision: 4 } };
+    },
+    retry: async () => { throw Object.assign(new Error('Refresh the request before replying.'), { code: 'NEARBY_REPLY_CONFLICT' }); },
+  } });
+  t.after(() => view.close());
+  const settle = () => new Promise(setImmediate);
+  const button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+  const field = () => root.querySelector('textarea');
+  const submit = () => root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  const draft = 'My unsent reply.';
+
+  await view.ready;
+  button('Requests').click(); await settle();
+  button('Open request').click(); await settle();
+  field().value = draft;
+  field().dispatchEvent({ type: 'input' });
+  submit(); await settle();
+  const retry = button('Retry same request');
+  assert.equal(retry.hidden, false);
+  assert.equal(button('Refresh request').disabled, true);
+  root.ownerDocument.body = root.ownerDocument.createElement('body');
+  retry.focus(); retry.click();
+  root.ownerDocument.body.focus(); // Chromium blurs Retry when it is disabled during the write.
+  await settle();
+  assert.equal(retry.hidden, true);
+  assert.equal(root.ownerDocument.activeElement, button('Refresh request'));
+  assert.equal(button('Refresh request').disabled, false);
+  assert.equal(button('Reply').disabled, true);
+  assert.equal(field().value, draft);
+  assert.equal(field().readOnly, false);
+  submit(); await settle();
+  assert.equal(sent.length, 1);
+
+  button('Refresh request').click(); await settle();
+  assert.equal(button('Reply').disabled, true);
+  assert.equal(field().value, draft);
+  button('Refresh request').click(); await settle();
+  assert.equal(button('Reply').disabled, true);
+  recover.resolve({ request: latest });
+  await settle();
+  assert.equal(button('Reply').disabled, false);
+  assert.equal(field().value, draft);
+  assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Their concurrent reply.'));
+  assert.equal(sent.length, 1, 'refresh never automatically posts the draft');
+  view.back(); await settle();
+  button('Open request').click(); await settle();
+  assert.equal(field().value, draft);
+  submit(); await settle();
+  assert.deepEqual(sent.map(({ expectedRevision, operationId, text }) => ({ expectedRevision, operationId, text })), [
+    { expectedRevision: 2, operationId: 'reply_fixture_1', text: draft },
+    { expectedRevision: 3, operationId: 'reply_fixture_2', text: draft },
+  ]);
+  assert.equal(field().value, '');
 });

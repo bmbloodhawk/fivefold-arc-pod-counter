@@ -1,6 +1,7 @@
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
   NEARBY_INPUT: 'Check the request details.', NEARBY_BUSY: 'Finish or retry the current request first.',
   NEARBY_CONFLICT: 'The details changed. Go Back and review them again.', NEARBY_FULL: 'This request has reached its reply limit.',
+  NEARBY_REPLY_CONFLICT: 'This discussion changed. Refresh the request before replying.',
   NEARBY_UNKNOWN: 'The change may have worked. Retry the same request to check.', NEARBY_UNAVAILABLE: 'Nearby is unavailable. Try again.' };
 const failure = code => Object.assign(new Error(messages[code]), { code });
 const fail = () => { throw failure('NEARBY_UNAVAILABLE'); };
@@ -80,7 +81,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
     const previousAttempt = state.attempt;
     const wasUncertain = retry && previousAttempt === call;
     if (call.mutation) { state.busy = true; state.attempt = call; }
-    let sent = false, definitive = false;
+    let sent = false, definitive = false, replyConflict = false;
     try {
       const token = await getAccountToken(state.lease); check(state);
       if (typeof token !== 'string' || !token.trim()) { retire(state); throw failure('NEARBY_AUTH'); }
@@ -95,6 +96,9 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         definitive = !!code && response.status >= 400 && response.status < 500;
         if (call.capability && response.status === 404 && code) return null;
         if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED'].includes(code)) { retire(state); throw failure(code === 'ACCOUNT_AUTH_REQUIRED' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
+        // The reply route checks its exact receipt before reporting a revision conflict.
+        replyConflict = wasUncertain && call.path === '/api/community/nearby/requests/reply'
+          && code === 'NEARBY_REQUEST_CONFLICT' && typeof result.error.message === 'string';
         throw failure(response.status === 409 ? code === 'NEARBY_REQUEST_LIMIT' ? 'NEARBY_FULL' : 'NEARBY_CONFLICT' : 'NEARBY_UNAVAILABLE');
       }
       if (response.status !== 200) fail();
@@ -111,6 +115,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       return structuredClone(data);
     } catch (cause) {
       if (!current(state)) { retire(state); throw failure(cause?.code === 'NEARBY_AUTH' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
+      if (replyConflict) { state.attempt = null; throw failure('NEARBY_REPLY_CONFLICT'); }
       if (call.mutation && (wasUncertain || sent && !definitive)) throw failure('NEARBY_UNKNOWN');
       if (call.mutation) state.attempt = previousAttempt && previousAttempt !== call ? previousAttempt : null;
       throw cause?.code?.startsWith('NEARBY_') ? cause : failure('NEARBY_UNAVAILABLE');
