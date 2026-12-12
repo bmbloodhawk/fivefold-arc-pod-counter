@@ -142,8 +142,10 @@ export function createCommunityPushFixture({ appEnv, enabled, manifest, fixture,
           return selected.targetAccountId === owner && !selected.data.parentRemoved && selected.data.root.isMine === true
             && selected.data.entries[0]?.id === notice.replyId && selected.data.entries[0].isMine === false;
         };
-        if (!await sourceCurrent() || !await eligible() || !isDeepStrictEqual(await inbox.get(owner, notice.id), notice)
-          || !await sourceCurrent()) return false;
+        const recipientCurrent = async () => await eligible() && isDeepStrictEqual(await inbox.get(owner, notice.id), notice);
+        if (!await sourceCurrent() || !await recipientCurrent() || !await sourceCurrent()) return false;
+        // Mute or read state can change during the final source lookup.
+        if (!await recipientCurrent()) return false;
         const current = await devices.read(owner, pair.binding);
         const interruption = attention(pair.deviceId);
         if (!current?.enabled || current.generation !== device.generation || current.claim?.token !== claim

@@ -120,6 +120,37 @@ test('TEST push uses one owned device, one canonical unread reply, and a private
   const read = await notice();
   await inbox.markRead(owner, read.id);
   assert.equal(await deliver(read), false);
+  const prepareSelectedReply = registry.prepareMemberSelectedReply.bind(registry);
+  const lateChanges = [
+    async () => inbox.setPreferences(owner, { podId: pod.id, muted: true }),
+    async row => inbox.markRead(owner, row.id),
+  ];
+  const lateResults = [];
+  for (const change of lateChanges) {
+    const row = await notice(), held = Promise.withResolvers(), release = Promise.withResolvers();
+    let sourceReads = 0;
+    registry.prepareMemberSelectedReply = async (account, input) => {
+      const prepared = await prepareSelectedReply(account, input);
+      if (input.id === row.replyId && ++sourceReads === 2) {
+        held.resolve();
+        await release.promise;
+      }
+      return prepared;
+    };
+    const pending = deliver(row);
+    try {
+      await Promise.race([held.promise, pending.then(() => assert.fail('Delivery did not reach its second canonical source lookup.'))]);
+      await change(row);
+    } finally {
+      release.resolve();
+      registry.prepareMemberSelectedReply = prepareSelectedReply;
+    }
+    lateResults.push(await pending);
+    await inbox.setPreferences(owner, { podId: pod.id, muted: false });
+    assert.equal(await deliver(row), false, 'the same delivery attempt is still consumed');
+  }
+  assert.deepEqual(lateResults, [false, false], 'mute and mark-read during the final source lookup both suppress push');
+
   const wrongRecipient = await notice('normal', writer);
   assert.equal(await deliver(wrongRecipient), false);
   const missingSource = await inbox.append(owner, { ...Object.fromEntries(['kind', 'podId', 'postId', 'attention'].map(key => [key, positive[key]])),
