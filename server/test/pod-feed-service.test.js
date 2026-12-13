@@ -107,8 +107,10 @@ for (const kind of ['message', 'meetup']) test(`Discussions admits a captured ${
   assert.equal(admissionStateReads, 0); assert.ok(deliveryStateReads >= 2); assert.equal(result.data.nextCursor, null);
 });
 
-test('Discussions overlaps only enrolled heads while keeping both sides of each Pod bucket check', async () => {
-  const f = await fixture(), post = await f.post(), read = f.store.read.bind(f.store);
+for (const count of [1, 2]) test('Discussions pairs only enrolled heads and brackets every bucket for ' + count + ' roots', async () => {
+  const f = await fixture(), read = f.store.read.bind(f.store);
+  if (count === 2) { await f.post('bob', 'other_post_0001'); f.tick(); }
+  const post = await f.post();
   const active = new Set(), pairs = [], order = [];
   f.store.read = async path => {
     if (!path.startsWith('pod-group-registry-v1/')) return read(path);
@@ -119,14 +121,31 @@ test('Discussions overlaps only enrolled heads while keeping both sides of each 
     try { await new Promise(resolve => setImmediate(resolve)); return await read(path); }
     finally { active.delete(label); }
   };
-  const response = await f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });
+  const response = await f.service.openDiscussions('carol', { podId: f.pod.id, limit: count });
+  assert.equal(response.data.entries.length, count);
   assert.equal(response.data.entries[0].id, post.data.entry.id);
-  assert.deepEqual(pairs, Array.from({ length: 4 }, () => ['author head', 'pod head']));
+  // After admission and on each side of final retention. A sibling also
+  // requires the intervening page-wide pass before author projection.
+  assert.deepEqual(pairs, Array.from({ length: count === 1 ? 3 : 8 }, () => ['author head', 'pod head']));
   for (const [index, label] of order.entries()) if (label.endsWith(' bucket')) {
     const expected = label.split(' ')[0] + ' head';
     assert.equal(order[index - 1], expected);
     assert.equal(order[index + 1], expected);
   }
+});
+
+test('a single Discussion never exposes a body if the author closes during the Pod bucket read', async t => {
+  const f = await fixture(), post = await f.post('alice', 'close_during_pod', 'PRIVATE_PENDING_ROOT');
+  let buckets = 0;
+  const hold = holdOnce(f.store, 'read', path => path.startsWith('pod-group-registry-v1/' + f.pod.id + '/buckets/') && ++buckets === 2);
+  t.after(() => { hold.release(); hold.restore(); });
+  const opening = f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });
+  await Promise.race([hold.entered, opening.then(() => assert.fail('expected a second Pod bucket check'))]);
+  await f.registry.closeAuthor(f.accounts.alice);
+  hold.release();
+  const { data } = await opening;
+  assert.ok(data.entries.length <= 1);
+  if (data.entries.length) assert.deepEqual(data.entries[0], { id: post.data.entry.id, kind: 'post', removed: true });
 });
 
 for (const outcome of ['Pod closure during author lookup', 'Pod closure during Pod lookup', 'author read failure'])

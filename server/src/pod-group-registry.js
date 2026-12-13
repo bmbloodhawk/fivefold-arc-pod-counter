@@ -1820,13 +1820,17 @@ export class PodGroupRegistry {
         if (state.removed) ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true });
         else if (candidate.removed) throw corrupt();
       }
-      const confirmed = [];
-      for (const candidate of ready) {
-        if (candidate.removed) { confirmed.push(candidate); continue; }
-        try { await this.#confirmMemberEnrollment(candidate.enrollment); confirmed.push(candidate); }
-        catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+      // Admission just confirmed the row. Only a page with siblings can
+      // have waited on another candidate since that check.
+      if (page.candidates.length > 1) {
+        const confirmed = [];
+        for (const candidate of ready) {
+          if (candidate.removed) { confirmed.push(candidate); continue; }
+          try { await this.#confirmMemberEnrollment(candidate.enrollment); confirmed.push(candidate); }
+          catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
+        }
+        ready = confirmed;
       }
-      ready = confirmed;
     } finally { await this.#available(key); }
     return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions' });
   }
