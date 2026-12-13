@@ -447,9 +447,12 @@ export class PodGroupRegistry {
     await this.#confirmReference(key, id, part);
   }
   async #confirmReference(key, id, part) {
+    await this.#checkBucketReference(key, id, part);
+    await this.#assertActiveHead(key, part);
+  }
+  async #checkBucketReference(key, id, part) {
     const row = await this.#bucket(key, part);
     if (!row || row.state !== 'active' || !row.refs[id] || row.refs[id].state === 'erased') throw closed();
-    await this.#assertActiveHead(key, part);
   }
   async #assertBoth(value) {
     if (value.kind === privateFollowKind) {
@@ -1617,7 +1620,7 @@ export class PodGroupRegistry {
     if (found.kind !== value.kind || found.podId !== id || groupIdForScope(found) !== recordId) throw corrupt();
     return found;
   }
-  async #postState(id, recordId, originalScope, originalPlacement) {
+  async #postState(id, recordId, originalScope, originalPlacement, enrollment) {
     const observed = await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (observed === null) throw unavailableContent();
     if (!exact(observed, ['removed']) || typeof observed.removed !== 'boolean') throw corrupt();
@@ -1629,8 +1632,19 @@ export class PodGroupRegistry {
       throw corrupt();
     }
     const closedAuthor = async () => { const head = await this.#head(author(value.ownerId)); return head !== null && head.state !== 'active'; };
-    if (await closedAuthor()) return { removed: true };
-    try { await this.#assertBoth(value); }
+    try {
+      if (enrollment) {
+        // For a captured Discussions root the trailing author head also
+        // starts the enrolled pair. The pair brackets the Pod bucket, so
+        // this one pass checks both raw references before final retention.
+        await this.#assertActiveHead(enrollment.authorKey, enrollment.part);
+        await this.#checkBucketReference(enrollment.authorKey, enrollment.id, enrollment.part);
+        await this.#confirmMemberEnrollment(enrollment);
+      } else {
+        if (await closedAuthor()) return { removed: true };
+        await this.#assertBoth(value);
+      }
+    }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED' && await closedAuthor()) return { removed: true }; throw error; }
     const after = await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (!exact(after, ['removed']) || typeof after.removed !== 'boolean') throw corrupt();
@@ -1796,8 +1810,8 @@ export class PodGroupRegistry {
     const key = pod(id), options = captureGroupFeed(key, input), page = await this.#feedResponse(key, options);
     return this.#prepareMember(requester, key, 'feed', page.candidates, page.nextCursor, { collection: 'feed' });
   }
-  async #discussionState(id, recordId, originalScope, originalPlacement) {
-    try { return await this.#postState(id, recordId, originalScope, originalPlacement); }
+  async #discussionState(id, recordId, originalScope, originalPlacement, enrollment) {
+    try { return await this.#postState(id, recordId, originalScope, originalPlacement, enrollment); }
     catch (error) { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') return null; throw error; }
   }
   async prepareMemberDiscussions(requester, id, input = {}, preference) {
@@ -1929,7 +1943,7 @@ export class PodGroupRegistry {
       const entries = [];
       const rootCollection = batch.collection === 'feed' || batch.collection === 'discussions';
       const stateOf = (recordId, candidate) => batch.collection === 'discussions'
-        ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement)
+        ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement, candidate?.enrollment)
         : this.#postState(key, recordId, candidate?.scope, candidate?.placement);
       for (const candidate of batch.candidates) {
         const rootCandidate = rootCollection || purpose === 'selected-reply' && (candidate.removed ? candidate.id : candidate.entry.id) === batch.parentId;
@@ -1945,7 +1959,8 @@ export class PodGroupRegistry {
           const confirmEnrollment = ['history', 'feed', 'discussions'].includes(purpose)
             ? () => this.#confirmMemberEnrollment(candidate.enrollment)
             : () => this.#assertBoth(candidate.scope);
-          await confirmEnrollment();
+          // A live Discussions root just confirmed enrollment in stateOf.
+          if (!(purpose === 'discussions' && candidate.enrollment)) await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
             if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
               entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });

@@ -29,6 +29,10 @@ function normalizeScope(input) {
 }
 export const scopePath = (kind, id) => `competitions/${kind === 'pod' ? 'pods' : 'tournaments'}/${id}.json`;
 const directoryPath = 'competitions/directory.json';
+function directoryIdentity(directory, key) {
+  if (directory.closed[key] || !directory.accounts[key]) throw competitionError('You do not have access to this group.', 403, 'COMPETITION_ACCESS');
+  return directory.accounts[key];
+}
 const active = member => member?.status === 'active';
 const POD_CONTENT_ERASE_LIMIT = 20;
 const podDeletionUnavailable = () => competitionError('Pod deletion could not be confirmed. Try again.', 503, 'POD_DELETION_UNAVAILABLE');
@@ -104,9 +108,14 @@ export class Competitions {
       });
       return dir.accounts[key];
     }
+    return directoryIdentity(await this.directory(), key);
+  }
+  // One observation of the shared directory. Scoped identities must continue
+  // through their own lookup and participant-directory paths.
+  async sharedIdentityView() {
+    if (this.identityStore) return null;
     const directory = await this.directory();
-    if (directory.closed[key] || !directory.accounts[key]) throw competitionError('You do not have access to this group.', 403, 'COMPETITION_ACCESS');
-    return directory.accounts[key];
+    return { directory, identity: accountId => directoryIdentity(directory, digest(accountId)) };
   }
 
   async setAlias(identityId, scopeId, participantId, name) {

@@ -79,30 +79,31 @@ export class PodGroupService {
     this.publishRemoval = publishRemoval;
   }
 
-  async #member(accountId, podId, literalOwner, adminOnly = false, readOnly = false) {
+  async #member(accountId, podId, literalOwner, adminOnly = false, readOnly = false, captureDirectory = false) {
     const identityId = await this.competitions.identity(accountId);
     // Canonical readScope can complete existing deleted-Pod directory repair.
     const scope = readOnly ? await this.competitions.observeScope('pod', podId) : await this.competitions.readScope('pod', podId);
     // Scope I/O can outlive closure or replacement of the canonical identity.
-    if (await this.competitions.identity(accountId) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+    const view = captureDirectory ? await this.competitions.sharedIdentityView?.() : null;
+    if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
     const member = this.competitions.member(scope, identityId, { admin: adminOnly || literalOwner !== undefined && literalOwner !== accountId });
-    return { scope, member };
+    return { scope, member, view };
   }
 
-  async #authorIdentity(owner) {
-    try { return await this.competitions.identity(owner); }
+  async #authorIdentity(owner, view) {
+    try { return view ? view.identity(owner) : await this.competitions.identity(owner); }
     catch (error) {
       if (error?.status === 403 && ['COMPETITION_ACCESS', 'IDENTITY_CLOSED'].includes(error.code)) return null;
       throw error;
     }
   }
 
-  async #captureAuthors(owners, requester, { scope, member: viewer }) {
+  async #captureAuthors(owners, requester, { scope, member: viewer, view }) {
     const witnesses = new Map();
     const participants = [];
     const roster = Object.values(scope.members);
     for (const owner of owners) {
-      const identityId = await this.#authorIdentity(owner);
+      const identityId = await this.#authorIdentity(owner, view);
       if (owner === requester && identityId !== viewer.identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       const member = identityId && roster.find(row => row.kind === 'member' && row.identityId === identityId);
       const witness = { identityId: null, participantId: null, label: null };
@@ -114,7 +115,7 @@ export class PodGroupService {
       witnesses.set(owner, witness);
     }
     if (participants.length) {
-      const directory = await this.competitions.participantDirectory(scope, null, participants);
+      const directory = view?.directory ?? await this.competitions.participantDirectory(scope, null, participants);
       for (const witness of witnesses.values()) {
         if (!witness.participantId) continue;
         if (!Object.hasOwn(directory.identities, witness.identityId)) {
@@ -132,14 +133,18 @@ export class PodGroupService {
     return witnesses;
   }
 
-  async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester) {
+  async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester, discussions) {
     const labels = new Map();
     try {
+      // Reacquire after account and membership checks. Never reuse a captured
+      // directory at delivery or for the last requester observation.
+      const foreign = discussions && [...witnesses].some(([owner, witness]) => owner !== requester && witness.identityId !== null);
+      const view = foreign ? await this.competitions.sharedIdentityView?.() : null;
       for (const [owner, witness] of witnesses) {
         const member = scope.members[witness.participantId];
         let label = unavailableAuthor;
         if (witness.identityId !== null) {
-          const identity = owner === requester ? viewer.identityId : await this.#authorIdentity(owner);
+          const identity = owner === requester ? viewer.identityId : await this.#authorIdentity(owner, view);
           if (identity === witness.identityId && member?.kind === 'member'
             && member.identityId === identity && (member.status === 'active' || isFormer(member))) {
             label = witness.label ?? (isFormer(member) ? formerAuthor : unavailableAuthor);
@@ -150,15 +155,24 @@ export class PodGroupService {
     } finally {
       // A foreign lookup can outlast the viewer's membership observation. Check
       // the fixed viewer last, including on an empty page or a failed lookup.
-      if (await this.#authorIdentity(requester) !== viewer.identityId) throw denyRequester();
+      const last = discussions ? await this.competitions.sharedIdentityView?.() : null;
+      if (await this.#authorIdentity(requester, last) !== viewer.identityId) throw denyRequester();
+      // The final viewer observation may also see a retired author. It may
+      // suppress a captured label, never supply a new name or restore one.
+      if (last) for (const [owner, witness] of witnesses) {
+        if (witness.identityId !== null && labels.has(owner)
+          && (await this.#authorIdentity(owner, last) !== witness.identityId || !Object.hasOwn(last.directory.identities, witness.identityId))) {
+          labels.set(owner, unavailableAuthor);
+        }
+      }
     }
     return labels;
   }
 
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     let viewerIdentity;
-    const observe = controls.observe ?? (async current => {
-      const checked = await this.#member(current, podId, undefined, false, controls.readOnly === true);
+    const observe = controls.observe ?? (async (current, captureDirectory = false) => {
+      const checked = await this.#member(current, podId, undefined, false, controls.readOnly === true, captureDirectory);
       viewerIdentity ??= checked.member.identityId;
       if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       return checked;
@@ -176,7 +190,7 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        const membership = await observe(current);
+        const membership = await observe(current, purpose === 'discussions');
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,
@@ -204,7 +218,7 @@ export class PodGroupService {
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester), controls.parentId, controls.liveBinding); }
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, purpose === 'discussions'), controls.parentId, controls.liveBinding); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.

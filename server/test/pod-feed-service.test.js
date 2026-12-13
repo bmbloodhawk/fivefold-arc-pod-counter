@@ -148,6 +148,112 @@ for (const kind of ['message', 'meetup']) test(`Discussions admits a captured ${
   assert.equal(admissionStateReads, 0); assert.ok(deliveryStateReads >= 2); assert.equal(result.data.nextCursor, null);
 });
 
+test('Discussions bounds a foreign message open without reloading author or Pod registrations', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',
+    createRequestId: 'discussions_read_count', content: { text: 'First' } });
+  f.store.pages.length = 0;
+  const paths = [], read = f.store.read.bind(f.store);
+  f.store.read = path => { paths.push(path); return read(path); };
+  const result = await f.service.openDiscussions('carol', { podId, limit: 1 });
+  assert.equal(result.data.entries[0].author.label, 'Alice');
+  const counts = prefix => paths.filter(path => path.startsWith(prefix)).length;
+  assert.ok(counts('pod-group-registry-v1/') <= 24, 'duplicate registry reads');
+  assert.ok(counts('competitions/directory.json') <= 8, 'duplicate directory reads');
+  assert.ok(paths.length + f.store.pages.length <= 56, 'opening read budget');
+});
+
+test('Discussions confirms all authors together and keeps unavailable names private', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  for (const [i, subject] of ['alice', 'bob', 'carol', 'alice'].entries()) {
+    await f.post(subject, 'discussions_shared_' + i); f.tick();
+  }
+  const read = f.store.read.bind(f.store);
+  let directories = 0;
+  f.store.read = path => { if (path === 'competitions/directory.json') directories++; return read(path); };
+  const open = () => f.service.openDiscussions('carol', { podId, limit: 4 });
+  const labels = async () => (await open()).data.entries.map(entry => entry.author.label);
+  assert.deepEqual(await labels(), ['Alice', 'Carol', 'Bob', 'Alice']);
+  assert.ok(directories <= 8, 'directory reads grew with author count');
+  const bob = await f.competitions.identity(f.accounts.bob);
+  const dir = f.store.values.get('competitions/directory.json');
+  delete dir.identities[bob];
+  assert.deepEqual(await labels(), ['Alice', 'Carol', 'Pod member unavailable', 'Alice']);
+  const alice = await f.competitions.identity(f.accounts.alice);
+  delete dir.accounts[dir.identities[alice].accountKey];
+  assert.deepEqual(await labels(), ['Pod member unavailable', 'Carol', 'Pod member unavailable', 'Pod member unavailable']);
+});
+
+for (const retiring of ['alice', 'bob']) test('Discussions hides a retired ' + retiring + ' alias during shared confirmation', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post('bob', 'discussions_older'); f.tick(); await f.post();
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  let final = false;
+  f.registry.finalizeMemberResponse = (...args) => { final = true; return finalize(...args); };
+  const held = holdOnce(f.store, 'read', path => final && path === 'competitions/directory.json', true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.openDiscussions('carol', { podId, limit: 2 });
+  await Promise.race([held.entered, pending.then(() => assert.fail('missing final directory read'))]);
+  await f.competitions.eraseAccount(f.accounts[retiring]);
+  held.release();
+  const entries = (await pending).data.entries;
+  assert.deepEqual(entries.map(entry => entry.author.label), retiring === 'alice'
+    ? ['Pod member unavailable', 'Bob'] : ['Alice', 'Pod member unavailable']);
+});
+
+for (const fail of [false, true]) test('Discussions checks the requester after final foreign lookup' + (fail ? ' failure' : ''), async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post();
+  const viewer = await f.competitions.identity(f.accounts.carol);
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry), read = f.store.read.bind(f.store);
+  let final = false, changed = false;
+  f.registry.finalizeMemberResponse = (...args) => { final = true; return finalize(...args); };
+  f.store.read = async path => {
+    const value = await read(path);
+    if (final && !changed && path === 'competitions/directory.json') {
+      changed = true;
+      const dir = f.store.values.get(path);
+      dir.closed[dir.identities[viewer].accountKey] = true;
+      if (fail) throw new Error('PRIVATE_FOREIGN_LOOKUP');
+    }
+    return value;
+  };
+  await assert.rejects(f.service.openDiscussions('carol', { podId }), denied);
+  assert.ok(changed);
+});
+
+for (const loss of ['author', 'Pod', 'message']) test('Discussions confirms ' + loss + ' retention after the last status read', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id, request = 'discussions_delivery_loss';
+  const { data: { entry } } = await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',
+    createRequestId: request, content: { text: 'PRIVATE_LATE_LOSS' } });
+  await f.comment('bob', entry.id, 'discussions_delivery_reply');
+  let stateReads = 0;
+  const held = holdOnce(f.store, 'read', path => path.endsWith('/state.json') && ++stateReads === 2, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.openDiscussions('carol', { podId, limit: 1 });
+  await Promise.race([held.entered, pending.then(() => assert.fail('missing final status read'))]);
+  if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+  if (loss === 'Pod') await f.registry.closePod(podId);
+  if (loss === 'message') await f.point.erase(f.scope('alice', request, 'message'));
+  held.release();
+  if (loss === 'Pod') await assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' });
+  else assert.deepEqual((await pending).data.entries, [{ id: entry.id, kind: 'message', removed: true }]);
+});
+
+test('Discussions still validates the actual author registration at delivery', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post();
+  const prepare = f.registry.prepareMemberDiscussions.bind(f.registry);
+  f.registry.prepareMemberDiscussions = async (...args) => {
+    const handle = await prepare(...args);
+    const path = [...f.store.values.keys()].find(key => key.includes('/author_') && key.includes('/buckets/'));
+    assert.ok(path);
+    f.store.values.set(path, { private: 'PRIVATE_INVALID_AUTHOR' });
+    return handle;
+  };
+  await assert.rejects(f.service.openDiscussions('carol', { podId }), safeStatus(503));
+});
+
 for (const count of [1, 2]) test('Discussions pairs only enrolled heads and brackets every bucket for ' + count + ' roots', async () => {
   const f = await fixture(), read = f.store.read.bind(f.store);
   if (count === 2) { await f.post('bob', 'other_post_0001'); f.tick(); }
