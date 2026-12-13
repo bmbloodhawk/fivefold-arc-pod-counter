@@ -8,6 +8,29 @@ import { PodGroupService } from '../server/src/pod-group-service.js';
 import { podGroupRoute } from '../server/src/pod-group-http.js';
 import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
 
+test('Discussions can request the first readable row without changing the history body for older servers', async () => {
+  const lease = Object.freeze({ status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: Object.freeze({}),
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
+  const podId = 'pod_fixture', calls = [];
+  const cursor = 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc', key: 'i_0000000000001000_message_' + 'a'.repeat(64) })).toString('base64url');
+  const group = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'fixture', fetchImpl: async (url, options) => {
+      calls.push(options);
+      const entries = url.endsWith('/open') ? [] : ['b', 'c', 'd'].map(letter => ({ id: 'message_' + letter.repeat(64), kind: 'message', removed: true }));
+      return Response.json({ targetAccountId: lease.targetAccountId, data: { podId, entries, nextCursor: entries.length ? null : cursor } });
+    } });
+  const view = group.open(podId, { limit: 1 });
+  await view.opened;
+  const page = { limit: 3, direction: 'desc', cursor };
+  const result = await view.history({ ...page, firstReadable: true });
+  assert.equal(result.data.entries.length, 3);
+  await view.history(page);
+  assert.deepEqual(calls.map(call => call.headers['x-pod-first-readable']), [undefined, '1', undefined]);
+  assert.equal(calls[1].body, calls[2].body);
+  assert.deepEqual(JSON.parse(calls[1].body), { targetAccountId: lease.targetAccountId, cursor, limit: 3 });
+  view.close();
+});
+
 test('private challenge reply keeps its exact uncertain attempt across a rate-denied retry', async () => {
   const lease = Object.freeze({ status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: Object.freeze({}),
     hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });

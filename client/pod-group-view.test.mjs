@@ -1409,8 +1409,8 @@ for (const first of ['empty', 'removed', 'current']) test('Discussions first rea
   const view = f.mount({ discussions: true });
   await view.ready;
   await f.fill();
-  assert.deepEqual(f.calls.history.map(([{ cursor, limit }]) => [cursor, limit]),
-    [['second', first === 'current' ? HISTORY_BATCH_SIZE : 1], ['third', HISTORY_BATCH_SIZE]]);
+  assert.deepEqual(f.calls.history.map(([{ cursor, limit, firstReadable }]) => [cursor, limit, firstReadable]),
+    [['second', HISTORY_BATCH_SIZE, first === 'current' ? undefined : true], ['third', HISTORY_BATCH_SIZE, undefined]]);
   assert.match(f.root.textContent, /Earlier.*Oldest/);
   if (first === 'removed') {
     assert.doesNotMatch(f.root.textContent, /Newest/);
@@ -1419,7 +1419,7 @@ for (const first of ['empty', 'removed', 'current']) test('Discussions first rea
   view.close();
 });
 
-test('Discussions only takes a single-row follow-up on opening, even through a run of removals', async () => {
+test('Discussions keeps its full automatic history window through a run of removals', async () => {
   const marker = letter => ({ id: viewId('message', letter), kind: 'message', removed: true });
   const f = bufferedMessagesFixture([marker('a')], { nextCursor: 'second', rowHeight: 20 });
   let remaining = [...'bcdefghijklmn'];
@@ -1431,7 +1431,8 @@ test('Discussions only takes a single-row follow-up on opening, even through a r
   await view.ready;
   await f.fill();
   const sizes = () => f.calls.history.map(([{ limit }]) => limit);
-  assert.deepEqual(sizes(), [1, 3, 3, 3]);
+  assert.deepEqual(sizes(), [3, 3, 3, 3]);
+  assert.deepEqual(f.calls.history.map(([page]) => page.firstReadable), [true, undefined, undefined, undefined]);
   assert.equal(viewButton(f.root, 'Continue to older posts').hidden, false);
   viewButton(f.root, 'Refresh').click();
   await settleView();
@@ -1439,6 +1440,7 @@ test('Discussions only takes a single-row follow-up on opening, even through a r
   await settleView();
   assert.deepEqual(sizes().slice(-2), [3, 3]);
   assert.equal(f.calls.history.at(-1)[0].cursor, 'd');
+  assert.equal(f.calls.history.at(-1)[0].firstReadable, undefined);
   view.close();
 });
 

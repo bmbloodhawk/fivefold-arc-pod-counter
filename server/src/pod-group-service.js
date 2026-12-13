@@ -523,15 +523,15 @@ export class PodGroupService {
   async openFeed(subject, input) { return this.#feed(subject, undefined, input, true); }
   async feed(subject, target, input) { return this.#feed(subject, target, input, false); }
   async comments(subject, target, input) { return this.#feed(subject, target, input, false, true); }
-  async #discussions(subject, target, input, capture) {
+  async #discussions(subject, target, input, capture, preference) {
     fields(input, ['podId'], capture ? ['limit'] : ['limit', 'cursor']);
     const { podId, ...page } = input, options = captureGroupDiscussions(podId, page);
-    return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options),
+    return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options, preference),
       (saved, accountId, admin) => ({ podId, entries: saved.entries.map(entry => entry.removed === true
         ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: saved.nextCursor }));
   }
   async openDiscussions(subject, input) { return this.#discussions(subject, undefined, input, true); }
-  async discussions(subject, target, input) { return this.#discussions(subject, target, input, false); }
+  async discussions(subject, target, input, preference) { return this.#discussions(subject, target, input, false, preference); }
 
   async #runReport(subject, target, podId, adminOnly, operation, prepare = data => data, confirm = data => data) {
     let viewer;

@@ -529,9 +529,9 @@ export class PodGroupStore {
     const after = await this.#feedCandidates(podId, parentId, { limit: 4, cursor: feedCursor(podId, parentId, selected.placement.key) });
     return { candidates: [{ scope: selected.scope, entry: selected.entry }, ...after.candidates], nextCursor: after.nextCursor };
   }
-  static readMemberDiscussionPage(point, podId, input) { return point.#discussionCandidates(podId, input); }
+  static readMemberDiscussionPage(point, podId, input, preference) { return point.#discussionCandidates(podId, input, preference); }
   async discussionCandidates(podId, input = {}) { return this.#discussionCandidates(podId, input); }
-  async #discussionCandidates(podId, input) {
+  async #discussionCandidates(podId, input, { firstReadable = false } = {}) {
     const options = discussionPage(podId, input), sources = [`${root(podId)}/entries.json`, `${indexRoot(podId)}.json`];
     const pages = await io(() => Promise.all(sources.map(async path => structuredClone(await this.store.page(path, options)))));
     const rows = [];
@@ -550,7 +550,12 @@ export class PodGroupStore {
     rows.sort((left, right) => left.key < right.key ? 1 : left.key > right.key ? -1 : 0);
     const selected = rows.slice(0, options.limit), more = rows.length > options.limit || pages.some(page => page.nextCursor !== null);
     const candidates = [];
-    for (const item of selected) {
+    for (const [index, item] of selected.entries()) {
+      // After an empty opener, defer the untouched suffix once a body is ready
+      // for normal admission. Removed roots and skipped slots still count.
+      if (firstReadable && candidates.at(-1)?.entry) {
+        return { candidates, nextCursor: discussionCursor(podId, selected[index - 1].key) };
+      }
       const { id } = item.ordered, kind = id.startsWith('plan_') ? 'meetup' : id.slice(0, id.indexOf('_'));
       if (item.source && (!exact(item.value, ['schemaVersion', 'id']) || item.value.schemaVersion !== 1 || item.value.id !== id)) throw corrupt();
       if (!item.source) {

@@ -1,4 +1,4 @@
-import { watchOlderBoundary, HISTORY_OPEN_SIZE, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
+import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
 import { createPodReplies } from './pod-replies-view.mjs?v=4';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
@@ -1068,7 +1068,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       return item?.isConnected && rect && Number.isFinite(rect.bottom) && rect.bottom <= viewport.top;
     });
   }
-  async function load(mode) {
+  async function load(mode, buffer = false) {
     if (!live() || physicalRead || reading || repliesReading() || action || mode !== 'latest' && uncertain) return false;
     if ((mode === 'continue' || mode === 'newer') && (edit || invitation || seating || [...replies.values()].some(thread => thread.protected))) {
       status.textContent = 'Finish or discard your edit and close the invitation before changing history windows.'; return false;
@@ -1083,10 +1083,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     else status.textContent = 'Loading messages…';
     try {
       // A deleted newest item can leave the opener with no readable content.
-      // Give the next row the opening priority once, then resume regular batches.
-      const firstGap = discussions && mode === 'older' && physicalPages.length === 1 && physicalPages[0].opening && !selectedEntryOnly
+      // Keep the normal bounded window but let the server defer rows after the first body.
+      const firstGap = buffer && discussions && physicalPages.length === 1 && physicalPages[0].opening && !selectedEntryOnly
         && !entries.some(row => !row.removed) && !recent.some(row => !row.removed);
-      const result = await handle.history({ limit: firstGap ? HISTORY_OPEN_SIZE : HISTORY_BATCH_SIZE, direction: 'desc', cursor });
+      const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor, ...(firstGap ? { firstReadable: true } : {}) });
       if (!live() || token.epoch !== uiEpoch) return false;
       const values = retainedPage(result.data.entries);
       if (mode !== 'older' && [...replies].some(([id, thread]) => thread.protected && !result.data.entries.some(row => row.id === id))) {
@@ -1453,7 +1453,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     ...[...forms].map(model => model.form));
   stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
     canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !planChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
-    load: () => load('older') });
+    load: () => load('older', true) });
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);
   if (win?.MutationObserver) {

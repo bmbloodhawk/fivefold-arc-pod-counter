@@ -561,8 +561,12 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
   let value;
   try {
-    value = route.operation === 'open' ? await handler[route.serviceMethod](subject, captured.input)
-      : await handler[route.serviceMethod](subject, captured.target, captured.input);
+    if (route === discussionHistory && captured.input.cursor && captured.input.limit === 3 && req.headers['x-pod-first-readable'] === '1') {
+      value = await handler.discussions(subject, captured.target, captured.input, { firstReadable: true });
+    } else {
+      value = route.operation === 'open' ? await handler[route.serviceMethod](subject, captured.input)
+        : await handler[route.serviceMethod](subject, captured.target, captured.input);
+    }
   } catch (cause) {
     if (route === reportOpen && failureField(cause, 'code') === 'GROUP_CONTENT_CONFLICT') {
       return error(409, 'GROUP_CONTENT_CONFLICT', 'The source changed during review. Open the report again.');

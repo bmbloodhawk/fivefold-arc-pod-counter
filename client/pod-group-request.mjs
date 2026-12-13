@@ -476,12 +476,13 @@ function captureDiscussions(podId, target, operation, identifier, input) {
       method: 'POST', body: JSON.stringify({ targetAccountId: target, ...payload }) };
   }
   if (operation === 'open' || operation === 'history') {
-    if (!podKey(podId) || !fields(input, [], operation === 'open' ? ['limit'] : ['limit', 'cursor', 'direction'])
+    if (!podKey(podId) || !fields(input, [], operation === 'open' ? ['limit'] : ['limit', 'cursor', 'direction', 'firstReadable'])
+      || Object.hasOwn(input, 'firstReadable') && (input.firstReadable !== true || !input.cursor || input.limit !== 3)
       || Object.hasOwn(input, 'direction') && input.direction !== 'desc' || Object.values(input).includes(undefined)
       || !Number.isInteger(input.limit ?? 20) || (input.limit ?? 20) < 1 || (input.limit ?? 20) > 20
       || !discussionCursor(input.cursor ?? null, podId)) throw invalid();
-    const { direction, ...payload } = input;
-    return { family: 'discussions', operation, payload, path: '/api/competitions/pods/' + podId + '/discussions/' + operation,
+    const { direction, firstReadable, ...payload } = input;
+    return { family: 'discussions', operation, payload, firstReadable, path: '/api/competitions/pods/' + podId + '/discussions/' + operation,
       method: 'POST', body: JSON.stringify(operation === 'open' ? payload : { targetAccountId: target, ...payload }) };
   }
   const feed = ['comments', 'createComment', 'editComment', 'removeComment'].includes(operation)
@@ -661,6 +662,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
       }
       const options = { method: call.method, cache: 'no-store', mode: 'same-origin', credentials: 'omit', redirect: 'error',
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-pod-story-representation': '3' }, body: call.body };
+      if (call.firstReadable) options.headers['x-pod-first-readable'] = '1';
       requireCurrent(state);
       dispatched = true;
       const response = await fetchImpl(call.path, options);

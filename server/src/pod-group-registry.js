@@ -1800,12 +1800,12 @@ export class PodGroupRegistry {
     try { return await this.#postState(id, recordId, originalScope, originalPlacement); }
     catch (error) { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') return null; throw error; }
   }
-  async prepareMemberDiscussions(requester, id, input = {}) {
+  async prepareMemberDiscussions(requester, id, input = {}, preference) {
     if (!ownerId(requester)) throw invalid();
     const key = pod(id), options = captureGroupDiscussions(key, input); await this.#available(key);
     let ready = [], nextCursor;
     try {
-      const page = await readMemberDiscussionPage(this.#point, key, options); nextCursor = page.nextCursor;
+      const page = await readMemberDiscussionPage(this.#point, key, options, preference); nextCursor = page.nextCursor;
       captureGroupDiscussions(key, { ...options, cursor: nextCursor });
       for (const candidate of page.candidates) {
         const recordId = candidate.entry?.id ?? candidate.id;

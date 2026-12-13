@@ -5,6 +5,7 @@ import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
 import { PodGroupService } from '../src/pod-group-service.js';
+import { podGroupRoute } from '../src/pod-group-http.js';
 import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
 
 class FeedMemoryStore extends MemoryAccountHistoryStore {
@@ -68,6 +69,46 @@ async function fixture() {
     comments: (subject, parentId, options = {}) => service.comments(subject, accounts[subject], { podId: pod.id, parentId, ...options }),
     leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
 }
+
+for (const gap of ['removed with replies', 'removed', 'staged']) test('First readable Discussions history preserves the physical cursor after ' + gap, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = async request => (await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',
+    createRequestId: request, content: { text: request } })).data.entry;
+  const oldest = await message('earliest_message');
+  f.tick(); const post = (await f.post('bob', 'first_visible_post')).data.entry;
+  f.tick(); let marker;
+  if (gap === 'staged') await f.point.stage(f.scope('alice', 'unpublished_message', 'message'), { text: 'PRIVATE GAP' });
+  else {
+    const removed = await message('removed_message');
+    if (gap === 'removed with replies') await f.comment('carol', removed.id);
+    marker = { id: removed.id, kind: 'message', removed: true };
+    await f.service.remove('alice', f.accounts.alice, { podId, id: removed.id });
+  }
+  f.tick(); await message('newest_message');
+  const cursor = (await f.service.openDiscussions('carol', { podId, limit: 1 })).data.nextCursor;
+  const read = async (position, hint, viewer = 'carol') => {
+    const req = { method: 'POST', url: '/api/competitions/pods/' + podId + '/discussions/history',
+      headers: { 'content-type': 'application/json', ...(hint ? { 'x-pod-first-readable': hint } : {}) } };
+    return podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true, service: f.service,
+      verifySubject: async () => viewer, admit: async () => true,
+      readBody: async () => ({ targetAccountId: f.accounts[viewer], limit: 3, cursor: position }) });
+  };
+  const normal = await read(cursor);
+  assert.equal(normal.status, 200);
+  assert.equal(normal.data.data.nextCursor, null);
+  assert.deepEqual((await read(cursor, 'other')).data, normal.data);
+  const result = await read(cursor, '1');
+  assert.equal(result.status, 200);
+  const first = result.data.data;
+  assert.deepEqual(first.entries.map(row => row.id), marker ? [marker.id, post.id] : [post.id]);
+  if (marker) assert.deepEqual(first.entries[0], marker);
+  assert.ok(first.nextCursor && first.nextCursor !== cursor);
+  const last = (await read(first.nextCursor)).data.data;
+  assert.deepEqual(last.entries.map(row => row.id), [oldest.id]);
+  assert.equal(last.nextCursor, null);
+  assert.deepEqual([...first.entries, ...last.entries], normal.data.data.entries);
+  assert.equal((await read(cursor, '1', 'stranger')).status, 403);
+});
 
 test('Discussions combines literal root IDs and author-owned replies to legacy roots', async () => {
   const f = await fixture();
