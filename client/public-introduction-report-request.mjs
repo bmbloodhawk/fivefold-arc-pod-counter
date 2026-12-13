@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=3';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=5';
 import { validateComePlayCard } from './public-come-play-request.mjs?v=11';
 
 export const introductionReportReasons = Object.freeze({ spam: 'Spam', harassment: 'Harassment', other: 'Something else' });
@@ -51,6 +51,7 @@ function createReportRequest(options, kind) {
       : ['INTRODUCTION_REPORT', 'introduction', 'introduction-reports', 'introductionId', introductionId, introductionReportId];
   const messages = { AUTH: 'Sign in to use ' + content + ' reports.', STALE: 'Your account changed. Reopen the report.',
     BUSY: 'Finish or retry the current action first.', INPUT: 'Check the report and try again.',
+    LIMIT: 'Report limit reached. This report was not submitted.',
     CONFLICT: 'The ' + content + ' or report changed. Refresh before retrying.',
     UNKNOWN: 'The action may have worked. Retry the same action to check.',
     UNAVAILABLE: 'This ' + content + ' report is unavailable.' };

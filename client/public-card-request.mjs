@@ -56,6 +56,7 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
           close(state);
           throw fail(errorCode === 'ACCOUNT_AUTH_REQUIRED' ? 'AUTH' : 'STALE');
         }
+        if (call.operation === 'submit' && response.status === 409 && errorCode === code('LIMIT') && messages.LIMIT) throw fail('LIMIT', response.status);
         throw fail(response.status === 409 ? 'CONFLICT' : 'UNAVAILABLE', response.status);
       }
       if (response.status !== 200) throw fail('UNAVAILABLE');
