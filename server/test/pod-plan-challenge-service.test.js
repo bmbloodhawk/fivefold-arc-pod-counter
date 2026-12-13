@@ -217,6 +217,33 @@ test('invited attendance shares member capacity and deduplicates a later member,
   assert.equal((await a.state('alice')).occupied, 0);
 });
 
+test('withdrawal reflects an invitation closed during the final attendance check', async () => {
+  const f = await fixture(), a = attendance(f), guest = f.accounts.outsider;
+  const inviteId = 'meetup_invite_' + 'c'.repeat(64), path = 'external-attendance-invites-v1/' + inviteId + '.json';
+  const invitation = { accountId: guest, hostAccountId: f.accounts.alice, podId: f.pod.id, planId: f.plan.id, active: true };
+  const external = createExternalAttendance({ appEnv: 'test', enabled: true, accountHistory: f.history, competitions: f.competitions,
+    registry: f.registry, manifest: { accounts: [{ providerSubject: 'outsider', accountId: guest }] } });
+  const change = async (operation, expectedVersion) => (await external.handle('outsider', guest, {
+    inviteId, operation, expectedVersion, termsRevision: 1, requestId: 'late_invitation_' + operation }, true)).data;
+  await f.store.write(path, invitation);
+  await a.change('alice', 'configure', 0, 0, { capacity: 1, logistics: 'Private room' });
+  const groups = new PodGroupService({ accountHistory: f.history, competitions: f.competitions, registry: f.registry, externalAttendanceEnabled: true });
+  const host = { podId: f.pod.id, planId: f.plan.id, externalAttendance: true };
+  await change('request', 0);
+  const [row] = (await groups.attendanceState('alice', f.accounts.alice, host)).data.requests;
+  await groups.changeAttendance('alice', f.accounts.alice, { ...host, operation: 'confirm', termsRevision: 1,
+    expectedVersion: row.version, externalId: row.externalId, requestId: 'late_invitation_confirm' });
+  const confirm = f.registry.confirmPlanAttendance.bind(f.registry);
+  f.registry.confirmPlanAttendance = async (...args) => {
+    await f.store.write(path, { ...invitation, active: false });
+    return confirm(...args);
+  };
+  const withdrawn = await change('withdraw', 2);
+  assert.deepEqual(withdrawn, { status: 'withdraw-only', meetup: null, logistics: null, termsRevision: 1,
+    seat: { state: 'withdrawn', version: 3 } });
+  assert.deepEqual(await change('withdraw', 2), withdrawn);
+});
+
 test('a new meetup remembers its first host enrollment before seat settings exist', async () => {
   const f = await fixture(), a = attendance(f), bob = (await f.member('bob')).id;
   assert.equal((await a.state('bob')).status, 'unconfigured');

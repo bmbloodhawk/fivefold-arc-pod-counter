@@ -92,10 +92,14 @@ class ExternalAttendance {
         : currentInvite(grant) || !publicSeat && !id.startsWith('come_play_')
           && change?.operation !== 'request' && (retainedSeat(seat) || fixture && withdrawing);
       if (!permits(invite, before)) throw missing();
+      let withdrawOnly = recover;
       const matches = async ({ version, hostId, hostIdentity }, seat) => {
         const grant = await this.#invite(id, owner);
         if (!isDeepStrictEqual({ ...grant, active: invite.active }, invite)) throw missing();
         if (!permits(grant, seat)) throw missing();
+        // A declined invitation keeps a confirmed seat, but cannot start a
+        // new request. The decline can arrive during the final recheck.
+        if (change?.operation === 'withdraw' && !currentInvite(grant)) withdrawOnly = true;
         const current = await this.#observe(found, invite, owner);
         return version === current.version && hostId === current.hostId && hostIdentity === current.hostIdentity;
       };
@@ -109,13 +113,15 @@ class ExternalAttendance {
       const { projection, revision } = state;
       if (revision !== found.entry.revision || projection.status === 'closed' || projection.isHost) throw conflict();
       if (recover && (state.inviteId !== storedInvite || !(change ? projection.mySeat?.state === 'withdrawn' : recoverable(projection.mySeat)))) throw conflict();
-      const { title, startsAt, timeZone } = found.entry.content;
-      return { data: { meetup: recover ? null : { title, startsAt, timeZone, revision }, status: recover ? 'withdraw-only' : projection.status,
-        termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: recover ? null : projection.logistics },
-      release: () => this.registry.confirmPlanAttendance(found, state, () => matches(authority, change?.operation === 'withdraw' ? before : projection.mySeat)) };
+      return { release: async () => {
+        const seat = change?.operation === 'withdraw' ? before : projection.mySeat;
+        if (!await this.registry.confirmPlanAttendance(found, state, () => matches(authority, seat))) throw conflict();
+        const { title, startsAt, timeZone } = found.entry.content;
+        return { meetup: withdrawOnly ? null : { title, startsAt, timeZone, revision }, status: withdrawOnly ? 'withdraw-only' : projection.status,
+          termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: withdrawOnly ? null : projection.logistics };
+      } };
     });
-    if (!await result.data.release()) throw conflict();
-    return { targetAccountId: result.accountId, data: result.data.data };
+    return { targetAccountId: result.accountId, data: await result.data.release() };
   }
 }
 

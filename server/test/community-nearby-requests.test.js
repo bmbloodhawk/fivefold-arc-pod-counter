@@ -476,8 +476,13 @@ test('personal and Pod-host invitations to individual guests share capacity and 
     assert.equal(declined.canCheckGameSeats, true);
     if (state[index].seat.state === 'confirmed') {
       assert.equal(success(await guest('open', subject, request.id)).logistics, logistics);
-      success(await guest('change', subject, request.id, { operation: 'withdraw', termsRevision: state[index].termsRevision,
-        expectedVersion: state[index].seat.version, requestId: 'bridge_withdraw_' + subject }));
+      const exit = { operation: 'withdraw', termsRevision: state[index].termsRevision,
+        expectedVersion: state[index].seat.version, requestId: 'bridge_withdraw_' + subject };
+      const withdrawn = success(await guest('change', subject, request.id, exit));
+      assert.deepEqual(withdrawn, { status: 'withdraw-only', meetup: null, logistics: null,
+        termsRevision: exit.termsRevision, seat: { state: 'withdrawn', version: exit.expectedVersion + 1 } });
+      assert.deepEqual(success(await guest('change', subject, request.id, exit)), withdrawn);
+      assert.equal((await guest('open', subject, request.id)).status, 404);
     } else {
       waiting = { subject, id: request.id };
       assert.deepEqual(success(await guest('open', subject, request.id)), { status: 'withdraw-only',
@@ -533,6 +538,15 @@ test('personal and Pod-host invitations to individual guests share capacity and 
   const live = success(await host('state', {}));
   assert.equal(live.occupied, 0);
   assert.deepEqual(live.requests, [{ externalId: second.externalId, version: pending.seat.version }]);
+  const available = success(await guest('change', waiting.subject, sent.id, { operation: 'withdraw', termsRevision: pending.termsRevision,
+    expectedVersion: pending.seat.version, requestId: 'bridge_exit_active' }));
+  assert.equal(available.status, 'open');
+  assert.equal(available.seat.state, 'withdrawn');
+  assert.equal(available.logistics, null);
+  const again = success(await guest('change', waiting.subject, sent.id, { operation: 'request', termsRevision: available.termsRevision,
+    expectedVersion: available.seat.version, requestId: 'bridge_request_again' }));
+  assert.equal(again.seat.state, 'requested');
+  assert.equal(again.logistics, null);
 });
 
 test('mounted block from a player card works before first contact and retries a lost acknowledgement without another write', async t => {
