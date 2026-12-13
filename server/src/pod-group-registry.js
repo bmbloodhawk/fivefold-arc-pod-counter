@@ -34,6 +34,7 @@ import { nearbyRequestKind, nearbyRequestId, captureNearbyRequestReference, near
 import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, privateFollowReferences,
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
 import { PublicComePlay, comePlayId, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
+import { createComePlayReportRepository } from './public-come-play-report-service.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -410,7 +411,7 @@ export class PodGroupRegistry {
   #removalBatches = new WeakMap();
   #participationResults = new WeakMap();
   #participationBatches = new WeakMap();
-  constructor({ store, now = Date.now } = {}) {
+  constructor({ store, reportStore = store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function') {
       throw new TypeError('Group registry requires conditional storage and bounded pages.');
     }
@@ -419,6 +420,7 @@ export class PodGroupRegistry {
     this.#podListings = new PodPublicListings({ store });
     this.#nearbyRequests = new NearbyRequests({ store });
     this.#comePlay = new PublicComePlay(store);
+    this.comePlayReports = createComePlayReportRepository(reportStore, this);
   }
   async #change(path, change, check) {
     let expected;
@@ -2496,9 +2498,13 @@ export class PodGroupRegistry {
           if (!result.erased) return { erased: false };
         } else {
           const acknowledgement = await io(async () => {
-            if (value.kind === publicComePlayKind) return this.#comePlay.erase(value);
+            if (value.kind === publicComePlayKind) {
+              const erased = await this.#comePlay.erase(value);
+              if (!await this.comePlayReports.eraseSource(value.ownerId, digest(comePlayIdFor(value)))) return { erased: false };
+              return erased;
+            }
             if (value.kind === podListingKind) {
-              await new NearbyPodReports(this.store).eraseListingTenure(value);
+              if (!await new NearbyPodReports(this.store).eraseListingTenure(value)) return { erased: false };
               return this.#podListings.erase(value);
             }
             if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);
@@ -2541,6 +2547,7 @@ export class PodGroupRegistry {
             }
             return value.kind === 'plan-participation' ? this.#point.erasePlanParticipant(value) : this.#point.erase(value);
           });
+          if ([publicComePlayKind, podListingKind].includes(value.kind) && isDeepStrictEqual(acknowledgement, { erased: false })) return acknowledgement;
           if (!exact(acknowledgement, ['erased']) || acknowledgement.erased !== true) throw corrupt();
         }
       }

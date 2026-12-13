@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
+import { scopePath } from './competitions.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { createBoundedPublicReportRepository, reportDecisionKey } from './public-introduction-reports.js';
 import { comePlayAccount, comePlayHiddenBy, comePlayId, comePlayReportId, comePlayRevision, comePlayShape as exact } from './public-come-play.js';
@@ -14,10 +15,19 @@ const reportExport = (reportId, point) => ({ reportId, comePlayId: point.comePla
   reason: point.reason, submittedAt: point.submittedAt, state: point.state === 'hiding' ? 'open' : point.state });
 const ComePlayReportRepository = createBoundedPublicReportRepository({
   base: 'account-history/come-play-report', scope: 'public-come-play', sourceField: 'comePlayId',
-  idFor: reportIdFor, validId: comePlayReportId, validSource: comePlayId, fail,
+  idFor: reportIdFor, validId: comePlayReportId, validSource: comePlayId, fail, sourceKey: digest,
 });
 export const createComePlayReportRepository = (store, registry) => new ComePlayReportRepository(store, (point, reportId) =>
-  registry.settlePublicComePlayReport(point.comePlayId, point.authorId, reportId, point.publicationRevision, point.pendingHide));
+  registry.settlePublicComePlayReport(point.comePlayId, point.authorId, reportId, point.publicationRevision, point.pendingHide),
+  async (point, id) => comePlayHiddenBy(await registry.readPublicComePlay(point.comePlayId), id, point.publicationRevision),
+  async point => {
+    const card = await registry.readPublicComePlay(point.comePlayId);
+    if (!card || card.state === 'closed') return false;
+    const path = scopePath('pod', card.reference.podId).slice(0, -5);
+    const deleted = await registry.store.read(path + '/deleted.json');
+    if (deleted !== null && typeof deleted !== 'boolean') throw fail('STORAGE');
+    return deleted !== true;
+  });
 
 function captureSubmission(input) {
   if (!exact(input, ['comePlayId', 'publicationRevision', 'reason', 'requestId']) || !comePlayId(input.comePlayId)
@@ -110,7 +120,7 @@ class ComePlayReports {
         try { await verifySource(); }
         catch (cause) { if (!retained && [404, 409].includes(cause?.status)) throw fail('SOURCE_CHANGED', 409); throw cause; }
       };
-      try { point = await this.reports.create(reportId, point, () => check(false)); }
+      try { point = await this.reports.create(reportId, point, () => check(false), verifySource); }
       catch (cause) { if (cause?.code === 'COME_PLAY_REPORT_SOURCE_CHANGED') throw conflict(); throw cause; }
       return { data: { report: { reportId } }, release: () => check(true) };
     }, true);

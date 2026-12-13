@@ -53,7 +53,7 @@ const podPrivacyRequired = appEnv === 'staging' && (communityUpdatesEnabled
   || ['on', 'read'].includes(podToPlayerConfiguration.podToPlayerMode)
   || [podConversationMode, podFeedMode].some(mode => ['privacy', 'on'].includes(mode)));
 const podRegistry = podPrivacyRequired && typeof competitionPrivacyStore?.page === 'function'
-  ? new PodGroupRegistry({ store: competitionPrivacyStore }) : null;
+  ? new PodGroupRegistry({ store: competitionPrivacyStore, reportStore: accountHistory.store }) : null;
 const trackerSetups = podRegistry ? new TrackerSetupStore({
   store: accountHistoryStoreForEnvironment(ledger, appEnv),
   // This server only wires terminal tracker cleanup. Ordinary setup access is not mounted.

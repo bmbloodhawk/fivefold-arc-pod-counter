@@ -55,11 +55,12 @@ import { captureNearbyStagingCohort, configuredNearbyAreas, scopedPublicGames, p
 import { createPublicIntroductionService } from './public-introduction-service.js';
 import { publicIntroductionRoute } from './public-introduction-http.js';
 import { createPublicIntroductionReportService } from './public-introduction-report-service.js';
+import { PublicIntroductionReports } from './public-introduction-reports.js';
 import { NearbyPlayerReports } from './community-nearby-player-reports.js';
 import { NearbyPodReports } from './community-nearby-pod-reports.js';
 import { createNearbyPlayerReportService, createNearbyPodReportService } from './community-nearby-listing-report-service.js';
 import { nearbyPlayerReportRoute, nearbyPodReportRoute, publicComePlayReportRoute, publicIntroductionReportRoute } from './public-introduction-report-http.js';
-import { createComePlayReportRepository, createComePlayReportService } from './public-come-play-report-service.js';
+import { createComePlayReportService } from './public-come-play-report-service.js';
 import { createPrivateFollowService } from './private-follow-service.js';
 import { privateFollowRoute } from './private-follow-http.js';
 import { createPublicReportReview, publicReportReviewRoute } from './public-report-review.js';
@@ -2408,7 +2409,7 @@ export function createRealtimeServer(options = {}) {
     accountHistory, competitions, registry, now: options.now });
   // Retained reports must remain exportable and erasable in staging privacy mode.
   const comePlayReportRepository = podPrivacyReady && ['test', 'staging'].includes(appEnv)
-    ? createComePlayReportRepository(accountHistory.store, registry) : null;
+    ? registry.comePlayReports : null;
   const comePlayReports = createComePlayReportService({ ...publicOptions, guests, manifest: publicAccounts ?? options.publicComePlayReportTestManifest, accountHistory,
     registry, publications: publicComePlay, reports: comePlayReportRepository, now: options.now });
   const publicReview = createPublicReportReview({ appEnv, publicScope, accountHistory, services: {
@@ -2417,10 +2418,12 @@ export function createRealtimeServer(options = {}) {
   } });
   const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
     : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
-  const exportPersonal = async accountId => {
-    const personal = await accountHistory.export(accountId);
-    const [reports, podReports, push] = await Promise.all([comePlayReportRepository?.export(accountId) ?? [],
-      nearbyPodReportRepository?.export(accountId) ?? [], pushDevices?.export(accountId)]);
+  const exportPersonal = async (accountId, pages) => {
+    const personal = await accountHistory.export(accountId, pages);
+    const [reports, podReports, push] = await Promise.all([
+      comePlayReportRepository?.export(accountId, pages && (cursor => { pages.publicComePlayReports = cursor; })) ?? [],
+      nearbyPodReportRepository?.export(accountId, pages && (cursor => { pages.nearbyPodReports = cursor; })) ?? [],
+      pushDevices?.export(accountId)]);
     return reports.length || podReports.length || push ? { ...personal, preferences: { ...personal.preferences,
       ...(reports.length ? { publicComePlayReports: reports } : {}), ...(podReports.length ? { nearbyPodReports: podReports } : {}),
       ...(push ? { communityPush: push } : {}) } } : personal;
@@ -2925,16 +2928,32 @@ export function createRealtimeServer(options = {}) {
           if (!representation.includeFriendlyChallenges) {
             await communityInboxExport.requireCurrentRepresentation(providerSubject, target, representation);
           }
+          const requestPages = req.headers['x-community-report-pages'];
+          if (requestPages !== undefined && requestPages !== '1') {
+            const match = /^1\/(publicIntroductionReports|nearbyPlayerReports|publicComePlayReports|nearbyPodReports)\/(r_[a-f0-9]{64}\.[a-f0-9]{64})$/.exec(requestPages);
+            if (!match) return deny(400, 'ACCOUNT_EXPORT_INPUT', 'Invalid account export request.');
+            const [, section, cursor] = match;
+            const reports = { publicIntroductionReports: new PublicIntroductionReports(accountHistory.store),
+              nearbyPlayerReports: new NearbyPlayerReports(accountHistory.store),
+              publicComePlayReports: comePlayReportRepository, nearbyPodReports: nearbyPodReportRepository }[section];
+            if (!reports) return unavailable();
+            const page = await personalExportAuthority.run(providerSubject, target, { capture: false },
+              id => reports.exportPage(id, cursor));
+            return respond(200, { targetAccountId: page.accountId, section, ...page.data }, true);
+          }
+          const reportPages = {};
           const completed = await personalExportAuthority.run(providerSubject, target, { capture: false }, async id => {
             try {
-              const personal = await exportPersonal(id);
+              const personal = await exportPersonal(id, reportPages);
               if (!personal || typeof personal !== 'object' || personal.schemaVersion !== 1) throw sourceUnavailable();
               const blockedMeetupInvitations = await invitationBlocks.list(id);
               if (blockedMeetupInvitations.length) return { ...personal, preferences: { ...personal.preferences, blockedMeetupInvitations } };
               return personal;
             } catch { throw sourceUnavailable(); }
           });
-          return respond(200, { exportVersion: 2, targetAccountId: completed.accountId, export: completed.data,
+          const more = Object.keys(reportPages).length > 0;
+          if (more && requestPages !== '1') return unsupported();
+          return respond(200, { exportVersion: 2, targetAccountId: completed.accountId, export: completed.data, ...(more ? { reportPages } : {}),
             sections: { podContent: true, communityInbox: true, communityInboxState: true } }, true);
         } catch (cause) {
           const code = field(cause, 'code');

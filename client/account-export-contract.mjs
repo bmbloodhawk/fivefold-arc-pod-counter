@@ -59,6 +59,30 @@ function personalJson(value, ancestors = new Set()) {
   return saved;
 }
 
+// Report history can outgrow the single response. Keep the downloaded v2
+// preference arrays complete and do not offer a file if a continuation fails.
+export async function completeAccountExport(value, target, load) {
+  if (!Object.hasOwn(value ?? {}, 'reportPages')) return captureAccountExportManifest(value, target);
+  const { reportPages, ...first } = fields(value, ['exportVersion', 'targetAccountId', 'export', 'sections', 'reportPages']);
+  const manifest = captureAccountExportManifest(first, target);
+  const preferences = manifest.export.preferences;
+  const pages = fields(reportPages, [], ['publicIntroductionReports', 'nearbyPlayerReports', 'publicComePlayReports', 'nearbyPodReports']);
+  for (const [section, start] of Object.entries(pages)) {
+    const rows = preferences[section] ??= [];
+    if (!Array.isArray(rows)) throw invalid();
+    let cursor = start, last = '';
+    do {
+      if (typeof cursor !== 'string' || !/^r_[a-f0-9]{64}\.[a-f0-9]{64}$/.test(cursor) || cursor.slice(0, 66) <= last) throw invalid();
+      last = cursor.slice(0, 66);
+      const page = fields(await load('1/' + section + '/' + cursor), ['targetAccountId', 'section', 'rows', 'nextCursor']);
+      if (page.targetAccountId !== target || page.section !== section || !Array.isArray(page.rows) || page.rows.length > 24) throw invalid();
+      rows.push(...personalJson(page.rows));
+      cursor = page.nextCursor;
+    } while (cursor !== null);
+  }
+  return manifest;
+}
+
 /** Capture a complete v2 manifest before any file is offered. No network or download side effects. */
 export function captureAccountExportManifest(value, expectedTarget) {
   try {

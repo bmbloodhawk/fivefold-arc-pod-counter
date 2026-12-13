@@ -8,7 +8,7 @@ import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=2';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=7';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, completeAccountExport, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=8';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
@@ -1863,15 +1863,16 @@ async function exportAccountData() {
     const accountLease = await personalAccountLease(); const token = accountLease?.session.token;
     session.lease = accountLease;
     if (!currentExport() || !token) return;
-    const response = await personalFetch(accountLease, '/api/account/export', { headers: {
-      authorization: `Bearer ${token}`, 'x-account-target': accountLease.targetAccountId, accept: ACCOUNT_EXPORT_ACCEPT,
-      'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
-    }, signal: session.controller.signal });
-    if (!currentExport()) return;
-    if (!response.ok || response.headers.get('content-type')?.trim().toLowerCase() !== ACCOUNT_EXPORT_ACCEPT) throw new Error('Your data export is not available yet.');
-    const data = await response.json();
-    if (!currentExport()) return;
-    const manifest = captureAccountExportManifest(data, accountLease.targetAccountId);
+    const load = async position => {
+      if (!currentExport()) throw new Error('Your data export is no longer current.');
+      const response = await personalFetch(accountLease, '/api/account/export', { headers: {
+        authorization: `Bearer ${token}`, 'x-account-target': accountLease.targetAccountId, accept: ACCOUNT_EXPORT_ACCEPT,
+        'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION, 'x-community-report-pages': position,
+      }, signal: session.controller.signal });
+      if (!currentExport() || !response.ok || response.headers.get('content-type')?.trim().toLowerCase() !== ACCOUNT_EXPORT_ACCEPT) throw new Error('Your data export is not available yet.');
+      return response.json();
+    };
+    const manifest = await completeAccountExport(await load('1'), accountLease.targetAccountId, load);
     if (!currentExport()) return;
     requireAccountExportControls();
     downloadAccountJson(manifest.export, 'fivefold-arc-my-data.json');

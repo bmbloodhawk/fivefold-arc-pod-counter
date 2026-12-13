@@ -403,7 +403,13 @@ export class MemoryAccountHistoryStore {
   }
   async page(path, options) {
     const request = keyPageRequest(path, options), sign = request.direction === 'asc' ? 1 : -1;
-    const rows = Object.entries(await this.read(path) ?? {})
+    const children = { ...await this.read(path) };
+    // Individual leaf writes in this in-memory store also belong to parent pages.
+    const prefix = path.slice(0, -5) + '/';
+    for (const [key, value] of this.values) if (key.startsWith(prefix) && /^[^/]+\.json$/.test(key.slice(prefix.length))) {
+      if (value !== null) children[key.slice(prefix.length, -5)] = value;
+    }
+    const rows = Object.entries(children)
       .filter(([key]) => request.cursor === null || sign * databaseKeyCompare(key, request.cursor) >= 0)
       .sort(([left], [right]) => sign * databaseKeyCompare(left, right)).slice(0, request.maximumEntries);
     return keyPageResult(Object.fromEntries(rows), request);
@@ -1126,13 +1132,14 @@ export class AccountHistory {
     };
   }
 
-  async export(accountId) {
+  async export(accountId, reportPages) {
     const exportedAt = this.now(), history = await this.summary(accountId), decks = await this.#listDecks(accountId, true, false), preferences = await this.preferences(accountId);
     const nearby = await new NearbyProfiles({ store: this.store }).export(accountId);
     const publicIntroduction = await new PublicIntroductions({ store: this.store }).export(accountId);
     const playingNow = await new PlayingNow(this.store).export(accountId, exportedAt);
     const [publicIntroductionReports, nearbyPlayerReports] = await Promise.all([
-      new PublicIntroductionReports(this.store).export(accountId), new NearbyPlayerReports(this.store).export(accountId),
+      new PublicIntroductionReports(this.store).export(accountId, reportPages && (cursor => { reportPages.publicIntroductionReports = cursor; })),
+      new NearbyPlayerReports(this.store).export(accountId, reportPages && (cursor => { reportPages.nearbyPlayerReports = cursor; })),
     ]);
     return { schemaVersion: 1, exportedAt, history, decks,
       preferences: { ...preferences, ...(nearby ? { nearby } : {}), ...(publicIntroduction ? { publicIntroduction } : {}),

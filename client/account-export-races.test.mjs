@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { createHash } from 'node:crypto';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, completeAccountExport, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
 import { capturePodStoryExportEntries } from './pod-game-story.mjs';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
@@ -133,7 +133,7 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
     },
     Blob: class extends Blob { constructor(...args) { super(...args); blobCreations.push({ afterRetirement: retired }); } }, Date: { now: () => EXPORTED_AT }, AbortController,
     ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION,
-    captureAccountExportManifest,
+    completeAccountExport,
     capturePodStoryExportEntries: value => capturePodStoryExportEntries(structuredClone(value)),
     // VM literals live in a different realm; bridge DTOs as real response JSON,
     // then execute the actual accepted module with its real callback and crypto.

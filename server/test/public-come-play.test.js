@@ -844,3 +844,44 @@ for (const [kind, venueCaption] of [['public-venue', 'Friday Games Club'], ['rem
     assert.deepEqual(opened, { card: { id: offered.card.id, title, startsAt: content.startsAt, timeZone: content.timeZone, venueCaption } });
   });
 }
+test('Pod deletion retires current and legacy Come Play report metadata even with the producer off', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const server = await f.mount({ publicComePlayReportTestManifest: { accounts: f.manifest.accounts } });
+  const published = await publish(server, f.plan, await preview(server, f.plan));
+  const route = '/api/community/come-play-reports/';
+  const submit = subject => server.request(route + 'submit', { subject, body: { comePlayId: published.card.id,
+    publicationRevision: published.revision, reason: 'spam', requestId: 'retained_card_' + subject } });
+  const first = expectStatus(await submit('guest')).report.reportId;
+  const second = expectStatus(await submit('admin')).report.reportId;
+  const refs = 'account-history/come-play-report-refs-v1/' + f.accounts.host + '.json';
+  await f.store.update(refs, raw => ({ ...raw, reports: { ...raw.reports, [first]: { role: 'author' } } }));
+  assert.equal(expectStatus(await submit('guest')).report.reportId, first);
+  assert.equal((await f.registry.comePlayReports.export(f.accounts.admin))[0].reportId, second);
+  const recovery = await f.mount({ publicComePlayTestManifest: undefined, publicComePlayReportTestManifest: undefined });
+  expectStatus(await recovery.request(route + 'capability', { subject: 'guest' }), 404);
+  const update = f.store.update.bind(f.store);
+  let dropped = false;
+  f.store.update = async (path, ...args) => {
+    const saved = await update(path, ...args);
+    if (!dropped && path.endsWith('/' + first + '.json') && saved?.state === 'closed') {
+      dropped = true;
+      throw new Error('Lost report closure acknowledgement');
+    }
+    return saved;
+  };
+  let deleted = false;
+  for (let attempt = 0; attempt < 16 && !deleted; attempt++) {
+    try { deleted = (await f.competitions.deletePod(f.accounts.host, f.pod.id, { confirmationName: 'Private fixture Pod' })).deleted; }
+    catch (error) {
+      if (error.code === 'POD_DELETION_PENDING') continue;
+      assert.equal(error.code, 'POD_DELETION_UNAVAILABLE');
+      assert.equal(dropped, true);
+      for (const subject of ['guest', 'admin']) assert.deepEqual(await f.registry.comePlayReports.export(f.accounts[subject]), []);
+    }
+  }
+  assert.equal(dropped, true);
+  assert.equal(deleted, true);
+  assert.equal((await f.store.read(refs)).reports, undefined);
+  for (const id of [first, second]) assert.deepEqual(await f.registry.comePlayReports.read(id), { state: 'closed' });
+  for (const subject of ['guest', 'admin']) assert.deepEqual(await f.registry.comePlayReports.export(f.accounts[subject]), []);
+});

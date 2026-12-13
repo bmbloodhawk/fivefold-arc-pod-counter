@@ -18,6 +18,7 @@ export class NearbyPlayerReports extends Repository {
   constructor(store) {
     const profiles = new NearbyProfiles({ store });
     super(store, (point, id) => profiles.settleModeration(point.authorId, point.listingId, id,
-      point.pendingHide ? point.publicationRevision : undefined));
+      point.pendingHide ? point.publicationRevision : undefined),
+      async (point, id) => (await profiles.read(point.authorId))?.moderationReceipt === id);
   }
 }

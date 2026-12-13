@@ -29,18 +29,16 @@ export class NearbyPodReports extends Repository {
   constructor(store) {
     const listings = new PodPublicListings({ store });
     super(store, (point, reportId) => listings.settleModeration(point.sourceBinding.podId, point.sourceBinding.ownerBinding,
-      point.listingId, reportId, point.pendingHide ? point.publicationRevision : undefined));
-  }
-
-  export(account) {
-    return super.export(account, async point => {
-      const { podId } = point.sourceBinding, base = scopePath('pod', podId).slice(0, -5);
-      const [id, kind, deleted] = await Promise.all([
-        this.store.read(base + '/id.json'), this.store.read(base + '/kind.json'), this.store.read(base + '/deleted.json'),
-      ]);
-      if (id !== null && (id !== podId || kind !== 'pod') || deleted !== null && typeof deleted !== 'boolean') throw nearbyPodReportFailure('STORAGE');
-      return id === podId && deleted !== true;
-    });
+      point.listingId, reportId, point.pendingHide ? point.publicationRevision : undefined),
+      async (point, id) => (await listings.read(point.sourceBinding.podId))?.moderationReceipt === id,
+      async point => {
+        const { podId } = point.sourceBinding, base = scopePath('pod', podId).slice(0, -5);
+        const [id, kind, deleted] = await Promise.all([
+          store.read(base + '/id.json'), store.read(base + '/kind.json'), store.read(base + '/deleted.json'),
+        ]);
+        if (id !== null && (id !== podId || kind !== 'pod') || deleted !== null && typeof deleted !== 'boolean') throw nearbyPodReportFailure('STORAGE');
+        return id === podId && deleted !== true;
+      });
   }
 
   eraseListingTenure({ podId, ownerId, ownerBinding }) {

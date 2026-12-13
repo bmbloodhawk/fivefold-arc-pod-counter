@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { validateInboxExportReceipt } from '../server/src/community-inbox-owned-export-service.js';
-import { ACCOUNT_EXPORT_ACCEPT, captureAccountExportManifest, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
+import { ACCOUNT_EXPORT_ACCEPT, captureAccountExportManifest, completeAccountExport, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs';
 
 const target = 'acct_synthetic_A', other = 'acct_synthetic_B';
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -319,4 +319,21 @@ test('unavailable native crypto fails safely without accepting unchecked metadat
     Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
     await assert.rejects(validateCommunityInboxExportPage(receipt(), request(), hooks()), TypeError);
   } finally { Object.defineProperty(globalThis, 'crypto', descriptor); }
+});
+test('report continuations preserve complete preferences and reject a different owner, section, oversized or looping page', async () => {
+  const section = 'publicIntroductionReports', cursor = 'r_' + 'a'.repeat(64) + '.' + 'b'.repeat(64);
+  const first = { ...manifest(), reportPages: { [section]: cursor } };
+  first.export.preferences[section] = [{ reportId: 'older' }];
+  const page = { targetAccountId: target, section, rows: [{ reportId: 'newer' }], nextCursor: null };
+  const complete = await completeAccountExport(first, target, async position => {
+    assert.equal(position, '1/' + section + '/' + cursor);
+    return page;
+  });
+  assert.deepEqual(complete.export.preferences[section].map(row => row.reportId), ['older', 'newer']);
+  assert.equal(first.export.preferences[section].length, 1);
+  for (const bad of [{ targetAccountId: 'acct_other' }, { section: 'nearbyPlayerReports' }, { nextCursor: cursor },
+    { rows: Array(25).fill({}) }]) {
+    await assert.rejects(completeAccountExport(first, target, async () => ({ ...page, ...bad })));
+  }
+  await assert.rejects(completeAccountExport(first, target, async () => { throw new Error('interrupted'); }), /interrupted/);
 });

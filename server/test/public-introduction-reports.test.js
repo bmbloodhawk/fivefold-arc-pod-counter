@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest } from '../../client/account-export-contract.mjs';
-import { AccountHistory } from '../src/account-history.js';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION, captureAccountExportManifest, completeAccountExport } from '../../client/account-export-contract.mjs';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { createRealtimeServer } from '../src/app.js';
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
-import { introductionPath } from '../src/public-introductions.js';
-import { reportIdFor } from '../src/public-introduction-reports.js';
+import { introductionIdFor, introductionPath } from '../src/public-introductions.js';
+import { PublicIntroductionReports, reportIdFor } from '../src/public-introduction-reports.js';
 
 const base = '/api/community/introduction-reports', intro = '/api/community/introductions', follows = '/api/community/follows';
 const profile = { published: true, displayName: 'Mira', introduction: 'Fictional precon player.', locationLabel: '' };
@@ -295,8 +295,6 @@ for (const target of ['reporter', 'author']) test(`producer-off download and ter
 });
 
 test('review paging bounds reads, skips completed rows and checks retention after parallel work', async () => {
-  const { PublicIntroductionReports, reportIdFor } = await import('../src/public-introduction-reports.js');
-  const { introductionIdFor } = await import('../src/public-introductions.js');
   const author = 'acct_author', introductionId = introductionIdFor(author);
   const records = new Map(), reads = [];
   const reports = new PublicIntroductionReports({ read: async path => { reads.push(path); return records.get(path) ?? null; } });
@@ -320,4 +318,46 @@ test('review paging bounds reads, skips completed rows and checks retention afte
   assert.deepEqual(second, { more: false, items: [{ reportId: ids[6], pendingHide: false, reason: 'spam', submittedAt: 1000 }] });
   assert.deepEqual(await reports.reviewPage([author], 6, unexpected, async () => { throw { status: 404 }; }),
     { more: false, items: [] });
+});
+test('disabled reports keep a bounded, account-bound export and deletion resumes after a full history page', { timeout: 90000 }, async t => {
+  const f = await fixture(t), app = await f.mount({ enabled: false });
+  const staging = new MemoryAccountHistoryStore(), reports = new PublicIntroductionReports(staging);
+  const { reporter, author } = f.accounts, introductionId = introductionIdFor(author), expected = [];
+  for (let n = 1; n <= 51; n++) {
+    const id = reportIdFor(reporter, introductionId, n);
+    const point = reports.submission(id, { introductionId, publicationRevision: n, reason: 'spam', requestId: 'large_export_' + n }, reporter, author, n);
+    await reports.create(id, point, async () => {});
+    await reports.transition(id, point, 'declined', 'd'.repeat(64), async () => {});
+    expected.push(id);
+  }
+  // Seed through the real repository. All subsequent reads and erasure use native conditional writes.
+  for (const [key, row] of staging.values) await f.store.write(key, row);
+  const read = (subject, position) => app.call('/api/account/export', subject, undefined, { headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    ...(position ? { 'x-community-report-pages': position } : {}),
+  } });
+  assert.equal((await read('reporter')).status, 406);
+  const response = await read('reporter', '1');
+  assert.equal(response.status, 200);
+  assert.equal(response.data.export.preferences.publicIntroductionReports.length, 48);
+  let calls = 0, continuation;
+  const result = await completeAccountExport(response.data, reporter, async position => {
+    continuation = position; calls++;
+    const next = await read('reporter', position);
+    assert.equal(next.status, 200);
+    assert.equal(next.headers.get('cache-control'), 'no-store');
+    return next.data;
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(result.export.preferences.publicIntroductionReports.map(row => row.reportId).sort(), expected.sort());
+  assert.notEqual((await read('author', continuation)).status, 200);
+  assert.notEqual((await read('reporter', continuation.replace('publicIntroductionReports', 'nearbyPlayerReports'))).status, 200);
+  assert.equal((await read('author', '1')).data.export.preferences.publicIntroductionReports, undefined);
+  const repo = new PublicIntroductionReports(f.store);
+  await assert.rejects(repo.erase(reporter), { code: 'INTRODUCTION_REPORT_CLEANUP_PENDING' });
+  assert.equal(await repo.pending(reporter), true);
+  assert.notEqual((await read('reporter', continuation)).status, 200);
+  await repo.erase(reporter);
+  assert.equal(await repo.pending(reporter), false);
+  for (const id of expected) assert.deepEqual(await repo.read(id), { state: 'closed' });
 });
