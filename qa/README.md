@@ -27,6 +27,38 @@ From the repository root, `node qa/reliability-report.mjs` starts a separate
 loopback server and prints a latency, delivery and reclaim report. See the
 [reliability runbook](../docs/RELIABILITY_RUNBOOK.md) for what it measures.
 
+## Four local Community players
+
+From the repository root, use Node 24, the existing app dependencies, Chrome
+and Playwright Core. The browser tests are separate from the black-box suite.
+When Playwright Core is missing, install it under `qa` only or set
+`PLAYWRIGHT_TOOLING` to the absolute path of a package.json beside its node_modules.
+Use `CHROME_PATH` to select a local Chrome executable if needed.
+
+```powershell
+npm --prefix qa install --no-save --package-lock=false --ignore-scripts playwright-core@1.65.2
+node --test qa/community-four-players.browser.test.mjs
+```
+
+Use `await startFourPlayers(t)` from [the fixture](community-four-players.mjs)
+in a Node test. It returns separate signed-in pages, synthetic account IDs,
+the planned game and a loopback origin. Each test starts fresh and closes its own
+browser, app and in-memory REST database. The four roles are reusable.
+
+| Player | Starting role |
+| --- | --- |
+| Mira | Owns Cedar Pod and hosts Cedar Commander |
+| Rowan | Cedar member. Only the report test gives Rowan a separate introduction reviewer grant |
+| Jules | Owns River Pod and has both player and Pod listings |
+| Nico | Discoverable player without a Pod |
+
+The suite checks account isolation across reload and sign-out, all four Nearby
+directions in both modes, private replies, seat confirmation and withdrawal,
+following, blocking and report review. It replaces the sign-in provider only
+within disposable browser contexts, blocks service workers and runs against
+local app routes. It has no hosted target, saved passwords or persistent data.
+Real provider, phone, installed app and notification checks remain separate.
+
 ## Contract boundary
 
 `blackbox/adapter.mjs` is the only implementation-facing file. It maps the
