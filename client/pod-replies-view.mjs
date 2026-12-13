@@ -62,7 +62,10 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
   const composer = form();
   function draw() {
     const scroller = panel.closest?.('.competition-content'), active = doc.activeElement, viewport = scroller?.getBoundingClientRect();
-    const anchor = viewport && [...list.children].find(item => item.getBoundingClientRect().bottom > viewport.top);
+    // An incoming reply can replace the empty list or grow it above the keyboard.
+    const field = viewport && active && (active === composer.input || active === edit?.input) && active.getBoundingClientRect();
+    const anchor = field && field.bottom > viewport.top && field.top < viewport.bottom ? active
+      : viewport && [...list.children].find(item => item.getBoundingClientRect().bottom > viewport.top);
     const anchorTop = anchor?.getBoundingClientRect().top, activeAction = list.contains(active) ? active.getAttribute('aria-label') : null;
     const activeId = activeAction ? active.closest('article')?.dataset.replyId : null;
     rowButtons.clear();

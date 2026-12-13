@@ -807,6 +807,37 @@ test('Discussions selected-parent live reply survives an older held reply-page r
   assert.equal(f.document.activeElement, edit); assert.equal(edit.isConnected, true); mounted.close();
 });
 
+for (const mode of ['reply', 'edit', 'outside viewport']) test('Live reply preserves the visible typing position · ' + mode, async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]);
+  f.root.className = 'competition-content';
+  f.root.clientHeight = 600;
+  const child = { ...viewEntry('b', 'First reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId: parent.id };
+  let hooks;
+  f.handle.comments = async () => ({ data: { parentId: parent.id, entries: mode === 'edit' ? [child] : [], nextCursor: null } });
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click();
+  await settleView();
+  if (mode === 'edit') viewButton(f.root, 'Edit reply').click();
+  const input = viewField(f.root, mode === 'edit' ? 'Edit reply' : 'Reply');
+  input.value = 'Draft 東京'; input.focus(); input.setSelectionRange(8, 8);
+  input.dispatchEvent({ type: 'compositionstart' });
+  f.root.scrollTop = 100;
+  input.getBoundingClientRect = () => {
+    const start = mode === 'outside viewport' ? 810 : 410;
+    const top = start + (f.root.textContent.includes('Incoming reply') ? 165 : 0) - f.root.scrollTop;
+    return { top, bottom: top + 80 };
+  };
+  hooks.onEntry({ ...child, id: 'comment_' + 'c'.repeat(64), content: { text: 'Incoming reply' } });
+  await settleView();
+  assert.match(f.root.textContent, /Incoming reply/);
+  assert.equal(f.root.scrollTop, mode === 'outside viewport' ? 100 : 265);
+  assert.equal(f.document.activeElement, input);
+  assert.deepEqual([input.value, input.selectionStart, input.selectionEnd], ['Draft 東京', 8, 8]);
+  mounted.close();
+});
+
 test('Discussions latest history settlement keeps a reply draft that became protected while the read waited', async () => {
   const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView();
   f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });
@@ -1368,6 +1399,49 @@ function bufferedMessagesFixture(entries, { rowHeight = 180, ...options } = {}) 
   return { ...f, paint, fill, frames };
 }
 
+for (const first of ['empty', 'removed', 'current']) test('Discussions first readable row · opening page ' + first, async () => {
+  const row = viewEntry('a', 'Newest', { createdAt: 3000 });
+  const opening = first === 'empty' ? [] : first === 'removed' ? [{ id: row.id, kind: row.kind, removed: true }] : [row];
+  const f = bufferedMessagesFixture(opening, { nextCursor: 'second' });
+  f.behavior.history = async ({ cursor }) => cursor === 'second'
+    ? viewDTO([viewEntry('b', 'Earlier', { createdAt: 2000 })], 'third')
+    : viewDTO([viewEntry('c', 'Oldest')]);
+  const view = f.mount({ discussions: true });
+  await view.ready;
+  await f.fill();
+  assert.deepEqual(f.calls.history.map(([{ cursor, limit }]) => [cursor, limit]),
+    [['second', first === 'current' ? HISTORY_BATCH_SIZE : 1], ['third', HISTORY_BATCH_SIZE]]);
+  assert.match(f.root.textContent, /Earlier.*Oldest/);
+  if (first === 'removed') {
+    assert.doesNotMatch(f.root.textContent, /Newest/);
+    assert.equal(f.root.querySelector('.pod-group-history').firstChild.dataset.entryId, row.id);
+  }
+  view.close();
+});
+
+test('Discussions only takes a single-row follow-up on opening, even through a run of removals', async () => {
+  const marker = letter => ({ id: viewId('message', letter), kind: 'message', removed: true });
+  const f = bufferedMessagesFixture([marker('a')], { nextCursor: 'second', rowHeight: 20 });
+  let remaining = [...'bcdefghijklmn'];
+  f.behavior.history = async ({ cursor, limit }) => {
+    if (!cursor) remaining = [...'abcdefghijklmn'];
+    return viewDTO(remaining.splice(0, limit).map(marker), remaining[0] ?? null);
+  };
+  const view = f.mount({ discussions: true });
+  await view.ready;
+  await f.fill();
+  const sizes = () => f.calls.history.map(([{ limit }]) => limit);
+  assert.deepEqual(sizes(), [1, 3, 3, 3]);
+  assert.equal(viewButton(f.root, 'Continue to older posts').hidden, false);
+  viewButton(f.root, 'Refresh').click();
+  await settleView();
+  viewButton(f.root, 'Load older').click();
+  await settleView();
+  assert.deepEqual(sizes().slice(-2), [3, 3]);
+  assert.equal(f.calls.history.at(-1)[0].cursor, 'd');
+  view.close();
+});
+
 test('Messages shows both of two messages automatically after first-row paint and preserves draft focus', async () => {
   const first = viewEntry('a', 'Newest', { createdAt: 2000 }), second = viewEntry('b', 'Second', { createdAt: 1000 });
   const f = bufferedMessagesFixture([first], { nextCursor: 'second' }), gate = deferredView(); f.behavior.history = () => gate.promise;
@@ -1894,6 +1968,33 @@ function postScreen(f) { return f.root.querySelector('.pod-post-compose'); }
 function screenBack(f) { return viewButton(postScreen(f), 'Back'); }
 function confirmedPost(text, letter = 'c') { return { targetAccountId: 'acct_viewer', data: { podId: 'pod_view', entry: {
   ...viewEntry(letter, text), id: 'post_' + letter.repeat(64), kind: 'post', content: { text } } } }; }
+
+test('Back uses the Discussions scroller that became scrollable during a post draft', async () => {
+  const f = viewFixture([viewEntry('a', 'Original root')]);
+  f.document.scrollingElement = f.document.body;
+  f.root.className = 'competition-content';
+  let hooks;
+  f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  const item = f.root.querySelector('.pod-group-history').firstChild;
+  item.getBoundingClientRect = () => {
+    const top = (f.root.textContent.includes('New live post') ? 186 : 20) - f.root.scrollTop;
+    return { top, bottom: top + 50 };
+  };
+  viewButton(f.root, 'Share a post').click();
+  const field = viewField(f.root, 'Post');
+  field.value = 'Unsent';
+  hooks.onEntry({ ...confirmedPost('New live post').data.entry, createdAt: 2000 });
+  await settleView();
+  f.root.scrollHeight = 346;
+  screenBack(f).click();
+  assert.match(f.root.textContent, /New live post/);
+  assert.equal(item.getBoundingClientRect().top, 20);
+  assert.equal(f.document.scrollingElement.scrollTop, 0);
+  assert.equal(field.value, 'Unsent');
+  mounted.close();
+});
 
 test('compose screen Back preserves the field draft selection reader and live mount', async () => {
   const f = viewFixture([viewEntry('a', 'Current root')]), mounted = f.mount({ discussions: true }); await mounted.ready;

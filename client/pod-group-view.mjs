@@ -1,5 +1,5 @@
-import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
-import { createPodReplies } from './pod-replies-view.mjs?v=3';
+import { watchOlderBoundary, HISTORY_OPEN_SIZE, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
+import { createPodReplies } from './pod-replies-view.mjs?v=4';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
 import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
@@ -1082,7 +1082,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (mode === 'older') drawRows({ historyNotice: 'Loading older messages…' });
     else status.textContent = 'Loading messages…';
     try {
-      const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor });
+      // A deleted newest item can leave the opener with no readable content.
+      // Give the next row the opening priority once, then resume regular batches.
+      const firstGap = discussions && mode === 'older' && physicalPages.length === 1 && physicalPages[0].opening && !selectedEntryOnly
+        && !entries.some(row => !row.removed) && !recent.some(row => !row.removed);
+      const result = await handle.history({ limit: firstGap ? HISTORY_OPEN_SIZE : HISTORY_BATCH_SIZE, direction: 'desc', cursor });
       if (!live() || token.epoch !== uiEpoch) return false;
       const values = retainedPage(result.data.entries);
       if (mode !== 'older' && [...replies].some(([id, thread]) => thread.protected && !result.data.entries.some(row => row.id === id))) {
@@ -1261,7 +1265,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       if (selectedPost && !page.data.entries.some(row => !row.removed && row.kind === 'post' && row.id === selectedPost)) {
         unavailable(); return;
       }
-      entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor; physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))] }]; drawRows();
+      entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor;
+      physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))], opening: true }];
+      drawRows();
       if (!live()) return;
       ready = true;
       if (selectedReply) replies.get(selectedReply.parentId)?.revealSelection();
@@ -1312,9 +1318,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const bounds = host.getBoundingClientRect?.(), top = Math.max(0, bounds?.top ?? 0);
     const bottom = Math.min(win?.innerHeight ?? bounds?.bottom ?? Infinity, bounds?.bottom ?? Infinity);
     const anchor = [...articles.values()].find(({ item }) => { const rect = item.getBoundingClientRect?.(); return rect && rect.bottom > top && rect.top < bottom; });
-    postPosition = { scrolls: scrollers.map(el => ({ el, top: el.scrollTop })), listTop: list.scrollTop,
-      anchor: anchor ? { id: anchor.row.id, top: anchor.item.getBoundingClientRect().top } : null,
-      anchorScroller: host.scrollHeight > host.clientHeight ? host : page ?? host };
+    postPosition = { host, scrolls: scrollers.map(el => ({ el, top: el.scrollTop })), listTop: list.scrollTop,
+      anchor: anchor ? { id: anchor.row.id, top: anchor.item.getBoundingClientRect().top } : null };
     const input = model.inputs.text, start = input.selectionStart, end = input.selectionEnd;
     const { heading, submit } = messageComposer;
     postVisit++; postOpen = model; listPanel.hidden = true; postPanel.hidden = false; model.form.hidden = false;
@@ -1343,7 +1348,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       for (const { el, top } of position.scrolls) el.scrollTop = top;
       list.scrollTop = position.listTop;
       const anchor = position.anchor && articles.get(position.anchor.id)?.item;
-      if (anchor?.isConnected) position.anchorScroller.scrollTop += anchor.getBoundingClientRect().top - position.anchor.top;
+      if (anchor?.isConnected) {
+        // New posts can make a previously short list scroll while the composer is open.
+        const { host } = position;
+        const scroller = host.scrollHeight > host.clientHeight ? host : doc.scrollingElement ?? host;
+        scroller.scrollTop += anchor.getBoundingClientRect().top - position.anchor.top;
+      }
       trigger.focus({ preventScroll: true });
     }
     controls();
