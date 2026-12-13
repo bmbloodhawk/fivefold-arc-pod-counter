@@ -575,7 +575,65 @@ export class PodGroupRegistry {
     const value = scope(input); if (value.kind !== nearbyRequestKind || value.purpose !== 'actor') throw invalid();
     await this.#available(author(value.ownerId)); await this.#assertOne(authorOf(value), value);
   }
+  async #confirmRequestSet(refs) {
+    if (refs.length < 2 || refs.length > 3 || refs.some(ref => ref.kind !== nearbyRequestKind
+      || ref.id !== refs[0].id || ref.intentDigest !== refs[0].intentDigest)) throw invalid();
+    const source = refs.find(ref => ref.purpose === 'plan-source');
+    const sender = refs.find(ref => ref.role === 'sender');
+    if (!sender || !refs.some(ref => ref.role === 'recipient') || Boolean(source) !== (refs.length === 3)) throw invalid();
+    if (!source || sender.actor.kind !== 'pod' || source.ownerId !== sender.ownerId || source.source.podId !== sender.actor.podId) {
+      for (const ref of refs) await this.#assertBoth(ref);
+      return;
+    }
+
+    // A represented host and the plan share two roots. Share reads only within
+    // one phase, never across a bucket read, a write attempt or a later check.
+    const slots = [];
+    for (const ref of refs) {
+      const id = refKey(ref), part = bucketKey(id), podId = nearbyRequestReferencePod(ref);
+      const start = slots.length;
+      slots.push({ key: authorOf(ref), lifetime: author(ref.ownerId), id, part, start });
+      if (podId) slots.push({ key: lifecyclePod(ref), lifetime: podId, id, part, start });
+    }
+    let failure;
+    const phase = async (address, read, validate, wholeReference = false) => {
+      const reads = new Map();
+      const results = await Promise.allSettled(slots.map(async slot => {
+        const path = address(slot);
+        if (!reads.has(path)) reads.set(path, read(slot));
+        validate(await reads.get(path), slot);
+      }));
+      // Earlier references still take precedence over a faster later failure.
+      const index = results.findIndex(result => result.status === 'rejected');
+      if (index >= 0) {
+        failure = results[index].reason;
+        // Both ordinary lifetimes precede either enrollment for that reference.
+        slots.length = wholeReference ? slots[index].start : index;
+        if (!slots.length) throw failure;
+      }
+    };
+    await phase(slot => slot.lifetime, slot => this.#head(slot.lifetime), head => {
+      if (head && head.state !== 'active') throw closed();
+    }, true);
+    const heads = () => phase(slot => slot.key, slot => this.#head(slot.key), (head, slot) => {
+      if (!head || head.state !== 'active' || !head.buckets[slot.part]) throw closed();
+    });
+    await heads();
+    await phase(slot => bucketPath(slot.key, slot.part), slot => this.#bucket(slot.key, slot.part), (row, slot) => {
+      if (!row || row.state !== 'active' || !row.refs[slot.id] || row.refs[slot.id].state === 'erased') throw closed();
+    });
+    await heads();
+    if (failure) throw failure;
+    // Check each lifetime at its final occurrence, in order. A Pod may close
+    // while its owner's last availability check is still in flight.
+    const last = new Set(slots.map(slot => slot.lifetime).reverse());
+    for (const key of [...last].reverse()) await this.#available(key);
+  }
   async confirmNearbyRequest(input) {
+    if (Array.isArray(input)) {
+      if (input.length < 2 || input.length > 3) throw invalid();
+      return this.#confirmRequestSet(Array.from(input, scope));
+    }
     const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
     await this.#assertBoth(value);
   }
@@ -589,7 +647,7 @@ export class PodGroupRegistry {
   async nearbyRequestRetained(point, role, shared) {
     const refs = nearbyRequestReferences(point), own = refs.find(ref => ref.purpose === 'actor' && ref.role === role);
     if (!own) return false;
-    if (shared) { for (const ref of refs) await this.#assertBoth(ref); } else await this.assertNearbyRequestOwn(own);
+    if (shared) await this.#confirmRequestSet(refs); else await this.assertNearbyRequestOwn(own);
     const path = 'nearby-requests-v1/' + point.id;
     const [id, state, revision, intent, actor] = await io(() => Promise.all([
       this.store.read(path + '/id.json'), this.store.read(path + '/state.json'), this.store.read(path + '/revision.json'),
@@ -617,7 +675,7 @@ export class PodGroupRegistry {
       || !reduce && !isDeepStrictEqual([...supplied].sort(), [...expected].sort())) throw invalid();
     const selected = reduce ? refs.filter(ref => ref.purpose === 'actor' && ref.role === attempt.role) : refs;
     if (!selected.length) throw invalid();
-    const check = async () => { for (const ref of selected) await (reduce ? this.assertNearbyRequestOwn(ref) : this.#assertBoth(ref)); };
+    const check = () => reduce ? this.assertNearbyRequestOwn(selected[0]) : this.#confirmRequestSet(selected);
     // A planned game's host can be restricted while the conditional read
     // waits. Check at each write attempt, including after a storage retry.
     const beforeWrite = attempt.next.plan && !reduce ? confirm : undefined;

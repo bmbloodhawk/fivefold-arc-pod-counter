@@ -129,6 +129,86 @@ test('native represented Pod request refs use actual Pod IDs and isolated lifecy
   assert.equal((await registry.listNearbyRequests(sender.accountId, { limit: 8 })).items.length, 1);
 });
 
+function representedPlan(requestId) {
+  const podId = 'pod_host';
+  const hostBinding = { accountId: sender.accountId, memberId: 'member_host', identityId: 'identity_host', membershipEpoch: 0, restrictionGeneration: null };
+  const link = { podId, planId: 'plan_' + 'a'.repeat(64), planRevision: 1 };
+  return point({
+    input: { ...input, requestId, mode: 'planned', plan: link, sender: { kind: 'pod', podId }, representationLabel: 'Host Pod' },
+    sender: { kind: 'pod', accountId: sender.accountId, podId, ownerBinding: { ...hostBinding, adminOrder: 1, adminSince: 1000 } },
+    plan: { ...link, hostBinding, summary: { title: 'Table', startsAt: 2000, timeZone: 'America/Los_Angeles', status: 'scheduled' } },
+  });
+}
+
+async function representedFixture(requestId) {
+  const rows = new Map(), reads = [];
+  const store = {
+    async page() { assert.fail('Expected only exact reads'); },
+    async read(path) { reads.push(path); return structuredClone(rows.get(path) ?? null); },
+    async update(path, change) {
+      const value = change(structuredClone(rows.get(path) ?? null));
+      rows.set(path, structuredClone(value));
+      return value;
+    },
+  };
+  const registry = new PodGroupRegistry({ store }), refs = nearbyRequestReferences(representedPlan(requestId));
+  for (const ref of refs) await registry.register(ref);
+  reads.length = 0;
+  return { registry, refs, store, rows, reads };
+}
+
+test('planned Pod request shares only simultaneous reads and rechecks both ordinary lifetimes', async () => {
+  const { registry, refs, store, reads } = await representedFixture('planned_shared_roots');
+  await registry.confirmNearbyRequest(refs);
+  assert.equal(reads.length, 17);
+  assert.equal(reads.filter(path => path.includes('/buckets/')).length, 5);
+  const authorHead = 'pod-group-registry-v1/author_' + createHash('sha256').update(JSON.stringify(sender.accountId)).digest('hex') + '/head.json';
+  const read = store.read, entered = gate(), release = gate();
+  let visits = 0;
+  store.read = async path => {
+    const value = await read(path);
+    if (path === authorHead && ++visits === 2) { entered.resolve(); await release.promise; }
+    return value;
+  };
+  const pending = registry.confirmNearbyRequest(refs);
+  await Promise.race([entered.promise, pending.then(() => assert.fail('Missing late host check'))]);
+  try { await registry.closePod('pod_host'); } finally { release.resolve(); }
+  await assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' });
+});
+
+test('a closed represented Pod wins over an unavailable enrollment before any bucket access', async () => {
+  const { registry, rows, refs, reads } = await representedFixture('planned_closed_first');
+  const root = 'pod-group-registry-v1/';
+  rows.set(root + 'pod_host/head.json', { schemaVersion: 1, state: 'closed' });
+  rows.set(root + nearbyRequestAuthorRoot(sender.accountId) + '/head.json', { malformed: true });
+  await assert.rejects(registry.confirmNearbyRequest(refs), { code: 'GROUP_REGISTRY_CLOSED' });
+  assert.ok(!reads.some(path => path.includes('/buckets/') || path.includes('/author_nr_')));
+});
+
+test('one bucket shared by actor and plan must contain both exact references on every pass', async () => {
+  const { registry, refs, rows, reads } = await representedFixture('planned_shared_bucket_866');
+  const path = [...rows.keys()].find(key => key.includes('/' + nearbyRequestAuthorRoot(sender.accountId) + '/buckets/'));
+  const record = rows.get(path);
+  assert.equal(Object.keys(record.refs).length, 2);
+  await registry.confirmNearbyRequest(refs);
+  assert.equal(reads.length, 15);
+  for (const id of Object.keys(record.refs)) {
+    const partial = structuredClone(record);
+    delete partial.refs[id];
+    rows.set(path, partial);
+    await assert.rejects(registry.confirmNearbyRequest(refs), { code: 'GROUP_REGISTRY_CLOSED' });
+  }
+});
+
+test('grouped request checks reject duplicate roles and mixed intents before storage', async () => {
+  const { registry, refs, reads } = await representedFixture('planned_mixed_actors');
+  for (const group of [[refs[0], refs[0], refs[2]], [refs[0], refs[1], refs[1]],
+    [refs[0], { ...refs[1], intentDigest: 'c'.repeat(64) }, refs[2]]]) {
+    await assert.rejects(registry.confirmNearbyRequest(group), { code: 'GROUP_REGISTRY_INPUT' });
+  }
+  assert.equal(reads.length, 0);
+});
+
 async function plannedPoint(t) {
   const f = await fixture(t), registry = new PodGroupRegistry({ store: f.store, now: () => 1000 });
   const source = { kind: 'meetup', podId: 'pod_actual_plan', ownerId: sender.accountId, createRequestId: 'native_real_plan_1' };

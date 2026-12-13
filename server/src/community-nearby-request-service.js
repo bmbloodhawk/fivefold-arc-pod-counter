@@ -155,7 +155,7 @@ class NearbyRequestService {
         { podId: point.plan.podId, planId: point.plan.planId, planRevision: point.plan.planRevision }, evidence), point.plan)) return false; }
       catch (cause) { if (denied(cause)) return false; throw cause; }
     }
-    try { for (const ref of nearbyRequestReferences(point)) await this.registry.confirmNearbyRequest(ref); }
+    try { await this.registry.confirmNearbyRequest(nearbyRequestReferences(point)); }
     catch (cause) { if (denied(cause)) return false; throw cause; }
     return !point.plan || this.#hostCurrent(point.plan);
   }
