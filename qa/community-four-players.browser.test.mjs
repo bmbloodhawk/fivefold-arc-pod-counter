@@ -10,10 +10,13 @@ const button = (scope, name) => scope.getByRole('button', { name, exact: typeof 
 const textbox = (scope, name) => scope.getByRole('textbox', { name, exact: true });
 const close = page => page.locator('#competitionClose').click();
 
-async function restore(page, origin, id) {
+async function restore(page, origin, id, { firstVisit = false } = {}) {
+  // Arm the account check before a new tab's first navigation. An immediate
+  // reload can race the initial response and discard its body.
+  const options = { waitUntil: 'domcontentloaded' };
   const [response] = await Promise.all([
     page.waitForResponse(r => r.url() === origin + '/api/account/deletion-context' && r.request().method() === 'GET'),
-    page.reload({ waitUntil: 'domcontentloaded' }),
+    firstVisit ? page.goto(origin, options) : page.reload(options),
   ]);
   assert.equal(response.status(), 200);
   const { context } = await response.json();
@@ -169,8 +172,7 @@ async function visibility(page, hidden) {
 async function secondTab(page, origin, id) {
   const tab = await page.context().newPage();
   tab.setDefaultTimeout(12000);
-  await tab.goto(origin, { waitUntil: 'domcontentloaded' });
-  await restore(tab, origin, id);
+  await restore(tab, origin, id, { firstVisit: true });
   return tab;
 }
 
