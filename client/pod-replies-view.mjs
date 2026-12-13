@@ -1,4 +1,5 @@
 let nextId = 0;
+const replyOrder = (a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
 
 // A retained card controller; the enclosing Discussions view owns the lease,
 // mutation/retry, live subscription, scroll window and all teardown.
@@ -15,16 +16,22 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     select(expanded ? owner : null); changed(); if (expanded) void load(trail);
   });
   toggle.setAttribute('aria-controls', panel.id); toggle.setAttribute('aria-expanded', 'false');
-  const older = control('Older replies', () => { if (nextCursor) void load([...trail, nextCursor].slice(-20)); });
-  const newer = control('Newer replies', () => { if (trail.length > 1) void load(trail.slice(0, -1)); });
+  // Replies are paged from oldest to newest, unlike the Discussions list.
+  const older = control('Older replies', () => { if (trail.length > 1) void load(trail.slice(0, -1)); });
+  const newer = control('Newer replies', () => { if (nextCursor) void load([...trail, nextCursor].slice(-20)); });
   const refresh = control('Refresh replies', () => { void load(trail); });
-  const nav = node('div', undefined, 'pod-feed-actions'); nav.append(newer, refresh, older);
+  const nav = node('div', undefined, 'pod-feed-actions'); nav.append(older, refresh, newer);
   function disabled(el, value) { el.disabled = value && doc.activeElement !== el; if (value) el.setAttribute('aria-disabled', 'true'); else el.removeAttribute('aria-disabled'); }
   function controls(blocked = false) {
     if (closed) return;
     const busy = blocked || reading;
     for (const el of [toggle, refresh, ...rowButtons]) disabled(el, busy);
-    disabled(newer, busy || trail.length === 1); disabled(older, busy || !nextCursor); newer.hidden = trail.length === 1; older.hidden = !nextCursor;
+    disabled(older, busy || trail.length === 1); disabled(newer, busy || !nextCursor);
+    if (!reading) {
+      const focused = doc.activeElement;
+      older.hidden = trail.length === 1; newer.hidden = !nextCursor;
+      if ((focused === older || focused === newer) && focused.hidden) refresh.focus({ preventScroll: true });
+    }
     for (const model of forms) {
       const removedParent = !model.row && parent.removed === true;
       disabled(model.submit, busy || removedParent);
@@ -60,13 +67,29 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     return model;
   }
   const composer = form();
-  function draw() {
+  function keepPosition() {
     const scroller = panel.closest?.('.competition-content'), active = doc.activeElement, viewport = scroller?.getBoundingClientRect();
-    // An incoming reply can replace the empty list or grow it above the keyboard.
+    // A reply or a reconnect notice can move the field above the keyboard.
     const field = viewport && active && (active === composer.input || active === edit?.input) && active.getBoundingClientRect();
     const anchor = field && field.bottom > viewport.top && field.top < viewport.bottom ? active
-      : viewport && [...list.children].find(item => item.getBoundingClientRect().bottom > viewport.top);
-    const anchorTop = anchor?.getBoundingClientRect().top, activeAction = list.contains(active) ? active.getAttribute('aria-label') : null;
+      : viewport && [...list.children].find(item => {
+        const rect = item.getBoundingClientRect();
+        return rect.bottom > viewport.top && rect.top < viewport.bottom;
+      });
+    const anchorTop = anchor?.getBoundingClientRect().top;
+    return () => {
+      if (scroller && anchor?.isConnected && anchorTop !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    };
+  }
+  function setNotice(text) {
+    if (notice.textContent === text) return;
+    const restore = keepPosition();
+    notice.textContent = text;
+    restore();
+  }
+  function draw() {
+    const restore = keepPosition(), active = doc.activeElement;
+    const activeAction = list.contains(active) ? active.getAttribute('aria-label') : null;
     const activeId = activeAction ? active.closest('article')?.dataset.replyId : null;
     rowButtons.clear();
     const nodes = entries.map(saved => {
@@ -110,33 +133,51 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     }
     for (const id of cards.keys()) if (!entries.some(saved => saved.id === id)) cards.delete(id);
     if (activeAction && !active.isConnected) cards.get(activeId)?.buttons.find(el => el.getAttribute('aria-label') === activeAction)?.focus({ preventScroll: true });
-    if (scroller && anchor?.isConnected && anchorTop !== undefined) scroller.scrollTop += anchor.getBoundingClientRect().top - anchorTop;
+    restore();
     controls();
+  }
+  function replyNotice() {
+    if (parent.removed) return 'This item was removed. Existing replies remain available.';
+    if (!selected) return 'Live replies follow the last opened thread. Refresh replies to check this thread.';
+    if (!missed) return '';
+    return nextCursor ? 'Choose Newer replies to see later replies.' : 'More replies may be available. Refresh replies to check.';
+  }
+  function markMissed() {
+    if (closed || !expanded) return;
+    missed = true;
+    setNotice(replyNotice());
   }
   function receive(saved) {
     if (!here() || saved.parentId !== parent.id || saved.kind !== 'comment') return;
     if (reading) {
       const current = incoming.get(saved.id); if (!current || current.revision < saved.revision) incoming.set(saved.id, saved);
-      if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed = true; notice.textContent = 'More replies may be available. Refresh replies to check.'; }
+      if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); markMissed(); }
       return;
     }
     const current = entries.find(value => value.id === saved.id); if (current?.revision > saved.revision) return;
     if (current) entries = entries.map(value => value.id === saved.id ? saved : value);
-    else if (trail.length === 1 && entries.length < 20) entries = [...entries, saved];
-    else { missed = true; notice.textContent = 'More replies may be available. Refresh replies to check.'; return; }
+    else {
+      // Live events can be edits or delayed creates. Never splice a prior
+      // page into this one, or jump past replies the reader has yet to see.
+      if (trail.at(-1) || initialSelection) {
+        if (!entries.length) { markMissed(); return; }
+        if (replyOrder(saved, entries[0]) < 0) return;
+      }
+      if (nextCursor || entries.length >= 20) { markMissed(); return; }
+      entries = [...entries, saved].sort(replyOrder);
+    }
     draw();
   }
   async function load(position) {
     if (!here() || reading || !canRead()) return;
-    const token = ++generation; reading = true; missed = false; changed(); controls(); notice.textContent = 'Loading replies…';
+    const token = ++generation; reading = true; missed = false; changed(); controls(); setNotice('Loading replies…');
     try {
       const result = await handle.comments(parent.id, { limit: 5, cursor: position.at(-1) });
       if (!here() || token !== generation) return;
       entries = result.data.entries; trail = position; nextCursor = result.data.nextCursor;
       if (result.data.parentRemoved) { update({ id: parent.id, kind: parent.kind, removed: true }); changed({ parentRemoved: parent.id }); }
-      draw(); notice.textContent = result.data.parentRemoved ? 'This item was removed. Existing replies remain available.'
-        : missed ? 'More replies may be available. Refresh replies to check.' : selected ? '' : 'Live replies follow the last opened thread. Refresh replies to check this thread.';
-    } catch { if (here() && token === generation) notice.textContent = 'Could not load replies. Choose Refresh replies to try again.'; }
+      draw(); setNotice(replyNotice());
+    } catch { if (here() && token === generation) setNotice('Could not load replies. Choose Refresh replies to try again.'); }
     finally { if (here() && token === generation) {
       reading = false; const queued = [...incoming.values()]; incoming.clear(); for (const saved of queued) receive(saved);
       controls(); changed();
@@ -144,7 +185,7 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
   }
   function update(value) {
     parent = value;
-    if (parent.removed) notice.textContent = 'This item was removed. Existing replies remain available.';
+    if (parent.removed) setNotice(replyNotice());
     controls();
   }
   function close() {
@@ -152,12 +193,12 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     for (const model of forms) model.input.value = ''; forms.clear(); rowButtons.clear(); cards.clear(); incoming.clear(); panel.replaceChildren(); panel.remove();
   }
   panel.append(nav, notice, list, editor, composer.form);
-  const owner = { panel, toggle, close, controls, receive, update, get parentId() { return parent.id; }, get reading() { return reading; },
+  const owner = { panel, toggle, close, controls, receive, markMissed, update, get parentId() { return parent.id; }, get reading() { return reading; },
     get hasDrafts() { return [...forms].some(model => model.composing || model.input.value); },
     focusDraft() { [...forms].find(model => model.composing || model.input.value)?.input.focus(); },
     revealSelection() { const article = cards.get(initialSelection?.selectedReplyId)?.item.querySelector('article'); article?.focus({ preventScroll: true }); article?.scrollIntoView({ block: 'nearest' }); },
     get expanded() { return expanded; }, get protected() { return expanded || [...forms].some(model => model.input.value || model.composing || model.form.contains(doc.activeElement)); },
-    selected(value) { selected = value; if (expanded && !value) notice.textContent = 'Live replies follow the last opened thread. Refresh replies to check this thread.'; } };
+    selected(value) { selected = value; if (expanded && !value) setNotice(replyNotice()); } };
   if (initialSelection) {
     entries = initialSelection.entries; nextCursor = initialSelection.nextCursor; expanded = true; selected = true;
     panel.hidden = false; toggle.setAttribute('aria-expanded', 'true'); draw(); select(owner);

@@ -838,6 +838,107 @@ test('the focused Replies toggle stays with its parent when a removal arrives du
   mounted.close();
 });
 
+test('Discussions refresh cannot clear a missed reply or settle a gap during an earlier reply read', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), streams = [], held = deferredView();
+  const page = { data: { parentId: parent.id, entries: [], nextCursor: null } };
+  f.root.className = 'competition-content'; f.root.clientHeight = 600;
+  let reads = 0;
+  f.handle.comments = async () => ++reads === 2 ? held.promise : page;
+  f.handle.subscribe = (scope, hooks) => { streams.push(hooks); return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const panel = f.root.querySelector('.pod-replies'), notice = panel.querySelector('[role=status]');
+  const input = viewField(panel, 'Reply');
+  input.value = 'Draft 東京'; input.focus(); input.setSelectionRange(8, 8); input.dispatchEvent({ type: 'compositionstart' });
+  f.root.scrollTop = 100;
+  input.getBoundingClientRect = () => {
+    const top = 410 + (notice.textContent ? 45 : 0) - f.root.scrollTop;
+    return { top, bottom: top + 80 };
+  };
+  streams[0].onMissed();
+  assert.equal(notice.textContent, '');
+  streams.at(-1).onMissed(); streams.at(-1).onMissed();
+  assert.match(notice.textContent, /Refresh replies/);
+  assert.equal(f.root.scrollTop, 145);
+  assert.equal(f.calls.history.length, 0);
+  assert.equal(reads, 1);
+  viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.doesNotMatch(f.root.textContent, /Live updates may be missing/);
+  assert.match(notice.textContent, /Refresh replies/);
+  assert.equal(reads, 1);
+  viewButton(panel, 'Refresh replies').click();
+  streams.at(-1).onMissed();
+  held.resolve(page); await settleView();
+  assert.match(notice.textContent, /Refresh replies/);
+  viewButton(panel, 'Refresh replies').click(); await settleView();
+  assert.equal(notice.textContent, '');
+  assert.equal(reads, 3);
+  assert.equal(f.document.activeElement, input);
+  assert.deepEqual([input.value, input.selectionStart, input.selectionEnd], ['Draft 東京', 8, 8]);
+  assert.equal(f.root.scrollTop, 100);
+  mounted.close();
+});
+
+test('A missed update below the viewport does not scroll the visible discussion', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]); let stream;
+  f.root.className = 'competition-content'; f.root.clientHeight = 600;
+  f.handle.comments = async () => ({ data: { entries: [], nextCursor: null } });
+  f.handle.subscribe = (scope, hooks) => { stream = hooks; return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const panel = f.root.querySelector('.pod-replies'), notice = panel.querySelector('[role=status]');
+  f.root.scrollTop = 100;
+  panel.querySelector('li').getBoundingClientRect = () => {
+    const top = 1000 + (notice.textContent ? 60 : 0) - f.root.scrollTop;
+    return { top, bottom: top + 80 };
+  };
+  stream.onMissed();
+  assert.match(notice.textContent, /Refresh replies/);
+  assert.equal(f.root.scrollTop, 100);
+  mounted.close();
+});
+
+test('Replies page forward to newer messages without appending a live reply across a gap', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), cursors = []; let stream;
+  const reply = n => ({ ...viewEntry('b', 'Response ' + n, { createdAt: 1000 + n }),
+    id: 'comment_' + String(n).repeat(64), kind: 'comment', parentId: parent.id });
+  f.handle.comments = async (parentId, { cursor }) => {
+    cursors.push(cursor);
+    return { data: { parentId, entries: (cursor ? [6, 7] : [1, 2, 3, 4, 5]).map(reply), nextCursor: cursor ? null : 'later' } };
+  };
+  f.handle.subscribe = (scope, hooks) => { stream = hooks; return { close() {} }; };
+  const mounted = f.mount({ discussions: true });
+  await mounted.ready;
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const panel = f.root.querySelector('.pod-replies'), input = viewField(panel, 'Reply');
+  input.value = 'Keep this draft';
+  const newer = viewButton(panel, 'Newer replies'), older = viewButton(panel, 'Older replies');
+  assert.equal(newer.hidden, false); assert.equal(older.hidden, true);
+  stream.onEntry(reply(7));
+  assert.doesNotMatch(panel.textContent, /Response 7/);
+  assert.match(panel.querySelector('[role=status]').textContent, /Newer replies/);
+  assert.deepEqual(cursors, [null]);
+  newer.focus(); newer.click(); await settleView();
+  assert.equal(newer.hidden, true); assert.equal(older.hidden, false);
+  assert.equal(f.document.activeElement === viewButton(panel, 'Refresh replies'), true);
+  stream.onEntry({ ...reply(2), revision: 2 });
+  stream.onEntry(reply(4));
+  assert.doesNotMatch(panel.textContent, /Response [24]/);
+  stream.onEntry(reply(9));
+  stream.onEntry(reply(8));
+  stream.onEntry({ ...reply(7), revision: 2, content: { text: 'Edited 7' } });
+  assert.match(panel.textContent, /Response 6.*Edited 7.*Response 8.*Response 9/);
+  viewButton(panel, 'Refresh replies').click(); await settleView();
+  older.click(); await settleView();
+  assert.match(panel.textContent, /Response 1.*Response 5/);
+  assert.deepEqual(cursors, [null, 'later', 'later', null]);
+  assert.equal(viewField(panel, 'Reply'), input);
+  assert.equal(input.value, 'Keep this draft');
+  mounted.close();
+});
+
 test('Discussions selected-parent live reply survives an older held reply-page response and keeps focused controls connected', async () => {
   const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView(); let hooks;
   f.handle.comments = () => held.promise; f.handle.subscribe = (scope, value) => { hooks = value; return { close() {} }; };

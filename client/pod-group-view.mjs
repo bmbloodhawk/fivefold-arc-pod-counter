@@ -1,5 +1,5 @@
 import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=3';
-import { createPodReplies } from './pod-replies-view.mjs?v=4';
+import { createPodReplies } from './pod-replies-view.mjs?v=5';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
 import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
@@ -208,8 +208,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (!live() || planChild || streamDisabled || typeof handle.subscribe !== 'function') return;
     stopStream(); const generation = streamGeneration;
     const current = () => live() && generation === streamGeneration;
+    const selected = selectedReplies;
+    const streamMissed = () => {
+      if (!current()) return;
+      missed();
+      if (selected && selected === selectedReplies) selected.markMissed();
+    };
     try {
-      const selected = selectedReplies;
       const lease = handle.subscribe(selected ? { parentId: selected.parentId } : {}, {
         onEntry(row) {
           if (!current() || removedIds.has(row.id)) return;
@@ -223,12 +228,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
             if (incoming.size > 20) { incoming.delete(incoming.keys().next().value); missed(); }
           } else { mergeEntry(row); drawRows(); controls(); }
         },
-        onMissed() { if (current()) missed(); },
+        onMissed: streamMissed,
         onClosed() { if (current()) unavailable(); }
       });
       if (generation !== streamGeneration || !live()) release(() => lease?.close());
       else subscription = lease;
-    } catch { if (current()) missed(); }
+    } catch { streamMissed(); }
   }
   function rememberRemoved(id) {
     removedIds.add(id); incoming.delete(id);
