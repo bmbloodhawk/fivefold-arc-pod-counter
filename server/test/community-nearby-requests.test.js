@@ -7,6 +7,7 @@ import { NearbyRequests } from '../src/community-nearby-request-store.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { AccountHistory } from '../src/account-history.js';
 import { Competitions } from '../src/competitions.js';
+import { PodScopedChallengeAccess } from '../src/pod-scoped-challenge-access.js';
 import { NearbyProfiles } from '../src/community-nearby-profiles.js';
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
@@ -365,6 +366,71 @@ test('native planned preview rechecks original host after an awaited canonical p
   await entered.promise;
   await f.competitions.podMemberAction(f.accounts.alice, f.pods.alice.id, { action: 'leave' });
   released.resolve(); await rejected;
+});
+
+for (const action of ['send', 'open', 'accept', 'accept retry']) test('planned ' + action + ' honors a restriction applied during its last checks', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), podId = f.pods.alice.id;
+  const invitation = await f.competitions.invite(f.accounts.alice, 'pod', podId);
+  const joined = await f.competitions.joinPod(f.accounts.dave, invitation.token, { displayName: 'Host' });
+  const memberId = joined.members.find(row => row.name === 'Host').id;
+  const scope = { kind: 'meetup', podId, ownerId: f.accounts.dave, createRequestId: 'late_restriction_plan' };
+  const staged = await f.registry.stage(scope, { title: 'Scheduled', startsAt: 20000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'private-area', label: 'Restricted' }, status: 'scheduled' }, { id: memberId, epoch: 0 });
+  await f.registry.publish(scope, staged.revision);
+  const plan = { podId, planId: staged.id, planRevision: staged.revision };
+  const options = { accountHistory: f.history, competitions: f.competitions, registry: f.registry };
+  const service = createNearbyRequestService({ ...options, appEnv: 'test', podPrivacyReady: true, now: () => 1000,
+    manifest: { ...f.requestManifest, plans: [{ podId, planId: staged.id }] } });
+  const access = new PodScopedChallengeAccess(options);
+  const policy = (await access.restriction('nearby-alice', f.accounts.alice, { podId, memberId })).data;
+  const target = await f.profiles.read(f.accounts.bob);
+  const body = { ...input, mode: 'planned', plan, target: { ...input.target, listingId: target.listingId, publicationRevision: target.revision } };
+  const id = nearbyRequestIdFor(f.accounts.dave, body.requestId);
+  const send = () => service.send('nearby-dave', f.accounts.dave, body);
+  const open = () => service.open('nearby-bob', f.accounts.bob, { id });
+  const accept = () => service.accept('nearby-bob', f.accounts.bob, { id, expectedRevision: 1, operationId: 'late_accept_001' });
+  if (action !== 'send') await send();
+  const before = await f.competitions.observeScope('pod', podId);
+  const prior = await f.store.read(nearbyRequestPath(id));
+  let restricted = false, writes = 0;
+  const restrict = async () => {
+    await access.restriction('nearby-alice', f.accounts.alice, { podId, memberId, enabled: true, expectedRevision: policy.revision });
+    restricted = true;
+  };
+  if (action === 'accept retry') {
+    const original = f.store.fetch;
+    f.store.fetch = async (url, options) => {
+      if (new URL(url).pathname !== '/' + nearbyRequestPath(id)) return original(url, options);
+      if (options.method === 'PUT' && ++writes === 1) return new Response(null, { status: 412 });
+      const response = await original(url, options);
+      if (writes === 1 && !restricted && options.headers['x-firebase-etag']) await restrict();
+      return response;
+    };
+  } else {
+    const original = f.registry.confirmNearbyPlan.bind(f.registry);
+    let calls = 0;
+    f.registry.confirmNearbyPlan = async witness => {
+      const confirmed = await original(witness);
+      // Send also checks the plan before registering either side.
+      if (++calls === (action === 'send' ? 3 : 2)) await restrict();
+      return confirmed;
+    };
+  }
+  const perform = { send, open, accept, 'accept retry': accept }[action];
+  await assert.rejects(perform(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+  assert.equal(restricted, true);
+  if (action === 'accept retry') assert.equal(writes, 1);
+  const after = await f.competitions.observeScope('pod', podId);
+  assert.equal(after.version, before.version);
+  assert.equal(after.members[memberId].status, 'active');
+  assert.deepEqual(await f.store.read(nearbyRequestPath(id)), prior);
+  if (action !== 'send') {
+    const view = (await open()).data.request;
+    assert.equal(view.initial, null);
+    assert.equal(view.canAccept, false);
+    assert.equal(view.plan, null);
+  }
 });
 
 async function mounted(t, f, overrides = {}, omitManifest = false, requestOnly = false) {

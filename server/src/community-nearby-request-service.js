@@ -34,6 +34,11 @@ function manifestOf(value) {
   return { subjects, accounts, pods, plans, areas };
 }
 const denied = cause => [403, 404, 409].includes(cause?.status);
+const eligibleHost = member => member?.kind === 'member' && member.status === 'active' && !member.scopedChallengeErased
+  && (member.scopedChallenge == null || exact(member.scopedChallenge, ['generation', 'restricted'])
+    && typeof member.scopedChallenge.restricted === 'boolean' && !challengeRestricted(member));
+const sameHost = (member, binding) => eligibleHost(member) && member.id === binding.memberId && member.identityId === binding.identityId
+  && challengeMembershipEpoch(member) === binding.membershipEpoch && challengeGeneration(member) === binding.restrictionGeneration;
 class NearbyRequestService {
   constructor({ appEnv, manifest, accountHistory, competitions, registry, now, cohortOnly }) {
     this.manifest = manifest; this.history = accountHistory; this.competitions = competitions; this.registry = registry; this.now = now;
@@ -64,7 +69,7 @@ class NearbyRequestService {
       const active = point.status === 'accepted' && await this.#current(point);
       if (!await this.registry.nearbyRequestRetained(point, role, active)) return null;
       const { podId, planId, planRevision, hostBinding } = point.plan;
-      return { accountId, hostAccountId: hostBinding.accountId, podId, planId, planRevision, active };
+      return { accountId, hostAccountId: hostBinding.accountId, podId, planId, planRevision, active: active && await this.#hostCurrent(point.plan) };
     } catch (cause) { if (denied(cause)) return null; throw cause; }
   }
   async #run(subject, target, operation) {
@@ -82,14 +87,19 @@ class NearbyRequestService {
     if (!this.pods || !this.manifest.pods.has(input.podId)) throw requestMissing();
     return captureNearbyRequestActor({ kind: 'pod', accountId: account, podId: input.podId, ownerBinding: await this.pods.ownerBinding(account, input.podId) });
   }
+  async #hostCurrent({ podId, hostBinding }) {
+    // Scoped restrictions change independently of the Pod's gameplay version.
+    // Only the original host's current membership and permission belong here.
+    const path = scopePath('pod', podId).slice(0, -5);
+    return sameHost(await this.competitions.store.read(path + '/members/' + hostBinding.memberId + '.json'), hostBinding);
+  }
   async #plan(account, input, evidence) {
     if (!this.manifest.plans.has(input.podId + '/' + input.planId)) throw requestMissing();
     const identity = await this.competitions.identity(account), directory = await this.competitions.directory(), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[input.podId] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw requestMissing();
     const source = await this.competitions.observeScope('pod', input.podId);
     const host = Object.values(source.members).find(member => member.identityId === identity && member.status === 'active' && member.kind === 'member');
-    if (!host || host.scopedChallengeErased || host.scopedChallenge != null && (!exact(host.scopedChallenge, ['generation', 'restricted']) || typeof host.scopedChallenge.restricted !== 'boolean')
-      || challengeRestricted(host)) throw requestMissing();
+    if (!eligibleHost(host)) throw requestMissing();
     const hostBinding = captureNearbyHost({ accountId: account, memberId: host.id, identityId: identity,
       membershipEpoch: challengeMembershipEpoch(host), restrictionGeneration: challengeGeneration(host) });
     const observed = await this.registry.resolvePublished(input.podId, input.planId, undefined, true);
@@ -97,9 +107,7 @@ class NearbyRequestService {
       || observed.entry.content.status !== 'scheduled' || !observed.attendanceHost || observed.attendanceHost.id !== host.id || observed.attendanceHost.epoch !== hostBinding.membershipEpoch) throw requestMissing();
     const finalDirectory = await this.competitions.directory(), finalSource = await this.competitions.observeScope('pod', input.podId), finalHost = finalSource.members[host.id];
     if (finalDirectory.closed[key] || finalDirectory.deletedScopes[input.podId] || finalDirectory.accounts[key] !== identity || finalDirectory.identities[identity]?.accountKey !== key
-      || !finalHost || finalHost.kind !== 'member' || finalHost.status !== 'active' || finalHost.identityId !== identity || finalHost.scopedChallengeErased
-      || finalHost.scopedChallenge != null && (!exact(finalHost.scopedChallenge, ['generation', 'restricted']) || typeof finalHost.scopedChallenge.restricted !== 'boolean')
-      || challengeRestricted(finalHost) || challengeMembershipEpoch(finalHost) !== hostBinding.membershipEpoch || challengeGeneration(finalHost) !== hostBinding.restrictionGeneration) throw requestMissing();
+      || !sameHost(finalHost, hostBinding)) throw requestMissing();
     const witness = { scope: observed.scope, placement: observed.placement, revision: input.planRevision };
     if (!await this.registry.confirmNearbyPlan(witness)
       || await this.competitions.store.read(scopePath('pod', input.podId).slice(0, -5) + '/version.json') !== finalSource.version) throw requestMissing();
@@ -124,6 +132,7 @@ class NearbyRequestService {
     if (fixed.point.plan && !isDeepStrictEqual(await this.#plan(account, input.plan), fixed.point.plan)) throw requestConflict();
     const current = await fixed.resolver.confirmForRequest(account, fixed.witness);
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
+    if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
   }
   async #current(point, evidence) {
     if (point.state !== 'active' || !point.actors.sender || !point.actors.recipient || point.planRetired) return false;
@@ -148,7 +157,7 @@ class NearbyRequestService {
     }
     try { for (const ref of nearbyRequestReferences(point)) await this.registry.confirmNearbyRequest(ref); }
     catch (cause) { if (denied(cause)) return false; throw cause; }
-    return true;
+    return !point.plan || this.#hostCurrent(point.plan);
   }
   async #view(point, role, checks) {
     const evidence = [], current = await this.#current(point, evidence);
@@ -167,6 +176,7 @@ class NearbyRequestService {
         }
       }
       if (!await this.registry.nearbyRequestRetained(point, role, current)) throw requestMissing();
+      if (current && point.plan && !await this.#hostCurrent(point.plan)) throw requestMissing();
     });
     return { ...nearbyRequestView(point, role, { ownOnly: !current, planVisible: current }),
       ...(role === 'recipient' && this.plannedAttendanceAccount?.(point.actors.recipient.accountId)

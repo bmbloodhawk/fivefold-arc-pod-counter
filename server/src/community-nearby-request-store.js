@@ -23,7 +23,7 @@ export class NearbyRequests {
     const operation = nearbyRequestOperation(point, role, input);
     return { baseRevision: point.revision, next: changeNearbyRequestPoint(point, role, input, now), role, operation: operation.input };
   }
-  async commit(id, attempt) {
+  async commit(id, attempt, beforeWrite) {
     if (attempt?.next?.id !== id) throw nearbyRequestFailure();
     let expected;
     try {
@@ -35,11 +35,11 @@ export class NearbyRequests {
           || attempt.operation && nearbyRequestOperation(current, attempt.role, attempt.operation).prior)) { expected = current; return raw; }
         if ((current?.revision ?? 0) !== attempt.baseRevision) throw requestConflict();
         expected = attempt.next; return structuredClone(expected);
-      });
+      }, { beforeWrite });
       if (!expected || !isDeepStrictEqual(decodeNearbyRequest(saved), expected)) throw nearbyRequestFailure();
       return expected;
     } catch (cause) {
-      if (['NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_STORAGE'].includes(cause?.code)) throw cause;
+      if (['NEARBY_REQUEST_CONFLICT', 'NEARBY_REQUEST_STORAGE', 'NEARBY_REQUEST_UNAVAILABLE'].includes(cause?.code)) throw cause;
       throw nearbyRequestFailure('NEARBY_REQUEST_SAVE_UNKNOWN');
     }
   }

@@ -615,9 +615,13 @@ export class PodGroupRegistry {
     const selected = reduce ? refs.filter(ref => ref.purpose === 'actor' && ref.role === attempt.role) : refs;
     if (!selected.length) throw invalid();
     const check = async () => { for (const ref of selected) await (reduce ? this.assertNearbyRequestOwn(ref) : this.#assertBoth(ref)); };
-    await check(); await confirm();
+    // A planned game's host can be restricted while the conditional read
+    // waits. Check at each write attempt, including after a storage retry.
+    const beforeWrite = attempt.next.plan && !reduce ? confirm : undefined;
+    await check();
+    if (!beforeWrite) await confirm();
     let saved, failure;
-    try { saved = await this.#nearbyRequests.commit(attempt.next.id, attempt); } catch (cause) { failure = cause; }
+    try { saved = await this.#nearbyRequests.commit(attempt.next.id, attempt, beforeWrite); } catch (cause) { failure = cause; }
     await confirm(); await check();
     if (failure) throw failure;
     return saved;
