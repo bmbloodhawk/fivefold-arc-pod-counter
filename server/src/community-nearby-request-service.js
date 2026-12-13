@@ -5,7 +5,7 @@ import { cleanText, digest } from './competition-values.js';
 import { scopePath } from './competitions.js';
 import { challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
 import { createNearbyDiscovery } from './community-nearby-service.js';
-import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
+import { createNearbyPodDiscovery, nearbyPodIdentity } from './community-nearby-pod-service.js';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
 import { nearbyStagingCohortLimit } from './community-nearby-staging.js';
 import { exactPodListingShape as exact, podListingId } from './community-nearby-pod-listings.js';
@@ -95,7 +95,7 @@ class NearbyRequestService {
   }
   async #plan(account, input, evidence) {
     if (!this.manifest.plans.has(input.podId + '/' + input.planId)) throw requestMissing();
-    const identity = await this.competitions.identity(account), directory = await this.competitions.directory(), key = digest(account);
+    const { identity, directory } = await nearbyPodIdentity(this.competitions, account), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[input.podId] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw requestMissing();
     const source = await this.competitions.observeScope('pod', input.podId);
     const host = Object.values(source.members).find(member => member.identityId === identity && member.status === 'active' && member.kind === 'member');

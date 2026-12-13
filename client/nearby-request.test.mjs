@@ -68,6 +68,21 @@ test('Nearby negotiates a bounded expanded prefix without changing the legacy br
   await assert.rejects(handle.browse('pod', request.areaId, request.preferences, 24), { code: 'NEARBY_UNAVAILABLE' });
 });
 
+test('a full block list is distinct from a stale Nearby listing or a lost response', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const full = () => Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Hidden detail' } }, { status: 409 });
+  f.respond(full);
+  for (const block of [() => handle.blockPlayer(target), () => handle.block(row.id)]) {
+    await assert.rejects(block(), { code: 'NEARBY_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i });
+    assert.equal(handle.hasUncertain(), false);
+  }
+  f.respond(() => { throw Error('lost response'); });
+  await assert.rejects(handle.block(row.id), { code: 'NEARBY_UNKNOWN' });
+  f.respond(full);
+  await assert.rejects(handle.retry(), { code: 'NEARBY_UNKNOWN' });
+  assert.equal(handle.hasUncertain(), true);
+});
+
 test('personal block from a player card retries the original exact public target', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   const player = { ...target };

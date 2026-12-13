@@ -1,4 +1,4 @@
-import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=4';
+import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=6';
 import { nearbyFixtureAreas, validNearbyAreaId } from './nearby-areas.mjs?v=2';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',

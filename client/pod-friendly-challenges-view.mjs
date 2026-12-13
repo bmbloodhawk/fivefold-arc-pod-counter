@@ -249,7 +249,11 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
       const id = selected, expectedRevision = permission.revision;
       void write(view, { progress: 'Saving permission…', send: () => api.setContact(id, { enabled, expectedRevision }),
         complete: data => display(data, true), failed: error => {
-          if (error?.code === 'GROUP_CONTENT_CONFLICT') { action.hidden = stop.hidden = true; check.hidden = false; permission = undefined; }
+          const full = enabled && error?.code === 'GROUP_CONTENT_LIMIT';
+          if (full || error?.code === 'GROUP_CONTENT_CONFLICT') {
+            action.hidden = stop.hidden = true; check.hidden = false; permission = undefined;
+            if (full) view.status.textContent = 'Challenge permissions are full for you or this Pod. A permission must be removed before another can be added.';
+          }
         } });
     }
     pickerControl.addEventListener('change', load);

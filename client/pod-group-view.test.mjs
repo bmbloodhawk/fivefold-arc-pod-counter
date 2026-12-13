@@ -220,6 +220,49 @@ test('a venue meetup opens and focuses only the exact scheduled meetup in the au
   }
 });
 
+test('A full challenge permission list explains the limit and still lets the player free a slot', async () => {
+  const f = viewFixture(), writes = [], reads = [], allowed = new Set(['member_a']);
+  f.handle.friendly = {
+    pending: async () => ({ data: { items: [] } }),
+    async contact(id) {
+      reads.push(id);
+      return { data: { enabled: allowed.has(id), revision: 'r' + reads.length } };
+    },
+    async setContact(id, { enabled, expectedRevision }) {
+      writes.push([id, enabled, expectedRevision]);
+      if (enabled && allowed.size) throw { code: 'GROUP_CONTENT_LIMIT', message: 'Hidden detail' };
+      if (enabled) allowed.add(id); else allowed.delete(id);
+      return { data: { enabled, revision: 'saved' } };
+    },
+  };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: [
+    { id: 'member_a', name: 'Rory' }, { id: 'member_b', name: 'Sam' }] });
+  await mounted.ready;
+  viewButton(f.root, 'Private challenges').click(); await settleView();
+  const panel = f.root.querySelector('.pod-private-challenges');
+  viewButton(panel, 'Challenge permissions').click();
+  const select = viewField(panel, 'Choose a player'), form = panel.querySelector('.pod-private-challenge-form');
+  const choose = async id => { select.value = id; select.dispatchEvent({ type: 'change' }); await settleView(); };
+  const submit = async () => { form.requestSubmit(); await settleView(); };
+  await choose('member_b'); await submit();
+  assert.match(panel.textContent, /challenge permissions are full for you or this Pod/i);
+  assert.doesNotMatch(panel.textContent, /Try again|Hidden detail/i);
+  assert.equal(viewButton(panel, 'Check permission').hidden, false);
+  assert.equal(viewButton(panel, 'Retry same request').hidden, true);
+  assert.equal(select.disabled, false);
+  await submit();
+  assert.deepEqual(reads, ['member_b']);
+  assert.equal(writes.length, 1);
+  await choose('member_a');
+  assert.doesNotMatch(panel.textContent, /permissions are full/i);
+  assert.equal(viewButton(panel, 'Stop allowing challenges').hidden, false);
+  await submit();
+  await choose('member_b'); await submit();
+  assert.deepEqual(writes, [['member_b', true, 'r1'], ['member_a', false, 'r2'], ['member_b', true, 'r3']]);
+  assert.match(panel.textContent, /Sam can send you private challenges/);
+  mounted.close();
+});
+
 test('Pod restrictions require confirmation for the selected player and a fresh check after conflicting retry', async () => {
   const f = viewFixture(), late = deferredView(), writes = [], reads = [], members = [
     { id: 'member_a', name: 'Rory', canRestrict: true }, { id: 'member_b', name: 'Sam', canRestrict: true },
@@ -1325,6 +1368,21 @@ test('A private ambiguous reply offers the same attempt in its own panel and cle
   f.behavior.history = async () => viewDTO([{ ...row, revision: row.revision + 1, content: { ...row.content, startsAt: row.content.startsAt + 3600000 } }]);
   viewButton(f.root, 'Refresh').click(); await settleView();
   assert.equal(f.root.querySelector('fieldset'), null); assert.doesNotMatch(f.root.textContent, /You marked yourself interested/);
+  mounted.close();
+});
+
+test('a full block list on an invitation explains that the host was not blocked', async () => {
+  const row = viewEntry('a', 'Friday plan', { kind: 'meetup', isMine: false }), f = viewFixture([row]);
+  let attempts = 0;
+  f.handle.challengeState = async () => ({ data: { memberId: 'member_b', state: 'invited', version: 2 } });
+  f.handle.blockMeetupInvitations = async () => { attempts++; throw { code: 'GROUP_CONTENT_LIMIT' }; };
+  const mounted = f.mount({ challengeContext: { viewerMemberId: 'member_b', members: [] } });
+  await mounted.ready;
+  viewButton(f.root, 'Private invitation').click(); await settleView();
+  viewButton(f.root, 'Block this host').click(); viewButton(f.root, 'Confirm block').click(); await settleView();
+  assert.equal(attempts, 1);
+  assert.match(f.root.textContent, /block list is full.*wasn’t blocked.*Blocked players and game hosts/i);
+  assert.doesNotMatch(f.root.textContent, /Choose Check invitation|Host blocked/);
   mounted.close();
 });
 

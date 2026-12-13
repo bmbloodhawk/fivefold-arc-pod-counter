@@ -61,6 +61,14 @@ test('Follow conflict is definitive and Unfollow sends no publication revision',
   assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { introductionId: id, expectedRevision: 1, requestId: 'unfollow_fixture_1' });
 });
 
+test('a full block list does not ask to reload an introduction', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  f.respond(() => Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Hidden detail' } }, { status: 409 }));
+  await assert.rejects(handle.block({ introductionId: id, publicationRevision: 1, blockVersion: 2 }),
+    { code: 'INTRODUCTION_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i });
+  assert.equal(handle.hasUncertain(), false);
+});
+
 test('an introduction block retries the exact choice and cannot replay after unblock', async () => {
   const f = fixture(), handle = f.api.open(); await handle.opened;
   const input = { introductionId: id, publicationRevision: 1, blockVersion: 2 };

@@ -95,6 +95,14 @@ test('the Playing Now deadline spends delayed response time and rejects missing 
   assert.deepEqual(await handle.state(), { declaration: active, deadline: null });
 });
 
+test('a full block list does not say the Playing Now status changed', async () => {
+  const { handle } = fixture(enabled, { error: { code: 'GROUP_CONTENT_LIMIT', message: 'Hidden detail' }, status: 409 });
+  await handle.opened;
+  await assert.rejects(handle.block({ id, revision: 1, blockVersion: 2 }),
+    { code: 'PLAYING_NOW_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i });
+  assert.equal(handle.hasUncertain(), false);
+});
+
 test('a Playing Now block pins the viewer revision and stops retrying after an intervening unblock', async () => {
   const input = { id, revision: 1, blockVersion: 2 };
   const { handle, requests } = fixture(enabled, () => { throw Error('lost reply'); },

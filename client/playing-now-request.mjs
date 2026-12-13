@@ -1,4 +1,4 @@
-import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=4';
+import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=6';
 
 const messages = { AUTH: 'Sign in to use Playing Now.', STALE: 'Your account changed. Reopen Playing Now.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh Playing Now before continuing.',

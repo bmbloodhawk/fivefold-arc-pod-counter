@@ -26,6 +26,14 @@ function manifestOf(value) {
   for (const id of value.areas) { if (!nearbyAreaId(id) || areas.has(id)) return null; areas.add(id); }
   return { subjects, accounts, pods, areas };
 }
+// Only the identity and directory within this observation may share a read.
+// The next owner or host check must observe the directory again.
+export async function nearbyPodIdentity(competitions, account) {
+  const view = account && await competitions.sharedIdentityView?.();
+  if (view) return { identity: view.identity(account), directory: view.directory };
+  return { identity: await competitions.identity(account), directory: await competitions.directory() };
+}
+
 class NearbyPodDiscovery {
   constructor(history, competitions, registry, manifest, now, cohortOnly) {
     this.history = history; this.competitions = competitions; this.registry = registry; this.manifest = manifest; this.now = now;
@@ -43,8 +51,7 @@ class NearbyPodDiscovery {
     });
   }
   async ownerWitness(account, id) {
-    const identity = await this.competitions.identity(account);
-    const directory = await this.competitions.directory(), key = digest(account);
+    const { identity, directory } = await nearbyPodIdentity(this.competitions, account), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[id] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw failure('NEARBY_FORBIDDEN', 403);
     const source = await this.competitions.observeScope('pod', id), policy = podOwnership(source, directory);
     const member = Object.values(source.members).find(row => row.identityId === identity && row.status === 'active' && row.kind === 'member');

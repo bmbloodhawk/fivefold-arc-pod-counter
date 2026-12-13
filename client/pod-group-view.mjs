@@ -6,7 +6,8 @@ import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
 import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=3';
 import { attendanceSlots, attendanceParticipant, guestSeatReference } from './pod-attendance-values.mjs?v=3';
 
-import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=6';
+import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=7';
+import { blockListFullMessage } from './public-card-request.mjs?v=6';
 
 const mounted = new WeakMap();
 let composerSequence = 0;
@@ -1204,11 +1205,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     } catch (error) {
       if (!live() || action !== job) return;
       delivery.textContent = ''; delivery.hidden = true;
-      if (job.operation === 'blockMeetupInvitations' && error?.code === 'POD_GROUP_UNKNOWN') {
+      if (job.operation === 'blockMeetupInvitations' && ['POD_GROUP_UNKNOWN', 'GROUP_CONTENT_LIMIT'].includes(error?.code)) {
         const { notice, blockNotice, blockButton } = job.invitation;
         notice.textContent = '';
         blockNotice.className = '';
-        blockNotice.textContent = 'Could not confirm the block. Check My profile → Settings → Blocked players and game hosts. Open this invitation again to start a new block.';
+        blockNotice.textContent = error.code === 'GROUP_CONTENT_LIMIT' ? blockListFullMessage
+          : 'Could not confirm the block. Check My profile → Settings → Blocked players and game hosts. Open this invitation again to start a new block.';
         if (doc.activeElement === blockButton) blockNotice.focus({ preventScroll: true });
         blockButton.hidden = true;
         return;

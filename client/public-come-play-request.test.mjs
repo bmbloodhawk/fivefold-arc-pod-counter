@@ -78,6 +78,14 @@ test('staging guest and owner restrictions stay explicit and reject extra fields
   await assert.rejects(f.api.open().opened, { code: 'COME_PLAY_UNAVAILABLE' });
 });
 
+test('a full block list is distinct from a changed come-play card', async () => {
+  const f = fixture(), handle = f.api.open(); await handle.opened;
+  f.respond(() => Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Hidden detail' } }, { status: 409 }));
+  await assert.rejects(handle.block({ id, blockVersion: 1 }),
+    { code: 'COME_PLAY_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i });
+  assert.equal(handle.hasUncertain(), false);
+});
+
 test('blocking a host uses only the version attached to the open card', async () => {
   const f = fixture(), handle = f.api.open(); await handle.opened;
   f.respond(() => receipt({ card, blockVersion: 1 }));

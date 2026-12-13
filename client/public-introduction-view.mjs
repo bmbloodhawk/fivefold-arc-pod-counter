@@ -1,4 +1,4 @@
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=12';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=13';
 
 let fieldId = 0;
 export function mountPublicIntroduction({ root, handle, introductionId, openReport, isCurrent = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
@@ -179,7 +179,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
       if (epoch !== readEpoch) return;
       uncertain = error.code === 'INTRODUCTION_UNKNOWN' ? job : null;
       failed(error);
-      if (current() && error.code !== 'INTRODUCTION_UNKNOWN') {
+      if (current() && error.code !== 'INTRODUCTION_UNKNOWN' && error.code !== 'INTRODUCTION_BLOCK_FULL') {
         if (job.pod) {
           heading('Following'); status.textContent = 'Refresh your saved Pods before making another choice.';
           body.append(button('Refresh following', () => void loadFollowing(null, true))); return;

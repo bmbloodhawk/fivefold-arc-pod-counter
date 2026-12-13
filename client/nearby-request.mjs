@@ -1,7 +1,9 @@
 import { availabilityIds } from './nearby-preferences.mjs?v=1';
+import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
   NEARBY_INPUT: 'Check the request details.', NEARBY_BUSY: 'Finish or retry the current request first.',
   NEARBY_CONFLICT: 'The details changed. Go Back and review them again.', NEARBY_FULL: 'This request has reached its reply limit.',
+  NEARBY_BLOCK_FULL: blockListFullMessage,
   NEARBY_REPLY_CONFLICT: 'This discussion changed. Refresh the request before replying.',
   NEARBY_UNKNOWN: 'The change may have worked. Retry the same request to check.', NEARBY_UNAVAILABLE: 'Nearby is unavailable. Try again.' };
 const failure = code => Object.assign(new Error(messages[code]), { code });
@@ -97,6 +99,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         definitive = !!code && response.status >= 400 && response.status < 500;
         if (call.capability && response.status === 404 && code) return null;
         if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_REQUIRED', 'ACCOUNT_TARGET_CHANGED'].includes(code)) { retire(state); throw failure(code === 'ACCOUNT_AUTH_REQUIRED' ? 'NEARBY_AUTH' : 'NEARBY_STALE'); }
+        if (call.path === '/api/community/nearby/requests/block' && code === 'GROUP_CONTENT_LIMIT') throw failure('NEARBY_BLOCK_FULL');
         // The reply route checks its exact receipt before reporting a revision conflict.
         replyConflict = call.path === '/api/community/nearby/requests/reply'
           && code === 'NEARBY_REQUEST_CONFLICT' && typeof result.error.message === 'string';

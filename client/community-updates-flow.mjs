@@ -1,7 +1,7 @@
 import { mountCommunityInboxView } from './community-inbox-view.mjs?v=14';
-import { mountPodGroupView } from './pod-group-view.mjs?v=52';
+import { mountPodGroupView } from './pod-group-view.mjs?v=53';
 
-import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=6';
+import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=7';
 
 const mounted = new WeakMap();
 

@@ -19,6 +19,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
   function fail(error) {
     if (!attached()) return;
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(error?.code); return; }
+    if (error?.code === 'COME_PLAY_BLOCK_FULL') { status.textContent = error.message; return; }
     heading(fixedSource ? 'Review come-play card' : 'Come-play card'); preview = undefined; published = false;
     status.textContent = error.message; body.append(node('p', 'The card is unavailable or has changed.'), button('Refresh card', () => void load()));
     if (!fixedSource && cardUnavailable && seatsEnabled && !tournament) offerSeats('Check an existing seat');

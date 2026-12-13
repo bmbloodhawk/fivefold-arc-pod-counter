@@ -428,6 +428,32 @@ for (const blocker of ['alice', 'bob']) test(`native final account wait rejects 
   assert.equal(fresh.status, 'unavailable'); assert.equal(fresh.initial, null);
 });
 
+test('planned Pod preview shares adjacent directory reads but checks the host again after plan I/O', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob);
+  const preview = () => service.preview('nearby-alice', f.accounts.alice, { ...input, requestId: 'planned_directory_001',
+    sender: { kind: 'pod', podId: f.pods.alice.id }, representationLabel: 'Alice chosen Pod', mode: 'planned', plan: f.plans.alice,
+    target: { kind: 'player', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } });
+  const directory = f.competitions.directory.bind(f.competitions);
+  let reads = 0, closed = false;
+  f.competitions.directory = async () => {
+    reads++;
+    const value = await directory();
+    if (closed) value.deletedScopes[f.pods.alice.id] = true;
+    return value;
+  };
+  assert.equal((await preview()).data.preview.mode, 'planned');
+  // Build and final confirmation each observe owner, plan host, then post-plan directory.
+  assert.equal(reads, 6);
+  const resolve = f.registry.resolvePublished.bind(f.registry);
+  f.registry.resolvePublished = async (...args) => { const result = await resolve(...args); closed = true; return result; };
+  reads = 0;
+  await assert.rejects(preview(), { status: 404 });
+  assert.equal(reads, 3);
+});
+
 test('native planned preview rechecks original host after an awaited canonical plan read', async t => {
   const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
   const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,

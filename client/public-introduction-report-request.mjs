@@ -1,5 +1,5 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=5';
-import { validateComePlayCard } from './public-come-play-request.mjs?v=11';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=6';
+import { validateComePlayCard } from './public-come-play-request.mjs?v=12';
 
 export const introductionReportReasons = Object.freeze({ spam: 'Spam', harassment: 'Harassment', other: 'Something else' });
 const introductionId = value => typeof value === 'string' && /^introduction_[a-f0-9]{64}$/.test(value);

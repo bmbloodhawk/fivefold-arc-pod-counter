@@ -1,8 +1,9 @@
-import { blockVersionFields } from './public-card-request.mjs?v=4';
+import { blockListFullMessage, blockVersionFields } from './public-card-request.mjs?v=6';
 
 const messages = { INTRODUCTION_AUTH: 'Sign in to open public introductions.', INTRODUCTION_STALE: 'Your account changed. Reopen the introduction.',
   INTRODUCTION_BUSY: 'Finish or retry the current change first.', INTRODUCTION_INPUT: 'Check the introduction fields.',
   INTRODUCTION_CONFLICT: 'The saved introduction changed. Reload it before trying again.', INTRODUCTION_UNKNOWN: 'The change may have worked. Retry the same change to check.',
+  INTRODUCTION_BLOCK_FULL: blockListFullMessage,
   INTRODUCTION_UNAVAILABLE: 'This introduction is unavailable.' };
 const fail = code => Object.assign(new Error(messages[code]), { code });
 const plain = value => value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
@@ -54,6 +55,7 @@ export function createPublicIntroductionRequest({ getAccountAccess, isAccountAcc
         definitive = known.has(code) && response.status >= 400 && response.status < 500;
         if (call.operation === 'capability' && response.status === 404 && ['INTRODUCTION_UNAVAILABLE', 'FOLLOW_UNAVAILABLE'].includes(code)) return null;
         if (code === 'ACCOUNT_AUTH_REQUIRED' || ['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED'].includes(code)) { close(state); throw fail(code === 'ACCOUNT_AUTH_REQUIRED' ? 'INTRODUCTION_AUTH' : 'INTRODUCTION_STALE'); }
+        if (call.operation === 'block' && response.status === 409 && code === 'GROUP_CONTENT_LIMIT') throw fail('INTRODUCTION_BLOCK_FULL');
         throw fail(response.status === 409 ? 'INTRODUCTION_CONFLICT' : 'INTRODUCTION_UNAVAILABLE');
       }
       if (response.status !== 200) throw fail('INTRODUCTION_UNAVAILABLE');

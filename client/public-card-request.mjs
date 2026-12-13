@@ -3,6 +3,7 @@ export const exactPublicObject = (value, keys) => value && typeof value === 'obj
   && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
 
 export const blockVersionFields = data => Number.isSafeInteger(data?.blockVersion) && data.blockVersion >= 0 ? ['blockVersion'] : [];
+export const blockListFullMessage = 'Your block list is full. This person wasn’t blocked. Review your list in My profile → Settings → Blocked players and game hosts.';
 
 const leaseFields = ['uid', 'targetAccountId', 'sessionKey', 'hostEpoch', 'profileEpoch', 'viewGeneration'];
 const generation = value => Number.isSafeInteger(value) && value >= 0 && value < Number.MAX_SAFE_INTEGER;
@@ -14,7 +15,8 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
 }) {
   let active;
   const code = name => prefix + '_' + name;
-  const fail = (name, status) => Object.assign(new Error(messages[name]), { code: code(name) }, status ? { status } : {});
+  const fail = (name, status) => Object.assign(new Error(name === 'BLOCK_FULL' ? blockListFullMessage : messages[name]),
+    { code: code(name) }, status ? { status } : {});
   const known = new Set([...definitiveCodes.map(code), ...accountCodes, ...otherDefinitive]);
   const close = state => { state?.controller.abort(); if (state) state.attempt = null; if (active === state) active = null; };
   const current = state => {
@@ -56,6 +58,7 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
           close(state);
           throw fail(errorCode === 'ACCOUNT_AUTH_REQUIRED' ? 'AUTH' : 'STALE');
         }
+        if (call.operation === 'block' && response.status === 409 && errorCode === 'GROUP_CONTENT_LIMIT') throw fail('BLOCK_FULL', response.status);
         if (call.operation === 'submit' && response.status === 409 && errorCode === code('LIMIT') && messages.LIMIT) throw fail('LIMIT', response.status);
         throw fail(response.status === 409 ? 'CONFLICT' : 'UNAVAILABLE', response.status);
       }
