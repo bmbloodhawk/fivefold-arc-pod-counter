@@ -1419,6 +1419,22 @@ for (const first of ['empty', 'removed', 'current']) test('Discussions first rea
   view.close();
 });
 
+test('a bundled first continuation shows its body immediately and uses one automatic page', async () => {
+  const newest = viewEntry('a', 'Deleted'), marker = { id: newest.id, kind: newest.kind, removed: true };
+  const saved = viewDTO([marker], 'second');
+  saved.data.following = { entries: [viewEntry('b', 'Available', { createdAt: 2000 })], nextCursor: 'third' };
+  const f = bufferedMessagesFixture([], { opened: Promise.resolve(saved), rowHeight: 20 });
+  let next = 4;
+  f.behavior.history = async () => viewDTO([], String(next++));
+  const view = f.mount({ discussions: true }); await view.ready;
+  assert.match(f.root.textContent, /Available/);
+  assert.equal(f.root.querySelector('.pod-group-history').firstChild.dataset.entryId, newest.id);
+  await f.fill();
+  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['third', '4', '5']);
+  assert.ok(f.calls.history.every(([page]) => page.firstReadable === undefined));
+  view.close();
+});
+
 test('Discussions keeps its full automatic history window through a run of removals', async () => {
   const marker = letter => ({ id: viewId('message', letter), kind: 'message', removed: true });
   const f = bufferedMessagesFixture([marker('a')], { nextCursor: 'second', rowHeight: 20 });

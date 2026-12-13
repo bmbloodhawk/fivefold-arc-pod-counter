@@ -1,4 +1,4 @@
-import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=2';
+import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=3';
 import { createPodReplies } from './pod-replies-view.mjs?v=4';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
@@ -1267,6 +1267,14 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       entries = retainedPage(page.data.entries); nextCursor = page.data.nextCursor;
       physicalPages = [{ cursor: null, ids: [...new Set(entries.map(row => row.id))], opening: true }];
+      if (discussions && page.data.following) {
+        // Preserve both physical boundaries for trimming and the Newer action.
+        const olderEntries = retainedPage(page.data.following.entries);
+        physicalPages.push({ cursor: nextCursor, ids: olderEntries.map(row => row.id) });
+        mergePage(olderEntries);
+        nextCursor = page.data.following.nextCursor;
+        stopOlder?.useBufferPage?.();
+      }
       drawRows();
       if (!live()) return;
       ready = true;

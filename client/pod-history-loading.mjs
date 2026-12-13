@@ -10,14 +10,14 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
   if (!scroller || !win?.requestAnimationFrame) return () => {};
 
   let disposed = false, frame, spent = true, lastWheel = -Infinity, validUntil = -Infinity, touch;
-  let budget = HISTORY_WINDOW_PAGES - 1, pending = false, previousScroll = scroller.scrollTop;
+  let budget = HISTORY_WINDOW_PAGES - 1, pending = false, gestureNear = false, previousScroll = scroller.scrollTop;
   const listeners = [];
   const listen = (type, handler, target = scroller) => {
     target.addEventListener(type, handler, { passive: true });
     listeners.push([target, type, handler]);
   };
   function disarm() {
-    spent = true; touch = null; validUntil = -Infinity; previousScroll = scroller.scrollTop;
+    spent = true; gestureNear = false; touch = null; validUntil = -Infinity; previousScroll = scroller.scrollTop;
   }
   function nearBoundary() {
     const edge = boundary.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
@@ -26,14 +26,18 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
   }
   function consider(automatic = false) {
     if (disposed || pending || (automatic ? !buffer || budget <= 0 : spent)
-      || frame !== undefined || boundary.hidden || !boundary.isConnected) return;
-    // A large wheel step can carry an already visible button above the viewport in one frame.
-    const startedNear = nearBoundary();
+      || boundary.hidden || !boundary.isConnected) return;
+    // A deliberate scroll can arrive between the two automatic frames and
+    // carry the button above the viewport before the queued check runs.
+    if (!automatic && nearBoundary()) gestureNear = true;
+    if (frame !== undefined) return;
     const attempt = () => {
       frame = undefined;
+      const carried = gestureNear && !spent;
+      gestureNear = false;
       if (disposed || pending || (automatic ? budget <= 0 : spent) || boundary.hidden || !boundary.isConnected) return;
       if (!canLoad()) { disarm(); return; }
-      if (!startedNear && !nearBoundary()) return;
+      if (!carried && !nearBoundary()) return;
       spent = true;
       if (!buffer) { load(); return; }
       budget = Math.max(0, budget - 1); pending = true;
@@ -93,6 +97,7 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
     for (const [target, type, handler] of listeners) target.removeEventListener(type, handler);
   };
   if (buffer) {
+    stop.useBufferPage = () => { budget = Math.max(0, budget - 1); };
     stop.check = () => { previousScroll = scroller.scrollTop; consider(true); };
     stop.pauseBuffer = () => { budget = 0; };
   }

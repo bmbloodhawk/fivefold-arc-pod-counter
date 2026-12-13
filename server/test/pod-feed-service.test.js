@@ -70,6 +70,58 @@ async function fixture() {
     leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
 }
 
+for (const gaps of [0, 1, 2, 3, 4]) test('Discussions open can include at most one bounded continuation after ' + gaps + ' removals', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const oldest = (await f.post('bob', 'opening_oldest')).data.entry;
+  f.tick();
+  const message = async request => (await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',
+    createRequestId: request, content: { text: request } })).data.entry;
+  const latest = await message('opening_latest');
+  for (let i = 0; i < gaps; i++) {
+    f.tick(); const item = await message('opening_deleted_' + i);
+    await f.service.remove('alice', f.accounts.alice, { podId, id: item.id });
+  }
+  const open = async (hint, viewer = 'carol') => {
+    const req = { method: 'POST', url: '/api/competitions/pods/' + podId + '/discussions/open',
+      headers: { 'content-type': 'application/json', ...(hint ? { 'x-pod-first-readable': hint } : {}) } };
+    return podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true, service: f.service,
+      verifySubject: async () => viewer, admit: async () => true, readBody: async () => ({ limit: 1 }) });
+  };
+  const baseline = (await open()).data.data;
+  assert.deepEqual((await open('other')).data.data, baseline);
+  f.store.pages.length = 0;
+  const result = await open('1');
+  assert.equal(result.status, 200);
+  const { following, ...first } = result.data.data;
+  assert.deepEqual(first, baseline);
+  assert.deepEqual(f.store.pages.map(p => p.limit), gaps ? [1, 1, 3, 3] : [1, 1]);
+  if (!gaps) assert.equal(following, undefined);
+  else {
+    assert.ok(following && following.entries.length <= 3);
+    assert.notEqual(following.nextCursor, first.nextCursor);
+    assert.deepEqual(following.entries.filter(row => !row.removed).map(row => row.id), gaps < 4 ? [latest.id] : []);
+  }
+  const after = await f.service.discussions('carol', f.accounts.carol, { podId, cursor: (following ?? first).nextCursor });
+  const all = [...first.entries, ...(following?.entries ?? []), ...after.data.entries];
+  assert.deepEqual(all.map(row => row.id), (await f.service.openDiscussions('carol', { podId })).data.entries.map(row => row.id));
+  assert.deepEqual(all.filter(row => !row.removed).map(row => row.id), [latest.id, oldest.id]);
+  assert.equal((await open('1', 'stranger')).status, 403);
+});
+
+test('Discussions loses both pages if membership ends during the conditional history read', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post('alice', 'opening_private', 'PRIVATE_BEFORE_LEAVE');
+  f.tick(); const removed = (await f.post('alice', 'opening_retired')).data.entry;
+  await f.service.removeFeed('alice', f.accounts.alice, { podId, id: removed.id });
+  const held = holdOnce(f.store, 'page', (_, options) => options.limit === 3 && Boolean(options.cursor), true);
+  t.after(() => { held.release(); held.restore(); });
+  const request = f.service.openDiscussions('carol', { podId, limit: 1 }, { includeFollowing: true });
+  await Promise.race([held.entered, request.then(() => assert.fail('expected one history continuation'))]);
+  await f.leave('carol');
+  held.release();
+  await assert.rejects(request, denied);
+});
+
 for (const gap of ['removed with replies', 'removed', 'staged']) test('First readable Discussions history preserves the physical cursor after ' + gap, async () => {
   const f = await fixture(), podId = f.pod.id;
   const message = async request => (await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',

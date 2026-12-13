@@ -8,6 +8,37 @@ import { PodGroupService } from '../server/src/pod-group-service.js';
 import { podGroupRoute } from '../server/src/pod-group-http.js';
 import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
 
+test('conditional opener accepts an older response and validates a separate, bounded following page', async () => {
+  const lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {},
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const podId = 'pod_fixture', calls = [];
+  const marker = letter => ({ id: 'message_' + letter.repeat(64), kind: 'message', removed: true });
+  const at = letter => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc',
+    key: 'i_0000000000001000_' + marker(letter).id })).toString('base64url');
+  let data = { podId, entries: [marker('d')], nextCursor: at('d') };
+  const group = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'fixture', fetchImpl: async (url, options) => {
+      calls.push(options); return Response.json({ targetAccountId: lease.targetAccountId, data });
+    } });
+  const open = (options = { limit: 1, firstReadable: true }) => group.open(podId, options).opened;
+  assert.deepEqual((await open()).data, data);
+  assert.equal(calls[0].headers['x-pod-first-readable'], '1');
+  assert.deepEqual(JSON.parse(calls[0].body), { limit: 1 });
+  data.following = { entries: [marker('c')], nextCursor: at('c') };
+  assert.deepEqual((await open()).data, data);
+  await assert.rejects(open({ limit: 1 }));
+  await assert.rejects(open({ limit: 3, firstReadable: true }));
+  assert.equal(calls.length, 3);
+  for (const following of [
+    { entries: [marker('d')], nextCursor: null }, { entries: [], nextCursor: at('d') },
+    { entries: [], nextCursor: at('e') }, { entries: [], nextCursor: null, private: 'hidden' },
+    { entries: ['a', 'b', 'c', 'f'].map(marker), nextCursor: null },
+  ]) {
+    data.following = following;
+    await assert.rejects(open());
+  }
+});
+
 test('Discussions can request the first readable row without changing the history body for older servers', async () => {
   const lease = Object.freeze({ status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: Object.freeze({}),
     hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });

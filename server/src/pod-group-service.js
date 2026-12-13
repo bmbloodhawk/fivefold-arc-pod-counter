@@ -541,10 +541,13 @@ export class PodGroupService {
     fields(input, ['podId'], capture ? ['limit'] : ['limit', 'cursor']);
     const { podId, ...page } = input, options = captureGroupDiscussions(podId, page);
     return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options, preference),
-      (saved, accountId, admin) => ({ podId, entries: saved.entries.map(entry => entry.removed === true
-        ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: saved.nextCursor }));
+      (saved, accountId, admin) => {
+        const project = page => ({ entries: page.entries.map(entry => entry.removed === true
+          ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: page.nextCursor });
+        return { podId, ...project(saved), ...(saved.following ? { following: project(saved.following) } : {}) };
+      });
   }
-  async openDiscussions(subject, input) { return this.#discussions(subject, undefined, input, true); }
+  async openDiscussions(subject, input, preference) { return this.#discussions(subject, undefined, input, true, preference); }
   async discussions(subject, target, input, preference) { return this.#discussions(subject, target, input, false, preference); }
 
   async #runReport(subject, target, podId, adminOnly, operation, prepare = data => data, confirm = data => data) {

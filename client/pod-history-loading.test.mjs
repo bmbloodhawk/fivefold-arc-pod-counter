@@ -41,6 +41,25 @@ test('opt-in buffer gives the first row a paint opportunity then fills only two 
   f.dispose();
 });
 
+test('automatic history rechecks the distance after paint while deliberate overscroll still loads', async () => {
+  const f = fixture({ buffer: true, load: () => true });
+  f.check(); f.paint(); f.setTop(1300); f.paint(); await settle();
+  assert.equal(f.loads, 0);
+  f.setTop(700); f.event('wheel', 200, { deltaY: 80 }); f.setTop(-180);
+  f.paint(); await settle(); assert.equal(f.loads, 1);
+  f.dispose();
+});
+
+test('a gesture during the automatic paint wait still loads when the boundary passes above the screen', async () => {
+  const f = fixture({ buffer: true, load: () => true });
+  f.check(); f.paint();
+  f.event('wheel', 200, { deltaY: 610 });
+  f.setTop(-180); f.scrollTo(610, 210);
+  f.paint(); await settle();
+  assert.equal(f.loads, 1);
+  f.dispose();
+});
+
 test('opt-in sparse pages stop after four physical reads without fresh downward progress', async () => {
   const f = fixture({ buffer: true, load: () => true }); f.check();
   for (let i = 0; i < 12; i++) await paintBuffer(f);

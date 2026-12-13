@@ -476,8 +476,8 @@ function captureDiscussions(podId, target, operation, identifier, input) {
       method: 'POST', body: JSON.stringify({ targetAccountId: target, ...payload }) };
   }
   if (operation === 'open' || operation === 'history') {
-    if (!podKey(podId) || !fields(input, [], operation === 'open' ? ['limit'] : ['limit', 'cursor', 'direction', 'firstReadable'])
-      || Object.hasOwn(input, 'firstReadable') && (input.firstReadable !== true || !input.cursor || input.limit !== 3)
+    if (!podKey(podId) || !fields(input, [], operation === 'open' ? ['limit', 'firstReadable'] : ['limit', 'cursor', 'direction', 'firstReadable'])
+      || Object.hasOwn(input, 'firstReadable') && (input.firstReadable !== true || (operation === 'open' ? input.limit !== 1 : !input.cursor || input.limit !== 3))
       || Object.hasOwn(input, 'direction') && input.direction !== 'desc' || Object.values(input).includes(undefined)
       || !Number.isInteger(input.limit ?? 20) || (input.limit ?? 20) < 1 || (input.limit ?? 20) > 20
       || !discussionCursor(input.cursor ?? null, podId)) throw invalid();
@@ -495,12 +495,22 @@ function captureDiscussions(podId, target, operation, identifier, input) {
   return { ...(feed ? captureFeed : capture)(podId, target, operation, identifier, body), family: feed ? 'feed' : 'group' };
 }
 function discussionReceipt(state, call, status, value) {
+  const includeFollowing = call.operation === 'open' && call.firstReadable;
   if (status !== 200 || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.target
-    || !fields(value.data, ['podId', 'entries', 'nextCursor']) || value.data.podId !== state.podId
+    || !fields(value.data, ['podId', 'entries', 'nextCursor'], includeFollowing ? ['following'] : []) || value.data.podId !== state.podId
     || !Array.isArray(value.data.entries) || value.data.entries.length > (call.payload.limit ?? 20)
     || !discussionCursor(value.data.nextCursor, state.podId, call.payload.cursor)) throw invalid();
   value.data.entries = value.data.entries.map(discussionRow);
   if (new Set(value.data.entries.map(row => row.id)).size !== value.data.entries.length) throw invalid();
+  if (Object.hasOwn(value.data, 'following')) {
+    const { entries, nextCursor, following } = value.data;
+    if (!nextCursor || entries.some(row => !row.removed) || !fields(following, ['entries', 'nextCursor'])
+      || !Array.isArray(following.entries) || following.entries.length > 3
+      || !discussionCursor(following.nextCursor, state.podId, nextCursor)) throw invalid();
+    following.entries = following.entries.map(discussionRow);
+    if (following.entries.slice(0, -1).some(row => !row.removed)
+      || new Set([...entries, ...following.entries].map(row => row.id)).size !== entries.length + following.entries.length) throw invalid();
+  }
   return value;
 }
 

@@ -21,6 +21,31 @@ test('conversation HTTP leaves unrelated paths unclaimed without dependency work
     enabled: false, verifySubject: noCall, readBody: noCall, admit: noCall, service: null }), null);
 });
 
+test('Discussions only includes a valid following page on a negotiated one-slot opening', async () => {
+  const podId = 'pod_test';
+  const marker = letter => ({ id: 'message_' + letter.repeat(64), kind: 'message', removed: true });
+  const at = letter => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc',
+    key: 'i_0000000000001000_' + marker(letter).id })).toString('base64url');
+  const run = (following, limit = 1, hint = '1') => {
+    const req = { method: 'POST', url: '/api/competitions/pods/pod_test/discussions/open',
+      headers: { 'content-type': 'application/json', 'x-pod-first-readable': hint } };
+    return podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true,
+      verifySubject: async () => 'alice', readBody: async () => ({ limit }), admit: async () => true,
+      service: { openDiscussions: async () => ({ targetAccountId: 'acct_alice',
+        data: { podId, entries: [marker('d')], nextCursor: at('d'), following } }) } });
+  };
+  const valid = { entries: [marker('c')], nextCursor: at('c') };
+  assert.equal((await run(valid)).status, 200);
+  assert.equal((await run(valid, 1, '0')).status, 503);
+  assert.equal((await run(valid, 2)).status, 503);
+  for (const invalid of [
+    { entries: [marker('d')], nextCursor: null }, { entries: [], nextCursor: at('d') },
+    { entries: [], nextCursor: at('e') }, { entries: [], nextCursor: undefined },
+    { entries: [marker('c')], nextCursor: null, internal: true },
+    { entries: ['a', 'b', 'c', 'f'].map(marker), nextCursor: null },
+  ]) assert.equal((await run(invalid)).status, 503);
+});
+
 test('Discussions route requires both capabilities and alone accepts mixed root pages', async () => {
   const podId = 'pod_test', id = 'message_' + 'a'.repeat(64);
   const entry = { id, kind: 'message', isMine: false, createdAt: 1000, updatedAt: 1000, revision: 1,

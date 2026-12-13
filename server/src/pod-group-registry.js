@@ -1817,10 +1817,20 @@ export class PodGroupRegistry {
   async prepareMemberDiscussions(requester, id, input = {}, preference) {
     if (!ownerId(requester)) throw invalid();
     const key = pod(id), options = captureGroupDiscussions(key, input); await this.#available(key);
-    let ready = [], nextCursor;
+    let ready = [], nextCursor, opening;
     try {
       const page = await readMemberDiscussionPage(this.#point, key, options, preference); nextCursor = page.nextCursor;
       captureGroupDiscussions(key, { ...options, cursor: nextCursor });
+      // Only the one-slot opener can carry a second physical page. Keep the
+      // first cursor and its optional marker separate even if the suffix is empty.
+      if (preference?.includeFollowing === true && options.limit === 1 && options.cursor === null
+        && nextCursor && !page.candidates.some(candidate => candidate.entry)) {
+        const tail = await readMemberDiscussionPage(this.#point, key, { limit: 3, cursor: nextCursor }, { firstReadable: true });
+        opening = { cursor: nextCursor, marker: page.candidates[0]?.id };
+        page.candidates.push(...tail.candidates);
+        nextCursor = tail.nextCursor;
+        captureGroupDiscussions(key, { limit: 3, cursor: nextCursor });
+      }
       for (const candidate of page.candidates) {
         const recordId = candidate.entry?.id ?? candidate.id;
         if (!candidate.removed) {
@@ -1838,9 +1848,9 @@ export class PodGroupRegistry {
         if (state.removed) ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true });
         else if (candidate.removed) throw corrupt();
       }
-      // Admission just confirmed the row. Only a page with siblings can
-      // have waited on another candidate since that check.
-      if (page.candidates.length > 1) {
+      // A sole body after removal markers is already the last observation.
+      // Only an earlier body could have waited on a sibling after admission.
+      if (page.candidates.slice(0, -1).some(candidate => candidate.entry)) {
         const confirmed = [];
         for (const candidate of ready) {
           if (candidate.removed) { confirmed.push(candidate); continue; }
@@ -1850,7 +1860,7 @@ export class PodGroupRegistry {
         ready = confirmed;
       }
     } finally { await this.#available(key); }
-    return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions' });
+    return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions', opening });
   }
   async prepareMemberComments(requester, id, parentId, input = {}) {
     if (!ownerId(requester)) throw invalid();
@@ -1987,6 +1997,11 @@ export class PodGroupRegistry {
         result = { root: roots[0], entries: replies, nextCursor: batch.nextCursor, parentRemoved: roots[0].removed === true };
       } else if (['history', 'feed', 'discussions', 'comments'].includes(purpose)) {
         result = { entries, nextCursor: batch.nextCursor };
+        if (batch.opening) {
+          const count = batch.opening.marker && entries[0]?.id === batch.opening.marker ? 1 : 0;
+          result = { entries: entries.slice(0, count), nextCursor: batch.opening.cursor,
+            following: { entries: entries.slice(count), nextCursor: batch.nextCursor } };
+        }
         if (purpose === 'comments') result.parentRemoved = (await this.#postState(key, batch.parentId)).removed;
       }
       else {

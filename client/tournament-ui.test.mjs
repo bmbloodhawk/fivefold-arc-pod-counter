@@ -1064,6 +1064,7 @@ test('actual app opens Feed and Messages on their bounded recent pages with sepa
   const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
   assert.match(app, /handle:\s*podFeedRequests\.open\(podId,\s*\{\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
   assert.match(app, /handle:\s*podConversationRequests\.open\(podId,\s*\{\s*latest:\s*true,\s*limit:\s*HISTORY_OPEN_SIZE\s*\}\)/);
+  assert.match(app, /podDiscussionsRequests\.open\(podId,\s*\{\s*limit:\s*HISTORY_OPEN_SIZE,\s*firstReadable:\s*true\s*\}\)/);
   assert.match(app, /mountPodConversation:/); assert.match(app, /mountPodFeed:/);
 });
 

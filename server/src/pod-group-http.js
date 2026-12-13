@@ -1,4 +1,4 @@
-import { captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
+import { assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
 import { captureFriendlyReply, captureFriendlyReplies, friendlyChallengeId, friendlyPlanId, friendlyPlanRevision,
   friendlyPodId, friendlyRequestId, friendlyRole, friendlyTime, playerToPodApprovalCode, playerToPodRequestCode, podToPodRequestCode, podToPodApprovalCode, capturePodToPodCursor } from './pod-friendly-challenge-values.js';
 import { challengeMemberId, challengeRevision } from './pod-scoped-challenge-values.js';
@@ -373,7 +373,7 @@ const safeCrossPlan = plan => fields(plan, ['id', 'revision', 'content']) && fri
   && fields(plan.content, ['title', 'startsAt', 'timeZone', 'status']) && friendlyTime(plan.content.startsAt)
   && typeof plan.content.title === 'string' && typeof plan.content.timeZone === 'string' && plan.content.status === 'scheduled';
 
-function publicResult(route, { target, podId, id, expectedEntry, challenge, friendlyExpected, limit, cursor, direction, feed, parentId, discussions, podToPod }, value) {
+function publicResult(route, { target, podId, id, expectedEntry, challenge, friendlyExpected, limit, cursor, direction, feed, parentId, discussions, podToPod, includeFollowing }, value) {
   // Detach the JSON result before inspecting it. A later change to a source
   // object cannot add fields between validation and HTTP serialization.
   const result = structuredClone(value);
@@ -474,12 +474,21 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
   const identity = parentId ? ['podId', 'parentId'] : ['podId'];
   if (data.parentId !== parentId) throw new TypeError();
   if (route.operation === 'open' || route.operation === 'history') {
-    if (!fields(data, [...identity, 'entries', 'nextCursor', ...(parentId ? ['parentRemoved'] : [])]) || !Array.isArray(data.entries)
+    if (!fields(data, [...identity, 'entries', 'nextCursor', ...(parentId ? ['parentRemoved'] : [])], includeFollowing ? ['following'] : []) || !Array.isArray(data.entries)
       || parentId && typeof data.parentRemoved !== 'boolean'
       || data.entries.length > (limit ?? 20) || (data.nextCursor !== null && typeof data.nextCursor !== 'string')
       || !Array.from(data.entries).every(entry => validPageRow(entry, { podId, feed, parentId, discussions }))
       || new Set(data.entries.map(entry => entry.id)).size !== data.entries.length) throw new TypeError();
     capturePage(feed, podId, parentId, feed || discussions ? { cursor: data.nextCursor } : { cursor: data.nextCursor, direction }, discussions);
+    if (Object.hasOwn(data, 'following')) {
+      const page = data.following;
+      if (!data.nextCursor || data.entries.some(entry => !entry.removed) || !fields(page, ['entries', 'nextCursor'])
+        || !Array.isArray(page.entries) || page.entries.length > 3
+        || !Array.from(page.entries).every(entry => validPageRow(entry, { podId, discussions }))
+        || page.entries.slice(0, -1).some(entry => !entry.removed)
+        || new Set([...data.entries, ...page.entries].map(entry => entry.id)).size !== data.entries.length + page.entries.length) throw new TypeError();
+      assertFollowingDiscussionCursor(podId, data.nextCursor, page.nextCursor);
+    }
   } else if (route.operation === 'remove') {
     if (!fields(data, [...identity, 'id', 'removed']) || data.id !== id || data.removed !== true) throw new TypeError();
   } else {
@@ -561,7 +570,10 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
   let value;
   try {
-    if (route === discussionHistory && captured.input.cursor && captured.input.limit === 3 && req.headers['x-pod-first-readable'] === '1') {
+    if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
+      context.includeFollowing = true;
+      value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });
+    } else if (route === discussionHistory && captured.input.cursor && captured.input.limit === 3 && req.headers['x-pod-first-readable'] === '1') {
       value = await handler.discussions(subject, captured.target, captured.input, { firstReadable: true });
     } else {
       value = route.operation === 'open' ? await handler[route.serviceMethod](subject, captured.input)
@@ -577,6 +589,9 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     const saved = publicResult(route, context, value);
     if (saved.data.entry) saved.data.entry = storyEntryRepresentation(saved.data.entry, includeStory);
     if (saved.data.entries) saved.data.entries = saved.data.entries.map(entry => storyEntryRepresentation(entry, includeStory));
+    if (context.includeFollowing && saved.data.following) {
+      saved.data.following.entries = saved.data.following.entries.map(entry => storyEntryRepresentation(entry, includeStory));
+    }
     const result = response(route.operation === 'create' || [friendlyCreate, friendlyReply, crossCreate, crossReply, handoffSend].includes(route) ? 201 : 200, saved);
     if (challengePolicies.includes(route) && Object.hasOwn(captured.input, 'enabled')) result.friendlyScopeChanged = true;
     return result;

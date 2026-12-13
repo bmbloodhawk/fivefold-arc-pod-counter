@@ -258,6 +258,11 @@ function discussionPage(podId, input = {}) {
 }
 const discussionCursor = (podId, key) => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc', key })).toString('base64url');
 export function captureGroupDiscussions(podId, input = {}) { const value = discussionPage(podId, input); return { limit: value.limit, cursor: input.cursor ?? null }; }
+export function assertFollowingDiscussionCursor(podId, previous, next) {
+  const before = discussionPage(podId, { cursor: previous }).cursor;
+  const after = discussionPage(podId, { cursor: next }).cursor;
+  if (!before || next === undefined || after !== null && after >= before) throw invalid();
+}
 
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
