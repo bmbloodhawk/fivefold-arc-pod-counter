@@ -524,6 +524,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function closeSeating() {
     if (!seating) return;
     seating.cancelDetailCheck();
+    seating.retryDraft = null;
     for (const input of seating.panel.querySelectorAll('input')) input.value = '';
     seating.panel.replaceChildren(); seating.panel.remove(); seating = null;
   }
@@ -689,7 +690,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     async function check(quiet = false) {
       if (!readyToAct()) return;
       cancelDetailCheck();
-      const draft = settingsDraft();
+      // Keep a failed refresh's draft off screen until the same host settings are verified.
+      const draft = settingsDraft() ?? selected.retryDraft;
+      selected.retryDraft = null;
       const focused = output.contains(doc.activeElement);
       if (!quiet) { output.replaceChildren(); if (focused) panel.focus({ preventScroll: true }); }
       selected.reading = true; if (!quiet) notice.textContent = 'Checking seats…'; controls();
@@ -697,7 +700,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         const { data } = await handle.attendanceState(row.id);
         if (here()) { notice.textContent = ''; show(data, draft); }
       } catch {
-        if (here()) notice.textContent = 'Could not check seats. Try again.';
+        if (here()) {
+          selected.retryDraft = draft;
+          notice.textContent = 'Could not check seats. Try again.';
+        }
       } finally {
         if (here()) { selected.reading = false; controls(); }
       }

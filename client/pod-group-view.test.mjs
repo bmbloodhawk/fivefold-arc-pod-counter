@@ -176,6 +176,19 @@ test('A last-seat conflict retires stale host choices and keeps unsaved settings
   assert.match(panel.textContent, /1 of 1 seats reserved.*Guest 1234-5678-DEF0/);
   assert.equal(logistics().value, 'Unsent directions');
   assert.equal(viewButton(panel, 'Confirm seat'), undefined);
+  const read = f.handle.attendanceState;
+  f.handle.attendanceState = async () => { throw new Error('Offline'); };
+  for (let attempt = 0; attempt < 2; attempt++) {
+    viewButton(panel, 'Check seats').click();
+    await settleView();
+    assert.match(panel.textContent, /Could not check seats/);
+    assert.equal(panel.querySelector('form'), null);
+    assert.doesNotMatch(panel.textContent, /seats reserved|Guest 1234|Unsent directions/);
+  }
+  f.handle.attendanceState = read;
+  viewButton(panel, 'Check seats').click();
+  await settleView();
+  assert.equal(logistics().value, 'Unsent directions');
   state.occupied = 0; state.requests = [first, guest('c', '12345678abcd')];
   state.configVersion++; state.logistics = 'Updated in another tab';
   viewButton(panel, 'Check seats').click();
