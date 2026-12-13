@@ -279,8 +279,8 @@ function discussionRow(row) {
   }
   return row?.kind === 'post' ? feedRow(row) : memberRow(row);
 }
-const friendlyReads = new Set(['friendlyPending', 'friendlyOpen', 'friendlyContact']);
-const friendlyWrites = new Set(['friendlyCreate', 'friendlyReply', 'friendlyDecline', 'friendlySetContact']);
+const friendlyReads = new Set(['friendlyPending', 'friendlyOpen', 'friendlyContact', 'friendlyRestriction']);
+const friendlyWrites = new Set(['friendlyCreate', 'friendlyReply', 'friendlyDecline', 'friendlySetContact', 'friendlySetRestriction']);
 const friendlyId = value => typeof value === 'string' && /^challenge_[a-f0-9]{64}$/.test(value);
 const policyRevision = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const requestCode = (value, represented = false) => typeof value === 'string' && (represented ? /^gc1\.[a-f0-9]{64}\.[a-f0-9]{32}$/ : /^pc1\.[a-f0-9]{64}\.[a-f0-9]{32}$/).test(value);
@@ -342,9 +342,11 @@ function captureFriendly(podId, target, operation, id, input) {
   switch (operation) {
     case 'friendlyContact':
     case 'friendlySetContact':
-      if (!memberId(id) || (operation === 'friendlyContact' ? !fields(input, [])
+    case 'friendlyRestriction':
+    case 'friendlySetRestriction':
+      if (!memberId(id) || (friendlyReads.has(operation) ? !fields(input, [])
         : !fields(input, ['enabled', 'expectedRevision']) || typeof input.enabled !== 'boolean' || !policyRevision(input.expectedRevision))) throw invalid();
-      path = '/challenge-access/' + id + '/contact';
+      path = '/challenge-access/' + id + (operation.endsWith('Restriction') ? '/restriction' : '/contact');
       break;
     case 'friendlyPending':
       if (!fields(input, ['limit', 'cursor']) || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 8
@@ -427,11 +429,12 @@ function friendlyReceipt(state, call, status, value) {
   if (status !== (creating ? 201 : 200) || !fields(value, ['targetAccountId', 'data'])
     || value.targetAccountId !== state.target || value.data?.podId !== state.podId) throw invalid();
   const { data } = value;
-  if (operation === 'friendlyContact' || operation === 'friendlySetContact') {
-    if (!fields(data, ['podId', 'memberId', 'enabled', 'revision'], ['needsConfirmation']) || data.memberId !== id
+  const restriction = operation === 'friendlyRestriction' || operation === 'friendlySetRestriction';
+  if (restriction || operation === 'friendlyContact' || operation === 'friendlySetContact') {
+    if (!fields(data, ['podId', 'memberId', 'enabled', 'revision'], restriction ? [] : ['needsConfirmation']) || data.memberId !== id
       || typeof data.enabled !== 'boolean' || !policyRevision(data.revision)
       || Object.hasOwn(data, 'needsConfirmation') && (data.needsConfirmation !== true || data.enabled !== true)
-      || operation === 'friendlySetContact' && data.enabled !== payload.enabled) throw invalid();
+      || friendlyWrites.has(operation) && data.enabled !== payload.enabled) throw invalid();
     return value;
   }
   if (operation === 'friendlyPending') {
@@ -950,6 +953,8 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
           pending: (cursor = null, limit = 6) => start(state, 'friendlyPending', undefined, { cursor, limit }),
           contact: id => start(state, 'friendlyContact', id, {}),
           setContact: (id, input) => start(state, 'friendlySetContact', id, input),
+          restriction: id => start(state, 'friendlyRestriction', id, {}),
+          setRestriction: (id, input) => start(state, 'friendlySetRestriction', id, input),
           create: input => start(state, 'friendlyCreate', undefined, input),
           open: id => start(state, 'friendlyOpen', id, {}),
           reply: (id, input) => start(state, 'friendlyReply', id, input),

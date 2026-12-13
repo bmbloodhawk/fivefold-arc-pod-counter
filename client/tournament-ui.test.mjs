@@ -1061,6 +1061,32 @@ for (const flag of [undefined, false, true, 'true']) for (const owner of [false,
   assert.equal(mounted.playerToPodContext, undefined); f.elements.get('#competitionClose').click();
 });
 
+for (const [role, ownerId, flag, eligible] of [
+  ['member', 'member_owner', true, []],
+  ['admin', 'member_owner', true, ['member_peer']],
+  ['admin', null, true, ['member_peer']],
+  ['admin', 'member_alice', true, ['member_peer', 'member_admin']],
+  ['admin', 'member_alice', 'true', []],
+]) test(`Pod challenge restriction choices for ${role}, owner ${ownerId}, flag ${JSON.stringify(flag)}`, async () => {
+  let options;
+  const pod = { ...conversationPod(), role, ownerId, ownershipNeedsReview: !ownerId };
+  pod.members[0].role = role;
+  for (const [name, peerRole, status = 'active'] of [['peer', 'member'], ['admin', 'admin'], ['left', 'member', 'left']]) {
+    pod.members.push({ ...pod.members[0], id: 'member_' + name, name, role: peerRole, status });
+  }
+  if (ownerId === 'member_owner') pod.members.push({ ...pod.members[0], id: ownerId, name: 'Owner', role: 'admin' });
+  const f = await conversationHub({ mount: () => ({ close() {} }), feedMount: () => ({ close() {} }),
+    discussionsMount: input => { options = input; return { close() {} }; },
+    responseFor: async url => url === '/api/competitions/config'
+      ? recoveryResponse({ enabled: true, podConversationEnabled: true, podFeedEnabled: true, podFriendlyChallengesEnabled: flag })
+      : url === '/api/competitions/pod/pod_conversation' ? recoveryResponse(pod) : null });
+  f.content.querySelector('#podConversation').click(); await f.settle();
+  assert.deepEqual(Array.from(options.friendlyChallengeMembers ?? []).filter(m => m.canRestrict).map(m => m.id), eligible);
+  assert.ok(options.attendanceMembers.every(member => !Object.hasOwn(member, 'canRestrict')));
+  assert.equal(f.requests.some(row => row.url.endsWith('/restriction')), false);
+  f.elements.get('#competitionClose').click();
+});
+
 test('both enabled Community sources open one Discussions owner without a Feed Messages choice', async () => {
   let mounted, closed = 0;
   const f = await conversationHub({ flag: true, feedFlag: true, mount: () => assert.fail('Legacy Messages mounted'), feedMount: () => assert.fail('Legacy Feed mounted'),

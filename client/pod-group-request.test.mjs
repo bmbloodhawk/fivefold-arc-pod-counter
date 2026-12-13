@@ -35,6 +35,43 @@ test('private challenge reply keeps its exact uncertain attempt across a rate-de
 });
 
 const noTransportCall = () => assert.fail('Retired or guest work reached a dependency.');
+
+test('Pod restrictions bind the member, revision and exact retry independently of contact permission', async () => {
+  const lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {},
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const podId = 'pod_fixture', memberId = 'member_bob', revision = 'a'.repeat(64), calls = [];
+  const reply = data => new Response(JSON.stringify({ targetAccountId: lease.targetAccountId, data }));
+  const view = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'local-fixture-token', fetchImpl: async (url, options) => {
+      if (url.endsWith('/discussions/open')) return reply({ podId, entries: [], nextCursor: null });
+      assert.equal(url, '/api/competitions/pods/pod_fixture/conversation/challenge-access/member_bob/restriction');
+      assert.equal(options.method, 'POST');
+      calls.push(options.body);
+      const data = { podId, memberId, revision, enabled: false };
+      if (calls.length === 1) return reply({ ...data, memberId: 'member_other' });
+      if (calls.length === 2) return reply({ ...data, enabled: true, needsConfirmation: true });
+      if (calls.length === 3) return reply(data);
+      if (calls.length === 4) throw new Error('Lost reply');
+      return reply({ ...data, enabled: true, revision: 'b'.repeat(64) });
+    } }).open(podId);
+  await view.opened;
+  const api = view.friendly;
+  await assert.rejects(api.restriction('../bob'), { code: 'POD_GROUP_INPUT' });
+  await assert.rejects(api.setRestriction(memberId, { enabled: true }), { code: 'POD_GROUP_INPUT' });
+  await assert.rejects(api.restriction(memberId), { code: 'POD_GROUP_UNAVAILABLE' });
+  await assert.rejects(api.restriction(memberId), { code: 'POD_GROUP_UNAVAILABLE' });
+  const prior = await api.restriction(memberId);
+  assert.deepEqual(JSON.parse(calls[2]), { targetAccountId: lease.targetAccountId });
+  const change = { enabled: true, expectedRevision: prior.data.revision };
+  await assert.rejects(api.setRestriction(memberId, change), { code: 'POD_GROUP_UNKNOWN' });
+  assert.deepEqual(JSON.parse(calls[3]), { targetAccountId: lease.targetAccountId, ...change });
+  change.enabled = false;
+  await assert.rejects(api.setRestriction(memberId, change), { code: 'POD_GROUP_BUSY' });
+  assert.equal((await api.retry()).data.enabled, true);
+  assert.equal(calls[3], calls[4]);
+  assert.equal(api.hasUncertain(), false);
+  view.close();
+});
 const codeIs = code => error => error?.code === code && !String(error.message).includes('PRIVATE') && !JSON.stringify(error).includes('PRIVATE');
 const pending = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 

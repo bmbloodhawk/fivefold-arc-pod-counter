@@ -136,20 +136,76 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
     }
   }
 
-  function picker(form) {
+  function picker(form, choices = members) {
     const label = node('label', 'Choose a player');
     const select = node('select');
     select.name = 'memberId'; select.required = true;
     const initial = node('option', 'Choose a player');
     initial.value = '';
     select.append(initial);
-    for (const member of members) {
+    for (const member of choices) {
       const option = node('option', member.name);
       option.value = member.id;
       select.append(option);
     }
     label.append(select); form.append(label);
     return select;
+  }
+
+  function showRestrictions(choices) {
+    const names = new Set(), duplicates = new Set();
+    for (const { name } of choices) {
+      if (names.has(name)) duplicates.add(name);
+      names.add(name);
+    }
+    choices = choices.map(({ id, name, role }) => ({ id, name: name + (role === 'admin' ? ' (admin)' : '')
+      + (duplicates.has(name) ? ' · ' + id.slice(-6) : '') }));
+    const view = show('Manage challenge restrictions', 'Back to Private challenges', () => showPending());
+    const form = node('div', undefined, 'pod-private-challenge-form');
+    const select = picker(form, choices);
+    const actions = node('div', undefined, 'pod-group-actions');
+    view.content.append(node('p', 'This affects private challenges in this Pod only. Membership, discussions and game seats stay the same.'), form, actions);
+    let read = 0;
+    const selected = () => choices.find(member => member.id === select.value);
+    function recheck() {
+      actions.replaceChildren(button('Check restriction', load));
+      if (!doc.hidden) actions.firstChild.focus();
+    }
+    async function load() {
+      if (busy || uncertain || !current(view)) return;
+      const member = selected(), ticket = ++read;
+      actions.replaceChildren();
+      view.status.textContent = member ? 'Checking restriction…' : '';
+      if (!member) return;
+      try {
+        const { data } = await api.restriction(member.id);
+        if (current(view) && ticket === read) display(member, data);
+      } catch (error) {
+        if (current(view) && ticket === read) { view.status.textContent = errorText(error); recheck(); }
+      }
+    }
+    function display(member, policy, saved = false) {
+      const enabled = !policy.enabled;
+      const lift = 'Players must give permission again before challenges can resume.';
+      view.status.textContent = member.name + (policy.enabled ? ' is restricted from private challenges in this Pod.'
+        : saved ? ' is no longer restricted. ' + lift : ' has no challenge restriction in this Pod.');
+      const review = button(enabled ? 'Restrict challenges' : 'Lift restriction', () => {
+        if (!current(view) || busy || uncertain || selected() !== member) return;
+        view.status.textContent = enabled ? 'Stop ' + member.name + ' from sending or receiving private challenges in this Pod?'
+          : 'Lift the restriction for ' + member.name + '? ' + lift;
+        const confirm = button(enabled ? 'Confirm restriction' : 'Confirm lift', () => {
+          if (selected() !== member) return;
+          void write(view, { progress: 'Saving restriction…',
+            send: () => api.setRestriction(member.id, { enabled, expectedRevision: policy.revision }),
+            complete: data => display(member, data, true), failed: recheck });
+        });
+        actions.replaceChildren(confirm, button('Cancel', () => { display(member, policy); actions.firstChild.focus(); }));
+        confirm.focus();
+      });
+      actions.replaceChildren(review);
+      if (saved && !doc.hidden) review.focus();
+    }
+    select.addEventListener('change', load);
   }
 
   function showPermissions() {
@@ -352,7 +408,15 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
     const view = show(label, 'Back to Discussions', returnToDiscussions);
     if (represented) view.content.append(node('p', 'Acting for ' + context.podName + '. To choose another Pod you own, open its Discussions.', 'pod-group-text'));
     if (crossMode && (represented || context.canApprove)) showRequestReview(view, context);
-    if (!crossMode) view.content.append(button('Challenge permissions', showPermissions));
+    if (!crossMode) {
+      const permissions = button('Challenge permissions', showPermissions);
+      const eligible = members.filter(member => member.canRestrict === true);
+      if (eligible.length) {
+        const settings = node('div', undefined, 'competition-list');
+        settings.append(permissions, button('Manage challenge restrictions', () => showRestrictions(eligible)));
+        view.content.append(settings);
+      } else view.content.append(permissions);
+    }
     const list = node('div');
     const pagination = node('div', undefined, 'pod-group-actions');
     view.content.append(list, pagination);

@@ -134,6 +134,50 @@ test('a venue meetup opens and focuses only the exact scheduled meetup in the au
   }
 });
 
+test('Pod restrictions require confirmation for the selected player and a fresh check after conflicting retry', async () => {
+  const f = viewFixture(), late = deferredView(), writes = [], reads = [], members = [
+    { id: 'member_a', name: 'Rory', canRestrict: true }, { id: 'member_b', name: 'Sam', canRestrict: true },
+    { id: 'member_owner', name: 'Lee' }];
+  f.handle.friendly = {
+    pending: async () => ({ data: { items: [] } }),
+    async restriction(id) {
+      reads.push(id);
+      if (id === 'member_a') return late.promise;
+      return { data: { enabled: reads.length === 3, revision: 'r' + reads.length } };
+    },
+    async setRestriction(id, input) {
+      writes.push({ id, ...input });
+      if (writes.length === 1) throw { code: 'POD_GROUP_UNKNOWN' };
+      return { data: { enabled: input.enabled, revision: 'r4' } };
+    },
+    async retry() { throw { code: 'GROUP_CONTENT_CONFLICT' }; },
+  };
+  const mounted = f.mount({ discussions: true, friendlyChallengeMembers: members }); await mounted.ready;
+  const tap = async label => {
+    const el = viewButton(label === 'Private challenges' ? f.root : f.root.querySelector('.pod-private-challenges'), label);
+    assert.ok(el && !el.hidden, label); el.click(); await settleView();
+  };
+  await tap('Private challenges'); await tap('Manage challenge restrictions');
+  const select = viewField(f.root, 'Choose a player');
+  assert.deepEqual(select.children.map(o => o.value), ['', 'member_a', 'member_b']);
+  const choose = async id => { select.value = id; select.dispatchEvent({ type: 'change' }); await settleView(); };
+  await choose('member_a'); await choose('member_b');
+  late.resolve({ data: { enabled: true, revision: 'r1' } }); await settleView();
+  await tap('Restrict challenges'); assert.match(f.root.textContent, /Sam/); assert.equal(writes.length, 0);
+  await tap('Cancel'); assert.equal(writes.length, 0);
+  await tap('Restrict challenges'); await tap('Confirm restriction');
+  assert.deepEqual(writes, [{ id: 'member_b', enabled: true, expectedRevision: 'r2' }]);
+  assert.equal(select.disabled, true);
+  await tap('Retry same request'); await tap('Check restriction');
+  assert.deepEqual(reads, ['member_a', 'member_b', 'member_b']);
+  await tap('Lift restriction'); await tap('Confirm lift');
+  assert.deepEqual(writes[1], { id: 'member_b', enabled: false, expectedRevision: 'r3' });
+  assert.match(f.root.textContent, /permission again/);
+  await tap('Back to Private challenges'); await tap('Back to Discussions');
+  assert.equal(f.root.ownerDocument.activeElement, viewButton(f.root, 'Private challenges'));
+  mounted.close();
+});
+
 test('Pod handoff is separately gated and a host reviews the destination before explicit send', async () => {
   const own = viewEntry('a', 'Private date', { kind: 'meetup' }), peer = viewEntry('b', 'Peer date', { kind: 'meetup', isMine: false });
   const f = viewFixture([own, peer]), calls = [], approvalCode = 'pa1.pod_receiver.' + 'b'.repeat(64);

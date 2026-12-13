@@ -642,7 +642,8 @@ export function createCompetitionHub(adapter) {
     }
     try {
       const options = { root, podId: pod.id, podName: pod.name, gameStoriesEnabled: podGameStoriesEnabled, showBack: false, isForeground: current, onBack, onUnavailable };
-      const otherMembers = pod.members.filter(row => row.status === 'active' && row.id !== pod.me).map(({ id, name }) => ({ id, name }));
+      const peers = pod.members.filter(row => row.status === 'active' && row.id !== pod.me);
+      const otherMembers = peers.map(({ id, name }) => ({ id, name }));
       if (selected !== 'feed' && podChallengesEnabled) options.challengeContext = { viewerMemberId: pod.me, members: otherMembers };
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
@@ -652,7 +653,13 @@ export function createCompetitionHub(adapter) {
           options.selectedMeetup = venueSource.reference;
           options.venueMeetup = { lease: venueSource.lease, selection: venueSource.selection };
         }
-        if (podFriendlyChallengesEnabled) options.friendlyChallengeMembers = otherMembers;
+        if (podFriendlyChallengesEnabled) {
+          const owner = pod.ownerId === pod.me && !pod.ownershipNeedsReview;
+          options.friendlyChallengeMembers = pod.role !== 'admin' ? otherMembers : peers.map(({ id, name, role }) => {
+            if (id === pod.ownerId || !(role === 'member' || (owner && role === 'admin'))) return { id, name };
+            return { id, name, canRestrict: true, role };
+          });
+        }
         if (podFriendlyChallengesEnabled && podPlayerToPodHandoffEnabled) options.playerToPodContext = { podId: pod.id, canApprove: pod.ownerId === pod.me };
         if (podFriendlyChallengesEnabled && podToPodHandoffEnabled && pod.ownerId === pod.me) options.podToPodContext = { podId: pod.id, podName: pod.name };
       }
