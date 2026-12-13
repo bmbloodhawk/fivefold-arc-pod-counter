@@ -123,6 +123,20 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     switchUser(user) { auth.currentUser = user; next(user); } };
 }
 
+test('restoration notifies Community before opening Home and never repeats after preferences or decks', async t => {
+  const f = await mounted(t);
+  await f.history.ensureAccount('owner');
+  const events = [];
+  f.context.competitionHub.authChanged = (signedIn, options) => {
+    events.push([signedIn, options?.restored, f.context.currentPersonalAccess().status]);
+  };
+  f.context.renderHomeAccount = signedIn => { if (signedIn) events.push('home'); };
+  f.context.applyAccountPreferences = () => events.push('preferences');
+  f.context.loadSetupDecks = async () => { events.push('decks'); };
+  await f.context.restoreSavedAccountSession();
+  assert.deepEqual(events, [[true, true, 'authorized'], 'home', 'preferences', 'decks']);
+});
+
 function mountProfileSignIn(f, operation) {
   for (const name of ['accountSkinRewards', 'myGamesSignInButton', 'emailSignInButton', 'emailSignInFields', 'forgotPasswordButton', 'createAccountButton',
     'accountPreferredNameField', 'accountDefaultPlayerCountField', 'accountDefaultRoundLimitField', 'accountInterfaceStyleField', 'accountPersonalSkinField',

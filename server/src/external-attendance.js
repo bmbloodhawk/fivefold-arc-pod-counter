@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { externalAttendanceId, externalAttendanceInviteId, externalAttendanceProofId } from './pod-plan-participation.js';
-import { attendanceFields as exact, attendanceVersion, captureAttendanceChange } from '../../client/pod-attendance-values.mjs';
+import { attendanceFields as exact, attendanceVersion, captureAttendanceChange, guestSeatReference } from '../../client/pod-attendance-values.mjs';
 
 const base = '/api/community/external-attendance';
 const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
@@ -117,11 +117,12 @@ class ExternalAttendance {
         const seat = change?.operation === 'withdraw' ? before : projection.mySeat;
         if (!await this.registry.confirmPlanAttendance(found, state, () => matches(authority, seat))) throw conflict();
         const { title, startsAt, timeZone } = found.entry.content;
-        return { meetup: withdrawOnly ? null : { title, startsAt, timeZone, revision }, status: withdrawOnly ? 'withdraw-only' : projection.status,
+        const data = { meetup: withdrawOnly ? null : { title, startsAt, timeZone, revision }, status: withdrawOnly ? 'withdraw-only' : projection.status,
           termsRevision: projection.termsRevision, seat: projection.mySeat, logistics: withdrawOnly ? null : projection.logistics };
+        return !withdrawOnly && data.seat?.state === 'requested' ? { data, seatReference: guestSeatReference(authority.viewerId) } : { data };
       } };
     });
-    return { targetAccountId: result.accountId, data: await result.data.release() };
+    return { targetAccountId: result.accountId, ...await result.data.release() };
   }
 }
 
@@ -159,7 +160,11 @@ export async function externalAttendanceRoute({ req, url, service, verifySubject
     if (!admit({ subject, operation: change ? 'changeAttendance' : 'open' })) return error(429, 'EXTERNAL_ATTENDANCE_RATE_LIMIT');
     if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return error(403, 'EXTERNAL_ATTENDANCE_FORBIDDEN');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
-    return reply(200, await service.handle(subject, req.headers['x-account-target'], await readBody(1024), change));
+    const { seatReference, ...payload } = await service.handle(subject, req.headers['x-account-target'], await readBody(1024), change);
+    const response = reply(200, payload);
+    // Older installed clients require an exact JSON shape.
+    if (seatReference) response.headers['x-guest-seat-reference'] = seatReference;
+    return response;
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     const status = supported.get(cause?.code);

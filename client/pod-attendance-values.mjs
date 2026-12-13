@@ -2,6 +2,8 @@ const plain = value => value && typeof value === 'object' && [Object.prototype, 
 export const attendanceFields = (value, keys) => plain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 export const attendanceMember = value => typeof value === 'string' && /^member_[A-Za-z0-9_-]{1,93}$/.test(value);
 export const attendanceExternal = value => typeof value === 'string' && /^external_[a-f0-9]{64}$/.test(value);
+// Display only. Seat changes always require the full meetup-scoped participant ID.
+export const guestSeatReference = value => attendanceExternal(value) ? value.slice(-12).toUpperCase().match(/.{4}/g).join('-') : null;
 export const attendanceParticipant = value => value?.externalId ? { externalId: value.externalId } : { memberId: value?.memberId };
 export const attendanceVersion = value => Number.isSafeInteger(value) && value >= 0;
 export const attendancePositive = value => attendanceVersion(value) && value > 0;

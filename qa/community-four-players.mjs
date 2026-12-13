@@ -64,7 +64,7 @@ async function openPlayer(browser, origin, name, errors) {
   return page;
 }
 
-export async function startFourPlayers(t, { reviewIntroductions = false } = {}) {
+export async function startFourPlayers(t, { reviewIntroductions = false, playingNow = false } = {}) {
   const { chromium } = createRequire(process.env.PLAYWRIGHT_TOOLING || import.meta.url)('playwright-core');
   const database = await startCompetitionRestFixture();
   const ledger = new MemoryPlaytestLedger();
@@ -132,6 +132,7 @@ export async function startFourPlayers(t, { reviewIntroductions = false } = {}) 
     nearbyTestManifest: listings, nearbyPodTestManifest: pods, nearbyRequestTestManifest: { ...pods, plans: [plan] },
     externalAttendanceTestManifest: { accounts }, nearbyPlannedAttendanceTestEnabled: true,
     publicIntroductionTestManifest: { accounts }, privateFollowTestManifest: { accounts },
+    ...(playingNow ? { playingNowTestManifest: { accounts } } : {}),
     ...(reviewIntroductions ? { publicIntroductionReportTestManifest: { accounts } } : {}),
     accountVerifier: { async verify(value) {
       if (!identities.has(value)) throw Object.assign(new Error('Unknown fixture player'), { status: 401 });

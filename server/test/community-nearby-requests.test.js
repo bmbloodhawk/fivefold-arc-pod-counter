@@ -500,7 +500,7 @@ test('personal and Pod-host invitations to individual guests share capacity and 
   assert.equal(podAccept.status, 'accepted');
   assert.equal(podAccept.canCheckGameSeats, undefined);
   assert.equal((await guest('open', 'bob', podInvite.id)).status, 404);
-  const recipients = [];
+  const recipients = [], references = new Set();
   for (const subject of ['bob', 'carol']) {
     const profile = await f.profiles.read(f.accounts[subject]);
     const sent = success(await post(nearby + '/send', 'alice', { ...input, ...(subject === 'carol' ? representingPod : {}), requestId: 'bridge_send_' + subject,
@@ -510,20 +510,34 @@ test('personal and Pod-host invitations to individual guests share capacity and 
     const accepted = success(await post(nearby + '/accept', subject, { id: sent.id, expectedRevision: sent.revision, operationId: 'bridge_accept_' + subject })).request;
     assert.equal(accepted.canCheckGameSeats, true);
     assert.equal((await post(seats + '/open', subject, { inviteId: sent.id }, disabled)).status, 404);
-    assert.equal((await guest('open', 'dave', sent.id)).status, 404);
-    const open = success(await guest('open', subject, sent.id));
+    const denied = await guest('open', 'dave', sent.id);
+    assert.equal(denied.status, 404);
+    assert.equal(denied.headers.get('x-guest-seat-reference'), null);
+    const initial = await guest('open', subject, sent.id);
+    assert.equal(initial.headers.get('x-guest-seat-reference'), null);
+    const open = success(initial);
     assert.deepEqual(open.seat, { state: 'none', version: 0 });
     assert.equal(open.logistics, null);
     assert.deepEqual(Object.keys(open.meetup).sort(), ['revision', 'startsAt', 'timeZone', 'title']);
     assert.equal((await app.call('/api/competitions/pod/' + plan.podId, { subject })).status, 403);
-    const pending = success(await guest('change', subject, sent.id, { operation: 'request', termsRevision: open.termsRevision,
-      expectedVersion: 0, requestId: 'bridge_ask_' + subject }));
+    const asked = await guest('change', subject, sent.id, { operation: 'request', termsRevision: open.termsRevision,
+      expectedVersion: 0, requestId: 'bridge_ask_' + subject });
+    const pending = success(asked);
+    const reference = asked.headers.get('x-guest-seat-reference');
+    assert.match(reference, /^[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}$/);
+    assert.equal(asked.headers.get('cache-control'), 'no-store');
+    assert.equal((await guest('open', subject, sent.id)).headers.get('x-guest-seat-reference'), reference);
+    assert.deepEqual(Object.keys(pending).sort(), ['logistics', 'meetup', 'seat', 'status', 'termsRevision']);
+    assert.equal(asked.text.includes('external_'), false);
+    references.add(reference);
     assert.equal(pending.seat.state, 'requested'); assert.equal(pending.logistics, null);
     recipients.push(accepted);
   }
   const hostState = success(await host('state', {}));
   assert.equal(hostState.occupied, 0);
   assert.equal(hostState.requests.length, 2);
+  assert.equal(references.size, 2);
+  for (const row of hostState.requests) assert.ok(references.has(row.externalId.slice(-12).toUpperCase().match(/.{4}/g).join('-')));
   const first = hostState.requests.find(seat => seat.externalId === externalAttendanceId(f.accounts.carol, plan.planId));
   const second = hostState.requests.find(seat => seat.externalId === externalAttendanceId(f.accounts.bob, plan.planId));
   assert.ok(first && second);
@@ -541,7 +555,9 @@ test('personal and Pod-host invitations to individual guests share capacity and 
     const declined = success(await post(nearby + '/decline', subject, { id: request.id, expectedRevision: request.revision, operationId: 'bridge_decline_' + subject })).request;
     assert.equal(declined.canCheckGameSeats, true);
     if (state[index].seat.state === 'confirmed') {
-      assert.equal(success(await guest('open', subject, request.id)).logistics, logistics);
+      const seated = await guest('open', subject, request.id);
+      assert.equal(seated.headers.get('x-guest-seat-reference'), null);
+      assert.equal(success(seated).logistics, logistics);
       const exit = { operation: 'withdraw', termsRevision: state[index].termsRevision,
         expectedVersion: state[index].seat.version, requestId: 'bridge_withdraw_' + subject };
       const withdrawn = success(await guest('change', subject, request.id, exit));

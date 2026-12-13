@@ -531,6 +531,12 @@ export function createCompetitionHub(adapter) {
     stopInviteScanner();
     const navigation = navigationEpoch;
     const preview = await request('invite-preview', { body: { token: invite }, noAccount: true });
+    if (preview.kind === 'pod' && adapter.waitForInitialAccount) {
+      // The first lookup can still be running. A pending check is not a recovery failure.
+      const epoch = authEpoch;
+      await adapter.waitForInitialAccount();
+      if (navigation !== navigationEpoch || epoch !== authEpoch) return;
+    }
     const lease = accountAccess(), accountBlocked = lease?.status === 'blocked';
     if (accountBlocked && preview.kind === 'pod') throw recoveryBlocked();
     const signedIn = !accountBlocked && Boolean(await token(lease));

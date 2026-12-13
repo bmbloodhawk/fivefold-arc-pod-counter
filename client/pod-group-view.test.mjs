@@ -5,6 +5,7 @@ import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.
 import { createPodGroupRequest } from './pod-group-request.mjs';
 import { HISTORY_BATCH_SIZE } from './pod-history-loading.mjs';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs';
+import { mountExternalAttendance } from './external-attendance-view.mjs';
 
 const deferredView = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 const settleView = async () => { for (let count = 0; count < 10; count++) await Promise.resolve(); };
@@ -38,6 +39,7 @@ function viewMatches(node, selector) {
   return true;
 }
 class ViewNode extends ViewEvents {
+  get childElementCount() { return this.children.length; }
   constructor(tag, document) { super(); this.tagName = tag.toUpperCase(); this.nodeName = this.tagName; this.ownerDocument = document; this.parentNode = null; this.children = []; this.attributes = new Map(); this.dataset = {}; this.style = {}; this._text = ''; this.value = ''; this.disabled = false; this.hidden = false; this.className = ''; this.id = ''; this.type = ''; this.name = ''; this.scrollTop = 0; this.scrollHeight = 100; this.clientHeight = 100; this.selectionStart = 0; this.selectionEnd = 0; }
   get childNodes() { return this.children; } get firstChild() { return this.children[0] ?? null; } get lastChild() { return this.children.at(-1) ?? null; }
   get textContent() { return this._text + this.children.map(child => child.textContent).join(''); }
@@ -74,6 +76,36 @@ class ViewDocument extends ViewEvents {
 }
 const descendants = root => root.children.flatMap(child => [child, ...descendants(child)]);
 const viewButton = (root, name) => descendants(root).find(node => node.tagName === 'BUTTON' && node.textContent === name);
+
+for (const outcome of ['requested', 'none', 'unknown']) test('Guest seat request checks a conflict without replay · ' + outcome, async () => {
+  const doc = new ViewDocument(), root = doc.body;
+  Object.assign(doc.defaultView, { crypto, clearTimeout });
+  let reads = 0, writes = 0;
+  const handle = {
+    opened: Promise.resolve(true), isCurrent: () => true, close() {},
+    async read() {
+      const requested = ++reads > 1 && outcome === 'requested';
+      return { meetup: { title: 'Game', timeZone: 'UTC', startsAt: 1000 }, status: 'open', termsRevision: 1,
+        seat: { state: requested ? 'requested' : 'none', version: requested ? 1 : 0 }, seatReference: requested ? 'ABCD-1234-5678' : null };
+    },
+    async change() {
+      writes++;
+      const code = outcome === 'unknown' ? 'EXTERNAL_ATTENDANCE_UNKNOWN' : 'EXTERNAL_ATTENDANCE_CONFLICT';
+      throw Object.assign(new Error(code), { code });
+    },
+  };
+  const view = mountExternalAttendance({ root, handle, reference: { inviteId: 'fixture' } });
+  await view.ready;
+  viewButton(root, 'Request a seat').click();
+  await settleView();
+  assert.equal(writes, 1);
+  assert.equal(reads, outcome === 'unknown' ? 1 : 2);
+  assert.equal(view.canClose(), outcome !== 'unknown');
+  if (outcome === 'requested') assert.match(root.textContent, /Waiting for the host.*ABCD-1234-5678/);
+  else assert.ok(viewButton(root, outcome === 'unknown' ? 'Retry same action' : 'Request a seat'));
+  view.close();
+});
+
 function viewField(root, label) {
   const nodes = descendants(root), control = nodes.find(node => ['INPUT', 'TEXTAREA', 'SELECT'].includes(node.tagName) && node.getAttribute('aria-label') === label);
   if (control) return control;
@@ -112,6 +144,47 @@ function viewFixture(entries = [], { nextCursor = null, root: suppliedRoot, open
   const mount = options => mountPodGroupView({ root, handle, timer, createId: () => `view_request_${++ids}`, onBack: () => { backs++; }, ...options });
   return { document, root, handle, calls, behavior, timer, mount, setCurrent: value => { current = value; }, get backs() { return backs; } };
 }
+
+test('A last-seat conflict retires stale host choices and keeps unsaved settings', async () => {
+  const f = viewFixture([viewEntry('a', 'Last seat', { kind: 'meetup' })]);
+  const guest = (prefix, suffix) => ({ externalId: 'external_' + prefix.repeat(52) + suffix, version: 1 });
+  const first = guest('a', '12345678abcd'), second = guest('b', '12345678def0');
+  const state = { isHost: true, status: 'open', planRevision: 1, capacity: 1, occupied: 0, requests: [first, second], termsRevision: 1, configVersion: 1 };
+  f.handle.attendanceState = async () => ({ data: state });
+  let attempted;
+  f.handle.changeAttendance = async (id, input) => {
+    attempted = input;
+    throw Object.assign(new Error('Full'), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
+  };
+  const view = f.mount({ discussions: true });
+  await view.ready;
+  viewButton(f.root, 'Manage seats').click();
+  await settleView();
+  const byLabel = label => descendants(f.root).find(node => node.getAttribute('aria-label') === label);
+  const panel = byLabel('Planned-game seats');
+  const logistics = () => panel.querySelector('[name=logistics]');
+  logistics().value = 'Unsent directions';
+  byLabel('Confirm seat for Guest 1234-5678-DEF0').click();
+  await settleView();
+  assert.equal(attempted.externalId, second.externalId);
+  assert.equal(logistics().value, 'Unsent directions');
+  assert.match(panel.textContent, /All seats are reserved/);
+  assert.doesNotMatch(panel.textContent, /0 of 1 seats reserved|Confirm seat/);
+  state.occupied = 1; state.requests = [second];
+  viewButton(panel, 'Check seats').click();
+  await settleView();
+  assert.match(panel.textContent, /1 of 1 seats reserved.*Guest 1234-5678-DEF0/);
+  assert.equal(logistics().value, 'Unsent directions');
+  assert.equal(viewButton(panel, 'Confirm seat'), undefined);
+  state.occupied = 0; state.requests = [first, guest('c', '12345678abcd')];
+  state.configVersion++; state.logistics = 'Updated in another tab';
+  viewButton(panel, 'Check seats').click();
+  await settleView();
+  assert.match(panel.textContent, /Two requests share this reference/);
+  assert.equal(logistics().value, 'Updated in another tab');
+  assert.equal(viewButton(panel, 'Confirm seat'), undefined);
+  view.close();
+});
 
 test('a venue meetup opens and focuses only the exact scheduled meetup in the authorized first page', async () => {
   const row = viewEntry('a', 'Venue Commander', { kind: 'meetup', isMine: false });

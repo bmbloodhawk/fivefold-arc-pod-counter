@@ -88,8 +88,8 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
   function onExpiry() { if (!doc.hidden && current()) render(); }
   function onVisibility() {
     if (doc.hidden || !current() || blocked) return;
-    if (!own && busy) refreshOnReturn = true;
-    else if (!own && (refreshOnReturn || isActive())) void load();
+    if (busy) refreshOnReturn = true;
+    else if (!pending && (own || refreshOnReturn || isActive())) void load();
     else render();
   }
   doc.addEventListener('visibilitychange', onVisibility);
@@ -151,7 +151,11 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
       if (!attached()) return;
       if (error?.code === 'PLAYING_NOW_UNKNOWN') { pending = job; notice = error.message; }
       else { pending = undefined; fail(error); }
-    } finally { busy = writing = false; if (current()) render(); }
+    } finally {
+      busy = writing = false;
+      if (current() && refreshOnReturn && !doc.hidden && !pending && !blocked) void load();
+      else if (current()) render();
+    }
   }
   function canClose() {
     if (allowClose || !writing && !pending) return true;

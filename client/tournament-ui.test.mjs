@@ -63,7 +63,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -168,7 +168,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     },
   });
   const createHub = runInContext(source.replace(/^import .*;\n/gm, '').replace('export function createCompetitionHub', 'function createCompetitionHub') + '\ncreateCompetitionHub;', context);
-  const hub = createHub({ getAccountToken: lease => accountToken(lease),
+  const hub = createHub({ getAccountToken: lease => accountToken(lease), waitForInitialAccount,
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
     getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
@@ -638,9 +638,28 @@ test('real hub refuses an authorized lease whose token acquisition returns no to
   assert.equal(f.requests.some(row => row.url.endsWith('/mine')), false);
 });
 
+for (const result of ['authorized', 'blocked', 'guest', 'closed']) test('Pod invite waits for initial account discovery · ' + result, async () => {
+  const ready = deferredRecovery();
+  const f = privateViewerHarness({ hash: '#invite=pod.fixture.secret', accountAccess: { status: 'blocked' },
+    waitForInitialAccount: () => ready.promise, tokenProvider: async () => 'token_A',
+    responseFor: url => url.endsWith('/invite-preview') ? recoveryResponse({ kind: 'pod', id: 'pod_fixture', name: 'Friday', inviter: 'Host' }) : null });
+  const opening = f.hub.init();
+  await f.settle();
+  assert.ok(f.requests.some(row => row.url.endsWith('/invite-preview')));
+  assert.doesNotMatch(f.content.innerHTML, /Account recovery needs attention|Sign in to join|Accept and join/);
+  if (result === 'closed') f.elements.get('#competitionClose').click();
+  f.setAccess({ status: result === 'closed' ? 'authorized' : result, uid: 'A', sessionKey: {}, targetAccountId: 'acct_A', profileEpoch: 1 });
+  ready.resolve();
+  await opening;
+  if (result === 'closed') assert.doesNotMatch(f.content.innerHTML, /Accept and join/);
+  else assert.match(f.content.innerHTML, result === 'authorized' ? /Accept and join/ : result === 'guest' ? /Sign in to join/ : /Account recovery needs attention/);
+  assert.equal(f.requests.some(row => row.url.endsWith('/join')), false);
+});
+
 test('real hub tournament preview requires an explicit guest choice while account recovery is blocked', async () => {
   let tokenCalls = 0;
   const f = privateViewerHarness({ hash: '#invite=tournament.fixture.secret', accountAccess: { status: 'blocked' },
+    waitForInitialAccount() { assert.fail('Guest tournament entry must not wait for Pod recovery.'); },
     tokenProvider() { tokenCalls++; throw new Error('Guest choice must bypass personal recovery.'); },
     responseFor: url => url.endsWith('/invite-preview') ? recoveryResponse({ kind: 'tournament', id: 'event_guest', name: 'Friday', inviter: 'Host' })
       : url.endsWith('/join') ? recoveryResponse({ id: 'event_guest', name: 'Friday', guestToken: 'entrant_capability' })

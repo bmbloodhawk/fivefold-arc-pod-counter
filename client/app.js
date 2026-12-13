@@ -13,7 +13,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=51';
+import { createCompetitionHub } from './competition-ui.js?v=52';
 import { createGameAlertPause } from './game-alert-pause.mjs?v=1';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=26';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -28,16 +28,16 @@ import { createPublicReviewRequest, createIntroductionReportRequest, parseIntrod
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
   createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=13';
 import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=12';
-import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=4';
-import { mountExternalAttendance } from './external-attendance-view.mjs?v=3';
+import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=5';
+import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=11';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=10';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=4';
-import { mountPlayingNow } from './playing-now-view.mjs?v=7';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=40';
+import { mountPlayingNow } from './playing-now-view.mjs?v=8';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=41';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=28';
-import { mountPodGroupView } from './pod-group-view.mjs?v=48';
+import { mountPodGroupView } from './pod-group-view.mjs?v=49';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=4';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=2';
@@ -167,6 +167,7 @@ const competitionHub = createCompetitionHub({
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,
   getAccountAccess: currentPersonalAccess,
+  waitForInitialAccount: () => initialAccountReady,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open(),
@@ -1403,11 +1404,14 @@ async function finishAccountSignIn(token, registeredLease, profileUI) {
   else showView(dom.landing);
   competitionHub.authChanged(true);
 }
-async function restoreSavedAccountSession() {
+async function restoreSavedAccountSession(identityReady) {
   const profileEpoch = awardProfileEpoch;
   try {
-    const accountLease = await personalAccountLease({ restore: true });
-    if (!accountLease || profileEpoch !== awardProfileEpoch) return;
+    const accountLease = await personalAccountLease({ restore: true }).finally(identityReady);
+    if (!accountLease || profileEpoch !== awardProfileEpoch || !isPersonalLeaseCurrent(accountLease)) return;
+    // Finish the account transition before Home can open a new draft.
+    // Preferences and deck loading may finish while that draft is in use.
+    competitionHub.authChanged(true, { restored: true });
     renderHomeAccount(true);
     const response = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: 'Bearer ' + accountLease.session.token } });
     if (response.ok) {
@@ -1420,7 +1424,6 @@ async function restoreSavedAccountSession() {
       dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     }
     await loadSetupDecks();
-    if (isPersonalLeaseCurrent(accountLease)) competitionHub.authChanged(true, { restored: true });
   } catch (error) { if (profileEpoch === awardProfileEpoch && error.code !== 'ACCOUNT_RECOVERY_STALE') { if (personalSession && isAccountSessionCurrent(personalSession)) renderHomeAccount(true); renderAccountRecovery(); } }
 }
 let profileLoadAttempt = 0;
@@ -4514,9 +4517,12 @@ if (!appearancePreviewMode) {
   void loadPublishedSkinChoices();
   if (isStagingEnvironment) void loadStagingAppearanceReview();
 }
-if (!appearancePreviewMode) void restoreSavedAccountSession().finally(() => {
-  introductionRestoreReady = true;
-  if (pendingIntroductionLink) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); }
+const initialAccountReady = new Promise(resolve => {
+  if (appearancePreviewMode) { resolve(); return; }
+  void restoreSavedAccountSession(resolve).finally(() => {
+    introductionRestoreReady = true;
+    if (pendingIntroductionLink) { history.replaceState(null, '', location.pathname + location.search); openPendingIntroduction(); }
+  });
 });
 if (!appearancePreviewMode) void competitionHub.init();
 if (appearancePreviewMode) {

@@ -10,7 +10,7 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
   const panel = node('section'), status = node('p', 'Opening invitation…'), body = node('div');
   panel.className = 'nearby-view'; status.setAttribute('role', 'status'); status.tabIndex = -1;
   panel.append(status, body); root.append(panel);
-  let closed = false, busy = false, writing = false, available = false, pending, data, timer;
+  let closed = false, busy = false, writing = false, available = false, pending, data, timer, refreshNeeded = false;
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   const focus = target => { if (!doc.hidden) target?.focus({ preventScroll: true }); };
   const canClose = () => {
@@ -26,9 +26,17 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
     handle.close(); panel.remove();
   };
   function onVisibility() {
-    if (!attached() || !data?.logistics) return;
-    if (doc.hidden) { data = { ...data, logistics: null }; render(); }
+    if (!current()) return;
+    if (doc.hidden) {
+      if (data?.logistics) { data = { ...data, logistics: null }; render(); }
+      return;
+    }
+    // A request started before returning may already contain retired directions.
+    // Let writes settle once and re-read the seat without repeating the action.
+    if (busy) refreshNeeded = true;
+    else if (!pending && !withdrawn() && (data || refreshNeeded)) void load();
   }
+  const withdrawn = () => data?.status === 'withdraw-only' && data.seat.state === 'withdrawn';
   doc.addEventListener('visibilitychange', onVisibility);
   function render() {
     win.clearTimeout(timer); body.replaceChildren();
@@ -46,6 +54,9 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
       body.append(title, time, node('p', meetup.timeZone));
       if (!seat) body.append(node('p', 'The host hasn’t opened seat requests.'));
       if (labels[seat?.state]) body.append(node('p', labels[seat.state]));
+      if (seat?.state === 'requested' && data.seatReference) {
+        body.append(node('p', 'Your seat reference is ' + data.seatReference + '. Share it with the host so they can match your request.'));
+      }
       if (logistics && !doc.hidden) {
         const detail = node('p', 'Private meeting details · ' + logistics); detail.className = 'pod-group-text'; body.append(detail);
         timer = win.setTimeout(() => { if (current()) void load(); }, 20000);
@@ -65,14 +76,21 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
     if (retired(error)) { close(); onUnavailable?.(); return; }
     status.textContent = error?.message || unavailable;
   }
-  async function load() {
+  async function load(afterChange = false) {
     if (!current() || !available || busy || pending) return;
-    busy = true; data = undefined; status.textContent = 'Checking seats…'; render();
+    busy = true; refreshNeeded = false; data = undefined; status.textContent = 'Checking seats…'; render();
     try {
       const result = await handle.read(reference.inviteId);
-      if (current()) { data = result; status.textContent = ''; }
+      if (current() && !refreshNeeded) { data = result; status.textContent = afterChange ? 'Showing the latest seat status.' : ''; }
     } catch (error) { fail(error); }
-    finally { busy = false; if (current()) render(); }
+    finally { finish(afterChange); }
+  }
+  function finish(focusStatus = false) {
+    busy = writing = false;
+    if (!current()) return;
+    if (refreshNeeded && !doc.hidden && !pending && !withdrawn()) { void load(focusStatus); return; }
+    render();
+    if (focusStatus) focus(status);
   }
   function change(operation) {
     if (!data?.seat || !current() || busy || pending) return;
@@ -85,12 +103,15 @@ export function mountExternalAttendance({ root, handle, reference, isCurrent = (
       const result = await (retry ? handle.retry() : handle.change(reference.inviteId, input));
       if (current()) {
         data = result; pending = undefined;
-        status.textContent = result.status === 'withdraw-only' && result.seat.state === 'withdrawn' ? 'Earlier seat request withdrawn.' : '';
+        status.textContent = withdrawn() ? 'Earlier seat request withdrawn.' : '';
       }
     } catch (error) {
       pending = error?.code === 'EXTERNAL_ATTENDANCE_UNKNOWN' ? input : undefined;
+      // Another guest may have changed the roster after this request was saved.
+      // Check the current seat once. Never retry the write automatically.
+      if (input.operation === 'request' && error?.code === 'EXTERNAL_ATTENDANCE_CONFLICT') refreshNeeded = true;
       fail(error);
-    } finally { busy = writing = false; if (current()) { render(); focus(status); } }
+    } finally { finish(true); }
   }
   const ready = (async () => {
     try {

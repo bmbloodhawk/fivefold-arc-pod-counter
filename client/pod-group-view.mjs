@@ -4,7 +4,7 @@ import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
 import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
 import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=3';
-import { attendanceSlots, attendanceParticipant } from './pod-attendance-values.mjs?v=2';
+import { attendanceSlots, attendanceParticipant, guestSeatReference } from './pod-attendance-values.mjs?v=3';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=6';
 
@@ -595,6 +595,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       detailTimer = undefined;
     };
     const selected = { panel, row, retry: panelRetry, notice, output, reading: false, cancelDetailCheck };
+    let settingsVersion;
+    function settingsDraft() {
+      const form = output.querySelector('form');
+      return form && { version: settingsVersion, capacity: form.querySelector('[name=capacity]').value,
+        logistics: form.querySelector('[name=logistics]').value };
+    }
     const here = () => live() && seating === selected;
     const readyToAct = () => here() && !selected.reading && !reading && !action && !uncertain;
     function send(operation, data, expectedVersion, extra = {}) {
@@ -603,7 +609,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const input = { operation, termsRevision: data.termsRevision, expectedVersion, requestId: createId(), ...extra };
       run({ operation: 'changeAttendance', seatOperation: operation, seating: selected, send: () => handle.changeAttendance(row.id, input), received: show });
     }
-    function show(data) {
+    function show(data, draft = settingsDraft()) {
       if (!here()) return;
       cancelDetailCheck(); privateDetail = null;
       const focused = output.contains(doc.activeElement);
@@ -620,6 +626,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
           capacity.name = 'capacity'; capacity.type = 'number'; capacity.min = '1'; capacity.max = String(attendanceSlots);
           capacity.step = '1'; capacity.required = true; capacity.value = data.capacity === null ? '' : String(data.capacity);
           logistics.name = 'logistics'; logistics.type = 'text'; logistics.maxLength = 320; logistics.value = data.logistics ?? '';
+          // A roster refresh can leave the host's settings unchanged.
+          settingsVersion = data.configVersion;
+          if (draft && draft.version === settingsVersion) {
+            capacity.value = draft.capacity;
+            logistics.value = draft.logistics;
+          }
           const capacityLabel = node('label', 'Player capacity'), logisticsLabel = node('label', 'Private meeting details');
           capacityLabel.append(capacity); logisticsLabel.append(logistics);
           const save = node('button', 'Save seat settings'); save.type = 'submit';
@@ -631,13 +643,25 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
             send('configure', data, data.configVersion, { capacity: Number(capacity.value), logistics: logistics.value });
           });
           output.append(form);
+          const full = data.capacity !== null && data.occupied >= data.capacity;
+          const references = data.requests.filter(row => row.externalId).map(row => guestSeatReference(row.externalId));
+          if (full && data.requests.length) output.append(node('p', 'All seats are reserved. Check seats again when a spot opens.'));
+          else if (references.length) output.append(node('p', 'Match the seat reference with your guest before confirming. Confirmed players can see private meeting details.'));
           for (const request of data.requests) {
-            const name = request.externalId ? 'Invited player'
+            const reference = guestSeatReference(request.externalId);
+            const name = reference ? 'Guest ' + reference
               : (attendanceMembers.length ? attendanceMembers : challengeContext?.members ?? []).find(member => member.id === request.memberId)?.name ?? 'Pod member';
             const item = node('div', undefined, 'pod-group-actions');
+            item.append(node('span', name));
+            output.append(item);
+            if (full) continue;
+            if (reference && references.indexOf(reference) !== references.lastIndexOf(reference)) {
+              item.append(node('span', 'Two requests share this reference. Ask one guest to withdraw before confirming.'));
+              continue;
+            }
             const confirm = button('Confirm seat', () => send('confirm', data, request.version, attendanceParticipant(request)));
             confirm.setAttribute('aria-label', 'Confirm seat for ' + name);
-            item.append(node('span', name), confirm); output.append(item);
+            item.append(confirm);
           }
         } else if (data.status === 'unconfigured') {
           output.append(node('p', 'The host hasn’t opened seat requests.'));
@@ -665,12 +689,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     async function check(quiet = false) {
       if (!readyToAct()) return;
       cancelDetailCheck();
+      const draft = settingsDraft();
       const focused = output.contains(doc.activeElement);
       if (!quiet) { output.replaceChildren(); if (focused) panel.focus({ preventScroll: true }); }
       selected.reading = true; if (!quiet) notice.textContent = 'Checking seats…'; controls();
       try {
         const { data } = await handle.attendanceState(row.id);
-        if (here()) { notice.textContent = ''; show(data); }
+        if (here()) { notice.textContent = ''; show(data, draft); }
       } catch {
         if (here()) notice.textContent = 'Could not check seats. Try again.';
       } finally {
@@ -1201,7 +1226,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
               : 'That capacity cannot fit the reserved seats. Check seats for the current count.'
             : error?.code === 'GROUP_CONTENT_LIMIT' ? 'This meetup reached its private participation limit.'
               : 'Choose Check seats before trying again.';
-          if (error?.code !== 'GROUP_CONTENT_ATTENDANCE_FULL') seating.output.replaceChildren();
+          const form = error?.code === 'GROUP_CONTENT_ATTENDANCE_FULL' && seating.output.querySelector('form');
+          const focused = seating.output.contains(doc.activeElement);
+          if (form) seating.output.replaceChildren(form);
+          else seating.output.replaceChildren();
+          if (focused) seating.panel.focus({ preventScroll: true });
           return;
         }
         if (job.failed?.(error)) { status.textContent = ''; return; }

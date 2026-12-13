@@ -113,7 +113,7 @@ async function reply(page, peer, id, text) {
   await content(peer).getByText(text, { exact: true }).waitFor();
 }
 
-async function checkSeat(host, guest, hostPath, id) {
+async function confirmSeat(host, guest, hostPath, id) {
   const scope = content(guest);
   const first = await post(guest, seats + 'open', button(scope, 'Check game seats'));
   assert.equal(first.input.inviteId, id);
@@ -128,13 +128,22 @@ async function checkSeat(host, guest, hostPath, id) {
   const state = await post(host, hostPath + 'state', button(panel, 'Check seats'));
   assert.equal(state.data.occupied, 0);
   assert.equal(state.data.requests.length, 1);
-  const confirmed = await post(host, hostPath + 'change', button(panel, /^Confirm seat for /));
+  const reference = state.data.requests[0].externalId.slice(-12).toUpperCase().match(/.{4}/g).join('-');
+  await scope.getByText('Your seat reference is ' + reference).waitFor();
+  const confirmed = await post(host, hostPath + 'change', button(panel, 'Confirm seat for Guest ' + reference));
   assert.equal(confirmed.input.externalId, state.data.requests[0].externalId);
   assert.equal(confirmed.data.occupied, 1);
+  return panel;
+}
+
+async function checkSeat(host, guest, hostPath, id) {
+  const panel = await confirmSeat(host, guest, hostPath, id);
+  const scope = content(guest);
   const after = await post(guest, seats + 'open', button(scope, 'Check seats'));
   assert.equal(after.data.seat.state, 'confirmed');
   assert.equal(after.data.logistics, directions);
   await scope.getByText('Private meeting details · ' + directions, { exact: true }).waitFor();
+  assert.equal(await scope.getByText('Your seat reference is').count(), 0);
   const withdrawn = await post(guest, seats + 'change', button(scope, 'Withdraw seat'));
   assert.equal(withdrawn.data.seat.state, 'withdrawn');
   assert.equal(withdrawn.data.logistics, null);
@@ -145,6 +154,87 @@ async function checkSeat(host, guest, hostPath, id) {
   assert.deepEqual(released.data.requests, []);
   await close(host);
 }
+
+// Desktop simulation of a background/foreground cycle with an old response in transit.
+async function visibility(page, hidden) {
+  await page.evaluate(value => {
+    Object.defineProperties(document, {
+      hidden: { configurable: true, value },
+      visibilityState: { configurable: true, value: value ? 'hidden' : 'visible' },
+    });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+}
+
+async function secondTab(page, origin, id) {
+  const tab = await page.context().newPage();
+  tab.setDefaultTimeout(12000);
+  await tab.goto(origin, { waitUntil: 'domcontentloaded' });
+  await restore(tab, origin, id);
+  return tab;
+}
+
+test('A delayed seat check cannot restore private directions after withdrawal in another tab', { timeout: 150000 }, async t => {
+  const { pages: { Mira, Nico }, ids, plan, origin } = await startFourPlayers(t);
+  const other = await secondTab(Nico, origin, ids.Nico);
+  const hostPath = '/api/competitions/pods/' + plan.podId + '/conversation/plans/' + plan.planId + '/attendance/';
+  const settings = (await hostPanel(Mira)).getByRole('form', { name: 'Seat settings' });
+  await settings.getByLabel('Player capacity').fill('1');
+  await settings.getByLabel('Private meeting details').fill(directions);
+  await post(Mira, hostPath + 'change', button(settings, 'Save seat settings'));
+  await close(Mira);
+  const id = await send(Mira, 'pod', 'player', 'Nico', true, plan);
+  await close(Mira);
+  await accept(Nico, id, true);
+  await confirmSeat(Mira, Nico, hostPath, id);
+  await button(other, 'Nearby').click();
+  await button(content(other), 'Requests').click();
+  await button(content(other).locator('[data-request-id="' + id + '"]'), 'Open request').click();
+  await button(content(other), 'Check game seats').click();
+  await content(other).getByText('Private meeting details · ' + directions, { exact: true }).waitFor();
+  const delayed = Promise.withResolvers(), release = Promise.withResolvers();
+  let reads = 0;
+  await Nico.route(origin + seats + 'open', async route => {
+    if (++reads > 1) return route.continue();
+    const response = await route.fetch({ maxRedirects: 0 });
+    delayed.resolve((await response.json()).data);
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await button(content(Nico), 'Check seats').click();
+    assert.equal((await delayed.promise).logistics, directions);
+    await visibility(Nico, true);
+    const withdrawal = await post(other, seats + 'change', button(content(other), 'Withdraw seat'));
+    assert.equal(withdrawal.data.seat.state, 'withdrawn');
+    await visibility(Nico, false);
+  } finally { release.resolve(); }
+  await button(content(Nico), 'Check seats').waitFor();
+  assert.ok(!(await content(Nico).innerText()).includes(directions), 'Stale private directions returned');
+  await button(content(Nico), 'Request a seat').waitFor();
+  assert.equal(reads, 2);
+});
+
+test('A returning Playing Now owner sees a withdrawal made in another tab', { timeout: 45000 }, async t => {
+  const { pages: { Mira, Nico }, origin, ids } = await startFourPlayers(t, { playingNow: true });
+  const other = await secondTab(Mira, origin, ids.Mira);
+  await button(Mira, 'Playing Now').click();
+  await button(Mira, 'Start playing now').click();
+  const link = await textbox(Mira, 'Playing Now link').inputValue();
+  assert.equal(new URL(link).origin, origin);
+  await Nico.goto(link);
+  await Nico.getByText('Playing now.', { exact: true }).waitFor();
+  await visibility(Mira, true);
+  await visibility(Nico, true);
+  await button(other, 'Playing Now').click();
+  await button(other, 'Withdraw status').click();
+  await other.getByText('Your Playing Now status is off.', { exact: true }).waitFor();
+  await visibility(Mira, false);
+  await visibility(Nico, false);
+  await Nico.getByText('This Playing Now status is unavailable.', { exact: true }).waitFor();
+  assert.equal(await textbox(Mira, 'Playing Now link').count(), 0, 'Old link still offered on return');
+  await Mira.getByText('Your Playing Now status is off.', { exact: true }).waitFor();
+});
 
 for (const mode of ['arrange', 'planned']) {
   test('Four local players • ' + mode + ' • all four Nearby directions', { timeout: 300000 }, async t => {

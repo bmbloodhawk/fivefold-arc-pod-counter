@@ -1,4 +1,4 @@
-import { createPublicCardRequest } from './public-card-request.mjs?v=3';
+import { createPublicCardRequest } from './public-card-request.mjs?v=4';
 import { attendanceFields as exact, attendanceVersion, attendanceStates, attendanceLogistics, captureAttendanceChange } from './pod-attendance-values.mjs?v=2';
 
 const prefix = 'EXTERNAL_ATTENDANCE';
@@ -35,6 +35,13 @@ function validate(value) {
 
 export function createExternalAttendanceRequest(options) {
   const request = createPublicCardRequest(options, { route: '/api/community/external-attendance', prefix, messages, resolveRetryConflict: true,
+    projectResponse(data, response) {
+      const reference = response.headers?.get?.('x-guest-seat-reference');
+      if (data.status === 'open' && data.seat?.state === 'requested' && /^[A-F0-9]{4}(?:-[A-F0-9]{4}){2}$/.test(reference)) {
+        data.seatReference = reference;
+      }
+      return data;
+    },
     otherDefinitive: ['GROUP_CONTENT_CONFLICT', 'GROUP_CONTENT_ATTENDANCE_FULL', 'GROUP_CONTENT_LIMIT', 'GROUP_CONTENT_ERASED', 'GROUP_REGISTRY_CLOSED',
       'GROUP_CONTENT_ATTENDANCE_ACCESS', 'GROUP_CONTENT_UNAVAILABLE', 'COMPETITION_ACCESS', 'COMPETITION_NOT_FOUND', 'IDENTITY_CLOSED', 'POD_DELETED'] });
   return { close: request.close, open() {

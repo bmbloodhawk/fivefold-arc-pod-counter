@@ -648,9 +648,10 @@ test('email autofill remains in the dialog and can complete sign-in after Face I
 
 test('a saved account session checks recovery before loading personal preferences', () => {
   assert.match(accountAuth, /export async function restoredAccountToken\(\)[\s\S]*onAuthStateChanged/);
-  assert.match(app, /async function restoreSavedAccountSession\(\) \{[\s\S]*await personalAccountLease\(\{ restore: true \}\);[\s\S]*renderHomeAccount\(true\);/);
-  assert.match(app, /if \(!appearancePreviewMode\) void restoreSavedAccountSession\(\)\.finally\(\(\) => \{/);
-  assert.match(app, /if \(!accountLease \|\| profileEpoch !== awardProfileEpoch\) return;\s*renderHomeAccount\(true\);\s*const response = await personalFetch\(accountLease, '\/api\/account\/preferences'/);
+  const restore = app.slice(app.indexOf('async function restoreSavedAccountSession('), app.indexOf('let profileLoadAttempt'));
+  assert.match(app, /if \(appearancePreviewMode\) \{ resolve\(\); return; \}\s*void restoreSavedAccountSession\(resolve\)\.finally/);
+  assert.match(restore, /await personalAccountLease\(\{ restore: true \}\)\.finally\(identityReady\);\s*if \(!accountLease \|\| profileEpoch !== awardProfileEpoch \|\| !isPersonalLeaseCurrent\(accountLease\)\) return;/);
+  assert.match(restore, /competitionHub\.authChanged\(true, \{ restored: true \}\);\s*renderHomeAccount\(true\);\s*const response = await personalFetch\(accountLease, '\/api\/account\/preferences'/);
 });
 
 test('a completed account sign-in goes directly to the pod choice without loading the profile', () => {
