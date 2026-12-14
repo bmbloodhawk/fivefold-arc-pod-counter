@@ -129,6 +129,7 @@ test('guest and signed-in Home keep account status and sign out visible', t => {
     assert.equal(view.homeSignOutButton.hidden, false);
     assert.equal(view.homeSignOutButton.disabled, !signedIn);
     assert.equal(view.signInButton.hidden, signedIn);
+    assert.equal(view.$('#joinSignInDeckButton').hidden, signedIn);
     assert.equal(view.myGamesButton.disabled, !signedIn);
     assert.equal(view.myDecksButton.disabled, !signedIn);
   }

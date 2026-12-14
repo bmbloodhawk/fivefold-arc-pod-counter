@@ -2128,6 +2128,7 @@ function renderHomeAccount(signedIn) {
   myGamesButton.disabled = !signedIn;
   myDecksButton.disabled = !signedIn;
   signInButton.hidden = signedIn;
+  $('#joinSignInDeckButton').hidden = signedIn;
   // Closing Profile retires the current account view and refreshes these controls.
   const showEntries = signedIn && !myGamesDialog.open;
   refreshPrivateChallengeEntry(showEntries);
