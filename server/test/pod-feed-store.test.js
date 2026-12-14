@@ -214,6 +214,67 @@ async function native(t, options) {
     left: new PodGroupStore({ store: leftStore, now: () => 1000 }), right: new PodGroupStore({ store: rightStore, now: () => 2000 }) };
 }
 
+for (const held of ['certificate', 'state']) for (const certified of [false, true])
+test(`legacy observation overlaps metadata but waits for ${held} and the last locator (reply ${certified})`, { timeout: 10000 }, async t => {
+  const f = await native(t), root = scope('message', 'overlap_legacy_root');
+  await f.left.stage(root, { text: 'PRIVATE_PARENT' });
+  const { id } = await f.left.publish(root, 1);
+  if (certified) {
+    const child = scope('comment', 'overlap_legacy_reply', { parentId: id, ownerId: 'acct_bob' });
+    await f.left.stage(child, { text: 'Retained reply' });
+    await f.left.publish(child, 1);
+  }
+  const original = f.leftStore.read.bind(f.leftStore), started = new Set();
+  const blocked = Promise.withResolvers(), release = Promise.withResolvers(), both = Promise.withResolvers();
+  let locators = 0, captured = 0;
+  f.leftStore.read = async path => {
+    if (path === locator(root)) locators++;
+    const branch = path.endsWith('/parent.json') ? 'certificate' : path.endsWith('/state.json') ? 'state' : null;
+    if (!branch) return original(path);
+    started.add(branch);
+    const result = await original(path);
+    if (++captured === 2) both.resolve();
+    if (branch === held) { blocked.resolve(); await release.promise; }
+    return result;
+  };
+  const result = f.left.observeDiscussionCandidate(root.podId, id, undefined, 'preliminary');
+  try {
+    await blocked.promise;
+    assert.equal(started.size, 2);
+    await both.promise;
+    assert.equal(locators, 1);
+    await f.right.erase(root);
+  } finally { release.resolve(); await result; }
+  assert.deepEqual(await result, certified ? { removed: true } : null);
+  assert.equal(locators, 2);
+  started.clear();
+  assert.deepEqual(await f.left.observeDiscussionCandidate(root.podId, id, undefined, 'preliminary'), certified ? { removed: true } : null);
+  assert.deepEqual([...started], ['certificate']);
+});
+
+for (const first of ['certificate', 'state']) test('legacy observation consumes both failures when ' + first + ' fails first', async () => {
+  const f = await fixture(), root = scope('message'), { id } = await f.publish(root);
+  const certificateError = await f.point.observePost(root.podId, 'invalid').catch(error => error);
+  const original = f.store.read.bind(f.store), entered = [], finished = [];
+  let locators = 0;
+  f.store.read = async path => {
+    if (path === locator(root)) { locators++; return original(path); }
+    const branch = path.endsWith('/parent.json') ? 'certificate' : 'state';
+    entered.push(branch);
+    if (first !== branch) await new Promise(resolve => setImmediate(resolve));
+    finished.push(branch);
+    if (branch === 'state') throw new Error('PRIVATE_STATE');
+    if (first === 'state') throw certificateError;
+    throw null;
+  };
+  await assert.rejects(f.point.observeDiscussionCandidate(root.podId, id, undefined, 'preliminary'), error =>
+    first === 'state' ? error === certificateError : error.code === 'GROUP_CONTENT_STORAGE' && !error.message.includes('PRIVATE'));
+  assert.deepEqual(entered, ['certificate', 'state']);
+  assert.equal(finished.length, 2);
+  assert.equal(finished[0], first);
+  assert.equal(locators, 1);
+});
+
 for (const phase of ['locator', 'receipt', 'certificate', 'index', 'body']) test(`native legacy reply recovers only after durable admission across lost ${phase} ACK`, { timeout: 15000 }, async t => {
   const f = await native(t), parentScope = scope('message', `native_legacy_${phase}`);
   await f.left.stage(parentScope, { text: 'PRIVATE_PARENT' }); const parent = await f.left.publish(parentScope, 1);

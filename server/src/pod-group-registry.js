@@ -1734,10 +1734,12 @@ export class PodGroupRegistry {
   async #postState(id, recordId, originalScope, originalPlacement, enrollment) {
     // Only a previously admitted Discussions root has fixed registration
     // addresses. Finish both observations before interpreting either result.
-    const observe = () => this.#point.observePost(id, recordId, originalPlacement?.key);
-    const pair = enrollment && await Promise.allSettled([observe(), this.#readDiscussionReferences(enrollment)]);
+    const pair = enrollment && await Promise.allSettled([
+      this.#point.observeDiscussionCandidate(id, recordId, originalPlacement?.key, 'preliminary'),
+      this.#readDiscussionReferences(enrollment),
+    ]);
     if (pair && pair[0].status === 'rejected') throw pair[0].reason;
-    const observed = pair ? pair[0].value : await observe();
+    const observed = pair ? pair[0].value : await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (observed === null) throw unavailableContent();
     if (!exact(observed, ['removed']) || typeof observed.removed !== 'boolean') throw corrupt();
     if (observed.removed) return { removed: true };
@@ -1760,7 +1762,9 @@ export class PodGroupRegistry {
       }
     }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED' && await closedAuthor()) return { removed: true }; throw error; }
-    const after = await this.#point.observePost(id, recordId, originalPlacement?.key);
+    const after = enrollment
+      ? await this.#point.observeDiscussionCandidate(id, recordId, originalPlacement?.key, 'final')
+      : await this.#point.observePost(id, recordId, originalPlacement?.key);
     if (!exact(after, ['removed']) || typeof after.removed !== 'boolean') throw corrupt();
     return after;
   }

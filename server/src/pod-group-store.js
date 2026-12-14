@@ -470,7 +470,13 @@ export class PodGroupStore {
   async observePost(podId, id, expectedKey) {
     return this.#observePost(podId, id, expectedKey);
   }
-  async #observePost(podId, id, expectedKey) {
+  // The preliminary result cannot release content. The registry always
+  // confirms a surviving row after its registration checks.
+  async observeDiscussionCandidate(podId, id, expectedKey, phase) {
+    if (phase !== 'preliminary' && phase !== 'final') throw invalid();
+    return this.#observePost(podId, id, expectedKey, phase);
+  }
+  async #observePost(podId, id, expectedKey, discussionPhase) {
     const captured = captureGroupId({ podId, id });
     if (!['post', 'message', 'meetup'].includes(captured.kind)) throw invalid();
     const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
@@ -478,14 +484,24 @@ export class PodGroupStore {
     const row = placement(raw, id);
     if (expectedKey !== undefined && row.key && row.key !== expectedKey) throw corrupt();
     if (captured.kind !== 'post') {
-      const certificate = await this.#legacyCertificate(podId, id, row.key || expectedKey);
+      const readState = () => io(() => this.store.read(bodyPath(podId, row.key).slice(0, -5) + '/state.json'));
+      const publication = this.#legacyCertificate(podId, id, row.key || expectedKey);
+      // Moderation can remove the body before closing the locator. On the
+      // final observation read its state only after publication is settled.
+      let status;
+      if (row.state === 'open') status = discussionPhase === 'preliminary' ? readState() : publication.then(readState);
+      const [proof, stateRead] = await Promise.allSettled([publication, status]);
+      if (proof.status === 'rejected') throw proof.reason;
+      const certificate = proof.value;
       if (certificate && (!row.key || row.key !== certificate.key)) throw corrupt();
       if (row.state === 'erased') return certificate ? { removed: true } : null;
-      const state = await io(() => this.store.read(bodyPath(podId, row.key).slice(0, -5) + '/state.json'));
+      if (stateRead.status === 'rejected') throw stateRead.reason;
+      const state = stateRead.value;
       if (!['published', 'staged', 'erased'].includes(state) && state !== null) throw corrupt();
       const afterRaw = await io(() => this.store.read(postLocatorPath(podId, id)));
       if (afterRaw === null) throw corrupt();
       const after = placement(afterRaw, id); if (after.key !== row.key) throw corrupt();
+      if (discussionPhase === 'final' && state === 'erased' && after.state === 'open') throw unavailable();
       return after.state === 'erased' ? certificate ? { removed: true } : null : state === 'published' ? { removed: false } : null;
     }
     return row.published ? { removed: row.state === 'erased' } : null;

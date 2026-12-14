@@ -480,6 +480,38 @@ for (const change of ['erase', 'replace', 'unpublish']) test('Discussions checks
   else await assert.rejects(pending, safeStatus(503));
 });
 
+for (const kind of ['message', 'meetup']) test('Discussions drops a ' + kind + ' removed during the final publication check', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  const older = (await f.post()).data.entry; f.tick();
+  const content = kind === 'message' ? { text: 'PRIVATE_REVIEWED' } : { title: 'PRIVATE_REVIEWED', startsAt: 100000,
+    timeZone: 'UTC', place: { kind: 'remote', label: 'Saved place' }, status: 'scheduled' };
+  const { id } = (await f.service.create('bob', f.accounts.bob, { podId, kind, content, createRequestId: 'reviewed_root' })).data.entry;
+  if (kind === 'meetup') await f.comment('alice', id);
+  const reportId = (await f.service.submitReport('carol', f.accounts.carol, { podId, id, requestId: 'reviewed_report',
+    observedRevision: 1, reason: 'spam' })).data.report.id;
+  let observations = 0;
+  const proof = holdOnce(f.store, 'read', path => path.endsWith('/' + id + '/parent.json') && ++observations === 2, true);
+  const close = holdOnce(f.store, 'update', path => path.endsWith('/locators/' + id + '.json'));
+  t.after(() => { proof.release(); close.release(); proof.restore(); close.restore(); });
+  const opening = f.service.openDiscussions('carol', { podId, limit: 1 });
+  await Promise.race([proof.entered, opening.then(() => assert.fail('missing final publication check'))]);
+  const remove = f.service.decideReport('alice', f.accounts.alice, { podId, reportId, decision: 'remove', expectedRevision: 1 });
+  await Promise.race([close.entered, remove.then(() => assert.fail('missing locator closure'))]);
+  // Revision-checked moderation drains the body before closing its locator.
+  proof.release();
+  let cursor;
+  try {
+    const { data } = await opening;
+    assert.deepEqual(data.entries, []);
+    cursor = data.nextCursor; assert.ok(cursor);
+  }
+  finally { close.release(); await remove; }
+  const next = await f.service.discussions('carol', f.accounts.carol, { podId, limit: 1, cursor });
+  assert.deepEqual(next.data.entries.map(entry => entry.id), [older.id]);
+  const refreshed = await f.service.openDiscussions('carol', { podId, limit: 1 });
+  assert.deepEqual(refreshed.data.entries, [{ id, kind, removed: true }]);
+});
+
 test('Discussions checks author retirement after a slow first delivery status', { timeout: 5000 }, async t => {
   const f = await fixture(), podId = f.pod.id;
   const { data: { entry } } = await f.service.create('alice', f.accounts.alice, { podId, kind: 'message',
