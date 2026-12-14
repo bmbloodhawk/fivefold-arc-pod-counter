@@ -42,6 +42,51 @@ async function fixture(t) {
 }
 const ok = result => { assert.equal(result.status, 200, result.text); assert.equal(result.headers.get('cache-control'), 'no-store'); return result.data; };
 
+test('Home reuses one sign-in check for the same four button decisions without reading content', async t => {
+  const f = await fixture(t);
+  const { accounts } = f.manifest;
+  const app = await f.open({ publicIntroductionTestManifest: { accounts: accounts.slice(0, 1) },
+    playingNowTestManifest: { accounts }, podToPlayerMode: 'read', podToPlayerActionKey: Buffer.alloc(32, 37),
+    podToPlayerActionKeyId: 'mounted_fixture_only' });
+  const path = '/api/community/home/capabilities';
+  const routes = { challenges: 'private-challenges', nearby: 'nearby', introductions: 'introductions', playingNow: 'playing-now' };
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  for (const subject of ['viewer', 'player', 'unlisted']) {
+    const before = f.verifications();
+    const flags = ok(await app.call(path, { subject }));
+    assert.equal(f.verifications() - before, 1);
+    const expected = {};
+    for (const [field, feature] of Object.entries(routes)) {
+      const response = await app.call('/api/community/' + feature + '/capability', { subject });
+      expected[field] = response.status === 200 && response.data.enabled === true;
+    }
+    assert.deepEqual(flags, expected);
+    assert.equal(flags.challenges, true);
+    assert.equal(flags.nearby, subject !== 'unlisted');
+    assert.equal(flags.introductions, subject === 'viewer');
+    assert.equal(flags.playingNow, subject !== 'unlisted');
+  }
+  assert.deepEqual(reads, []);
+  assert.equal((await app.call(path, { subject: null })).status, 401);
+  const count = f.verifications();
+  for (const result of [await app.call(path + '?q=1'), await app.call(path, { method: 'POST' }),
+    await app.call(path, { headers: { 'x-event-token': 'event' } }), await app.call(path, { headers: { 'x-event-viewer-token': 'event' } })]) {
+    assert.ok(result.status >= 400);
+  }
+  assert.equal(f.verifications(), count);
+});
+
+test('Home hides disabled controls and a busy Nearby check leaves independent buttons available', async t => {
+  const f = await fixture(t), path = '/api/community/home/capabilities';
+  const off = await f.open({ nearbyTestManifest: undefined });
+  assert.equal((await off.call(path)).status, 404);
+  assert.equal(f.verifications(), 0);
+  const app = await f.open({ playingNowTestManifest: { accounts: f.manifest.accounts } });
+  for (let i = 0; i < 60; i++) ok(await app.call(prefix + '/capability'));
+  assert.deepEqual(ok(await app.call(path)), { challenges: false, nearby: false, introductions: false, playingNow: true });
+});
+
 test('mounted two-account zero-Pod publication, bounded browse and withdrawal preserve the private viewer', async t => {
   const f = await fixture(t), app = await f.open();
   assert.deepEqual(ok(await app.call(prefix + '/capability')), { enabled: true, syntheticOnly: true });

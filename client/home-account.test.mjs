@@ -37,15 +37,13 @@ function accountFixture(t, providerSignOut = async () => {}) {
     homeAccountSignedIn: false, signOutInFlight: false, signOutAttempt: null, awardProfileEpoch: 0,
     profileLoadAttempt: 0,
     accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null, accountDeleteTask: null,
-    privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
-    nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
-    introductionProbeEpoch: 0, introductionHomeProbe: null, pendingIntroductionLink: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
+    homeEntryProbe: null, personalAccountToken: async () => null, AbortController, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
+    nearbyRequests: { close() {} },
+    pendingIntroductionLink: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} },
     introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} }, nearbyPodReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
     comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
-    playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
-    createPlayingNowRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
-    createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
+    playingNowRequests: { close() {} },
     accountDiscovery: null, accountAdmission: null, personalSession: null, profileSignInUI: null, discoveredTarget: 'acct_home_owner',
     pendingSeatAssociation: null, registration: { hasCapturedSession: () => false, retire() {} }, discoveryReads: 0,
     currentAccountSession: () => reader.currentSession(), restoredAccountSession: () => reader.restoredSession(),
@@ -86,19 +84,28 @@ test('Home initially shows signed-out status and a visible disabled sign-out but
   assert.doesNotMatch(button, /\bhidden\b/);
   assert.match(button, /\bdisabled\b/);
 });
-test('Home capabilities wait for My profile to close and use the new current lease', async t => {
+test('Home uses two requests after Profile closes and binds the results to the new account view', async t => {
   const f = accountFixture(t); await f.ready(); const context = f.context, generations = [], listeners = {};
-  const requests = ['PrivateChallenge', 'Nearby', 'PlayingNow', 'ComePlayBrowse', 'PublicIntroduction'], opened = [];
+  const opened = [];
   context.introductionRestoreReady = false; context.startupIntroductionPending = false;
-  for (const name of requests) context['create' + name + 'Request'] = () => ({ open() {
-    opened.push(name);
-    const lease = context.currentPersonalAccess(); generations.push(lease.viewGeneration); let active = true;
-    return { opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => active && context.isPersonalLeaseCurrent(lease), close() { active = false; } };
+  context.personalAccountToken = async () => 'fixture';
+  context.personalFetch = async (lease, path, init) => {
+    opened.push(path); generations.push(lease.viewGeneration);
+    assert.equal(init.redirect, 'error'); assert.equal(init.credentials, 'omit');
+    return { status: 200, json: async () => ({ challenges: true, nearby: false, introductions: true, playingNow: false }) };
+  };
+  context.createComePlayBrowseRequest = () => ({ open() {
+    opened.push('browse');
+    return { opened: Promise.resolve(null), isCurrent: () => true, close() {} };
   } });
   context.myGamesDialog.addEventListener = (type, callback) => { listeners[type] = callback; };
   runInContext(app.slice(app.indexOf("myGamesDialog.addEventListener('close'"), app.indexOf('async function showMyGames()')), context);
+  const requests = ['browse', '/api/community/home/capabilities'];
   f.render(true); await new Promise(resolve => setImmediate(resolve));
   assert.equal(context.$('#privateChallengesButton').hidden, false);
+  assert.equal(context.$('#nearbyButton').hidden, true);
+  assert.equal(context.$('#publicIntroductionButton').hidden, false);
+  assert.equal(context.$('#playingNowButton').hidden, true);
   assert.deepEqual(opened, requests);
   context.myGamesDialog.open = true; f.render(true); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(opened, requests);
@@ -106,17 +113,68 @@ test('Home capabilities wait for My profile to close and use the new current lea
   context.myGamesDialog.open = false; listeners.close(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(context.$('#privateChallengesButton').hidden, false);
   assert.deepEqual(opened, [...requests, ...requests]);
-  assert.ok(generations[requests.length] > generations[0]);
+  assert.ok(generations[1] > generations[0]);
   context.myGamesDialog.open = true; f.render(false);
   context.myGamesDialog.open = false; listeners.close(); await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(opened, [...requests, ...requests]);
 });
-test('a retired Home capability response cannot reshow Private challenges after sign-out', async t => {
-  const f = accountFixture(t); await f.ready(); const context = f.context; let finish, active = true;
-  context.createPrivateChallengeRequest = () => ({ open: () => ({ opened: new Promise(resolve => { finish = resolve; }),
-    isCurrent: () => active, close() { active = false; } }) });
-  f.render(true); f.render(false); finish({ enabled: true, newInvitesEnabled: true }); await new Promise(resolve => setImmediate(resolve));
-  assert.equal(context.$('#privateChallengesButton').hidden, true); assert.equal(active, false);
+test('a retired Home response cannot show controls or open links after sign-out', async t => {
+  const f = accountFixture(t); await f.ready(); const context = f.context; let finish, signal;
+  const opened = [];
+  context.document = { activeElement: null };
+  context.introductionRestoreReady = true; context.startupIntroductionPending = false;
+  context.pendingIntroductionLink = 'intro_fixture';
+  context.competitionHub.openPublicIntroduction = id => opened.push(id);
+  context.personalAccountToken = async () => 'fixture';
+  context.personalFetch = async (lease, path, init) => {
+    signal = init.signal;
+    return { status: 200, json: () => new Promise(resolve => { finish = resolve; }) };
+  };
+  f.render(true); await new Promise(resolve => setImmediate(resolve));
+  f.render(false);
+  assert.equal(signal.aborted, true);
+  finish({ challenges: true, nearby: true, introductions: true, playingNow: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, []);
+  for (const button of ['privateChallenges', 'nearby', 'publicIntroduction', 'playingNow']) {
+    assert.equal(context.$('#' + button + 'Button').hidden, true);
+  }
+});
+test('Home does not show controls on an incomplete or mistyped visibility response', async t => {
+  const f = accountFixture(t); await f.ready(); const context = f.context;
+  context.personalAccountToken = async () => 'fixture';
+  for (const flags of [{ nearby: true }, { challenges: true, nearby: true, introductions: true, playingNow: 'false' }]) {
+    context.personalFetch = async () => ({ status: 200, json: async () => flags });
+    f.render(true); await new Promise(resolve => setImmediate(resolve));
+    for (const button of ['privateChallenges', 'nearby', 'publicIntroduction', 'playingNow']) {
+      assert.equal(context.$('#' + button + 'Button').hidden, true);
+    }
+  }
+});
+for (const early of [true, false]) test('Home opens an introduction once when visibility arrives ' + (early ? 'first' : 'last'), async t => {
+  const f = accountFixture(t); await f.ready(); const context = f.context, opened = [];
+  context.document = { activeElement: null };
+  context.introductionRestoreReady = false; context.startupIntroductionPending = true;
+  context.pendingIntroductionLink = 'intro_fixture';
+  context.competitionHub.isOpen = () => false;
+  context.competitionHub.openPublicIntroduction = id => opened.push(id);
+  let count = 0, finish;
+  context.personalAccountToken = async () => 'fixture';
+  context.personalFetch = async () => {
+    count++;
+    return { status: 200, json: () => new Promise(resolve => { finish = resolve; }) };
+  };
+  f.render(true); await new Promise(resolve => setImmediate(resolve));
+  const result = { challenges: false, nearby: true, introductions: true, playingNow: false };
+  if (early) { finish(result); await new Promise(resolve => setImmediate(resolve)); }
+  context.introductionRestoreReady = true;
+  context.openPendingIntroduction();
+  if (!early) finish(result);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(count, 1);
+  assert.equal(context.$('#nearbyButton').hidden, false);
+  assert.deepEqual(opened, ['intro_fixture']);
+  assert.equal(context.pendingIntroductionLink, null);
 });
 
 test('guest and signed-in Home keep account status and sign out visible', t => {

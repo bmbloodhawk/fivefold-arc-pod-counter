@@ -2706,6 +2706,36 @@ export function createRealtimeServer(options = {}) {
       if (req.headers['x-event-viewer-token'] !== undefined && !url.pathname.startsWith('/api/competitions/')) {
         throw Object.assign(new Error('Spectator access is read-only and limited to its event board.'), { status: 403, code: 'SPECTATOR_READ_ONLY' });
       }
+      if (url.pathname === '/api/community/home/capabilities') {
+        const headers = { 'cache-control': 'no-store' };
+        const denied = status => json(res, status, { error: { code: 'HOME_UNAVAILABLE' } }, headers);
+        if (req.method !== 'GET' || req.url !== url.pathname || req.headers['transfer-encoding'] !== undefined
+          || Number(req.headers['content-length'] ?? 0) !== 0) return denied(400);
+        if (req.headers['x-event-token'] !== undefined) return denied(403);
+        if (!privateChallenges && !nearbyDiscovery && !publicIntroductions && !playingNow) return denied(404);
+        let subject;
+        try { subject = await verifyPodSubject(req); }
+        catch (cause) { return denied(cause?.status === 401 ? 401 : 503); }
+        if (typeof subject !== 'string' || !subject.trim()) return denied(401);
+        // This fixed list only supplies button visibility. Each handler keeps its
+        // own enrollment and admission rules. Opening a feature checks again.
+        const enabled = async (path, route, service, admit, options) => {
+          const pathname = '/api/community/' + path + '/capability';
+          try {
+            const result = await route({ req: { method: 'GET', url: pathname, headers: req.headers },
+              url: new URL(pathname, url), service, admit, verifySubject: () => subject, ...options });
+            return result?.status === 200 && result.data?.enabled === true;
+          } catch { return false; }
+        };
+        const [challenges, nearby, introductions, now] = await Promise.all([
+          enabled('private-challenges', podToPlayerRoute, privateChallenges, admitPrivateChallenges,
+            { mode: privateChallengeMode, envelope: privateChallengeEnvelope }),
+          enabled('nearby', nearbyRoute, nearbyDiscovery, admitNearby),
+          enabled('introductions', publicIntroductionRoute, publicIntroductions, admitNearby),
+          enabled('playing-now', playingNowRoute, playingNow, admitPlayingNow),
+        ]);
+        return json(res, 200, { challenges, nearby, introductions, playingNow: now }, headers);
+      }
       if (studioReleaseRoute && (url.pathname.startsWith('/api/appearance-studio/releases/')
         || url.pathname.startsWith('/api/skin-release-proof/') || url.pathname.startsWith('/api/studio-playtests/'))) {
         const scheme = req.socket.encrypted || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http';

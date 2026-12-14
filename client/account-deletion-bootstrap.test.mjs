@@ -96,15 +96,13 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     myGamesDialog: element(), myGamesContent: element(), myGamesStatus: element(), myDecksDialog: element(),
     exportAccountButton: element(), deleteAccountButton: element(), signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     awardProfileEpoch: 0, profileLoadAttempt: 0, pendingSignInReturn: null, signOutInFlight: false, signOutAttempt: null, homeAccountSignedIn: true,
-    privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
-    nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
-    introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
+    homeEntryProbe: null, pendingIntroductionLink: null, AbortController, privateChallengeRequests: { close() {} }, privateChallengeOptions: {},
+    nearbyRequests: { close() {} },
+    introductionRequests: { close() {} }, comePlayRequests: { close() {} },
     introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} }, nearbyPodReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
     comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
-    playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
-    createPlayingNowRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
-    createPrivateChallengeRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
+    playingNowRequests: { close() {} },
     registration: { hasCapturedSession: () => false, retire() {} },
     document: { createElement: () => element() },
     clears: 0, resetAwardProfile() { context.awardProfileEpoch++; }, clearPrivateDeckState() { context.clears++; }, clearAccountAppearance() {},
@@ -115,7 +113,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   });
   const start = appSource.indexOf('// Account recovery host.');
   if (start >= 0) runInContext(appSource.slice(start, appSource.indexOf('// End account recovery host.', start)), context);
-  runInContext(appStatement('let decksDialogOpening =') + '\n' + ['refreshPrivateChallengeEntry', 'finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
+  runInContext(appStatement('let decksDialogOpening =') + '\n' + ['refreshHomeEntries', 'finishAccountSignIn', 'restoreSavedAccountSession', 'deleteAccountData', 'resumeAccountDeletion', 'applyAccountDeletionResult'].map(appFunction).join('\n'), context);
   runInContext(appStatement("myGamesDialog.addEventListener('close'") + '\n' + appStatement("myGamesDialog.addEventListener('cancel'"), context);
   t.after(async () => { controller.dispose(); reader.dispose(); backend.server.closeAllConnections(); await new Promise(resolve => backend.server.close(resolve)); });
   return { context, history, store, storage, requests, order, reader, auth, owner, nodes, backend, origin,

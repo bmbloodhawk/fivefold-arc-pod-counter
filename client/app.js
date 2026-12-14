@@ -154,14 +154,10 @@ const mountComePlayCard = options => mountPublicComePlay({ ...options, handle: c
   probe: () => createComePlayReportRequest(privateChallengeOptions).open(), mount: mountComePlayReport,
 } });
 const playingNowRequests = createPlayingNowRequest(privateChallengeOptions);
-let introductionProbeEpoch = 0, introductionHomeProbe;
-let playingNowProbeEpoch = 0, playingNowHomeProbe;
+let homeEntryProbe;
 let comePlayBrowseHomeProbe;
 // The single pending public link follows the most recent deliberate open.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
-let nearbyProbeEpoch = 0, nearbyHomeProbe;
-let privateChallengeProbeEpoch = 0;
-let privateChallengeHomeProbe;
 const competitionHub = createCompetitionHub({
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
@@ -475,18 +471,17 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
   if (view && accountDeleteView !== view) return;
   if (!keepProfile) {
     accountViewGeneration++;
-    privateChallengeProbeEpoch++;
-    privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined;
+    homeEntryProbe?.abort(); homeEntryProbe = undefined;
     privateChallengeRequests.close();
-    nearbyProbeEpoch++; nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; nearbyRequests.close();
-    introductionProbeEpoch++; introductionHomeProbe?.close(); introductionHomeProbe = undefined; introductionRequests.close();
+    nearbyRequests.close();
+    introductionRequests.close();
     introductionReportRequests.close(); competitionHub.retireIntroductionReport?.();
     nearbyPlayerReportRequests.close(); nearbyPodReportRequests.close();
     externalAttendanceRequests.close(); competitionHub.retireExternalAttendance?.();
     comePlayRequests.close(); competitionHub.retireComePlay?.();
     comePlayBrowseHomeProbe?.close(); comePlayBrowseHomeProbe = undefined;
     comePlayBrowseRequests.close(); $('#comePlayBrowseButton').hidden = true; $('#publicReviewButton').hidden = true;
-    playingNowProbeEpoch++; playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; playingNowRequests.close();
+    playingNowRequests.close();
     $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
     $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
     $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
@@ -1457,11 +1452,8 @@ myGamesDialog.addEventListener('close', () => {
   profileSignInUI = null;
   retireAccountView();
   if (!homeAccountSignedIn) { pendingIntroductionLink = null; startupIntroductionPending = false; }
-  refreshPrivateChallengeEntry(homeAccountSignedIn);
-  refreshNearbyEntry(homeAccountSignedIn);
-  refreshPlayingNowEntry(homeAccountSignedIn);
+  void refreshHomeEntries(homeAccountSignedIn);
   refreshComePlayBrowseEntry(homeAccountSignedIn);
-  refreshIntroductionEntry(homeAccountSignedIn);
 });
 myGamesDialog.addEventListener('cancel', () => { profileLoadAttempt++; profileSignInUI = null; retireAccountView(); });
 async function showMyGames() {
@@ -2109,15 +2101,37 @@ async function signOut() {
     }
   }
 }
-function refreshPrivateChallengeEntry(signedIn) {
-  const privateButton = $('#privateChallengesButton'), epoch = ++privateChallengeProbeEpoch;
-  privateChallengeHomeProbe?.close(); privateChallengeHomeProbe = undefined; privateButton.hidden = true;
-  if (signedIn && currentPersonalAccess().status === 'authorized') {
-    const probe = createPrivateChallengeRequest(privateChallengeOptions).open(); privateChallengeHomeProbe = probe;
-    void probe.opened.then(capability => {
-      if (epoch === privateChallengeProbeEpoch && probe.isCurrent()) privateButton.hidden = !capability?.enabled;
-    }, () => {}).finally(() => { probe.close(); if (privateChallengeHomeProbe === probe) privateChallengeHomeProbe = undefined; });
-  }
+async function refreshHomeEntries(signedIn) {
+  homeEntryProbe?.abort(); homeEntryProbe = undefined;
+  const intro = $('#publicIntroductionButton'), nearby = $('#nearbyButton');
+  const now = $('#playingNowButton'), challenges = $('#privateChallengesButton');
+  const opener = pendingIntroductionLink && document.activeElement === intro ? intro : null;
+  intro.hidden = nearby.hidden = now.hidden = challenges.hidden = true;
+  if (pendingIntroductionLink && (typeof pendingIntroductionLink !== 'string' || pendingIntroductionLink.startsWith('come_play_'))) openPendingIntroduction();
+  if (!signedIn) return;
+  const lease = currentPersonalAccess();
+  if (lease.status !== 'authorized') return;
+  const probe = new AbortController(); homeEntryProbe = probe;
+  const current = () => homeEntryProbe === probe && isPersonalLeaseCurrent(lease);
+  try {
+    const token = await personalAccountToken(lease);
+    if (!current() || typeof token !== 'string' || !token.trim()) return;
+    const response = await personalFetch(lease, '/api/community/home/capabilities', {
+      method: 'GET', signal: probe.signal, credentials: 'omit', mode: 'same-origin', redirect: 'error',
+      headers: { authorization: 'Bearer ' + token },
+    });
+    if (!current() || response.status !== 200) return;
+    const flags = await response.json();
+    if (!current() || !flags || Object.keys(flags).length !== 4
+      || !['challenges', 'nearby', 'introductions', 'playingNow'].every(key => typeof flags[key] === 'boolean')) return;
+    challenges.hidden = !flags.challenges; nearby.hidden = !flags.nearby;
+    intro.hidden = !flags.introductions; now.hidden = !flags.playingNow;
+    if (flags.introductions && introductionRestoreReady && typeof pendingIntroductionLink === 'string' && !pendingIntroductionLink.startsWith('come_play_') && !myGamesDialog.open) {
+      if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
+      const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
+    }
+  } catch { /* Closed views and unavailable features leave the controls hidden. */ }
+  finally { if (homeEntryProbe === probe) homeEntryProbe = undefined; }
 }
 function renderHomeAccount(signedIn) {
   homeAccountSignedIn = signedIn;
@@ -2131,30 +2145,8 @@ function renderHomeAccount(signedIn) {
   $('#joinSignInDeckButton').hidden = signedIn;
   // Closing Profile retires the current account view and refreshes these controls.
   const showEntries = signedIn && !myGamesDialog.open;
-  refreshPrivateChallengeEntry(showEntries);
-  refreshNearbyEntry(showEntries);
-  refreshPlayingNowEntry(showEntries);
+  void refreshHomeEntries(showEntries);
   refreshComePlayBrowseEntry(showEntries);
-  refreshIntroductionEntry(showEntries);
-}
-function refreshIntroductionEntry(signedIn) {
-  if (pendingIntroductionLink && (typeof pendingIntroductionLink !== 'string' || pendingIntroductionLink.startsWith('come_play_'))) openPendingIntroduction();
-  const button = $('#publicIntroductionButton'), epoch = ++introductionProbeEpoch;
-  const opener = pendingIntroductionLink && document.activeElement === button ? button : null;
-  introductionHomeProbe?.close(); introductionHomeProbe = undefined; button.hidden = true;
-  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
-  try {
-    const probe = createPublicIntroductionRequest(privateChallengeOptions).open(); introductionHomeProbe = probe;
-    void probe.opened.then(capability => {
-      if (epoch !== introductionProbeEpoch || !probe.isCurrent()) return;
-      button.hidden = !capability?.enabled;
-      if (capability?.enabled && introductionRestoreReady && typeof pendingIntroductionLink === 'string' && !pendingIntroductionLink.startsWith('come_play_') && !myGamesDialog.open) {
-        if (startupIntroductionPending && competitionHub.isOpen()) { pendingIntroductionLink = null; startupIntroductionPending = false; return; }
-        const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id, opener);
-      }
-    }, () => {})
-      .finally(() => { probe.close(); if (introductionHomeProbe === probe) introductionHomeProbe = undefined; });
-  } catch { /* Missing capability or retired account stays hidden. */ }
 }
 function openPendingIntroduction() {
   // Closing Profile retires the account view before refreshing the introduction entry.
@@ -2172,17 +2164,17 @@ function openPendingIntroduction() {
     return;
   }
   if (currentPersonalAccess().status === 'guest') { const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false; competitionHub.openPublicIntroduction(id); }
-  else refreshIntroductionEntry(homeAccountSignedIn);
-}
-function refreshPlayingNowEntry(signedIn) {
-  const button = $('#playingNowButton'), epoch = ++playingNowProbeEpoch;
-  playingNowHomeProbe?.close(); playingNowHomeProbe = undefined; button.hidden = true;
-  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
-  try {
-    const probe = createPlayingNowRequest(privateChallengeOptions).open(); playingNowHomeProbe = probe;
-    void probe.opened.then(capability => { if (epoch === playingNowProbeEpoch && probe.isCurrent()) button.hidden = !capability?.enabled; }, () => {})
-      .finally(() => { probe.close(); if (playingNowHomeProbe === probe) playingNowHomeProbe = undefined; });
-  } catch { /* A missing capability or retired account leaves the entry hidden. */ }
+  else if (!homeEntryProbe && homeAccountSignedIn && currentPersonalAccess().status === 'authorized') {
+    // Preferences may finish after Home. Use this view's button state for
+    // routing only. The introduction itself checks access when it opens.
+    const button = $('#publicIntroductionButton');
+    if (button.hidden) {
+      if (!startupIntroductionPending) void refreshHomeEntries(true);
+      return;
+    }
+    const id = pendingIntroductionLink; pendingIntroductionLink = null; startupIntroductionPending = false;
+    competitionHub.openPublicIntroduction(id, document.activeElement === button ? button : null);
+  }
 }
 function refreshComePlayBrowseEntry(signedIn) {
   const button = $('#comePlayBrowseButton'), review = $('#publicReviewButton'); review.hidden = true;
@@ -2201,16 +2193,6 @@ function refreshComePlayBrowseEntry(signedIn) {
       } finally { check.close(); }
     }).catch(() => {}).finally(() => { probe.close(); if (comePlayBrowseHomeProbe === probe) comePlayBrowseHomeProbe = undefined; });
   } catch { /* A missing capability or retired account leaves the entry hidden. */ }
-}
-function refreshNearbyEntry(signedIn) {
-  const button = $('#nearbyButton'), epoch = ++nearbyProbeEpoch;
-  nearbyHomeProbe?.close(); nearbyHomeProbe = undefined; button.hidden = true;
-  if (!signedIn || currentPersonalAccess().status !== 'authorized') return;
-  try {
-    const probe = createNearbyRequest(privateChallengeOptions).open(); nearbyHomeProbe = probe;
-    void probe.opened.then(capability => { if (epoch === nearbyProbeEpoch && probe.isCurrent()) button.hidden = !capability?.enabled; }, () => {})
-      .finally(() => { probe.close(); if (nearbyHomeProbe === probe) nearbyHomeProbe = undefined; });
-  } catch { /* Default-off or retired accounts do not expose Nearby. */ }
 }
 function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
 async function signInWithEmailPassword() {

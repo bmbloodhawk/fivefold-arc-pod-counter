@@ -13,14 +13,13 @@ const personalGuardSource = app.slice(app.indexOf('function accountRecoveryError
 function installPersonalGate(context) {
   const sessionKey = Object.freeze({}); let access = 'authorized';
   Object.assign(context, { accountHostEpoch: 0, accountViewGeneration: 0, accountDeleteView: null,
-    homeAccountSignedIn: false, privateChallengeProbeEpoch: 0, privateChallengeHomeProbe: null,
-    nearbyProbeEpoch: 0, nearbyHomeProbe: null, nearbyRequests: { close() {} }, refreshNearbyEntry() {},
-    introductionProbeEpoch: 0, introductionHomeProbe: null, introductionRequests: { close() {} }, comePlayRequests: { close() {} }, refreshIntroductionEntry() {},
+    homeAccountSignedIn: false, homeEntryProbe: null, pendingIntroductionLink: null, AbortController,
+    nearbyRequests: { close() {} },
+    introductionRequests: { close() {} }, comePlayRequests: { close() {} },
     introductionReportRequests: { close() {} }, nearbyPlayerReportRequests: { close() {} }, nearbyPodReportRequests: { close() {} },
     externalAttendanceRequests: { close() {} },
     comePlayBrowseHomeProbe: null, comePlayBrowseRequests: { close() {} }, refreshComePlayBrowseEntry() {},
-    playingNowProbeEpoch: 0, playingNowHomeProbe: null, playingNowRequests: { close() {} }, refreshPlayingNowEntry() {},
-    createPlayingNowRequest: () => ({ open: () => ({ opened: Promise.resolve(null), isCurrent: () => true, close() {} }) }),
+    playingNowRequests: { close() {} },
     accountDeleteTask: null, accountDiscovery: null, accountAdmission: null, discoveredTarget: 'acct_fixture',
     personalSession: { uid: 'fixture', token: 'fixture', sessionKey },
     isAccountSessionCurrent: session => Boolean(session && session.sessionKey === sessionKey),
@@ -43,7 +42,7 @@ function installPersonalGate(context) {
   context.myGamesContent ||= { hidden: false };
   context.exportAccountButton ||= { hidden: false }; context.deleteAccountButton ||= { hidden: false };
   context.retireAccountView = () => { context.accountViewGeneration++; context.accountDeleteView = null; context.accountDeleteTask = null; };
-  runInContext(personalGuardSource + '\n' + sourceFunction('refreshPrivateChallengeEntry')
+  runInContext(personalGuardSource + '\n' + sourceFunction('refreshHomeEntries')
     + app.slice(app.indexOf('function retirePrivateSettings('), app.indexOf('subscribeAccountSessionInvalidation(')), context);
 }
 function sourceFunction(name) {
