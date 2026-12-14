@@ -1865,8 +1865,7 @@ export class PodGroupRegistry {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
     const enrollment = Object.freeze({ scope, placement, authorKey, id, part, discussions });
     if (discussions) {
-      // The fresh heads in confirmMemberEnrollment close both bucket
-      // brackets after the locator read, even when that read fails.
+      // Read both exact registrations here and again at delivery.
       await this.#readDiscussionReferences(enrollment);
     } else {
       await this.#assertReference(authorKey, id, part);
@@ -1874,7 +1873,12 @@ export class PodGroupRegistry {
     }
     let retained;
     try { retained = await this.#point.isMemberHistoryRetained(scope, placement); }
-    finally { await this.#confirmMemberEnrollment(enrollment); }
+    finally {
+      // A Discussion registration can retire only through author or Pod
+      // closure. Check both after the locator, even when its read failed.
+      if (discussions) await this.#discussionHeads(enrollment);
+      else await this.#confirmMemberEnrollment(enrollment);
+    }
     if (typeof retained !== 'boolean') throw corrupt();
     return retained ? { entry, enrollment } : null;
   }

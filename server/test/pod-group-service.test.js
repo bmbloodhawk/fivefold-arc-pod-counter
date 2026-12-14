@@ -1917,6 +1917,15 @@ test('author labels scoped native mode resolves only requested Pod aliases with 
   assert.equal(JSON.stringify(page).includes(otherPod.id), false); privateFree(page);
 });
 
+test('Discussions keeps scoped Pod lookups independent of the shared directory', { timeout: 20000 }, async t => {
+  const f = await labelScopedFixture(t);
+  const saved = await f.create('bob');
+  f.database.calls.splice(0);
+  const page = await f.service.openDiscussions('alice', { podId: f.pod.id, limit: 1 });
+  assert.deepEqual(page.data.entries.map(row => [row.id, row.author.label]), [[saved.data.entry.id, 'Bob']]);
+  assert.equal(f.database.calls.some(call => call.path.endsWith('/competitions/directory.json')), false);
+});
+
 test('author labels scoped native mode retains former aliases and uses honest missing or closed identity fallbacks', { timeout: 20000 }, async t => {
   const f = await labelScopedFixture(t), author = await labelAlias(f, 'bob', 'Scoped retained Bob'), entry = (await f.create('bob')).data.entry;
   await f.leave('bob'); assert.deepEqual((await f.history()).data.entries[0].author, { label: 'Scoped retained Bob' });

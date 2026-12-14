@@ -79,13 +79,20 @@ export class PodGroupService {
     this.publishRemoval = publishRemoval;
   }
 
-  async #member(accountId, podId, literalOwner, adminOnly = false, readOnly = false, captureDirectory = false) {
-    const identityId = await this.competitions.identity(accountId);
-    // Canonical readScope can complete existing deleted-Pod directory repair.
-    const scope = readOnly ? await this.competitions.observeScope('pod', podId) : await this.competitions.readScope('pod', podId);
-    // Scope I/O can outlive closure or replacement of the canonical identity.
-    const view = captureDirectory ? await this.competitions.sharedIdentityView?.() : null;
-    if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+  async #member(accountId, podId, literalOwner, adminOnly = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
+    const identityId = expectedIdentity ?? await this.competitions.identity(accountId);
+    let scope, view;
+    try {
+      // Only an observation can precede the fresh identity check. readScope may repair a deleted Pod.
+      scope = readOnly || expectedIdentity !== undefined
+        ? await this.competitions.observeScope('pod', podId) : await this.competitions.readScope('pod', podId);
+    } finally {
+      // A failed repeat observation must not hide the loss of the original viewer.
+      if (scope || expectedIdentity !== undefined) {
+        view = captureDirectory ? await this.competitions.sharedIdentityView?.() : null;
+        if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      }
+    }
     const member = this.competitions.member(scope, identityId, { admin: adminOnly || literalOwner !== undefined && literalOwner !== accountId });
     return { scope, member, view };
   }
@@ -172,7 +179,9 @@ export class PodGroupService {
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     let viewerIdentity;
     const observe = controls.observe ?? (async (current, captureDirectory = false) => {
-      const checked = await this.#member(current, podId, undefined, false, controls.readOnly === true, captureDirectory);
+      const expectedIdentity = purpose === 'discussions' && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
+        ? viewerIdentity : undefined;
+      const checked = await this.#member(current, podId, undefined, false, { readOnly: controls.readOnly === true, captureDirectory, expectedIdentity });
       viewerIdentity ??= checked.member.identityId;
       if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       return checked;
