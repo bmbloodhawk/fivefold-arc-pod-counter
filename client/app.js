@@ -35,9 +35,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=11';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=8';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=48';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=49';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=30';
-import { mountPodGroupView } from './pod-group-view.mjs?v=56';
+import { mountPodGroupView } from './pod-group-view.mjs?v=57';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=6';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
@@ -1396,7 +1396,7 @@ async function finishAccountSignIn(token, registeredLease, profileUI) {
     }
   } catch { if (!isPersonalLeaseCurrent(accountLease)) return; }
   if (!currentUI()) return;
-  await loadSetupDecks();
+  if (pendingSignInReturn?.view === 'join') await loadSetupDecks();
   if (!isPersonalLeaseCurrent(accountLease) || !currentUI()) return;
   myGamesDialog.close();
   const returnTo = pendingSignInReturn; pendingSignInReturn = null;
@@ -1410,7 +1410,7 @@ async function restoreSavedAccountSession(identityReady) {
     const accountLease = await personalAccountLease({ restore: true }).finally(identityReady);
     if (!accountLease || profileEpoch !== awardProfileEpoch || !isPersonalLeaseCurrent(accountLease)) return;
     // Finish the account transition before Home can open a new draft.
-    // Preferences and deck loading may finish while that draft is in use.
+    // Preferences may finish while that draft is in use.
     competitionHub.authChanged(true, { restored: true });
     renderHomeAccount(true);
     const response = await personalFetch(accountLease, '/api/account/preferences', { headers: { authorization: 'Bearer ' + accountLease.session.token } });
@@ -1423,7 +1423,6 @@ async function restoreSavedAccountSession(identityReady) {
       if (playerDefault) playerDefault.checked = true;
       dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     }
-    await loadSetupDecks();
   } catch (error) { if (profileEpoch === awardProfileEpoch && error.code !== 'ACCOUNT_RECOVERY_STALE') { if (personalSession && isAccountSessionCurrent(personalSession)) renderHomeAccount(true); renderAccountRecovery(); } }
 }
 let profileLoadAttempt = 0;
@@ -1482,7 +1481,7 @@ async function showMyGames() {
     if (!currentProfile()) return;
     const { preferences, skins } = preferencesResponse.ok ? await preferencesResponse.json() : { preferences: { preferredName: null, defaultPlayerCount: 4, defaultRoundLimitMinutes: null, interfaceStyle: 'dial', personalSkinId: null, usePersonalSkin: false } };
     if (!currentProfile()) return;
-    renderHomeAccount(true); void loadSetupDecks(); applyAccountPreferences(preferences, skins);
+    renderHomeAccount(true); applyAccountPreferences(preferences, skins);
     if (preferences.preferredName) { dom.createName.value ||= preferences.preferredName; dom.joinName.value ||= preferences.preferredName; } const playerDefault = $(`input[name="playerCount"][value="${preferences.defaultPlayerCount || 4}"]`); if (playerDefault) playerDefault.checked = true; dom.roundLimitMinutes.value ||= preferences.defaultRoundLimitMinutes || '';
     myGamesStatus.textContent = `${history.wins} wins${history.ties ? ` · ${history.ties} ties` : ''} in ${history.gamesPlayed} games${history.gamesPlayed ? ` · ${Math.round(history.winRate * 100)}% win rate` : ''}`;
     const historyItems = history.games || history.recentGames;
@@ -4022,6 +4021,7 @@ async function lookupCardTitles() {
 function returnToSetup() {
   if (!canReturnToSetup()) return;
   closeGameOverlays(); clearTimeout(coinTossTimer); clearTimeout(coinFlipTimer); clearStartingRollTimers(); clearInterval(turnTicker); lifeBatcher.clear(); optimisticLifeDelta = 0; dom.gameMenu.hidden = true; dom.moreButton.setAttribute('aria-expanded', 'false'); showView(dom.create); state = null; transport.clearSession();
+  if (!setupDecks.length) void loadSetupDecks();
 }
 function renderConnection(status = transport.status) {
   if (status !== 'connected' && optimisticLifeDelta) { lifeBatcher.clear(); optimisticLifeDelta = 0; }
@@ -4140,7 +4140,7 @@ $('#quickTestButton').addEventListener('click', async () => {
     render();
   }
 });
-$('#createPodButton').addEventListener('click', () => void loadSetupDecks()); $('#joinPodButton').addEventListener('click', () => void loadSetupDecks());
+$('#createPodButton').addEventListener('click', () => void loadSetupDecks());
 $('#createPodButton').addEventListener('click', () => { selectedDeckId = ''; try { sessionStorage.removeItem('fivefold-arc:selected-deck'); } catch {} dom.createDeck.value = ''; });
 $('#joinSignInDeckButton').addEventListener('click', () => openSignIn({ returnToJoin: true }));
 function selectSetupDeck(event) { selectedDeckId = event.currentTarget.value || ''; try { sessionStorage.setItem('fivefold-arc:selected-deck', selectedDeckId); } catch {} if (selectedDeckId && (event.currentTarget === dom.createDeck || event.currentTarget === dom.joinDeck)) { const deck = setupDecks.find(item => item.deckId === selectedDeckId); const commanderNames = deck?.commanderNames?.length ? deck.commanderNames : [deck?.commanderName].filter(Boolean); const joining = event.currentTarget === dom.joinDeck; if (commanderNames.length) { const container = joining ? dom.joinCommanderNames : dom.createCommanderNames; const identities = savedDeckCommanderColors(deck, commanderNames.length); $(`input[name="${joining ? 'joinCommanderCount' : 'commanderCount'}"][value="${commanderNames.length}"]`).checked = true; renderCommanderNameFields(container, commanderNames.length, commanderNames, identities); if (identities.length !== commanderNames.length) void confirmUnresolvedCommanderDetails(container, commanderNames.length); } } }

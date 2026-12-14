@@ -123,7 +123,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     switchUser(user) { auth.currentUser = user; next(user); } };
 }
 
-test('restoration notifies Community before opening Home and never repeats after preferences or decks', async t => {
+test('restoration notifies Community once before Home and leaves saved decks for table setup', async t => {
   const f = await mounted(t);
   await f.history.ensureAccount('owner');
   const events = [];
@@ -134,7 +134,7 @@ test('restoration notifies Community before opening Home and never repeats after
   f.context.applyAccountPreferences = () => events.push('preferences');
   f.context.loadSetupDecks = async () => { events.push('decks'); };
   await f.context.restoreSavedAccountSession();
-  assert.deepEqual(events, [[true, true, 'authorized'], 'home', 'preferences', 'decks']);
+  assert.deepEqual(events, [[true, true, 'authorized'], 'home', 'preferences']);
 });
 
 function mountProfileSignIn(f, operation) {
@@ -322,15 +322,31 @@ for (const observerFirst of [false, true]) test(`fresh sign-in discovers the cur
   await f.context.restoreSavedAccountSession(); assert.equal(f.context.currentPersonalAccess().status, 'guest');
   const restored = [];
   f.context.gameAlerts.reconnect = () => restored.push(f.context.currentPersonalAccess().targetAccountId);
+  let deckReads = 0;
+  f.context.loadSetupDecks = async () => { deckReads++; };
   f.setCredential(); if (observerFirst) f.notifyUser();
   const session = await f.context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
   await f.context.finishAccountSignIn(session);
   if (!observerFirst) f.notifyUser();
   assert.deepEqual(restored, [accountId]);
+  assert.equal(deckReads, 0);
   assert.equal(f.context.currentPersonalAccess().status, 'authorized');
   assert.equal(f.context.currentPersonalAccess().targetAccountId, accountId); assert.equal(f.context.myGamesDialog.open, false);
   assert.deepEqual(f.requests.map(row => row.url), ['/api/account/deletion-context', '/api/account/preferences']);
   assert.equal(f.requests.every(row => !row.method || row.method === 'GET'), true); assert.equal(f.storage.length, 0);
+});
+
+test('returning from sign-in to the Join form still loads saved decks before showing the chosen step', async t => {
+  const f = await mounted(t), events = [], { context } = f;
+  await f.history.ensureAccount('owner');
+  context.pendingSignInReturn = { view: 'join', code: 'CEDAR', step: 4 };
+  context.$('#podCode').value = 'cedar';
+  context.loadSetupDecks = async () => { events.push('decks'); };
+  context.showView = view => events.push(view === context.dom.joinSeatView ? 'join' : 'home');
+  context.showJoinStep = step => events.push(step);
+  const session = await context.acquireAccountSignIn(() => f.reader.currentSession(f.owner));
+  await context.finishAccountSignIn(session);
+  assert.deepEqual(events, ['decks', 'join', 4]);
 });
 
 test('fresh sign-in retries a resolved failed discovery for the same credential', async t => {
