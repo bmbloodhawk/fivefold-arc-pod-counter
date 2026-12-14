@@ -413,6 +413,72 @@ for (const change of ['revision', 'cancelled', 'removed', 'replaced page', 'acco
   mounted.close(); for (const read of reads.slice(1)) read.gate.reject(new Error('retired test request')); await settleView();
 });
 
+for (const target of ['player', 'Pod']) test('Replying keeps the unchanged meetup challenge to a ' + target + ' usable without new checks', async () => {
+  const row = viewEntry('a', 'Meetup', { kind: 'meetup' }), f = viewFixture([row]);
+  const checks = [], visits = [];
+  f.handle.comments = async parentId => ({ data: { parentId, parentRemoved: false, entries: [], nextCursor: null } });
+  f.handle.createComment = async (parentId, input) => ({ data: { parentId, entry: {
+    ...viewEntry('b', input.content.text), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId } } });
+  f.handle.friendly = {};
+  f.handle.podToPod = {
+    async preflight(input) { checks.push('Pod'); return { data: { podId: 'pod_view', ...input, eligible: true } }; },
+    async request(input) { visits.push(input.planId); return { data: { requestCode: 'gc1.' + 'c'.repeat(64) + '.' + 'd'.repeat(32), representation: { source: { name: 'Source Pod' } } } }; },
+  };
+  const privateChallenges = { sourcePodId: 'pod_view', probe: () => ({
+    opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true,
+    async preflight() { checks.push('player'); }, close() {},
+  }), mount({ source }) { visits.push(source.planId); return { close() {} }; } };
+  const mounted = f.mount({ discussions: true, privateChallenges, friendlyChallengeMembers: [],
+    podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } });
+  await mounted.ready; await settleView();
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply');
+  input.value = 'Still playing'; input.dispatchEvent({ type: 'input' }); input.form.requestSubmit(); await settleView();
+  assert.match(f.root.textContent, /Still playing/);
+  const trigger = viewButton(f.root, target === 'Pod' ? 'Request a Pod-to-Pod challenge' : 'Challenge a player as this Pod');
+  assert.equal(trigger.hidden, false); trigger.click(); await settleView();
+  assert.deepEqual(visits, [row.id]); assert.deepEqual(checks.sort(), ['Pod', 'player']);
+  mounted.close();
+});
+
+test('Only approaching owned meetups trigger plan checks, once per current row', async () => {
+  const rows = ['a', 'b'].map(letter => viewEntry(letter, letter, { kind: 'meetup' }));
+  const f = viewFixture(rows), observed = new Set(), checks = [], probes = [];
+  let notify, hooks, disconnected = false;
+  f.document.defaultView.IntersectionObserver = class {
+    constructor(callback) { notify = callback; }
+    observe(item) { observed.add(item); }
+    unobserve(item) { observed.delete(item); }
+    disconnect() { disconnected = true; observed.clear(); }
+  };
+  f.handle.subscribe = (_, value) => { hooks = value; return { close() {} }; };
+  f.handle.friendly = {};
+  f.handle.podToPod = { async preflight(input) { checks.push(['pod', input.planId]); return { data: { podId: 'pod_view', ...input, eligible: true } }; } };
+  const option = name => ({ sourcePodId: 'pod_view', probe() {
+    probes.push(name);
+    return { opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => true,
+      async preflight(input) { checks.push(['player', input.planId]); }, close() {} };
+  }, mount() {} });
+  const mounted = f.mount({ discussions: true, privateChallenges: option('private'), comePlay: option('public'),
+    friendlyChallengeMembers: [], podToPodContext: { podId: 'pod_view', podName: 'Source Pod' } });
+  await mounted.ready; await settleView();
+  assert.deepEqual(probes, []); assert.deepEqual(checks, []); assert.equal(observed.size, 2);
+  const [first, second] = [...observed];
+  notify([{ target: first, isIntersecting: true }]); await settleView();
+  assert.deepEqual(probes.sort(), ['private', 'public']);
+  assert.deepEqual(checks, [['pod', first.dataset.entryId], ['player', first.dataset.entryId]]);
+  notify([{ target: first, isIntersecting: false }]);
+  notify([{ target: first, isIntersecting: true }]); await settleView();
+  assert.equal(checks.length, 2);
+  hooks.onEntry({ id: second.dataset.entryId, kind: 'meetup', removed: true });
+  assert.equal(observed.has(second), false);
+  notify([{ target: second, isIntersecting: true }]); await settleView();
+  assert.equal(checks.length, 2);
+  mounted.close(); assert.equal(disconnected, true);
+  notify([{ target: first, isIntersecting: true }]); await settleView();
+  assert.equal(checks.length, 2);
+});
+
 test('represented preflight checks only loaded own scheduled meetups and refills its two read slots', async () => {
   const own = 'abc'.split('').map(letter => viewEntry(letter, letter, { kind: 'meetup' }));
   const peer = viewEntry('d', 'Peer', { kind: 'meetup', isMine: false }), cancelled = viewEntry('e', 'Cancelled', { kind: 'meetup' }); cancelled.content.status = 'cancelled';

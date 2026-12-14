@@ -84,6 +84,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const incoming = new Map(), removedIds = new Set(), articles = new Map();
   const representedPreflights = new Map();
   const privatePreflights = new Map();
+  const observedPlans = new Set(), approachingPlans = new Set();
+  let planObserver;
   let privateProbe, privateCapability, planChild, privatePreflightsRunning = 0;
   let comePlayProbe, comePlayEnabled = false;
   let preflightsRunning = 0;
@@ -134,6 +136,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     closeReport();
     friendlyView?.close();
     planChild?.view?.close(); planChild = undefined; privateProbe?.close(); privatePreflights.clear();
+    planObserver?.disconnect(); observedPlans.clear(); approachingPlans.clear();
     comePlayProbe?.close();
     delivery.textContent = '';
     list.replaceChildren(); editor.replaceChildren(); status.textContent = '';
@@ -735,16 +738,17 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     return [...result, ...incoming];
   }
 
-  // This read-only snapshot only controls a UI entry point. Request, approval
-  // and Send each repeat authority checks on the server.
+  // A read-only entry point belongs to the exact meetup row. An unrelated
+  // reply can retire a history read without replacing that row. Request,
+  // approval and Send each repeat authority checks on the server.
   function currentPreflight(record) {
-    return live() && representedPreflights.get(record.row.id) === record && record.epoch === uiEpoch
+    return live() && representedPreflights.get(record.row.id) === record
       && visibleRows().includes(record.row) && record.row.content?.status === 'scheduled' && !record.row.removed;
   }
   function queuePreflights(rows) {
     if (!podToPodContext || !friendlyView || typeof handle.podToPod?.preflight !== 'function') return;
     for (const [id, record] of representedPreflights) {
-      if (!rows.includes(record.row) || record.epoch !== uiEpoch || record.row.removed || record.row.content?.status !== 'scheduled') {
+      if (!rows.includes(record.row) || !ownScheduledMeetup(record.row)) {
         record.trigger?.remove(); representedPreflights.delete(id);
         const article = articles.get(id);
         if (article) article.controls = article.controls.filter(control => control !== record.trigger);
@@ -752,9 +756,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
     }
     for (const row of rows) {
-      if (row.removed || !row.isMine || row.kind !== 'meetup' || row.content.status !== 'scheduled') continue;
+      if (!ownScheduledMeetup(row)) continue;
       let record = representedPreflights.get(row.id);
-      if (!record) { record = { row, epoch: uiEpoch, state: 'waiting' }; representedPreflights.set(row.id, record); }
+      if (!record) { record = { row, state: 'waiting' }; representedPreflights.set(row.id, record); }
       const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
       if (!actions || record.trigger?.parentNode === actions) continue;
       const trigger = button('Request a Pod-to-Pod challenge', () => {
@@ -767,7 +771,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     drainPreflights();
   }
   function currentPrivatePreflight(record) {
-    return !planChild && live() && privatePreflights.get(record.row.id) === record && record.epoch === uiEpoch
+    return !planChild && live() && privateProbe?.isCurrent() && privatePreflights.get(record.row.id) === record
       && visibleRows().includes(record.row) && record.row.content?.status === 'scheduled' && !record.row.removed;
   }
   function returnFromPlanChild(message) {
@@ -808,9 +812,36 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     } catch { section.hidden = false; planChild = undefined; if (live()) startStream(); status.textContent = 'The come-play card is unavailable.'; }
   }
   const ownScheduledMeetup = row => !row.removed && row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled';
+  function nearPlan(row) {
+    return !planObserver || approachingPlans.has(articles.get(row.id)?.item);
+  }
+  function observePlans(rows) {
+    if (typeof win?.IntersectionObserver !== 'function' || !(privateChallenges || comePlay || podToPodContext)) return;
+    const plans = new Set(rows.filter(ownScheduledMeetup).map(row => articles.get(row.id).item));
+    for (const item of observedPlans) if (!plans.has(item)) {
+      planObserver.unobserve(item); observedPlans.delete(item); approachingPlans.delete(item);
+    }
+    if (!plans.size) return;
+    planObserver ??= new win.IntersectionObserver(changes => {
+      if (!live()) return;
+      let entered = false;
+      for (const { target, isIntersecting } of changes) {
+        if (!observedPlans.has(target)) continue;
+        if (isIntersecting) { approachingPlans.add(target); entered = true; }
+        else approachingPlans.delete(target);
+      }
+      if (entered && !planChild) {
+        checkPlanCapabilities(visibleRows());
+        drainPreflights(); drainPrivatePreflights();
+      }
+    }, { root: root.closest?.('.competition-content') ?? null, rootMargin: '96px 0px' });
+    for (const item of plans) if (!observedPlans.has(item)) {
+      observedPlans.add(item); planObserver.observe(item);
+    }
+  }
   let planProbesStarted = false;
   function checkPlanCapabilities(rows) {
-    if (planProbesStarted || !discussions || selectedReply || selectedInvitation || !live() || !rows.some(ownScheduledMeetup)) return;
+    if (planProbesStarted || !discussions || selectedReply || selectedInvitation || !live() || !rows.some(row => ownScheduledMeetup(row) && nearPlan(row))) return;
     planProbesStarted = true;
     if (typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
       try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
@@ -839,7 +870,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function queuePrivatePreflights(rows) {
     if (privateCapability?.newInvitesEnabled !== true || !privateProbe?.isCurrent() || planChild) return;
     for (const [id, record] of privatePreflights) {
-      if (!rows.includes(record.row) || record.epoch !== uiEpoch || record.row.removed || record.row.content?.status !== 'scheduled') {
+      if (!rows.includes(record.row) || !ownScheduledMeetup(record.row)) {
         record.trigger?.remove(); privatePreflights.delete(id);
         const article = articles.get(id); if (article) article.controls = article.controls.filter(control => control !== record.trigger);
         const index = rowControls.indexOf(record.trigger); if (index >= 0) rowControls.splice(index, 1);
@@ -848,7 +879,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     for (const row of rows) {
       if (!ownScheduledMeetup(row)) continue;
       let record = privatePreflights.get(row.id);
-      if (!record) { record = { row, epoch: uiEpoch, state: 'waiting' }; privatePreflights.set(row.id, record); }
+      if (!record) { record = { row, state: 'waiting' }; privatePreflights.set(row.id, record); }
       const article = articles.get(row.id), actions = article?.item.querySelector('.pod-group-actions');
       if (!actions || record.trigger?.parentNode === actions) continue;
       const trigger = button('Challenge a player as this Pod', () => { if (record.state === 'eligible') openPrivateChallenge(record); });
@@ -861,7 +892,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (!live() || planChild) return;
     for (const record of privatePreflights.values()) {
       if (privatePreflightsRunning >= 1) break;
-      if (record.state !== 'waiting' || !currentPrivatePreflight(record)) continue;
+      if (record.state !== 'waiting' || !nearPlan(record.row) || !currentPrivatePreflight(record)) continue;
       record.state = 'reading'; privatePreflightsRunning++;
       void (async () => {
         try {
@@ -884,7 +915,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (!live() || planChild) return;
     for (const record of representedPreflights.values()) {
       if (preflightsRunning >= 2) break;
-      if (record.state !== 'waiting' || !currentPreflight(record)) continue;
+      if (record.state !== 'waiting' || !nearPlan(record.row) || !currentPreflight(record)) continue;
       record.state = 'reading'; preflightsRunning++;
       void (async () => {
         try {
@@ -1024,6 +1055,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     const shown = new Set(rows.map(row => row.id));
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
+    observePlans(rows);
     checkPlanCapabilities(rows);
     queuePreflights(rows);
     queuePrivatePreflights(rows);
