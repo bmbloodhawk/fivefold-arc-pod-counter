@@ -266,13 +266,13 @@ class NearbyRequestService {
       return !host || host.version === version;
     } catch (cause) { if (denied(cause)) return false; throw cause; }
   }
-  async #summary({ point, role, shared }) {
+  async #summary({ point, role, source, shared }) {
     // Retention verifies every registration and the current request revision.
     // A closed peer may leave the viewer's own history available.
     let retained;
     if (shared) {
       await this.#confirmParties(point);
-      try { retained = await this.registry.nearbyRequestRetained(point, role, true); }
+      try { retained = await this.registry.nearbyRequestRetained(point, role, true, source?.witness); }
       catch (cause) {
         if (cause?.code !== 'GROUP_REGISTRY_CLOSED') throw cause;
         shared = false;

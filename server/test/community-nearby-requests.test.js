@@ -550,7 +550,7 @@ test('inbox authorizes a compact card once at release and never exposes a withdr
     senderLabel: body.representationLabel, recipientLabel: target.displayName, createdAt: 1000 }]);
   const calls = f.db.calls.slice(start);
   assert.ok(calls.every(call => call.method === 'GET'));
-  assert.ok(calls.length <= 96, 'one planned request summary used ' + calls.length + ' storage calls');
+  assert.ok(calls.length <= 99, 'one planned request summary used ' + calls.length + ' storage calls');
 
   // A block may land while the final plan read is in flight, in either direction.
   const confirm = f.registry.confirmNearbyPlan.bind(f.registry), blocks = new MeetupInvitationBlocks(f.store);
@@ -650,6 +650,19 @@ test('one inbox page shares a matching meetup but rechecks publication for every
   assert.equal(reads, 1);
   assert.deepEqual((await list()).data.requests.map(value => value.status), ['pending', 'pending']);
   assert.equal(reads, 2);
+
+  // The request revision does not change when its linked meetup is cancelled.
+  const source = await resolve(f.plans.alice.podId, f.plans.alice.planId, undefined, true);
+  const between = service.blocks.between.bind(service.blocks);
+  let visits = 0;
+  service.blocks.between = async (...args) => {
+    const blocked = await between(...args);
+    if (++visits === 3) await f.registry.revise(source.scope, { requestId: 'cancel_during_final_block',
+      expectedRevision: source.entry.revision, content: { ...source.entry.content, status: 'cancelled' } }, source.placement);
+    return blocked;
+  };
+  await assert.rejects(list(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+  assert.equal(visits, 3);
 });
 
 test('represented host version is checked after the recipient and a different earlier version still denies access', async t => {

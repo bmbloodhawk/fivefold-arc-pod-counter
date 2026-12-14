@@ -654,9 +654,17 @@ export class PodGroupRegistry {
     const retained = await io(() => this.#point.reportSourceRevision(value, witness.placement)) === witness.revision;
     await this.#assertBoth(value); return retained;
   }
-  async nearbyRequestRetained(point, role, shared) {
+  async nearbyRequestRetained(point, role, shared, planWitness) {
     const refs = nearbyRequestReferences(point), own = refs.find(ref => ref.purpose === 'actor' && ref.role === role);
     if (!own) return false;
+    // For list cards the account and block checks run after plan confirmation.
+    // A cancellation changes the meetup revision independently of the request.
+    if (shared && planWitness) {
+      const { scope: plan, placement, revision } = planWitness;
+      if (!point.plan || plan.kind !== 'meetup' || plan.podId !== point.plan.podId || placement.id !== point.plan.planId
+        || plan.ownerId !== point.plan.hostBinding.accountId || revision !== point.plan.planRevision
+        || await io(() => this.#point.reportSourceRevision(plan, placement)) !== revision) return false;
+    }
     if (shared) await this.#confirmRequestSet(refs); else await this.assertNearbyRequestOwn(own);
     const path = 'nearby-requests-v1/' + point.id;
     const [id, state, revision, intent, actor] = await io(() => Promise.all([
