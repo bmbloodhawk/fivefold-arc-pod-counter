@@ -1,4 +1,4 @@
-import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=3';
+import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=4';
 import { createPodReplies } from './pod-replies-view.mjs?v=5';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
@@ -1467,7 +1467,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     section.append(listPanel, postPanel);
   } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     ...[...forms].map(model => model.form));
-  stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true,
+  stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true, autoReadAhead: !discussions,
     canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !planChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older', true) });
   doc.addEventListener('visibilitychange', visibility);

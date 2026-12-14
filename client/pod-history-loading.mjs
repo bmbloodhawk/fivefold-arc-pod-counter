@@ -2,9 +2,9 @@ export const HISTORY_OPEN_SIZE = 1;
 export const HISTORY_BATCH_SIZE = 3;
 export const HISTORY_WINDOW_PAGES = 5;
 
-// Feed loads on deliberate movement. Messages can opt into a bounded buffer:
-// paint first, then fill the viewport plus one viewport of reading ahead.
-export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = false }) {
+// Feed waits for a gesture. Buffered views paint first and fill visible space.
+// Discussions reserves an extra screen of reading ahead for deliberate movement.
+export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = false, autoReadAhead = true }) {
   const scroller = root.closest?.('.competition-content');
   const win = root.ownerDocument?.defaultView;
   if (!scroller || !win?.requestAnimationFrame) return () => {};
@@ -19,8 +19,9 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
   function disarm() {
     spent = true; gestureNear = false; touch = null; validUntil = -Infinity; previousScroll = scroller.scrollTop;
   }
-  function nearBoundary() {
+  function nearBoundary(automatic = false) {
     const edge = boundary.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
+    if (automatic && !autoReadAhead) return edge.bottom >= viewport.top && edge.top < viewport.bottom;
     const ahead = buffer ? Math.max(96, viewport.bottom - viewport.top) : 96;
     return edge.bottom >= viewport.top && edge.top <= viewport.bottom + ahead;
   }
@@ -37,7 +38,7 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
       gestureNear = false;
       if (disposed || pending || (automatic ? budget <= 0 : spent) || boundary.hidden || !boundary.isConnected) return;
       if (!canLoad()) { disarm(); return; }
-      if (!carried && !nearBoundary()) return;
+      if (!carried && !nearBoundary(automatic)) return;
       spent = true;
       if (!buffer) { load(); return; }
       budget = Math.max(0, budget - 1); pending = true;

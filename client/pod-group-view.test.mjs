@@ -1658,6 +1658,35 @@ test('Messages shows both of two messages automatically after first-row paint an
   assert.equal(f.document.activeElement, draft); assert.equal(draft.value, 'Unsent 日本'); assert.deepEqual([draft.selectionStart, draft.selectionEnd], [2, 5]); mounted.close();
 });
 
+for (const gesture of ['wheel', 'touch', 'keyboard', 'button']) test('Discussions waits for ' + gesture + ' before reading past a full screen', async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Tall post', { createdAt: 3000 })], { nextCursor: 'second', rowHeight: 700 });
+  f.behavior.history = async () => viewDTO([viewEntry('b', 'Older', { createdAt: 2000 })], 'third');
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  await f.fill();
+  assert.equal(f.calls.history.length, 0);
+  if (gesture === 'button') viewButton(f.root, 'Load older').click();
+  if (gesture === 'wheel') f.root.dispatchEvent({ type: 'wheel', deltaY: 70, deltaX: 0, timeStamp: 1000 });
+  if (gesture === 'keyboard') f.root.dispatchEvent({ type: 'keydown', key: 'PageDown', timeStamp: 1000 });
+  if (gesture === 'touch') {
+    f.root.dispatchEvent({ type: 'touchstart', touches: [{ identifier: 1, clientX: 15, clientY: 140 }] });
+    f.root.dispatchEvent({ type: 'touchmove', touches: [{ identifier: 1, clientX: 15, clientY: 65 }], timeStamp: 1000 });
+  }
+  await f.fill();
+  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['second']);
+  assert.match(f.root.textContent, /Older/);
+  mounted.close();
+});
+
+test('Discussions automatically fills the visible space and stops after the first full screen', async () => {
+  const f = bufferedMessagesFixture([viewEntry('a', 'Current', { createdAt: 3000 })], { nextCursor: 'second', rowHeight: 300 });
+  f.behavior.history = async () => viewDTO([viewEntry('b', 'Another', { createdAt: 2000 })], 'third');
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  await f.fill();
+  assert.deepEqual(f.calls.history.map(([page]) => page.cursor), ['second']);
+  assert.match(f.root.textContent, /Another/);
+  mounted.close();
+});
+
 test('Messages automatic buffer adapts to long rows and caps short or empty pages at four reads', async t => {
   for (const [name, rowHeight, empty, expected] of [['long', 700, false, 1], ['short', 40, false, 4], ['empty', 40, true, 4]]) await t.test(name, async () => {
     const f = bufferedMessagesFixture([viewEntry('a', 'Newest', { createdAt: 20000 })], { nextCursor: 'page-1', rowHeight });
