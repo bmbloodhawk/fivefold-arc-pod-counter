@@ -79,7 +79,7 @@ import { appearanceAssetReferences, publicAppearanceSkin } from "../../client/ap
 import { describeStudioRewards, studioRewardArtwork } from './studio-reward-rules.js';
 import { studioAchievementCatalog } from './account-history.js';
 import { appearanceInputError, assetMetadata, checkedAsset, checkedCatalogWrite, checkedPreviewSkin, checkAppearanceRevision, checkPublishedDraft, isRestrictedAppearanceSource } from "./appearance-studio-boundary.js";
-import { activeGameDurationMs, NullPlaytestLedger, recapFromRoom } from "./playtest-ledger.js";
+import { activeGameDurationMs, measureLedgerReads, NullPlaytestLedger, recapFromRoom } from "./playtest-ledger.js";
 import { TableDeviceActivity, normalizedTableDeviceId } from "./table-device-activity.js";
 import { ProductMeasurement } from "./product-measurement.js";
 import { blankMatchMoment, chooseMatchMoment, RECENT_ACCOLADE_LIMIT, recordMatchMoment, recordTurnMoment, tableMatchMomentDecisions } from "./match-moments.js";
@@ -2777,11 +2777,17 @@ export function createRealtimeServer(options = {}) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
-          const conversation = await podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
+          const handleGroup = () => podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
             friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
+          const timing = appEnv === 'staging' && req.method === 'POST' && url.pathname.endsWith('/discussions/open')
+            ? await measureLedgerReads(handleGroup) : null;
+          const conversation = timing ? timing.result : await handleGroup();
           if (conversation) {
+            if (timing && conversation.status === 200) {
+              res.setHeader('Server-Timing', `discussions;dur=${timing.totalMs}, storage;dur=${timing.readMs}`);
+            }
             json(res, conversation.status, conversation.data, conversation.headers);
             if ([200, 201].includes(conversation.status)) {
               const { podId, id, reply, declined, entry, removed, blocked } = conversation.data.data;

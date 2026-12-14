@@ -579,12 +579,10 @@ export class PodGroupStore {
         } else candidates.push({ scope: Object.freeze(value), entry: view(saved), placement: Object.freeze({ id, key: item.key }) });
         continue;
       }
-      const observed = item.source ? await this.#observePost(podId, id, item.key) : null;
-      if (observed?.removed) { candidates.push({ id, kind, removed: true }); continue; }
-      const found = await this.#resolvePublished(podId, id);
-      if (found && found.placement.key !== item.key) throw corrupt();
-      const after = await this.#observePost(podId, id, item.key);
-      if (after?.removed) candidates.push({ id, kind, removed: true });
+      // Resolution already checks the post locator on both sides of the body.
+      // Keep published removals as anonymous reply roots.
+      const found = await this.#resolvePublished(podId, id, undefined, { discussionKey: item.key });
+      if (found?.removed) candidates.push({ id, kind, removed: true });
       else if (found) candidates.push({ scope: Object.freeze(found.scope), entry: found.entry, placement: Object.freeze(found.placement) });
     }
     return { candidates, nextCursor: more ? discussionCursor(podId, selected.at(-1).key) : null };
@@ -1028,14 +1026,16 @@ export class PodGroupStore {
   }
   // Known-ID resolution is trusted internal composition, not a user DTO.
   async resolvePublished(podId, id, parentId, includeAttendanceHost = false) {
-    return this.#resolvePublished(podId, id, parentId, includeAttendanceHost);
+    return this.#resolvePublished(podId, id, parentId, { includeAttendanceHost });
   }
-  async #resolvePublished(podId, id, parentId, includeAttendanceHost = false, includeMention = false) {
+  async #resolvePublished(podId, id, parentId, { includeAttendanceHost = false, includeMention = false, discussionKey } = {}) {
     const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
     const found = placement(raw, value.id);
-    if (found.state === 'erased' || value.kind === 'post' && !found.published) return null;
+    if (discussionKey && found.key && found.key !== discussionKey) throw corrupt();
+    if (value.kind === 'post' && !found.published) return null;
+    if (found.state === 'erased') return discussionKey ? { removed: true } : null;
     const body = await io(() => this.store.read(bodyPath(value.podId, found.key)));
     const saved = body === null ? null : record(body, value.podId, found.key);
     let resolved;
@@ -1047,7 +1047,8 @@ export class PodGroupStore {
     const afterRaw = await io(() => this.store.read(path));
     if (afterRaw === null) throw corrupt();
     const after = placement(afterRaw, value.id);
-    if (after.state === 'erased') return null;
+    if (discussionKey && (after.key !== discussionKey || !after.published)) throw corrupt();
+    if (after.state === 'erased') return discussionKey ? { removed: true } : null;
     if (after.key !== found.key) throw corrupt();
     if (saved?.state !== 'published') return null;
     return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key },
@@ -1062,7 +1063,7 @@ export class PodGroupStore {
     const locator = placement(raw, selected.id);
     if (locator.state === 'erased') return null;
     if (!locator.published) return { pending: true };
-    const saved = await this.#resolvePublished(selected.podId, selected.id, undefined, false, true);
+    const saved = await this.#resolvePublished(selected.podId, selected.id, undefined, { includeMention: true });
     if (!saved || !saved.mention) return null;
     return { scope: saved.scope, createdAt: saved.entry.createdAt, revision: saved.entry.revision, mention: saved.mention };
   }

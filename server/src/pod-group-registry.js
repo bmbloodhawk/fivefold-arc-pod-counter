@@ -1679,7 +1679,12 @@ export class PodGroupRegistry {
     return found;
   }
   async #postState(id, recordId, originalScope, originalPlacement, enrollment) {
-    const observed = await this.#point.observePost(id, recordId, originalPlacement?.key);
+    // Only a previously admitted Discussions root has fixed registration
+    // addresses. Finish both observations before interpreting either result.
+    const observe = () => this.#point.observePost(id, recordId, originalPlacement?.key);
+    const pair = enrollment && await Promise.allSettled([observe(), this.#readDiscussionReferences(enrollment)]);
+    if (pair && pair[0].status === 'rejected') throw pair[0].reason;
+    const observed = pair ? pair[0].value : await observe();
     if (observed === null) throw unavailableContent();
     if (!exact(observed, ['removed']) || typeof observed.removed !== 'boolean') throw corrupt();
     if (observed.removed) return { removed: true };
@@ -1692,12 +1697,10 @@ export class PodGroupRegistry {
     const closedAuthor = async () => { const head = await this.#head(author(value.ownerId)); return head !== null && head.state !== 'active'; };
     try {
       if (enrollment) {
-        // For a captured Discussions root the trailing author head also
-        // starts the enrolled pair. The pair brackets the Pod bucket, so
-        // this one pass checks both raw references before final retention.
-        await this.#assertActiveHead(enrollment.authorKey, enrollment.part);
-        await this.#checkBucketReference(enrollment.authorKey, enrollment.id, enrollment.part);
-        await this.#confirmMemberEnrollment(enrollment);
+        if (pair[1].status === 'rejected') throw pair[1].reason;
+        // Either the captured status or the registration reads could finish
+        // last. Check both lifetimes after the slower observation.
+        await this.#discussionHeads(enrollment);
       } else {
         if (await closedAuthor()) return { removed: true };
         await this.#assertBoth(value);
@@ -1816,23 +1819,39 @@ export class PodGroupRegistry {
   }
   async #admitMemberRow({ scope, placement, entry }, discussions = false) {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
-    await this.#assertReference(authorKey, id, part);
-    await this.#assertReference(scope.podId, id, part);
     const enrollment = Object.freeze({ scope, placement, authorKey, id, part, discussions });
+    if (discussions) {
+      // The fresh heads in confirmMemberEnrollment close both bucket
+      // brackets after the locator read, even when that read fails.
+      await this.#readDiscussionReferences(enrollment);
+    } else {
+      await this.#assertReference(authorKey, id, part);
+      await this.#assertReference(scope.podId, id, part);
+    }
     let retained;
     try { retained = await this.#point.isMemberHistoryRetained(scope, placement); }
     finally { await this.#confirmMemberEnrollment(enrollment); }
     if (typeof retained !== 'boolean') throw corrupt();
     return retained ? { entry, enrollment } : null;
   }
-  async #confirmMemberEnrollment({ scope, authorKey, id, part, discussions }) {
+  async #discussionPair({ authorKey, scope }, check) {
+    // A phase always settles both reads and reports author errors first.
+    const checks = await Promise.allSettled([check(authorKey), check(scope.podId)]);
+    for (const result of checks) if (result.status === 'rejected') throw result.reason;
+  }
+  async #discussionHeads(enrollment) {
+    return this.#discussionPair(enrollment, key => this.#assertActiveHead(key, enrollment.part));
+  }
+  async #readDiscussionReferences(enrollment) {
+    await this.#discussionHeads(enrollment);
+    await this.#discussionPair(enrollment, key => this.#checkBucketReference(key, enrollment.id, enrollment.part));
+  }
+  async #confirmMemberEnrollment(enrollment) {
+    const { scope, authorKey, id, part, discussions } = enrollment;
     // Once enrolled, an author's tuple can retire only through author or Pod
     // cleanup. A completed author drain leaves its marker in the Pod bucket.
     if (discussions) {
-      // Only overlap the two leading heads for this already enrolled row.
-      // Wait for both in author-first error order before reading the Pod bucket.
-      const checks = await Promise.allSettled([this.#assertActiveHead(authorKey, part), this.#assertActiveHead(scope.podId, part)]);
-      for (const check of checks) if (check.status === 'rejected') throw check.reason;
+      await this.#discussionHeads(enrollment);
       return this.#confirmReference(scope.podId, id, part);
     }
     await this.#assertActiveHead(authorKey, part);

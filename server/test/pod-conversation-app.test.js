@@ -68,6 +68,27 @@ async function fixture(t) {
     joinMember: (account, displayName) => competitionEraser.joinPod(account, invite.token, { displayName }) };
 }
 
+test('only successful staging Discussion opens report numeric server and storage time', async t => {
+  const f = await fixture(t);
+  const path = '/api/competitions/pods/' + f.pod + '/discussions/open';
+  const timing = async (request, target, actor = 'bob') => {
+    const response = await fetch(request.origin + target, { method: 'POST', headers: {
+      authorization: 'Bearer ' + actor, 'content-type': 'application/json',
+    }, body: '{"limit":1}' });
+    await response.arrayBuffer();
+    return { status: response.status, header: response.headers.get('server-timing') };
+  };
+  const staging = await f.open({ podFeedEnabled: true });
+  const open = await timing(staging, path);
+  assert.equal(open.status, 200);
+  const metrics = /^discussions;dur=(\d+), storage;dur=(\d+)$/.exec(open.header);
+  assert.ok(metrics && Number(metrics[1]) >= Number(metrics[2]) && Number(metrics[2]) > 0);
+  assert.equal((await timing(staging, path, 'outsider')).header, null);
+  assert.equal((await timing(staging, conversation(f.pod, 'open'))).header, null);
+  const alternate = await f.open({ appEnv: 'test', podFeedEnabled: true });
+  assert.deepEqual(await timing(alternate, path), { status: 200, header: null });
+});
+
 test('App mounts the actual conversation only with working privacy and checks the current member', async t => {
   const f = await fixture(t);
   const request = await f.open();

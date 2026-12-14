@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { archivedSource, assertSameSource, publicLedgerValue, sourceArchive } from './competition-source.js';
 import { keyPageRequest, keyPageResult } from './database-key-page.js';
 import { childQueryRequest, childQueryResult } from './database-child-query.js';
@@ -90,6 +91,16 @@ export class MemoryPlaytestLedger {
   }
   async updateFeedback(review) { this.records.push({ kind: "feedback_review", record: review }); }
   async flush() {}
+}
+
+// Staging can time one request across the account and competition ledgers.
+// Count overlapping reads once. Never collect paths, payloads or identities.
+const readTiming = new AsyncLocalStorage();
+export async function measureLedgerReads(operation) {
+  const timing = { active: 0, started: 0, elapsed: 0 };
+  const start = performance.now();
+  const result = await readTiming.run(timing, operation);
+  return { result, totalMs: Math.round(performance.now() - start), readMs: Math.round(timing.elapsed) };
 }
 
 // Server-only Firebase writer. The service-account key is supplied through
@@ -328,6 +339,14 @@ export class FirebasePlaytestLedger {
   }
 
   async read(path) {
+    const timing = readTiming.getStore();
+    if (!timing) return this.#read(path);
+    if (timing.active++ === 0) timing.started = performance.now();
+    try { return await this.#read(path); }
+    finally { if (--timing.active === 0) timing.elapsed += performance.now() - timing.started; }
+  }
+
+  async #read(path) {
     if (!this.databaseUrl || !this.clientEmail || !this.privateKey) throw new Error("Firebase playtest ledger is missing server credentials");
     const token = await this.accessToken();
     const response = await this.fetch(`${this.databaseUrl}/${path}`, { headers: { authorization: `Bearer ${token}` } });
