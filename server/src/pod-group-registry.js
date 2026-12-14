@@ -481,18 +481,25 @@ export class PodGroupRegistry {
       if (Object.keys(row?.refs || {}).length >= 128) throw full();
       return { schemaVersion: 1, state: 'active', refs: { ...row?.refs, [id]: value } };
     }, raw => bucket(raw, key, part));
-    await this.#assertOne(key, value);
   }
   async register(input) {
     const value = scope(input);
     const key = authorOf(value), podRoot = lifecyclePod(value);
-    if (value.kind === nearbyRequestKind) await this.assertNearbyRequestAvailable(value);
     if (value.kind === privateFollowKind) {
       await this.#available(author(value.ownerId));
       if (value.podId) await this.#available(value.podId);
     }
-    await this.#available(key); if (podRoot) await this.#available(podRoot);
-    await this.#enroll(key, value); if (podRoot) await this.#enroll(podRoot, value);
+    // Request availability includes both request-specific roots.
+    if (value.kind === nearbyRequestKind) await this.assertNearbyRequestAvailable(value);
+    else { await this.#available(key); if (podRoot) await this.#available(podRoot); }
+    await this.#enroll(key, value);
+    if (podRoot) {
+      await this.#assertOne(key, value);
+      await this.#enroll(podRoot, value);
+    }
+    // No further write follows. For requests the final pair check below
+    // already re-reads the last enrollment together with its ordinary lifetime.
+    if (value.kind !== nearbyRequestKind) await this.#assertOne(podRoot || key, value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
   }
@@ -640,7 +647,10 @@ export class PodGroupRegistry {
   async confirmNearbyPlan(witness) {
     const value = scope(witness.scope);
     if (value.kind !== 'meetup') throw invalid();
-    await this.#assertBoth(value);
+    const id = refKey(value), enrollment = { scope: value, authorKey: authorOf(value), id, part: bucketKey(id) };
+    // Read both registrations together. After the revision, keep the full
+    // author then Pod checks so closure during either read is still observed.
+    await this.#readDiscussionReferences(enrollment);
     const retained = await io(() => this.#point.reportSourceRevision(value, witness.placement)) === witness.revision;
     await this.#assertBoth(value); return retained;
   }

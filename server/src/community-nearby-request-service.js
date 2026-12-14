@@ -93,7 +93,7 @@ class NearbyRequestService {
     const path = scopePath('pod', podId).slice(0, -5);
     return sameHost(await this.competitions.store.read(path + '/members/' + hostBinding.memberId + '.json'), hostBinding);
   }
-  async #plan(account, input, evidence) {
+  async #readPlan(account, input) {
     if (!this.manifest.plans.has(input.podId + '/' + input.planId)) throw requestMissing();
     const { identity, directory } = await nearbyPodIdentity(this.competitions, account), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[input.podId] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw requestMissing();
@@ -105,15 +105,26 @@ class NearbyRequestService {
     const observed = await this.registry.resolvePublished(input.podId, input.planId, undefined, true);
     if (!observed || observed.scope.kind !== 'meetup' || observed.scope.ownerId !== account || observed.entry.revision !== input.planRevision
       || observed.entry.content.status !== 'scheduled' || !observed.attendanceHost || observed.attendanceHost.id !== host.id || observed.attendanceHost.epoch !== hostBinding.membershipEpoch) throw requestMissing();
-    const finalDirectory = await this.competitions.directory(), finalSource = await this.competitions.observeScope('pod', input.podId), finalHost = finalSource.members[host.id];
-    if (finalDirectory.closed[key] || finalDirectory.deletedScopes[input.podId] || finalDirectory.accounts[key] !== identity || finalDirectory.identities[identity]?.accountKey !== key
-      || !sameHost(finalHost, hostBinding)) throw requestMissing();
-    const witness = { scope: observed.scope, placement: observed.placement, revision: input.planRevision };
-    if (!await this.registry.confirmNearbyPlan(witness)
-      || await this.competitions.store.read(scopePath('pod', input.podId).slice(0, -5) + '/version.json') !== finalSource.version) throw requestMissing();
-    if (evidence) evidence.push({ podId: input.podId, version: finalSource.version }, { plan: witness });
     const { title, startsAt, timeZone, status } = observed.entry.content;
-    return captureNearbyPlan({ ...input, hostBinding, summary: { title, startsAt, timeZone, status } });
+    const plan = captureNearbyPlan({ ...input, hostBinding, summary: { title, startsAt, timeZone, status } });
+    return { plan, witness: { scope: observed.scope, placement: observed.placement, revision: input.planRevision } };
+  }
+  // The original host is fixed at creation. Edits and cancellation advance the
+  // revision. Reuse only the summary and address within this action, never access.
+  async #confirmPlan({ plan: { podId, hostBinding }, witness }, evidence) {
+    const { identity, directory } = await nearbyPodIdentity(this.competitions, hostBinding.accountId), key = digest(hostBinding.accountId);
+    if (identity !== hostBinding.identityId || directory.closed[key] || directory.deletedScopes[podId]
+      || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw requestMissing();
+    const source = await this.competitions.observeScope('pod', podId);
+    if (!sameHost(source.members[hostBinding.memberId], hostBinding) || !await this.registry.confirmNearbyPlan(witness)
+      || await this.competitions.store.read(scopePath('pod', podId).slice(0, -5) + '/version.json') !== source.version) throw requestMissing();
+    if (evidence) {
+      // A represented sender can also be the host. Check an identical version
+      // at its last occurrence, after the other Pod, retaining any mismatch.
+      const duplicate = evidence.findIndex(item => item.podId === podId && item.version === source.version);
+      if (duplicate >= 0) evidence.splice(duplicate, 1);
+      evidence.push({ podId, version: source.version }, { plan: witness });
+    }
   }
   async #build(account, input) {
     if (!this.manifest.areas.has(input.target.areaId)) throw requestInput();
@@ -122,19 +133,21 @@ class NearbyRequestService {
     const witness = await resolver.resolveForRequest(account, input.target);
     const recipient = input.target.kind === 'player' ? { kind: 'self', accountId: witness.accountId }
       : { kind: 'pod', accountId: witness.accountId, podId: witness.id, ownerBinding: witness.point.ownerBinding };
-    const plan = input.mode === 'planned' ? await this.#plan(account, input.plan) : null;
-    return { point: createNearbyRequestPoint({ input, sender, recipient, recipientLabel: witness.point.displayName, plan, now: this.now() }), witness, resolver };
+    const source = input.mode === 'planned' ? await this.#readPlan(account, input.plan) : null;
+    if (source) await this.#confirmPlan(source);
+    const point = createNearbyRequestPoint({ input, sender, recipient, recipientLabel: witness.point.displayName, plan: source?.plan, now: this.now() });
+    return { point, witness, resolver, source };
   }
   async #confirmFirst(account, input, fixed) {
     const sender = await this.#sender(account, input.sender);
     if (!isDeepStrictEqual(sender, fixed.point.actors.sender)) throw requestConflict();
     if (await this.history.isAccountAvailable(fixed.point.actors.recipient.accountId) !== true) throw requestConflict();
-    if (fixed.point.plan && !isDeepStrictEqual(await this.#plan(account, input.plan), fixed.point.plan)) throw requestConflict();
+    if (fixed.source) await this.#confirmPlan(fixed.source);
     const current = await fixed.resolver.confirmForRequest(account, fixed.witness);
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
     if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
   }
-  async #current(point, evidence) {
+  async #current(point, operation = {}, evidence) {
     if (point.state !== 'active' || !point.actors.sender || !point.actors.recipient || point.planRetired) return false;
     for (const actor of Object.values(point.actors)) {
       if (!this.manifest.accounts.has(actor.accountId) || await this.history.isAccountAvailable(actor.accountId) !== true) return false;
@@ -151,16 +164,20 @@ class NearbyRequestService {
     if (await this.blocks.blocks(point.actors.sender.accountId, point.actors.recipient.accountId)
       || await this.blocks.blocks(point.actors.recipient.accountId, point.actors.sender.accountId)) return false;
     if (point.plan) {
-      try { if (!isDeepStrictEqual(await this.#plan(point.plan.hostBinding.accountId,
-        { podId: point.plan.podId, planId: point.plan.planId, planRevision: point.plan.planRevision }, evidence), point.plan)) return false; }
-      catch (cause) { if (denied(cause)) return false; throw cause; }
+      try {
+        const { podId, planId, planRevision, hostBinding } = point.plan;
+        const source = operation.source ?? await this.#readPlan(hostBinding.accountId, { podId, planId, planRevision });
+        if (!isDeepStrictEqual(source.plan, point.plan)) return false;
+        await this.#confirmPlan(source, evidence);
+        operation.source = source;
+      } catch (cause) { if (denied(cause)) return false; throw cause; }
     }
     try { await this.registry.confirmNearbyRequest(nearbyRequestReferences(point)); }
     catch (cause) { if (denied(cause)) return false; throw cause; }
     return !point.plan || this.#hostCurrent(point.plan);
   }
-  async #view(point, role, checks) {
-    const evidence = [], current = await this.#current(point, evidence);
+  async #view(point, role, checks, operation) {
+    const evidence = [], current = await this.#current(point, operation, evidence);
     if (checks) checks.push(async () => {
       if (current) {
         for (const actor of Object.values(point.actors)) if (await this.history.isAccountAvailable(actor.accountId) !== true) throw requestMissing();
@@ -192,7 +209,7 @@ class NearbyRequestService {
     const role = ['sender', 'recipient'].find(role => point?.actors?.[role]?.accountId === account);
     if (!role) throw requestMissing();
     const ref = nearbyRequestReferences(point).find(ref => ref.purpose === 'actor' && ref.role === role);
-    await this.registry.assertNearbyRequestOwn(ref); return { point, role, ref };
+    await this.registry.assertNearbyRequestOwn(ref); return { point, role };
   }
   preview(subject, target, body) {
     const input = captureNearbySend(body);
@@ -219,7 +236,7 @@ class NearbyRequestService {
       const fixed = await this.#build(account, input), attempt = await this.requests.prepareSend(fixed.point);
       if (attempt.baseRevision !== 0) { const own = await this.#owned(account, id); return { request: await this.#view(own.point, own.role, checks) }; }
       const saved = await this.registry.saveNearbyRequest(nearbyRequestReferences(fixed.point), attempt, () => this.#confirmFirst(account, input, fixed));
-      return { request: await this.#view(saved, 'sender', checks) };
+      return { request: await this.#view(saved, 'sender', checks, { source: fixed.source }) };
     });
   }
   open(subject, target, input) {
@@ -247,15 +264,17 @@ class NearbyRequestService {
     if (!exact(input, ['id', 'expectedRevision', 'operationId', ...(operation === 'reply' ? ['text'] : [])])) throw requestInput();
     const fixed = structuredClone(input);
     return this.#run(subject, target, async (account, checks) => {
-      const { point, role, ref } = await this.#owned(account, fixed.id), { id, ...fields } = fixed;
+      const { point, role } = await this.#owned(account, fixed.id), { id, ...fields } = fixed;
       const change = { operation, ...fields }, checked = nearbyRequestOperation(point, role, change);
       if (checked.prior) return { request: await this.#view(point, role, checks) };
-      const reduce = operation === 'decline';
-      if (!reduce && !await this.#current(point)) throw requestMissing();
+      const reduce = operation === 'decline', context = {};
+      if (!reduce && !await this.#current(point, context)) throw requestMissing();
       const attempt = this.requests.prepareChange(point, role, change, this.now());
-      const confirm = async () => { if (reduce) await this.registry.assertNearbyRequestOwn(ref); else if (!await this.#current(point)) throw requestMissing(); };
+      // The registry already checks the declining recipient's own reference
+      // before and after the write. Only acceptance and reply require sharing.
+      const confirm = async () => { if (!reduce && !await this.#current(point, context)) throw requestMissing(); };
       const saved = await this.registry.changeNearbyRequest(nearbyRequestReferences(point), attempt, confirm);
-      return { request: await this.#view(saved, role, checks) };
+      return { request: await this.#view(saved, role, checks, context) };
     });
   }
   accept(subject, target, input) { return this.#change(subject, target, 'accept', input); }

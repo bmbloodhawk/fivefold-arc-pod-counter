@@ -376,12 +376,21 @@ test('native request service completes all four directions and both settled path
     const beforePreview = f.db.calls.length;
     const preview = await service.preview('nearby-alice', f.accounts.alice, body);
     assert.equal(preview.data.preview.mode, mode); assert.ok(f.db.calls.slice(beforePreview).every(call => call.method === 'GET'));
+    // Count the complete storage cost, including enrollment and the response.
+    // These are regression ceilings on a fresh fixture, not latency goals.
+    const measured = senderKind === 'pod' && targetKind === 'pod' && mode === 'planned';
+    const start = f.db.calls.length;
     const sent = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+    const afterSend = f.db.calls.length;
+    if (measured) assert.ok(afterSend - start <= 389, 'planned Pod send used ' + (afterSend - start) + ' storage calls');
     assert.equal(sent.status, 'pending'); assert.equal(sent.canReply, false);
     assert.equal(JSON.stringify(sent).includes('Secret home address'), false);
     let opened = (await service.accept('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 1, operationId: 'accept_flow_' + number })).data.request;
+    const afterAccept = f.db.calls.length;
+    if (measured) assert.ok(afterAccept - afterSend <= 324, 'planned Pod accept used ' + (afterAccept - afterSend) + ' storage calls');
     assert.equal(opened.status, 'accepted'); assert.equal(opened.canReply, true);
     opened = (await service.reply('nearby-alice', f.accounts.alice, { id: sent.id, expectedRevision: 2, operationId: 'reply_flow_' + number, text: 'My sender reply.' })).data.request;
+    if (measured) assert.ok(f.db.calls.length - afterAccept <= 324, 'planned Pod reply used ' + (f.db.calls.length - afterAccept) + ' storage calls');
     assert.equal(opened.replies[0].text, 'My sender reply.');
     opened = (await service.decline('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 3, operationId: 'decline_flow_' + number })).data.request;
     assert.equal(opened.status, 'declined'); assert.equal(opened.canReply, false);
@@ -428,6 +437,93 @@ for (const blocker of ['alice', 'bob']) test(`native final account wait rejects 
   assert.equal(fresh.status, 'unavailable'); assert.equal(fresh.initial, null);
 });
 
+test('plan confirmation catches author closure after taking the first post-revision snapshot', async t => {
+  const { store } = await fixture(t), registry = new PodGroupRegistry({ store, now: () => 1000 });
+  const scope = { kind: 'meetup', podId: 'pod_host', ownerId: sender.accountId, createRequestId: 'closing_plan_author' };
+  const staged = await registry.stage(scope, { title: 'Planned', startsAt: 20000, timeZone: 'America/Los_Angeles',
+    place: { kind: 'private-area', label: 'Private' }, status: 'scheduled' }, { id: 'member_host', epoch: 0 });
+  await registry.publish(scope, staged.revision);
+  const { placement } = await registry.resolvePublished(scope.podId, staged.id, undefined, true);
+  const read = store.read.bind(store);
+  let revised = false, closed = false;
+  store.read = async path => {
+    const value = await read(path);
+    if (path.endsWith('/revision.json')) revised = true;
+    if (revised && !closed && path.startsWith('pod-group-registry-v1/author_') && path.endsWith('/head.json')) {
+      closed = true;
+      await registry.closeAuthor(scope.ownerId);
+    }
+    return value;
+  };
+  await assert.rejects(registry.confirmNearbyPlan({ scope, placement, revision: staged.revision }), { code: 'GROUP_REGISTRY_CLOSED' });
+  assert.equal(closed, true);
+});
+
+test('planned requests read the full meetup once per action and reject a revision change before retry', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const plan = f.plans.alice, target = await f.pod.listings.read(f.pods.bob.id);
+  const body = { ...input, requestId: 'planned_single_read', mode: 'planned', plan,
+    sender: { kind: 'pod', podId: plan.podId }, representationLabel: 'Alice chosen Pod',
+    target: { kind: 'pod', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } };
+  const source = await f.registry.resolvePublished(plan.podId, plan.planId, undefined, true);
+  const entry = '/pod-group-v1/' + plan.podId + '/entries/' + source.placement.key + '.json';
+  const id = nearbyRequestIdFor(f.accounts.alice, body.requestId), original = f.store.fetch;
+  let reads = 0, writes = 0;
+  f.store.fetch = async (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === entry && options.method !== 'PUT' && !options.headers?.['x-firebase-etag']) reads++;
+    if (path === '/' + nearbyRequestPath(id) && options.method === 'PUT' && ++writes === 2) {
+      await f.registry.revise(source.scope, { requestId: 'planned_cancel_retry', expectedRevision: plan.planRevision,
+        content: { ...source.entry.content, status: 'cancelled' } }, source.placement);
+      return new Response(null, { status: 412 });
+    }
+    return original(url, options);
+  };
+  assert.equal((await service.send('nearby-alice', f.accounts.alice, body)).data.request.status, 'pending');
+  assert.equal(reads, 1);
+  await assert.rejects(service.accept('nearby-bob', f.accounts.bob, { id, expectedRevision: 1, operationId: 'accept_plan_retry' }),
+    { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+  assert.equal(writes, 2);
+  assert.equal(reads, 2);
+  assert.equal((await f.requests.read(id)).status, 'pending');
+  const opened = (await service.open('nearby-bob', f.accounts.bob, { id })).data.request;
+  assert.equal(opened.status, 'unavailable');
+  assert.equal(opened.plan, null);
+  assert.equal(reads, 3);
+});
+
+test('represented host version is checked after the recipient and a different earlier version still denies access', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const host = f.pods.alice.id, recipient = f.pods.bob.id, target = await f.pod.listings.read(recipient);
+  const body = { ...input, requestId: 'check_host_last', mode: 'planned', plan: f.plans.alice,
+    sender: { kind: 'pod', podId: host }, representationLabel: 'Alice chosen Pod',
+    target: { kind: 'pod', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } };
+  const { id } = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  const open = () => service.open('nearby-bob', f.accounts.bob, { id });
+  const read = f.store.read.bind(f.store), visited = [];
+  let changed = false;
+  f.store.read = async path => {
+    const value = await read(path);
+    if (path.endsWith('/id.json') && path.startsWith('competitions/pods/')) visited.push(path.split('/')[2]);
+    if (path === 'competitions/pods/' + host + '/version.json' && changed) return value + 1;
+    if (path === 'competitions/pods/' + recipient + '/version.json') changed = true;
+    return value;
+  };
+  await assert.rejects(open(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+  assert.deepEqual(visited, [recipient, host]);
+  f.store.read = read;
+  const owner = service.pods.ownerWitness.bind(service.pods);
+  service.pods.ownerWitness = async (...args) => {
+    const result = await owner(...args);
+    return result.podId === host ? { ...result, version: result.version + 1 } : result;
+  };
+  await assert.rejects(open(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+});
+
 test('planned Pod preview shares adjacent directory reads but checks the host again after plan I/O', async t => {
   const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
   const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
@@ -445,8 +541,8 @@ test('planned Pod preview shares adjacent directory reads but checks the host ag
     return value;
   };
   assert.equal((await preview()).data.preview.mode, 'planned');
-  // Build and final confirmation each observe owner, plan host, then post-plan directory.
-  assert.equal(reads, 6);
+  // Only the first observation reads the body. Both still check the owner and current host.
+  assert.equal(reads, 5);
   const resolve = f.registry.resolvePublished.bind(f.registry);
   f.registry.resolvePublished = async (...args) => { const result = await resolve(...args); closed = true; return result; };
   reads = 0;
