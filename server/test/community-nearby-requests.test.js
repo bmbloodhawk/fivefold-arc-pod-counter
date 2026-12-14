@@ -157,6 +157,29 @@ async function representedFixture(requestId) {
   return { registry, refs, store, rows, reads };
 }
 
+test('request list skips cleanup-only buckets within its scan limit and resumes at the next actor', async t => {
+  const { store, db } = await fixture(t), registry = new PodGroupRegistry({ store });
+  // For this owner the two plan-source buckets sort before both actor buckets.
+  const points = [3, 0].map(i => representedPlan('planned_list_order_' + i));
+  for (const point of points) {
+    for (const ref of nearbyRequestReferences(point)) if (ref.ownerId === sender.accountId) await registry.register(ref);
+  }
+  const list = (limit, cursor = null) => registry.listNearbyRequests(sender.accountId, { limit, cursor });
+  const start = db.calls.length;
+  const first = await list(8);
+  assert.deepEqual(first.items.map(row => [row.purpose, row.id]), [['actor', points[0].id]]);
+  assert.ok(first.nextCursor);
+  const last = await list(8, first.nextCursor);
+  assert.deepEqual(last.items.map(row => [row.purpose, row.id]), [['actor', points[1].id]]);
+  assert.equal(last.nextCursor, null);
+  const bounded = await list(2);
+  assert.ok(bounded.nextCursor);
+  assert.ok(!bounded.items.some(row => row.purpose === 'actor'));
+  assert.deepEqual(await list(8, bounded.nextCursor), first);
+  await assert.rejects(registry.listNearbyRequests(recipient.accountId, { limit: 8, cursor: first.nextCursor }), { code: 'GROUP_REGISTRY_INPUT' });
+  assert.ok(db.calls.slice(start).every(call => call.method === 'GET'));
+});
+
 test('planned Pod request shares only simultaneous reads and rechecks both ordinary lifetimes', async () => {
   const { registry, refs, store, reads } = await representedFixture('planned_shared_roots');
   await registry.confirmNearbyRequest(refs);
@@ -492,6 +515,35 @@ test('planned requests read the full meetup once per action and reject a revisio
   assert.equal(opened.status, 'unavailable');
   assert.equal(opened.plan, null);
   assert.equal(reads, 3);
+});
+
+test('one inbox page shares a matching meetup but rechecks publication for every request', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob), items = [];
+  for (const requestId of ['same_plan_first', 'same_plan_second']) {
+    const body = { ...input, requestId, mode: 'planned', plan: f.plans.alice,
+      target: { ...input.target, listingId: target.listingId, publicationRevision: target.revision } };
+    const { id } = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+    items.push(nearbyRequestReferences(await f.requests.read(id)).find(ref => ref.role === 'recipient'));
+  }
+  // Put both real references on one page regardless of their random bucket keys.
+  f.registry.listNearbyRequests = async owner => {
+    assert.equal(owner, f.accounts.bob);
+    return { items, nextCursor: null };
+  };
+  const list = () => service.pending('nearby-bob', f.accounts.bob, { limit: 8 });
+  const resolve = f.registry.resolvePublished.bind(f.registry), confirm = f.registry.confirmNearbyPlan.bind(f.registry);
+  let reads = 0, checks = 0;
+  f.registry.resolvePublished = (...args) => { reads++; return resolve(...args); };
+  f.registry.confirmNearbyPlan = witness => ++checks === 2 ? false : confirm(witness);
+  const result = (await list()).data.requests;
+  assert.deepEqual(result.map(value => value.status), ['pending', 'unavailable']);
+  assert.equal(result[1].senderLabel, null);
+  assert.equal(reads, 1);
+  assert.deepEqual((await list()).data.requests.map(value => value.status), ['pending', 'pending']);
+  assert.equal(reads, 2);
 });
 
 test('represented host version is checked after the recipient and a different earlier version still denies access', async t => {

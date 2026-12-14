@@ -701,8 +701,15 @@ export class PodGroupRegistry {
     const limit = options(input, ['limit', 'cursor']); if (limit > 8) throw invalid();
     const key = nearbyRequestAuthorRoot(owner);
     await this.#available(author(owner)); await this.#available(key);
-    const page = await this.#list(key, input);
-    if (page.items.some(ref => ref.kind !== nearbyRequestKind || ref.ownerId !== owner)) throw corrupt();
+    // A plan-source registration serves erasure only. Skip source-only
+    // buckets within the original scan limit, charging even an empty bucket.
+    let page, remaining = limit, next = input.cursor;
+    do {
+      page = await this.#list(key, { limit: remaining, cursor: next });
+      if (page.items.some(ref => ref.kind !== nearbyRequestKind || ref.ownerId !== owner)) throw corrupt();
+      remaining -= Math.max(1, page.items.length);
+      next = page.nextCursor;
+    } while (next && remaining > 0 && !page.items.some(ref => ref.purpose === 'actor'));
     await this.#available(author(owner)); await this.#available(key); return page;
   }
   async registerChallengePolicy(binding) {

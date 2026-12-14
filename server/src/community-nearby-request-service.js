@@ -248,12 +248,17 @@ class NearbyRequestService {
     const fixed = structuredClone(input);
     return this.#run(subject, target, async (account, checks) => {
       const page = await this.registry.listNearbyRequests(account, fixed), requests = [], seen = new Set();
+      // Only this page may share a fully matched plan. Each request still
+      // verifies both parties and the current host, revision and publication.
+      const plans = new Map();
       for (const ref of page.items) {
         if (ref.purpose !== 'actor') continue;
         const point = await this.requests.read(ref.id);
         if (classifyNearbyRequestReference(point, ref) !== 'matching' || !point.actors[ref.role] || seen.has(ref.id)) continue;
         await this.registry.assertNearbyRequestOwn(ref);
-        const view = await this.#view(point, ref.role, checks);
+        const context = point.plan ? plans.get(point.planFingerprint) ?? {} : undefined;
+        const view = await this.#view(point, ref.role, checks, context);
+        if (context?.source) plans.set(point.planFingerprint, context);
         const { id, revision, role, status, mode, senderLabel, recipientLabel } = view;
         requests.push({ id, revision, role, status, mode, senderLabel, recipientLabel, createdAt: point.createdAt }); seen.add(ref.id);
       }
