@@ -109,23 +109,29 @@ class NearbyRequestService {
     const plan = captureNearbyPlan({ ...input, hostBinding, summary: { title, startsAt, timeZone, status } });
     return { plan, witness: { scope: observed.scope, placement: observed.placement, revision: input.planRevision } };
   }
-  // The original host is fixed at creation. Edits and cancellation advance the
-  // revision. Reuse only the summary and address within this action, never access.
-  async #confirmPlan({ plan: { podId, hostBinding }, witness }, evidence) {
+  async #confirmHostIdentity({ podId, hostBinding }) {
     const { identity, directory } = await nearbyPodIdentity(this.competitions, hostBinding.accountId), key = digest(hostBinding.accountId);
     if (identity !== hostBinding.identityId || directory.closed[key] || directory.deletedScopes[podId]
       || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw requestMissing();
+  }
+  // The original host is fixed at creation. Edits and cancellation advance the
+  // revision. Reuse only the summary and address within this action, never access.
+  async #confirmPlan({ plan, witness }, evidence) {
+    const { podId, hostBinding } = plan;
+    await this.#confirmHostIdentity(plan);
     const source = await this.competitions.observeScope('pod', podId);
     if (!sameHost(source.members[hostBinding.memberId], hostBinding) || !await this.registry.confirmNearbyPlan(witness)
       || await this.competitions.store.read(scopePath('pod', podId).slice(0, -5) + '/version.json') !== source.version) throw requestMissing();
-    if (evidence) {
-      // A represented sender can also be the host. Check an identical version
-      // at its last occurrence, after the other Pod, retaining any mismatch.
-      const duplicate = evidence.findIndex(item => item.podId === podId && item.version === source.version);
-      if (duplicate >= 0) evidence.splice(duplicate, 1);
-      evidence.push({ podId, version: source.version }, { plan: witness });
-    }
+    if (evidence) this.#recordPlan(evidence, witness, source.version);
     return source.version;
+  }
+  #recordPlan(evidence, witness, version) {
+    // Check an identical version at its last occurrence, after the other Pod.
+    // Different versions must both be retained so a change denies access.
+    const { podId } = witness.scope;
+    const duplicate = evidence.findIndex(item => item.podId === podId && item.version === version);
+    if (duplicate >= 0) evidence.splice(duplicate, 1);
+    evidence.push({ podId, version }, { plan: witness });
   }
   async #build(account, input) {
     if (!this.manifest.areas.has(input.target.areaId)) throw requestInput();
@@ -142,11 +148,14 @@ class NearbyRequestService {
   async #confirmFirst(account, input, fixed) {
     const sender = await this.#sender(account, input.sender);
     if (!isDeepStrictEqual(sender, fixed.point.actors.sender)) throw requestConflict();
-    if (await this.history.isAccountAvailable(fixed.point.actors.recipient.accountId) !== true) throw requestConflict();
-    if (fixed.source) await this.#confirmPlan(fixed.source);
+    // Both resolvers check recipient availability. Only a plan read needs
+    // a separate check ahead of it.
+    if (fixed.source && await this.history.isAccountAvailable(fixed.point.actors.recipient.accountId) !== true) throw requestConflict();
+    const version = fixed.source && await this.#confirmPlan(fixed.source);
     const current = await fixed.resolver.confirmForRequest(account, fixed.witness);
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
     if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
+    return version;
   }
   async #prepareAccess(point, operation, evidence) {
     if (point.state !== 'active' || !point.actors.sender || !point.actors.recipient || point.planRetired) return false;
@@ -176,7 +185,7 @@ class NearbyRequestService {
   async #current(point, operation = {}, evidence) {
     if (!await this.#prepareAccess(point, operation, evidence)) return false;
     try {
-      if (point.plan) await this.#confirmPlan(operation.source, evidence);
+      if (point.plan) operation.planVersion = await this.#confirmPlan(operation.source, evidence);
       await this.registry.confirmNearbyRequest(nearbyRequestReferences(point));
     } catch (cause) { if (denied(cause)) return false; throw cause; }
     return !point.plan || this.#hostCurrent(point.plan);
@@ -197,7 +206,23 @@ class NearbyRequestService {
   }
   async #view(point, role, checks, operation) {
     const evidence = [], current = await this.#current(point, operation, evidence);
-    if (checks) checks.push(async () => {
+    return this.#response(point, role, checks, current, evidence);
+  }
+  async #savedView(point, role, checks, context) {
+    // The registry just verified this exact result and its registrations.
+    // Reacquire the parties and host identity, which can close independently
+    // of the Pod version. Retention still runs after the final account check.
+    const evidence = [];
+    let current = await this.#prepareAccess(point, context, evidence);
+    if (current && point.plan) {
+      try { await this.#confirmHostIdentity(point.plan); }
+      catch (cause) { if (!denied(cause)) throw cause; current = false; }
+      this.#recordPlan(evidence, context.source.witness, context.planVersion);
+    }
+    return this.#response(point, role, checks, current, evidence);
+  }
+  #response(point, role, checks, current, evidence) {
+    checks.push(async () => {
       if (current) {
         await this.#confirmParties(point);
         await this.#confirmEvidence(evidence);
@@ -245,8 +270,12 @@ class NearbyRequestService {
       }
       const fixed = await this.#build(account, input), attempt = await this.requests.prepareSend(fixed.point);
       if (attempt.baseRevision !== 0) { const own = await this.#owned(account, id); return { request: await this.#view(own.point, own.role, checks) }; }
-      const saved = await this.registry.saveNearbyRequest(nearbyRequestReferences(fixed.point), attempt, () => this.#confirmFirst(account, input, fixed));
-      return { request: await this.#view(saved, 'sender', checks, { source: fixed.source }) };
+      const context = { source: fixed.source };
+      const saved = await this.registry.saveNearbyRequest(nearbyRequestReferences(fixed.point), attempt, async () => {
+        context.planVersion = await this.#confirmFirst(account, input, fixed);
+      });
+      if (!isDeepStrictEqual(saved, fixed.point)) return { request: await this.#view(saved, 'sender', checks, context) };
+      return { request: await this.#savedView(saved, 'sender', checks, context) };
     });
   }
   open(subject, target, input) {
@@ -322,6 +351,12 @@ class NearbyRequestService {
       // before and after the write. Only acceptance and reply require sharing.
       const confirm = async () => { if (!reduce && !await this.#current(point, context)) throw requestMissing(); };
       const saved = await this.registry.changeNearbyRequest(nearbyRequestReferences(point), attempt, confirm);
+      // The registry calls confirm again after committing and verifies the
+      // exact references. Only the submitted accept or reply can use that
+      // observation. A retry returning later history needs its own view.
+      if (!reduce && isDeepStrictEqual(saved, attempt.next)) {
+        return { request: await this.#savedView(saved, role, checks, context) };
+      }
       return { request: await this.#view(saved, role, checks, context) };
     });
   }

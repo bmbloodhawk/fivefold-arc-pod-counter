@@ -482,8 +482,7 @@ export class PodGroupRegistry {
       return { schemaVersion: 1, state: 'active', refs: { ...row?.refs, [id]: value } };
     }, raw => bucket(raw, key, part));
   }
-  async register(input) {
-    const value = scope(input);
+  async #enrollRoots(value) {
     const key = authorOf(value), podRoot = lifecyclePod(value);
     if (value.kind === privateFollowKind) {
       await this.#available(author(value.ownerId));
@@ -497,9 +496,11 @@ export class PodGroupRegistry {
       await this.#assertOne(key, value);
       await this.#enroll(podRoot, value);
     }
-    // No further write follows. For requests the final pair check below
-    // already re-reads the last enrollment together with its ordinary lifetime.
     if (value.kind !== nearbyRequestKind) await this.#assertOne(podRoot || key, value);
+  }
+  async register(input) {
+    const value = scope(input);
+    await this.#enrollRoots(value);
     await this.#assertBoth(value);
     return { registered: true, referenceId: refKey(value) };
   }
@@ -572,11 +573,13 @@ export class PodGroupRegistry {
     if (page.items.some(value => value.kind !== privateFollowKind || value.role !== 'outgoing' || value.ownerId !== owner)) throw corrupt();
     await this.#available(author(owner)); await this.#available(key); return page;
   }
+  #requestRoots(value) {
+    const realPod = nearbyRequestReferencePod(value);
+    return [author(value.ownerId), authorOf(value), ...(realPod ? [realPod, lifecyclePod(value)] : [])];
+  }
   async assertNearbyRequestAvailable(input) {
     const value = scope(input); if (value.kind !== nearbyRequestKind) throw invalid();
-    await this.#available(author(value.ownerId)); await this.#available(authorOf(value));
-    const realPod = nearbyRequestReferencePod(value);
-    if (realPod) { await this.#available(realPod); await this.#available(lifecyclePod(value)); }
+    for (const key of this.#requestRoots(value)) await this.#available(key);
   }
   async assertNearbyRequestOwn(input) {
     const value = scope(input); if (value.kind !== nearbyRequestKind || value.purpose !== 'actor') throw invalid();
@@ -674,14 +677,20 @@ export class PodGroupRegistry {
     return id === point.id && state === point.state && revision === point.revision && intent === point.intentDigest && actor === own.ownerId;
   }
   async saveNearbyRequest(inputs, attempt, confirm) {
-    if (!Array.isArray(inputs) || inputs.length < 2 || inputs.length > 3 || typeof confirm !== 'function') throw invalid();
+    if (!Array.isArray(inputs) || inputs.length < 2 || inputs.length > 3 || typeof confirm !== 'function' || attempt?.operation !== undefined) throw invalid();
     const refs = inputs.map(scope);
     if (refs.some(ref => ref.kind !== nearbyRequestKind || ref.id !== attempt.next.id || ref.intentDigest !== attempt.next.intentDigest)) throw invalid();
     const identities = values => values.map(ref => JSON.stringify(ref)).sort();
     if (!isDeepStrictEqual(identities(refs), identities(nearbyRequestReferences(attempt.next)))) throw invalid();
-    for (const ref of refs) await this.assertNearbyRequestAvailable(ref);
+    // A plan can share the sender's roots. Observe each at its last occurrence
+    // before confirmation. Each later enrollment still checks its own roots.
+    const roots = refs.flatMap(ref => this.#requestRoots(ref));
+    for (const key of roots.filter((key, index) => roots.lastIndexOf(key) === index)) await this.#available(key);
     await confirm();
-    for (const ref of refs) await this.register(ref);
+    for (const ref of refs.slice(0, -1)) await this.register(ref);
+    // changeNearbyRequest verifies the whole set, including this last exact
+    // registration, before the next write. Only sends take this path.
+    await this.#enrollRoots(refs.at(-1));
     return this.changeNearbyRequest(refs, attempt, confirm);
   }
   async changeNearbyRequest(inputs, attempt, confirm) {

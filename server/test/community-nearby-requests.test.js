@@ -197,6 +197,49 @@ test('request pages resume inside a bucket and skip a trailing cleanup record', 
   assert.ok(calls.every(call => call.method === 'GET' && !call.path.endsWith('/refs.json')));
 });
 
+test('planned sends check each preflight path once and catch a host Pod closing during the other account read', async () => {
+  const requestId = 'planned_last_availability', original = representedPlan(requestId);
+  const { registry, refs, store, reads } = await representedFixture(requestId);
+  const attempt = await new NearbyRequests({ store }).prepareSend(original);
+  const read = store.read, other = nearbyRequestAuthorRoot(recipient.accountId);
+  reads.length = 0;
+  let closed = false;
+  store.read = async path => {
+    const value = await read(path);
+    if (!closed && path.includes('/' + other + '/')) {
+      closed = true;
+      await registry.closePod('pod_host');
+    }
+    return value;
+  };
+  await assert.rejects(registry.saveNearbyRequest(refs, attempt, () => assert.fail('closed before registration')), { code: 'GROUP_REGISTRY_CLOSED' });
+  assert.ok(closed);
+  assert.equal(reads.length, new Set(reads).size);
+});
+
+for (const loss of ['source', 'host']) test('initial request write requires the final plan registration and live host after loss of ' + loss, async () => {
+  const requestId = 'planned_last_' + loss, original = representedPlan(requestId);
+  const { registry, refs, store, rows } = await representedFixture(requestId);
+  const attempt = await new NearbyRequests({ store }).prepareSend(original);
+  const update = store.update;
+  rows.clear();
+  let changed = false, writes = 0;
+  store.update = async (path, change) => {
+    if (path === nearbyRequestPath(original.id)) writes++;
+    const saved = await update(path, change);
+    if (!changed && path.includes('/' + nearbyRequestPodRoot('pod_host') + '/buckets/')
+      && Object.values(saved.refs).some(ref => ref.purpose === 'plan-source')) {
+      changed = true;
+      if (loss === 'source') rows.delete(path);
+      else await registry.closeAuthor(sender.accountId);
+    }
+    return saved;
+  };
+  await assert.rejects(registry.saveNearbyRequest(refs, attempt, async () => true), { code: 'GROUP_REGISTRY_CLOSED' });
+  assert.ok(changed);
+  assert.equal(writes, 0);
+});
+
 test('planned Pod request shares only simultaneous reads and rechecks both ordinary lifetimes', async () => {
   const { registry, refs, store, reads } = await representedFixture('planned_shared_roots');
   await registry.confirmNearbyRequest(refs);
@@ -422,15 +465,15 @@ test('native request service completes all four directions and both settled path
     const start = f.db.calls.length;
     const sent = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
     const afterSend = f.db.calls.length;
-    if (measured) assert.ok(afterSend - start <= 389, 'planned Pod send used ' + (afterSend - start) + ' storage calls');
+    if (measured) assert.ok(afterSend - start <= 339, 'planned Pod send used ' + (afterSend - start) + ' storage calls');
     assert.equal(sent.status, 'pending'); assert.equal(sent.canReply, false);
     assert.equal(JSON.stringify(sent).includes('Secret home address'), false);
     let opened = (await service.accept('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 1, operationId: 'accept_flow_' + number })).data.request;
     const afterAccept = f.db.calls.length;
-    if (measured) assert.ok(afterAccept - afterSend <= 324, 'planned Pod accept used ' + (afterAccept - afterSend) + ' storage calls');
+    if (measured) assert.ok(afterAccept - afterSend <= 286, 'planned Pod accept used ' + (afterAccept - afterSend) + ' storage calls');
     assert.equal(opened.status, 'accepted'); assert.equal(opened.canReply, true);
     opened = (await service.reply('nearby-alice', f.accounts.alice, { id: sent.id, expectedRevision: 2, operationId: 'reply_flow_' + number, text: 'My sender reply.' })).data.request;
-    if (measured) assert.ok(f.db.calls.length - afterAccept <= 324, 'planned Pod reply used ' + (f.db.calls.length - afterAccept) + ' storage calls');
+    if (measured) assert.ok(f.db.calls.length - afterAccept <= 286, 'planned Pod reply used ' + (f.db.calls.length - afterAccept) + ' storage calls');
     assert.equal(opened.replies[0].text, 'My sender reply.');
     opened = (await service.decline('nearby-bob', f.accounts.bob, { id: sent.id, expectedRevision: 3, operationId: 'decline_flow_' + number })).data.request;
     assert.equal(opened.status, 'declined'); assert.equal(opened.canReply, false);
@@ -439,6 +482,92 @@ test('native request service completes all four directions and both settled path
   assert.equal(await f.profiles.read(f.accounts.alice), null);
   const source = await f.registry.resolvePublished(f.plans.alice.podId, f.plans.alice.planId, undefined, true);
   assert.equal(source.entry.revision, 1); assert.equal(source.entry.attendance, undefined);
+});
+
+test('a personal planned send hides the plan if its host identity closes after saving', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob);
+  const body = { ...input, requestId: 'late_plan_identity', mode: 'planned', plan: f.plans.alice,
+    target: { ...input.target, listingId: target.listingId, publicationRevision: target.revision } };
+  const save = f.registry.saveNearbyRequest.bind(f.registry);
+  f.registry.saveNearbyRequest = async (...args) => {
+    const saved = await save(...args);
+    await f.competitions.eraseAccount(f.accounts.alice);
+    return saved;
+  };
+  const view = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  assert.equal(view.status, 'unavailable');
+  assert.equal(view.plan, null);
+  assert.equal(view.recipientLabel, null);
+  assert.equal(view.initial.text, body.text);
+});
+
+test('exact send, accept and reply still check late Pod changes and blocks before returning private data', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.pod.listings.read(f.pods.bob.id);
+  const body = { ...input, requestId: 'late_response_checks', mode: 'planned', plan: f.plans.alice,
+    sender: { kind: 'pod', podId: f.pods.alice.id }, representationLabel: 'Alice chosen Pod',
+    target: { kind: 'pod', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: 1 } };
+  const id = nearbyRequestIdFor(f.accounts.alice, body.requestId);
+  const existing = f.history.existingAccount.bind(f.history), read = f.store.read.bind(f.store);
+  const blocks = new MeetupInvitationBlocks(f.store);
+  const a = ['nearby-alice', f.accounts.alice], b = ['nearby-bob', f.accounts.bob];
+  const send = () => service.send(...a, body);
+  const accept = () => service.accept(...b, { id, expectedRevision: 1, operationId: 'late_response_accept' });
+  const reply = () => service.reply(...a, { id, expectedRevision: 2, operationId: 'late_response_reply', text: 'A single reply' });
+  for (const [act, changed, revision] of [[send, 'alice', 1], [accept, 'bob', 2], [reply, null, 3]]) {
+    let visits = 0, late = false;
+    f.history.existingAccount = async subject => {
+      const account = await existing(subject);
+      if (++visits === 3) {
+        late = true;
+        if (!changed) await blocks.block(f.accounts.bob, f.accounts.alice, 'Blocked');
+      }
+      return account;
+    };
+    f.store.read = async path => {
+      const value = await read(path);
+      return late && changed && path === 'competitions/pods/' + f.pods[changed].id + '/version.json' ? value + 1 : value;
+    };
+    await assert.rejects(act(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+    assert.ok(late);
+    f.history.existingAccount = existing;
+    f.store.read = read;
+    assert.equal((await f.requests.read(id)).revision, revision);
+    const retried = (await act()).data.request;
+    assert.equal(retried.revision, revision);
+    if (!changed) {
+      assert.equal(retried.status, 'unavailable');
+      assert.equal(retried.plan, null);
+      assert.deepEqual(retried.replies.map(row => row.text), ['A single reply']);
+    }
+  }
+});
+
+test('a send returning a later receipt checks its current state before showing the conversation', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob);
+  const body = { ...input, requestId: 'later_send_receipt', target: { ...input.target,
+    listingId: target.listingId, publicationRevision: target.revision } };
+  const save = f.registry.saveNearbyRequest.bind(f.registry);
+  f.registry.saveNearbyRequest = async (...args) => {
+    const sent = await save(...args);
+    const accepted = await f.requests.commit(sent.id, f.requests.prepareChange(sent, 'recipient',
+      { operation: 'accept', operationId: 'concurrent_accept', expectedRevision: 1 }, 1001));
+    await f.registry.closeAuthor(f.accounts.bob);
+    return accepted;
+  };
+  const view = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  assert.equal(view.revision, 2);
+  assert.equal(view.status, 'unavailable');
+  assert.equal(view.canReply, false);
+  assert.equal(view.recipientLabel, null);
 });
 
 test('native final account wait cannot release cached peer messages after peer erasure', async t => {
