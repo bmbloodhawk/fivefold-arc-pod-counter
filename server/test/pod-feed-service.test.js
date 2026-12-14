@@ -358,6 +358,46 @@ for (const loss of ['author', 'Pod', 'message']) test('Discussions confirms ' + 
   else assert.deepEqual((await pending).data.entries, [{ id: entry.id, kind: 'message', removed: true }]);
 });
 
+test('Live Discussions delivers a foreign post once within the registration and directory budgets', async () => {
+  const f = await fixture(), podId = f.pod.id, { id, kind } = (await f.post()).data.entry;
+  const paths = [], read = f.store.read.bind(f.store);
+  f.store.read = path => { paths.push(path); return read(path); };
+  f.store.pages.length = 0;
+  const { data } = await f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind });
+  assert.equal(data.entry.id, id);
+  assert.deepEqual(data.entry.author, { label: 'Alice' });
+  assert.deepEqual(data.entry.actions, { edit: false, cancel: false, remove: false });
+  assert.equal(paths.filter(path => path.includes('/bodies/')).length, 1);
+  assert.ok(paths.filter(path => path === 'competitions/directory.json').length <= 6);
+  assert.ok(paths.length + f.store.pages.length <= 55);
+});
+
+for (const loss of ['member', 'author', 'Pod', 'author registration', 'Pod registration']) {
+  test('Live Discussions rechecks ' + loss + ' after the last account wait', { timeout: 5000 }, async t => {
+    const f = await fixture(), podId = f.pod.id, { id, kind } = (await f.post()).data.entry;
+    let reads = 0;
+    const held = holdOnce(f.history, 'isAccountAvailable', () => ++reads === 2, true);
+    t.after(() => { held.release(); held.restore(); });
+    const pending = f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind });
+    await Promise.race([held.entered, pending.then(() => assert.fail('missing final account check'))]);
+    if (loss === 'member') await f.leave('carol');
+    else if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+    else if (loss === 'Pod') await f.registry.closePod(podId);
+    else {
+      const prefix = 'pod-group-registry-v1/' + (loss === 'author registration' ? 'author_' : podId);
+      const bucket = [...f.store.values.keys()].find(path => path.startsWith(prefix) && path.includes('/buckets/'));
+      assert.ok(bucket); f.store.values.set(bucket, { private: 'PRIVATE_INVALID_BUCKET' });
+    }
+    const read = f.store.read.bind(f.store);
+    f.store.read = path => { assert.ok(!path.includes('/bodies/')); return read(path); };
+    held.release();
+    if (loss === 'member') await assert.rejects(pending, denied);
+    else if (loss === 'author') assert.deepEqual((await pending).data.entry, { id, kind, removed: true });
+    else if (loss === 'Pod') await assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' });
+    else await assert.rejects(pending, safeStatus(503));
+  });
+}
+
 test('Discussions still validates the actual author registration at delivery', async () => {
   const f = await fixture(), podId = f.pod.id;
   await f.post();

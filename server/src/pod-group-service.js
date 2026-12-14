@@ -177,9 +177,10 @@ export class PodGroupService {
   }
 
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
+    const discussions = purpose === 'discussions' || controls.discussions === true;
     let viewerIdentity;
     const observe = controls.observe ?? (async (current, captureDirectory = false) => {
-      const expectedIdentity = purpose === 'discussions' && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
+      const expectedIdentity = discussions && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
         ? viewerIdentity : undefined;
       const checked = await this.#member(current, podId, undefined, false, { readOnly: controls.readOnly === true, captureDirectory, expectedIdentity });
       viewerIdentity ??= checked.member.identityId;
@@ -199,7 +200,7 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        const membership = await observe(current, purpose === 'discussions');
+        const membership = await observe(current, discussions);
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,
@@ -227,7 +228,7 @@ export class PodGroupService {
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, purpose === 'discussions'), controls.parentId, controls.liveBinding); }
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions), controls.parentId, controls.liveBinding); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.
@@ -506,7 +507,7 @@ export class PodGroupService {
     const value = captureMemberLive(input);
     return this.#run(subject, target, value.podId, false, 'live-authorize',
       accountId => this.registry.prepareMemberLiveAuthorization(accountId, value), () => ({ podId: value.podId }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+      { parentId: value.parentId, liveBinding: JSON.stringify(value), discussions: value.surface === 'discussions' });
   }
   async liveEntry(subject, target, input, { readOnly = false, verifyAccess } = {}) {
     const value = captureMemberLive(input, true);
@@ -518,7 +519,7 @@ export class PodGroupService {
       },
       (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
         ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly });
+      { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly, discussions: value.surface === 'discussions' });
   }
   async selectedReply(subject, target, input) {
     fields(input, ['podId', 'parentId', 'replyId']);

@@ -1865,18 +1865,28 @@ export class PodGroupRegistry {
       const value = enrolled ? candidate.enrollment.scope : scope(candidate.scope);
       const entry = ownedEntry(value, candidate.entry), row = { scope: value, entry: { ...entry, ownerId: value.ownerId } };
       if (enrolled) return { ...row, placement: candidate.enrollment.placement, enrollment: candidate.enrollment };
-      return { ...row, placement: { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` } };
+      const placement = { id: entry.id, key: `i_${String(entry.createdAt).padStart(16, '0')}_${entry.id}` };
+      // Live Discussions roots already resolved the published scope. Bind it
+      // to this one delivery so it uses the same final checks as a page row.
+      if (purpose === 'live-entry' && context.collection === 'discussions') {
+        return { ...row, placement, enrollment: this.#memberEnrollment(value, placement, true) };
+      }
+      return { ...row, placement };
     });
     this.#memberBatches.set(handle, { requester, podId, purpose, candidates: saved, nextCursor, ...context });
     return handle;
   }
-  async #admitMemberRow({ scope, placement, entry }, discussions = false) {
+  #memberEnrollment(scope, placement, discussions) {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
-    const enrollment = Object.freeze({ scope, placement, authorKey, id, part, discussions });
+    return Object.freeze({ scope, placement, authorKey, id, part, discussions });
+  }
+  async #admitMemberRow({ scope, placement, entry }, discussions = false) {
+    const enrollment = this.#memberEnrollment(scope, placement, discussions);
     if (discussions) {
       // Read both exact registrations here and again at delivery.
       await this.#readDiscussionReferences(enrollment);
     } else {
+      const { authorKey, id, part } = enrollment;
       await this.#assertReference(authorKey, id, part);
       await this.#assertReference(scope.podId, id, part);
     }
@@ -2017,8 +2027,10 @@ export class PodGroupRegistry {
   async prepareMemberLiveAuthorization(requester, input) {
     const value = captureMemberLive(input);
     await this.#available(value.podId);
-    if (value.parentId !== undefined) await this.#postState(value.podId, value.parentId);
-    await this.#available(value.podId);
+    if (value.parentId !== undefined) {
+      await this.#postState(value.podId, value.parentId);
+      await this.#available(value.podId);
+    }
     return this.#prepareMember(requester, value.podId, 'live-authorize', [], null, { parentId: value.parentId, liveBinding: JSON.stringify(value) });
   }
   async prepareMemberLiveEntry(requester, input) {
@@ -2100,11 +2112,11 @@ export class PodGroupRegistry {
             const state = await stateOf(candidate.entry.id, candidate); if (!state) continue;
             if (state.removed) { entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true }); continue; }
           }
-          const confirmEnrollment = ['history', 'feed', 'discussions'].includes(purpose)
+          const confirmEnrollment = candidate.enrollment
             ? () => this.#confirmMemberEnrollment(candidate.enrollment)
             : () => this.#assertBoth(candidate.scope);
-          // A live Discussions root just confirmed enrollment in stateOf.
-          if (!(purpose === 'discussions' && candidate.enrollment)) await confirmEnrollment();
+          // Discussion roots just confirmed both exact registrations in stateOf.
+          if (!candidate.enrollment?.discussions) await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
             if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
               entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
