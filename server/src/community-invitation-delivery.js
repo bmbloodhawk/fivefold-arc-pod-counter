@@ -182,6 +182,7 @@ export class CommunityInvitationDelivery {
       }
     }
     if (page.nextCursor !== null && (page.items.length !== 20 || page.nextCursor !== previous)) throw storage();
+    if (page.nextCursor === after) return;
     await deliveryChange(this.store, path, current => point(current) === after ? { after: page.nextCursor } : current, point);
   }
 }

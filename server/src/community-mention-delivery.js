@@ -168,6 +168,7 @@ export class CommunityMentionDelivery {
       } catch { /* A failed point must not stop the rest of this page. */ }
     }
     if (page.nextCursor !== null && (page.items.length !== batchSize || page.nextCursor !== previous)) throw storage();
+    if (page.nextCursor === after) return;
     await deliveryChange(this.store, path, raw => scanCursor(raw) !== after ? raw
       : page.nextCursor === null ? null : { after: page.nextCursor }, scanCursor);
   }

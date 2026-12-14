@@ -100,8 +100,8 @@ export class CommunityMeetupAnnouncementDelivery {
         try { await this.deliver(podId, planId); }
         catch { /* The canonical cursor leaves unfinished work for the next scan cycle. */ }
       }
-      await advanceMeetupAnnouncementPod(store, podId, after, plans.nextCursor);
+      if (plans.nextCursor !== after) await advanceMeetupAnnouncementPod(store, podId, after, plans.nextCursor);
     }));
-    await advanceMeetupAnnouncementScan(store, cursor, page.nextCursor);
+    if (page.nextCursor !== cursor) await advanceMeetupAnnouncementScan(store, cursor, page.nextCursor);
   }
 }

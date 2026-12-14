@@ -9,6 +9,10 @@ import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { CommunityInboxStore } from '../src/community-inbox-store.js';
 import { CommunityReplyDelivery } from '../src/community-reply-delivery.js';
+import { CommunityInvitationDelivery } from '../src/community-invitation-delivery.js';
+import { CommunityMentionDelivery } from '../src/community-mention-delivery.js';
+import { CommunityFriendlyChallengeDelivery } from '../src/community-friendly-challenge-delivery.js';
+import { CommunityMeetupAnnouncementDelivery } from '../src/community-meetup-announcement-delivery.js';
 import { PodGameStorySources } from '../src/pod-game-story.js';
 
 // Test-only native-shape adapter: production MemoryAccountHistoryStore has no
@@ -384,6 +388,70 @@ test('quiet delivery lost reservation ACK and removed original parent aborts sta
   const child = [...f.store.values].find(([path, value]) => path.includes('/bodies/') && value.kind === 'comment')[1]; assert.equal(child.replyDelivery.decision, 'aborted');
   assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
   const state = await f.inbox.finalizeExportState(f.accounts.alice, await f.inbox.prepareExportState(f.accounts.alice)); assert.deepEqual(state.deliveryOperations, []);
+});
+
+test('idle Updates recovery keeps scanning every source without rewriting unchanged positions', async () => {
+  const f = await deliveryFixture();
+  const workers = [f.delivery, new CommunityInvitationDelivery(f), new CommunityMentionDelivery(f),
+    new CommunityFriendlyChallengeDelivery(f), new CommunityMeetupAnnouncementDelivery(f)];
+  const changes = [], update = f.store.update.bind(f.store);
+  f.store.update = (path, change) => { changes.push(path); return update(path, change); };
+  const pod = 'community-meetup-announcement-v1/pods/' + f.pod.id + '.json';
+  f.store.values.set(pod, { state: 'active' });
+  const plans = [];
+  f.registry.pageMeetupAnnouncements = async (id, after) => {
+    plans.push([id, after]); return { planIds: [], nextCursor: null };
+  };
+  f.store.pages = [];
+  for (const worker of workers) { await worker.sweep(); await worker.sweep(); }
+  assert.deepEqual(plans, [[f.pod.id, null], [f.pod.id, null]]);
+  assert.equal(f.store.pages.length, 10);
+  assert.equal(new Set(f.store.pages.map(page => page.path)).size, 5);
+  assert.deepEqual(changes, []);
+});
+
+test('recovery counts closed replies without fetching their jobs again and still resumes unfinished work', async () => {
+  const f = await deliveryFixture(), root = 'community-reply-work-v1/jobs/';
+  for (let n = 1; n <= 19; n++) f.store.values.set(root + 'reply_' + n.toString(16).padStart(64, '0') + '.json',
+    { schemaVersion: 1, state: 'closed' });
+  const materialize = f.inbox.materializeDelivery.bind(f.inbox);
+  f.inbox.materializeDelivery = async () => { throw new Error('Interrupted before delivery'); };
+  const saved = await f.reply();
+  f.inbox.materializeDelivery = materialize;
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = path => { if (path.startsWith(root)) reads.push(path); return read(path); };
+  assert.deepEqual(await f.delivery.sweep(), { visited: 20 });
+  assert.equal(new Set(reads).size, 1);
+  assert.equal((await f.inbox.list(f.accounts.alice)).items[0].replyId, saved.data.entry.id);
+  reads.length = 0;
+  assert.deepEqual(await f.delivery.sweep(), { visited: 20 });
+  assert.deepEqual(reads, []);
+  assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+});
+
+test('reply recovery rechecks missing and malformed page values and delivers the unfinished job once', async () => {
+  const f = await deliveryFixture(), root = 'community-reply-work-v1/jobs/';
+  const materialize = f.inbox.materializeDelivery.bind(f.inbox);
+  f.inbox.materializeDelivery = async () => { throw new Error('Interrupted before delivery'); };
+  const saved = await f.reply();
+  f.inbox.materializeDelivery = materialize;
+  const closed = root + 'reply_' + '0'.repeat(64) + '.json';
+  f.store.values.set(closed, { schemaVersion: 1, state: 'closed' });
+  const read = f.store.read.bind(f.store), reads = [];
+  f.store.read = path => { if (path.startsWith(root)) reads.push(path); return read(path); };
+  const page = f.store.page.bind(f.store);
+  f.store.page = async (path, options) => {
+    const result = await page(path, options);
+    if (path === 'community-reply-work-v1/jobs.json') {
+      delete result.items[0].value;
+      result.items[1].value = { state: 'closed' };
+    }
+    return result;
+  };
+  assert.deepEqual(await f.delivery.sweep(), { visited: 2 });
+  assert.ok(reads.includes(closed));
+  assert.deepEqual(await f.delivery.sweep(), { visited: 2 });
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items.map(item => item.replyId), [saved.data.entry.id]);
 });
 
 test('quiet recovery scans remain bounded and a stale worker cannot move the shared checkpoint backwards', async () => {

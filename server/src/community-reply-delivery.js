@@ -207,10 +207,14 @@ export class CommunityReplyDelivery {
     for (const item of page.items) {
       if (!/^reply_[a-f0-9]{64}$/.test(item.key) || previous !== null && item.key <= previous) throw deliveryFailure();
       previous = item.key;
+      // A validated closed job is terminal. Recheck all other work at its
+      // canonical location, including a missing or malformed page value.
+      try { if (workRecord(item.value)?.state === 'closed') continue; } catch { /* Re-read below. */ }
       try { await this.resume(item.key); } catch { /* Keep the obligation, and advance past this failing key. */ }
     }
     if (page.nextCursor !== null && (page.items.length !== 20 || page.nextCursor !== previous)) throw deliveryFailure();
-    const next = page.nextCursor === null ? null : previous;
+    const next = page.nextCursor;
+    if (next === after) return { visited: page.items.length };
     // A slower replica may finish after another sweep advanced twice. Its
     // provider-retried callback must preserve that newer shared checkpoint.
     await deliveryChange(this.store, path, current => scanAfter(current) === after ? { after: next } : current, current => ({ after: scanAfter(current) }));

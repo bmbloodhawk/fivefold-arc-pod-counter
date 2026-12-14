@@ -120,6 +120,7 @@ export class CommunityFriendlyChallengeDelivery {
       }
     }
     if (page.nextCursor !== null && (page.items.length !== 16 || page.nextCursor !== previous)) throw storage();
+    if (page.nextCursor === after) return;
     await deliveryChange(this.store, path, raw => cursor(raw) === after
       ? page.nextCursor === null ? null : { after: page.nextCursor } : raw, cursor);
   }
