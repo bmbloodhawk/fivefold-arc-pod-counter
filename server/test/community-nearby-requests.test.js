@@ -180,6 +180,23 @@ test('request list skips cleanup-only buckets within its scan limit and resumes 
   assert.ok(db.calls.slice(start).every(call => call.method === 'GET'));
 });
 
+test('request pages resume inside a bucket and skip a trailing cleanup record', async t => {
+  const { store, db } = await fixture(t), registry = new PodGroupRegistry({ store });
+  const refs = number => nearbyRequestReferences(representedPlan('planned_list_order_' + number));
+  // The first three references sort into b_00 in this order. The last is in b_67.
+  const first = refs(26)[0], last = refs(1885)[0];
+  for (const ref of [first, refs(730)[2], last, refs(1)[2]]) await registry.register(ref);
+  const start = db.calls.length, list = cursor => registry.listNearbyRequests(sender.accountId, { limit: 2, cursor });
+  const page = await list(null);
+  assert.deepEqual(page.items, [first]);
+  assert.ok(page.nextCursor);
+  const next = await list(page.nextCursor);
+  assert.deepEqual(next, { items: [last], nextCursor: null });
+  const calls = db.calls.slice(start);
+  assert.equal(calls.filter(call => call.path.includes('/buckets/')).length, 3);
+  assert.ok(calls.every(call => call.method === 'GET' && !call.path.endsWith('/refs.json')));
+});
+
 test('planned Pod request shares only simultaneous reads and rechecks both ordinary lifetimes', async () => {
   const { registry, refs, store, reads } = await representedFixture('planned_shared_roots');
   await registry.confirmNearbyRequest(refs);
@@ -515,6 +532,95 @@ test('planned requests read the full meetup once per action and reject a revisio
   assert.equal(opened.status, 'unavailable');
   assert.equal(opened.plan, null);
   assert.equal(reads, 3);
+});
+
+test('inbox authorizes a compact card once at release and never exposes a withdrawn peer', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.pod.listings.read(f.pods.bob.id), plan = f.plans.alice;
+  const body = { ...input, requestId: 'private_inbox_card', mode: 'planned', plan,
+    sender: { kind: 'pod', podId: plan.podId }, representationLabel: 'Private host label',
+    target: { kind: 'pod', areaId: 'fixture-salem', listingId: target.listingId, publicationRevision: target.revision } };
+  const { id } = (await service.send('nearby-alice', f.accounts.alice, body)).data.request;
+  const list = () => service.pending('nearby-bob', f.accounts.bob, { limit: 8 });
+  const start = f.db.calls.length;
+  const page = (await list()).data;
+  assert.deepEqual(page.requests, [{ id, revision: 1, role: 'recipient', status: 'pending', mode: 'planned',
+    senderLabel: body.representationLabel, recipientLabel: target.displayName, createdAt: 1000 }]);
+  const calls = f.db.calls.slice(start);
+  assert.ok(calls.every(call => call.method === 'GET'));
+  assert.ok(calls.length <= 96, 'one planned request summary used ' + calls.length + ' storage calls');
+
+  // A block may land while the final plan read is in flight, in either direction.
+  const confirm = f.registry.confirmNearbyPlan.bind(f.registry), blocks = new MeetupInvitationBlocks(f.store);
+  for (const [owner, peer] of [[f.accounts.alice, f.accounts.bob], [f.accounts.bob, f.accounts.alice]]) {
+    f.registry.confirmNearbyPlan = async witness => {
+      const result = await confirm(witness);
+      await blocks.block(owner, peer, 'Private block');
+      return result;
+    };
+    await assert.rejects(list(), { code: 'NEARBY_REQUEST_UNAVAILABLE' });
+    const [block] = await blocks.list(owner);
+    await blocks.unblock(owner, block.id);
+  }
+  f.registry.confirmNearbyPlan = confirm;
+
+  // A change in the host Pod during the other Pod's read cannot reuse old ownership.
+  const observe = f.competitions.observeScope.bind(f.competitions);
+  let changed = false;
+  const read = f.store.read.bind(f.store);
+  f.store.read = async path => {
+    const value = await read(path);
+    if (path === 'competitions/pods/' + f.pods.bob.id + '/version.json') changed = true;
+    if (changed && path === 'competitions/pods/' + plan.podId + '/version.json') return value + 1;
+    return value;
+  };
+  f.competitions.observeScope = async (kind, podId) => {
+    const value = await observe(kind, podId);
+    return changed && podId === plan.podId ? { ...value, version: value.version + 1 } : value;
+  };
+  const stale = (await list()).data.requests[0];
+  assert.equal(changed, true);
+  assert.equal(stale.status, 'unavailable');
+  assert.equal(stale.senderLabel, null);
+  f.store.read = read;
+  f.competitions.observeScope = observe;
+
+  // Close the sender after the page is prepared, during the viewer's final account check.
+  const existing = f.history.existingAccount.bind(f.history);
+  let visits = 0;
+  f.history.existingAccount = async subject => {
+    const current = await existing(subject);
+    if (subject === 'nearby-bob' && ++visits === 3) await f.registry.closeAuthor(f.accounts.alice);
+    return current;
+  };
+  const hidden = (await list()).data;
+  assert.equal(visits, 4);
+  assert.deepEqual(hidden.requests, [{ ...page.requests[0], status: 'unavailable', senderLabel: null }]);
+  assert.ok(!JSON.stringify(hidden).includes(body.representationLabel));
+  await f.registry.closeAuthor(f.accounts.bob);
+  await assert.rejects(list(), { code: 'GROUP_REGISTRY_CLOSED' });
+});
+
+test('an ordinary request list rechecks the peer registration after the last block read', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const target = await f.profiles.read(f.accounts.bob);
+  await service.send('nearby-alice', f.accounts.alice, { ...input,
+    target: { ...input.target, listingId: target.listingId, publicationRevision: target.revision } });
+  const between = service.blocks.between.bind(service.blocks);
+  let visits = 0;
+  service.blocks.between = async (...args) => {
+    const blocked = await between(...args);
+    if (++visits === 2) await f.registry.closeAuthor(f.accounts.alice);
+    return blocked;
+  };
+  const result = await service.pending('nearby-bob', f.accounts.bob, { limit: 8 });
+  assert.equal(visits, 2);
+  assert.equal(result.data.requests[0].status, 'unavailable');
+  assert.equal(result.data.requests[0].senderLabel, null);
 });
 
 test('one inbox page shares a matching meetup but rechecks publication for every request', async t => {

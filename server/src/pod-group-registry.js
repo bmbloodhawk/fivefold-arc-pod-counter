@@ -699,18 +699,37 @@ export class PodGroupRegistry {
   }
   async listNearbyRequests(owner, input = {}) {
     const limit = options(input, ['limit', 'cursor']); if (limit > 8) throw invalid();
-    const key = nearbyRequestAuthorRoot(owner);
+    const key = nearbyRequestAuthorRoot(owner), previous = cursor(input.cursor ?? null, key);
+    await this.#available(author(owner));
+    const observed = await this.#head(key);
+    if (observed && observed.state !== 'active') throw closed();
+    const parts = Object.keys(observed?.buckets ?? {}).filter(part => !previous || part >= previous.bucket);
+    let remaining = limit, nextCursor = null;
+    const items = [];
+    for (const [index, part] of parts.entries()) {
+      // The bounded bucket already contains sorted, validated references.
+      // Skip cleanup records without a second query or an unbounded scan.
+      const state = await this.#bucket(key, part);
+      const after = previous?.bucket === part ? previous.after : null;
+      const rows = Object.entries(state?.refs ?? {}).filter(([id]) => !after || id > after);
+      const selected = rows.slice(0, remaining);
+      for (const [, ref] of selected) if (ref.kind !== nearbyRequestKind || ref.ownerId !== owner) throw corrupt();
+      const actors = selected.filter(([, ref]) => ref.purpose === 'actor');
+      if (items.length && actors.length) {
+        nextCursor = cursorFor(key, part, after);
+        break;
+      }
+      for (const [, ref] of actors) items.push(ref);
+      if (rows.length > remaining) {
+        nextCursor = cursorFor(key, part, selected.at(-1)[0]);
+        break;
+      }
+      nextCursor = parts[index + 1] ? cursorFor(key, parts[index + 1], null) : null;
+      remaining -= Math.max(1, selected.length);
+      if (!remaining) break;
+    }
     await this.#available(author(owner)); await this.#available(key);
-    // A plan-source registration serves erasure only. Skip source-only
-    // buckets within the original scan limit, charging even an empty bucket.
-    let page, remaining = limit, next = input.cursor;
-    do {
-      page = await this.#list(key, { limit: remaining, cursor: next });
-      if (page.items.some(ref => ref.kind !== nearbyRequestKind || ref.ownerId !== owner)) throw corrupt();
-      remaining -= Math.max(1, page.items.length);
-      next = page.nextCursor;
-    } while (next && remaining > 0 && !page.items.some(ref => ref.purpose === 'actor'));
-    await this.#available(author(owner)); await this.#available(key); return page;
+    return { items, nextCursor };
   }
   async registerChallengePolicy(binding) {
     return this.register({ kind: challengePolicyKind, ...binding });

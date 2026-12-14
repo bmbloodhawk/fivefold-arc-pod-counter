@@ -233,12 +233,17 @@ export function eraseNearbyRequestPoint(point, ref) {
   next.target = null; next.plan = null; if (next.mode === 'planned') next.planRetired = true;
   return decodeNearbyRequest(next);
 }
-export function nearbyRequestView(point, role, { ownOnly = false, planVisible = true } = {}) {
+export function nearbyRequestSummary(point, role, ownOnly) {
   if (!point || point.state === 'closed' || !point.actors[role]) throw requestMissing();
-  const own = ownOnly || point.state === 'survivor', message = reply => ({ id: 'reply_' + digest([point.id, reply.role, reply.operationId]), text: reply.text, createdAt: reply.createdAt, isMine: reply.role === role });
+  const own = ownOnly || point.state === 'survivor';
   return { id: point.id, revision: point.revision, role, status: own ? 'unavailable' : point.status, mode: point.mode,
     senderLabel: !own || role === 'sender' ? point.labels.sender?.representationLabel ?? point.labels.sender?.privateLabel ?? null : null,
-    recipientLabel: !own || role === 'recipient' ? point.labels.recipient?.publicLabel ?? null : null,
+    recipientLabel: !own || role === 'recipient' ? point.labels.recipient?.publicLabel ?? null : null };
+}
+export function nearbyRequestView(point, role, { ownOnly = false, planVisible = true } = {}) {
+  const summary = nearbyRequestSummary(point, role, ownOnly), own = ownOnly || point.state === 'survivor';
+  const message = reply => ({ id: 'reply_' + digest([point.id, reply.role, reply.operationId]), text: reply.text, createdAt: reply.createdAt, isMine: reply.role === role });
+  return { ...summary,
     initial: point.initial && (!own || role === 'sender') ? { id: 'initial_' + digest(point.id), text: point.initial.text, createdAt: point.createdAt, isMine: role === 'sender' } : null,
     replies: point.replies.filter(reply => !own || reply.role === role).map(message),
     plan: !own && planVisible && point.plan ? { planId: point.plan.planId, planRevision: point.plan.planRevision, ...point.plan.summary } : null };

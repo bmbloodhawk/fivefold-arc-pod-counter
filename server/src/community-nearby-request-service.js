@@ -11,7 +11,7 @@ import { nearbyStagingCohortLimit } from './community-nearby-staging.js';
 import { exactPodListingShape as exact, podListingId } from './community-nearby-pod-listings.js';
 import { NearbyRequests } from './community-nearby-request-store.js';
 import { captureNearbySend, captureNearbyTarget, createNearbyRequestPoint, captureNearbyRequestActor, captureNearbyHost, captureNearbyPlan, nearbyRequestId, nearbyRequestIdFor,
-  nearbyRequestReferences, nearbyRequestOperation, nearbyRequestView, classifyNearbyRequestReference,
+  nearbyRequestReferences, nearbyRequestOperation, nearbyRequestSummary, nearbyRequestView, classifyNearbyRequestReference,
   requestInput, requestConflict, requestMissing, nearbyRequestFailure } from './community-nearby-request-values.js';
 
 function manifestOf(value) {
@@ -125,6 +125,7 @@ class NearbyRequestService {
       if (duplicate >= 0) evidence.splice(duplicate, 1);
       evidence.push({ podId, version: source.version }, { plan: witness });
     }
+    return source.version;
   }
   async #build(account, input) {
     if (!this.manifest.areas.has(input.target.areaId)) throw requestInput();
@@ -147,7 +148,7 @@ class NearbyRequestService {
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
     if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
   }
-  async #current(point, operation = {}, evidence) {
+  async #prepareAccess(point, operation, evidence) {
     if (point.state !== 'active' || !point.actors.sender || !point.actors.recipient || point.planRetired) return false;
     for (const actor of Object.values(point.actors)) {
       if (!this.manifest.accounts.has(actor.accountId) || await this.history.isAccountAvailable(actor.accountId) !== true) return false;
@@ -161,36 +162,45 @@ class NearbyRequestService {
         catch (cause) { if (denied(cause)) return false; throw cause; }
       }
     }
-    if (await this.blocks.blocks(point.actors.sender.accountId, point.actors.recipient.accountId)
-      || await this.blocks.blocks(point.actors.recipient.accountId, point.actors.sender.accountId)) return false;
+    if (await this.blocks.between(point.actors.sender.accountId, point.actors.recipient.accountId)) return false;
     if (point.plan) {
       try {
         const { podId, planId, planRevision, hostBinding } = point.plan;
         const source = operation.source ?? await this.#readPlan(hostBinding.accountId, { podId, planId, planRevision });
         if (!isDeepStrictEqual(source.plan, point.plan)) return false;
-        await this.#confirmPlan(source, evidence);
         operation.source = source;
       } catch (cause) { if (denied(cause)) return false; throw cause; }
     }
-    try { await this.registry.confirmNearbyRequest(nearbyRequestReferences(point)); }
-    catch (cause) { if (denied(cause)) return false; throw cause; }
+    return true;
+  }
+  async #current(point, operation = {}, evidence) {
+    if (!await this.#prepareAccess(point, operation, evidence)) return false;
+    try {
+      if (point.plan) await this.#confirmPlan(operation.source, evidence);
+      await this.registry.confirmNearbyRequest(nearbyRequestReferences(point));
+    } catch (cause) { if (denied(cause)) return false; throw cause; }
     return !point.plan || this.#hostCurrent(point.plan);
+  }
+  async #confirmParties(point) {
+    for (const actor of Object.values(point.actors)) if (await this.history.isAccountAvailable(actor.accountId) !== true) throw requestMissing();
+    if (await this.blocks.between(point.actors.sender.accountId, point.actors.recipient.accountId)) throw requestMissing();
+  }
+  async #confirmEvidence(evidence) {
+    for (const witness of evidence) {
+      if (witness.plan) { if (!await this.registry.confirmNearbyPlan(witness.plan)) throw requestMissing(); }
+      else {
+        const path = scopePath('pod', witness.podId).slice(0, -5);
+        const [id, kind, deleted, version] = await Promise.all(['id', 'kind', 'deleted', 'version'].map(field => this.competitions.store.read(path + '/' + field + '.json')));
+        if (id !== witness.podId || kind !== 'pod' || deleted === true || version !== witness.version) throw requestMissing();
+      }
+    }
   }
   async #view(point, role, checks, operation) {
     const evidence = [], current = await this.#current(point, operation, evidence);
     if (checks) checks.push(async () => {
       if (current) {
-        for (const actor of Object.values(point.actors)) if (await this.history.isAccountAvailable(actor.accountId) !== true) throw requestMissing();
-        if (await this.blocks.blocks(point.actors.sender.accountId, point.actors.recipient.accountId)
-          || await this.blocks.blocks(point.actors.recipient.accountId, point.actors.sender.accountId)) throw requestMissing();
-        for (const witness of evidence) {
-          if (witness.plan) { if (!await this.registry.confirmNearbyPlan(witness.plan)) throw requestMissing(); }
-          else {
-            const path = scopePath('pod', witness.podId).slice(0, -5);
-            const [id, kind, deleted, version] = await Promise.all(['id', 'kind', 'deleted', 'version'].map(field => this.competitions.store.read(path + '/' + field + '.json')));
-            if (id !== witness.podId || kind !== 'pod' || deleted === true || version !== witness.version) throw requestMissing();
-          }
-        }
+        await this.#confirmParties(point);
+        await this.#confirmEvidence(evidence);
       }
       if (!await this.registry.nearbyRequestRetained(point, role, current)) throw requestMissing();
       if (current && point.plan && !await this.#hostCurrent(point.plan)) throw requestMissing();
@@ -244,24 +254,57 @@ class NearbyRequestService {
     const id = input.id;
     return this.#run(subject, target, async (account, checks) => { const own = await this.#owned(account, id); return { request: await this.#view(own.point, own.role, checks) }; });
   }
+  async #confirmSummaryPods({ point, source, evidence, eligible }) {
+    if (!eligible) return false;
+    // The plan check observes the complete host Pod after the other Pod.
+    // Compare that version with the earlier owner instead of four leaf reads.
+    const host = evidence.find(item => item.podId === point.plan?.podId);
+    await this.#confirmEvidence(evidence.filter(item => item !== host));
+    if (!point.plan) return true;
+    try {
+      const version = await this.#confirmPlan(source);
+      return !host || host.version === version;
+    } catch (cause) { if (denied(cause)) return false; throw cause; }
+  }
+  async #summary({ point, role, shared }) {
+    // Retention verifies every registration and the current request revision.
+    // A closed peer may leave the viewer's own history available.
+    let retained;
+    if (shared) {
+      await this.#confirmParties(point);
+      try { retained = await this.registry.nearbyRequestRetained(point, role, true); }
+      catch (cause) {
+        if (cause?.code !== 'GROUP_REGISTRY_CLOSED') throw cause;
+        shared = false;
+      }
+    }
+    if (!shared) retained = await this.registry.nearbyRequestRetained(point, role, false);
+    if (!retained || shared && point.plan && !await this.#hostCurrent(point.plan)) throw requestMissing();
+    return { ...nearbyRequestSummary(point, role, !shared), createdAt: point.createdAt };
+  }
   pending(subject, target, input) {
     const fixed = structuredClone(input);
     return this.#run(subject, target, async (account, checks) => {
       const page = await this.registry.listNearbyRequests(account, fixed), requests = [], seen = new Set();
       // Only this page may share a fully matched plan. Each request still
       // verifies both parties and the current host, revision and publication.
-      const plans = new Map();
+      const plans = new Map(), cards = [];
       for (const ref of page.items) {
         if (ref.purpose !== 'actor') continue;
         const point = await this.requests.read(ref.id);
         if (classifyNearbyRequestReference(point, ref) !== 'matching' || !point.actors[ref.role] || seen.has(ref.id)) continue;
         await this.registry.assertNearbyRequestOwn(ref);
-        const context = point.plan ? plans.get(point.planFingerprint) ?? {} : undefined;
-        const view = await this.#view(point, ref.role, checks, context);
-        if (context?.source) plans.set(point.planFingerprint, context);
-        const { id, revision, role, status, mode, senderLabel, recipientLabel } = view;
-        requests.push({ id, revision, role, status, mode, senderLabel, recipientLabel, createdAt: point.createdAt }); seen.add(ref.id);
+        const context = { source: plans.get(point.planFingerprint) }, evidence = [];
+        const eligible = await this.#prepareAccess(point, context, evidence);
+        if (eligible && context.source) plans.set(point.planFingerprint, context.source);
+        cards.push({ point, role: ref.role, source: context.source, evidence, eligible });
+        seen.add(ref.id);
       }
+      checks.push(async () => {
+        // A block can arrive while another card's plan is being checked.
+        for (const card of cards) card.shared = await this.#confirmSummaryPods(card);
+        for (const card of cards) requests.push(await this.#summary(card));
+      });
       return { requests, nextCursor: page.nextCursor };
     });
   }
