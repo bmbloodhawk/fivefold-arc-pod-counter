@@ -1092,7 +1092,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       // A deleted newest item can leave the opener with no readable content.
       // Keep the normal bounded window but let the server defer rows after the first body.
       const firstGap = buffer && discussions && physicalPages.length === 1 && physicalPages[0].opening && !selectedEntryOnly
-        && !entries.some(row => !row.removed) && !recent.some(row => !row.removed);
+        && !hasReadableRow();
       const result = await handle.history({ limit: HISTORY_BATCH_SIZE, direction: 'desc', cursor, ...(firstGap ? { firstReadable: true } : {}) });
       if (!live() || token.epoch !== uiEpoch) return false;
       const values = retainedPage(result.data.entries);
@@ -1467,7 +1467,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     section.append(listPanel, postPanel);
   } else listPanel.append(heading, status, streamNotice, delivery, retry, pagination, composeShortcuts, list, historyEnd, historyStatus, older, continuation, editor,
     ...[...forms].map(model => model.form));
-  stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true, autoReadAhead: !discussions,
+  function hasReadableRow() { return entries.some(row => !row.removed) || recent.some(row => !row.removed); }
+  stopOlder = watchOlderBoundary({ root, boundary: older, buffer: true, autoReadAhead: () => !discussions || !hasReadableRow(),
     canLoad: () => live() && ready && !postOpen && !friendlyView?.active() && !planChild && !physicalRead && !reading && !repliesReading() && !action && !uncertain && Boolean(nextCursor) && canTrimNewerPage(),
     load: () => load('older', true) });
   doc.addEventListener('visibilitychange', visibility);

@@ -1677,6 +1677,17 @@ for (const gesture of ['wheel', 'touch', 'keyboard', 'button']) test('Discussion
   mounted.close();
 });
 
+test('Discussions keeps looking past a tall removal until it has a readable post', async () => {
+  const marker = { id: viewId('message', 'a'), kind: 'message', removed: true };
+  const f = bufferedMessagesFixture([marker], { nextCursor: 'second', rowHeight: 700 });
+  f.behavior.history = async () => viewDTO([viewEntry('b', 'Available')], 'third');
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  await f.fill();
+  assert.deepEqual(f.calls.history.map(([page]) => [page.cursor, page.firstReadable]), [['second', true]]);
+  assert.match(f.root.textContent, /Available/);
+  mounted.close();
+});
+
 test('Discussions automatically fills the visible space and stops after the first full screen', async () => {
   const f = bufferedMessagesFixture([viewEntry('a', 'Current', { createdAt: 3000 })], { nextCursor: 'second', rowHeight: 300 });
   f.behavior.history = async () => viewDTO([viewEntry('b', 'Another', { createdAt: 2000 })], 'third');

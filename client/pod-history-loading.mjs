@@ -3,8 +3,8 @@ export const HISTORY_BATCH_SIZE = 3;
 export const HISTORY_WINDOW_PAGES = 5;
 
 // Feed waits for a gesture. Buffered views paint first and fill visible space.
-// Discussions reserves an extra screen of reading ahead for deliberate movement.
-export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = false, autoReadAhead = true }) {
+// Discussions waits for movement to read ahead once it has a readable post.
+export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = false, autoReadAhead = () => true }) {
   const scroller = root.closest?.('.competition-content');
   const win = root.ownerDocument?.defaultView;
   if (!scroller || !win?.requestAnimationFrame) return () => {};
@@ -21,7 +21,7 @@ export function watchOlderBoundary({ root, boundary, canLoad, load, buffer = fal
   }
   function nearBoundary(automatic = false) {
     const edge = boundary.getBoundingClientRect(), viewport = scroller.getBoundingClientRect();
-    if (automatic && !autoReadAhead) return edge.bottom >= viewport.top && edge.top < viewport.bottom;
+    if (automatic && !autoReadAhead()) return edge.bottom >= viewport.top && edge.top < viewport.bottom;
     const ahead = buffer ? Math.max(96, viewport.bottom - viewport.top) : 96;
     return edge.bottom >= viewport.top && edge.top <= viewport.bottom + ahead;
   }
