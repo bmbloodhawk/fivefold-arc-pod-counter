@@ -913,9 +913,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
           if (detail?.parentRemoved) { mergeEntry({ id: row.id, kind: row.kind, removed: true }); drawRows(); }
           controls();
         }, select: value => {
-          if (value) selectedReplies = value; else if (selectedReplies === thread) selectedReplies = null;
+          if (!value && selectedReplies !== thread) return;
+          selectedReplies = value;
           for (const current of replies.values()) current.selected(current === selectedReplies);
-          startStream();
+          if (ready) startStream();
         } });
       replies.set(row.id, thread);
     }

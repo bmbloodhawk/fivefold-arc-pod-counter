@@ -86,9 +86,12 @@ test('Home initially shows signed-out status and a visible disabled sign-out but
   assert.doesNotMatch(button, /\bhidden\b/);
   assert.match(button, /\bdisabled\b/);
 });
-test('closing My profile reacquires Private challenges capability under the new current lease', async t => {
+test('Home capabilities wait for My profile to close and use the new current lease', async t => {
   const f = accountFixture(t); await f.ready(); const context = f.context, generations = [], listeners = {};
-  context.createPrivateChallengeRequest = () => ({ open() {
+  const requests = ['PrivateChallenge', 'Nearby', 'PlayingNow', 'ComePlayBrowse', 'PublicIntroduction'], opened = [];
+  context.introductionRestoreReady = false; context.startupIntroductionPending = false;
+  for (const name of requests) context['create' + name + 'Request'] = () => ({ open() {
+    opened.push(name);
     const lease = context.currentPersonalAccess(); generations.push(lease.viewGeneration); let active = true;
     return { opened: Promise.resolve({ enabled: true, newInvitesEnabled: true }), isCurrent: () => active && context.isPersonalLeaseCurrent(lease), close() { active = false; } };
   } });
@@ -96,9 +99,17 @@ test('closing My profile reacquires Private challenges capability under the new 
   runInContext(app.slice(app.indexOf("myGamesDialog.addEventListener('close'"), app.indexOf('async function showMyGames()')), context);
   f.render(true); await new Promise(resolve => setImmediate(resolve));
   assert.equal(context.$('#privateChallengesButton').hidden, false);
+  assert.deepEqual(opened, requests);
+  context.myGamesDialog.open = true; f.render(true); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, requests);
+  assert.equal(context.$('#privateChallengesButton').hidden, true);
   context.myGamesDialog.open = false; listeners.close(); await new Promise(resolve => setImmediate(resolve));
   assert.equal(context.$('#privateChallengesButton').hidden, false);
-  assert.equal(generations.length, 2); assert.ok(generations[1] > generations[0]);
+  assert.deepEqual(opened, [...requests, ...requests]);
+  assert.ok(generations[requests.length] > generations[0]);
+  context.myGamesDialog.open = true; f.render(false);
+  context.myGamesDialog.open = false; listeners.close(); await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(opened, [...requests, ...requests]);
 });
 test('a retired Home capability response cannot reshow Private challenges after sign-out', async t => {
   const f = accountFixture(t); await f.ready(); const context = f.context; let finish, active = true;

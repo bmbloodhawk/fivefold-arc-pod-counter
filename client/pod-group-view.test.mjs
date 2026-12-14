@@ -517,8 +517,11 @@ test('Discussions selected reply mounts the validated initial window once and pr
   const parent = { ...viewEntry('a', 'Canonical parent'), id: 'post_' + 'a'.repeat(64), kind: 'post' };
   const reply = { ...viewEntry('b', 'Exact selected reply'), id: 'comment_' + 'b'.repeat(64), kind: 'comment', parentId: parent.id };
   const f = viewFixture([parent]); f.handle.comments = () => assert.fail('Selected window refetched its initial reply page');
+  const subscriptions = [];
+  f.handle.subscribe = scope => { subscriptions.push(scope); return { close() {} }; };
   const mounted = f.mount({ discussions: true, selectedReply: { parentId: parent.id, selectedReplyId: reply.id, entries: [reply], nextCursor: null, parentRemoved: false } });
   await mounted.ready;
+  assert.deepEqual(subscriptions, [{ parentId: parent.id }]);
   const panel = f.root.querySelector('.pod-replies'); assert.equal(panel.hidden, false);
   assert.match(panel.textContent, /Selected reply/); assert.match(panel.textContent, /Exact selected reply/);
   assert.equal(f.document.activeElement.dataset.replyId, reply.id); assert.equal(mounted.hasDrafts(), false);
@@ -835,6 +838,28 @@ test('the focused Replies toggle stays with its parent when a removal arrives du
   assert.match(f.root.textContent, /Post removed/);
   assert.equal(f.document.activeElement === toggle, true);
   assert.equal(toggle.closest('article').dataset.entryId, parent.id);
+  mounted.close();
+});
+
+test('Discussions keeps the selected live thread when another thread collapses', async () => {
+  const a = viewEntry('a', 'First'), b = viewEntry('b', 'Second'), f = viewFixture([a, b]), streams = [];
+  f.handle.comments = async parentId => ({ data: { parentId, entries: [], nextCursor: null } });
+  f.handle.subscribe = (scope, hooks) => {
+    const stream = { scope, hooks, closed: false };
+    streams.push(stream); return { close() { stream.closed = true; } };
+  };
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  const toggle = row => viewButton(f.root.querySelectorAll('article').find(el => el.dataset.entryId === row.id), 'Replies');
+  toggle(a).click(); await settleView();
+  toggle(b).click(); await settleView();
+  toggle(a).click(); await settleView();
+  assert.deepEqual(streams.map(s => s.scope), [{}, { parentId: a.id }, { parentId: b.id }]);
+  assert.deepEqual(streams.map(s => s.closed), [true, true, false]);
+  streams[2].hooks.onEntry({ ...viewEntry('c', 'Still receiving'), id: 'comment_' + 'c'.repeat(64), kind: 'comment', parentId: b.id });
+  assert.match(f.root.textContent, /Still receiving/);
+  toggle(b).click(); await settleView();
+  assert.equal(streams[2].closed, true);
+  assert.deepEqual(streams.slice(3).map(s => s.scope), [{}]);
   mounted.close();
 });
 

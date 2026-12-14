@@ -35,9 +35,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=11';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=8';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=46';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=47';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=30';
-import { mountPodGroupView } from './pod-group-view.mjs?v=54';
+import { mountPodGroupView } from './pod-group-view.mjs?v=55';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=5';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=3';
@@ -2129,11 +2129,13 @@ function renderHomeAccount(signedIn) {
   myGamesButton.disabled = !signedIn;
   myDecksButton.disabled = !signedIn;
   signInButton.hidden = signedIn;
-  refreshPrivateChallengeEntry(signedIn);
-  refreshNearbyEntry(signedIn);
-  refreshPlayingNowEntry(signedIn);
-  refreshComePlayBrowseEntry(signedIn);
-  refreshIntroductionEntry(signedIn);
+  // Closing Profile retires the current account view and refreshes these controls.
+  const showEntries = signedIn && !myGamesDialog.open;
+  refreshPrivateChallengeEntry(showEntries);
+  refreshNearbyEntry(showEntries);
+  refreshPlayingNowEntry(showEntries);
+  refreshComePlayBrowseEntry(showEntries);
+  refreshIntroductionEntry(showEntries);
 }
 function refreshIntroductionEntry(signedIn) {
   if (pendingIntroductionLink && (typeof pendingIntroductionLink !== 'string' || pendingIntroductionLink.startsWith('come_play_'))) openPendingIntroduction();
