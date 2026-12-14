@@ -561,6 +561,48 @@ async function mounted(t, f, overrides = {}, omitManifest = false, requestOnly =
   return { call, verifications: () => verifications };
 }
 
+test('Nearby participants can open one saved request after storage reorders the role hashes', async t => {
+  const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests';
+  const profile = await f.profiles.read(f.accounts.bob);
+  const body = { ...input, target: { ...input.target, listingId: profile.listingId, publicationRevision: profile.revision } };
+  const sent = await app.call(base + '/send', { body });
+  assert.equal(sent.status, 200);
+  const { id } = sent.data.data.request, path = nearbyRequestPath(id);
+  // A JSON object can be returned recipient-first even though sender was
+  // serialized first when the original intent was committed.
+  await f.store.update(path, row => ({ ...row, fingerprints: {
+    recipient: row.fingerprints.recipient, sender: row.fingerprints.sender,
+  } }));
+  assert.deepEqual(Object.keys(f.db.read(path).fingerprints), ['recipient', 'sender']);
+  const before = f.db.calls.length;
+  for (const subject of ['alice', 'bob', 'carol', 'dave']) {
+    const list = await app.call(base + '/pending', { subject, body: { limit: 8, cursor: null } });
+    assert.equal(list.status, 200, list.text);
+    const actor = subject === 'alice' || subject === 'bob';
+    assert.deepEqual(list.data.data.requests.map(row => row.id), actor ? [id] : []);
+    if (!actor) continue;
+    const opened = await app.call(base + '/open', { subject, body: { id } });
+    assert.equal(opened.status, 200);
+    assert.equal(opened.data.data.request.initial.text, input.text);
+    assert.equal(opened.data.data.request.plan, null);
+  }
+  assert.ok(f.db.calls.slice(before).every(call => call.method === 'GET'));
+});
+
+test('a reordered Nearby record still rejects a changed fingerprint after sender erasure', async t => {
+  const f = await fixture(t), original = point();
+  await f.requests.commit(original.id, await f.requests.prepareSend(original));
+  await f.requests.erase(nearbyRequestReferences(original)[0]);
+  const row = f.db.read(nearbyRequestPath(original.id));
+  row.fingerprints = { recipient: row.fingerprints.recipient, sender: row.fingerprints.sender };
+  const survivor = decodeNearbyRequest(row);
+  assert.equal(survivor.actors.sender, null);
+  assert.equal(survivor.initial, null);
+  assert.deepEqual(Object.keys(survivor.fingerprints), ['sender', 'recipient']);
+  row.fingerprints.sender = '0'.repeat(64);
+  assert.throws(() => decodeNearbyRequest(row), { code: 'NEARBY_REQUEST_STORAGE' });
+});
+
 test('mounted request capability, preview, send, pending, accept, reply, decline and block form a complete private path', async t => {
   const f = await appFixture(t), app = await mounted(t, f), base = '/api/community/nearby/requests';
   assert.equal((await app.call(base + '/capability')).status, 200);

@@ -108,8 +108,11 @@ export function decodeNearbyRequest(raw) {
       || !exact(raw.fingerprints, ['sender', 'recipient']) || !Object.values(raw.fingerprints).every(hash)
       || !keys(raw.actors, ['sender', 'recipient'], []) || !keys(raw.labels, ['sender', 'recipient'], []) || !['arrange', 'planned'].includes(raw.mode)
       || typeof raw.planRetired !== 'boolean' || !time(raw.createdAt)) throw bad();
+    // Rebuild the writer's key order before hashing. JSON storage may
+    // reorder the pair, and either original actor may since have been erased.
+    const fingerprints = { sender: raw.fingerprints.sender, recipient: raw.fingerprints.recipient };
     const actors = { sender: raw.actors.sender == null ? null : captureNearbyRequestActor(raw.actors.sender), recipient: raw.actors.recipient == null ? null : captureNearbyRequestActor(raw.actors.recipient) };
-    if (Object.entries(actors).some(([role, actor]) => actor && digest(actor) !== raw.fingerprints[role])
+    if (Object.entries(actors).some(([role, actor]) => actor && digest(actor) !== fingerprints[role])
       || actors.sender && nearbyRequestIdFor(actors.sender.accountId, raw.requestId) !== raw.id
       || actors.sender && actors.recipient && actors.sender.accountId === actors.recipient.accountId
       || (raw.state === 'active' ? !actors.sender || !actors.recipient || !['pending', 'accepted', 'declined'].includes(raw.status)
@@ -123,14 +126,14 @@ export function decodeNearbyRequest(raw) {
     const plan = raw.plan == null ? null : captureNearbyPlan(raw.plan), planFingerprint = raw.planFingerprint ?? null;
     if (raw.mode === 'arrange' && (plan || planFingerprint !== null || raw.planRetired) || raw.mode === 'planned' && (!hash(planFingerprint)
       || !raw.planRetired && !plan || plan && digest(plan) !== planFingerprint) || plan && raw.planRetired) throw bad();
-    if (raw.intentDigest !== digest({ id: raw.id, sendDigest: raw.sendDigest, fingerprints: raw.fingerprints, planFingerprint })) throw bad();
+    if (raw.intentDigest !== digest({ id: raw.id, sendDigest: raw.sendDigest, fingerprints, planFingerprint })) throw bad();
     const target = raw.target == null ? null : captureNearbyTarget(raw.target);
     const initial = raw.initial == null ? null : exact(raw.initial, ['text']) ? { text: captureGroupText(raw.initial.text) } : null;
     if (Boolean(actors.sender) !== Boolean(initial) || raw.initial != null && !initial || raw.state === 'active' && !target) throw bad();
     const decisions = {}, ids = new Set(), applied = new Set();
     if (!keys(raw.decisions ?? {}, ['accept', 'decline'], [])) throw bad();
     for (const operation of ['accept', 'decline']) if (raw.decisions?.[operation]) {
-      if (!actors.recipient) throw bad(); decisions[operation] = captureReceipt(raw.decisions[operation], 'recipient', raw.fingerprints);
+      if (!actors.recipient) throw bad(); decisions[operation] = captureReceipt(raw.decisions[operation], 'recipient', fingerprints);
       const receipt = decisions[operation];
       if (receipt.appliedRevision > raw.revision || ids.has(receipt.operationId) || applied.has(receipt.appliedRevision)
         || receipt.bodyDigest !== digest({ operation, expectedRevision: receipt.appliedRevision - 1, operationId: receipt.operationId })) throw bad();
@@ -140,7 +143,7 @@ export function decodeNearbyRequest(raw) {
     const replies = (raw.replies ?? []).map(value => {
       if (!exact(value, ['role', 'operationId', 'bodyDigest', 'fingerprint', 'appliedRevision', 'createdAt', 'text']) || !['sender', 'recipient'].includes(value.role)
         || !actors[value.role] || !time(value.createdAt)) throw bad();
-      const receipt = captureReceipt(Object.fromEntries(['operationId', 'bodyDigest', 'fingerprint', 'appliedRevision'].map(key => [key, value[key]])), value.role, raw.fingerprints);
+      const receipt = captureReceipt(Object.fromEntries(['operationId', 'bodyDigest', 'fingerprint', 'appliedRevision'].map(key => [key, value[key]])), value.role, fingerprints);
       const text = captureGroupText(value.text);
       if (receipt.appliedRevision > raw.revision || ids.has(receipt.operationId) || applied.has(receipt.appliedRevision)
         || receipt.bodyDigest !== digest({ operation: 'reply', expectedRevision: receipt.appliedRevision - 1, operationId: receipt.operationId, text })) throw bad();
@@ -154,8 +157,8 @@ export function decodeNearbyRequest(raw) {
     if (raw.state === 'active' && (raw.status === 'pending' && (replies.length || decisions.accept || decisions.decline)
       || raw.status === 'accepted' && (!decisions.accept || decisions.decline)
       || raw.status === 'declined' && !decisions.decline || replies.length && !decisions.accept)) throw bad();
-    return { ...Object.fromEntries(fields.filter(key => !nullable.includes(key) && !['actors', 'labels'].includes(key)).map(key => [key, structuredClone(raw[key])])),
-      actors, labels, planFingerprint, target, plan, initial, replies, decisions };
+    return { ...Object.fromEntries(fields.filter(key => !nullable.includes(key) && !['actors', 'labels', 'fingerprints'].includes(key)).map(key => [key, structuredClone(raw[key])])),
+      actors, labels, fingerprints, planFingerprint, target, plan, initial, replies, decisions };
   } catch { throw bad(); }
 }
 export function captureNearbyRequestReference(value) {
