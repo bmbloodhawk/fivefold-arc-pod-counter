@@ -295,7 +295,9 @@ export class PodGroupStore {
     return found;
   }
   async #stillOpen(scope, key) {
-    if ((await this.#open(scope)).key !== key) throw corrupt();
+    const current = await this.#open(scope);
+    if (current.key !== key) throw corrupt();
+    return current;
   }
   async #index(scope, key) {
     const id = idFor(scope), path = `${indexRoot(scope.podId, scope.parentId)}/${key}.json`;
@@ -753,13 +755,15 @@ export class PodGroupStore {
     }, value => record(value, scope.podId, found.key));
     const saved = record(raw, scope.podId, found.key);
     if (saved.state !== 'published' || saved.revision !== expectedRevision) throw corrupt();
-    if (scope.kind === 'post') await this.#change(locatorPath(scope), current => {
+    if (scope.kind === 'post' && !found.published) await this.#change(locatorPath(scope), current => {
       const row = placement(current, idFor(scope));
       if (row.state !== 'open') throw erased();
       if (row.key !== found.key) throw corrupt();
-      return { ...row, published: true };
+      return row.published ? current : { ...row, published: true };
     }, value => placement(value, idFor(scope)));
-    await this.#stillOpen(scope, found.key); return view(saved);
+    const latest = await this.#stillOpen(scope, found.key);
+    if (scope.kind === 'post' && !latest.published) throw corrupt();
+    return view(saved);
   }
   async readMeetupAnnouncement(podId, planId) {
     const found = await this.#resolvePublished(podId, planId);

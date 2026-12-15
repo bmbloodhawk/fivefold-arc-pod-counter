@@ -214,6 +214,76 @@ async function native(t, options) {
     left: new PodGroupStore({ store: leftStore, now: () => 1000 }), right: new PodGroupStore({ store: rightStore, now: () => 2000 }) };
 }
 
+test('native published post retry recovers a lost acknowledgement without another write', async t => {
+  const f = await native(t), post = scope();
+  const staged = await f.left.stage(post, { text: 'Publish once' });
+  const update = f.leftStore.update.bind(f.leftStore);
+  f.leftStore.update = async (...args) => {
+    const row = await update(...args);
+    if (args[0] === locator(post) && row.published) throw new Error('Lost final acknowledgement');
+    return row;
+  };
+  await assert.rejects(f.left.publish(post, 1), { code: 'GROUP_CONTENT_STORAGE' });
+  assert.equal(f.database.read(locator(post)).published, true);
+  const start = f.database.calls.length;
+  const saved = await f.right.publish(post, 1);
+  assert.equal(saved.id, staged.id);
+  assert.equal(saved.content.text, 'Publish once');
+  const retry = f.database.calls.slice(start);
+  assert.deepEqual(retry.filter(row => row.method !== 'GET'), []);
+  assert.equal(retry.filter(row => row.path === '/' + locator(post)).length, 2);
+});
+
+test('native published post retry preserves the concurrent winner and its pending reply admission', async t => {
+  const f = await native(t), post = scope(), path = locator(post);
+  const parent = await f.left.stage(post, { text: 'Shared post' });
+  const child = scope('comment', 'concurrent_reply', { parentId: parent.id, ownerId: 'acct_bob' });
+  const left = f.leftStore.update.bind(f.leftStore), right = f.rightStore.update.bind(f.rightStore);
+  let start;
+  f.leftStore.update = async (...args) => {
+    if (args[0] === path && start === undefined) {
+      await f.right.publish(post, 1);
+      await f.right.stage(child, { text: 'Saved once' });
+      f.rightStore.update = async (...call) => {
+        const row = await right(...call);
+        if (call[0] === path && row.admission) throw new Error('Lost reply acknowledgement');
+        return row;
+      };
+      await assert.rejects(f.right.publish(child, 1), { code: 'GROUP_CONTENT_STORAGE' });
+      start = f.database.calls.length;
+    }
+    return left(...args);
+  };
+  assert.equal((await f.left.publish(post, 1)).id, parent.id);
+  assert.ok(start);
+  assert.equal(f.database.read(path).admission.id, groupIdForScope(child));
+  assert.ok(f.database.calls.slice(start).every(row => row.method === 'GET'));
+  assert.equal((await f.left.publish(child, 1)).content.text, 'Saved once');
+  assert.equal(f.database.read(path).admission, false);
+});
+
+test('native published post retry still checks removal and publication after reading the body', async t => {
+  for (const action of ['remove', 'unpublish']) {
+    const f = await native(t), post = scope();
+    await f.left.stage(post, { text: 'PRIVATE' });
+    await f.left.publish(post, 1);
+    const update = f.rightStore.update.bind(f.rightStore);
+    let changed = false;
+    f.rightStore.update = async (...args) => {
+      const row = await update(...args);
+      if (!changed && row?.state === 'published') {
+        changed = true;
+        if (action === 'remove') await f.left.erase(post);
+        else await f.leftStore.update(locator(post), old => ({ ...old, published: false }));
+      }
+      return row;
+    };
+    await assert.rejects(f.right.publish(post, 1), { code: action === 'remove' ? 'GROUP_CONTENT_ERASED' : 'GROUP_CONTENT_STORAGE' });
+    assert.ok(changed);
+    assert.equal(await f.left.readPublished(post), null);
+  }
+});
+
 for (const held of ['certificate', 'state']) for (const certified of [false, true])
 test(`legacy observation overlaps metadata but waits for ${held} and the last locator (reply ${certified})`, { timeout: 10000 }, async t => {
   const f = await native(t), root = scope('message', 'overlap_legacy_root');
