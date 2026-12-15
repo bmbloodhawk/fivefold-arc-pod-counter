@@ -850,7 +850,10 @@ test('Owned Game story HTTP uses canonical post copies and gated entry preserves
     exported.push(...page.data.data.entries); cursor = page.data.data.nextCursor; } while (cursor);
   assert.deepEqual(exported.find(entry => entry.id === posted.data.data.entry.id).story, posted.data.data.entry.story); assert.doesNotMatch(JSON.stringify(exported), /game_storyown|selection|PRIVATE/);
   const reply = await request(feed + '/posts/' + posted.data.data.entry.id + '/comments', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId: 'story_plain_reply', content: { text: 'Independent reply' } } }); assert.equal(reply.status, 201);
-  const notices = await request('/api/community/updates/list', { method: 'POST', input: { targetAccountId: f.alice } }), noticeId = notices.data.data.items[0].id;
+  await waitForReplyDelivery(f, reply);
+  const notices = await request('/api/community/updates/list', { method: 'POST', input: { targetAccountId: f.alice } });
+  assert.deepEqual(notices.data.data.items.map(item => item.replyId), [reply.data.data.entry.id]);
+  const noticeId = notices.data.data.items[0].id;
   const legacyOpen = await raw('/api/community/updates/open', { method: 'POST', input: { targetAccountId: f.alice, noticeId } }); assert.equal(legacyOpen.status, 200); assert.equal(legacyOpen.data.data.root.story, undefined);
   const currentOpen = await request('/api/community/updates/open', { method: 'POST', input: { targetAccountId: f.alice, noticeId } }); assert.deepEqual(currentOpen.data.data.root.story, posted.data.data.entry.story);
   assert.equal((await gated(feed + '/posts/' + posted.data.data.entry.id, { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
