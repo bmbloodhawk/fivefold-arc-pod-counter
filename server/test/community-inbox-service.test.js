@@ -265,6 +265,26 @@ test('notice activation marks the owned notice before deriving a fixed-A canonic
   await assert.rejects(service.openNotice('alice', f.a, { noticeId: missingId }), { code: 'INBOX_NOTICE_UNAVAILABLE' });
 });
 
+test('activation resolves the source only from a single confirmed read result', async () => {
+  const f = await fixture(), saved = await f.inbox.append(f.a, event(1));
+  const { CommunityInboxService } = await import('../src/community-inbox-service.js');
+  let opened = 0;
+  const service = new CommunityInboxService({ accountHistory: f.history, inbox: f.inbox, groups: {
+    selectedReply: async () => { opened++; return saved.replyId; },
+  } });
+  const open = () => service.openNotice('alice', f.a, { noticeId: saved.id });
+  for (let visit = 1; visit <= 2; visit++) {
+    const start = f.store.calls.length;
+    assert.equal(await open(), saved.replyId);
+    assert.equal(opened, visit);
+    assert.equal(f.store.calls.slice(start).filter(([, path]) => path.includes('/rows/')).length, 1);
+  }
+  // A withdrawal observed by the final recipient check invalidates the target.
+  f.inbox.markRead = async () => null;
+  await assert.rejects(open(), { code: 'INBOX_NOTICE_UNAVAILABLE' });
+  assert.equal(opened, 2);
+});
+
 test('notice activation preserves a confirmed read when source content is unavailable', async () => {
   const f = await fixture(), saved = await f.inbox.append(f.a, event(1));
   const { CommunityInboxService } = await import('../src/community-inbox-service.js');

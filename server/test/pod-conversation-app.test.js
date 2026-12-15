@@ -13,6 +13,7 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { groupIdForScope } from '../src/pod-group-store.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 import { CommunityInboxStore } from '../src/community-inbox-store.js';
+import { replyWorkId, replyWorkPath } from '../src/community-reply-state.js';
 import { AccountDeletion } from '../src/account-deletion.js';
 import { createPodGroupRequest } from '../../client/pod-group-request.mjs';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
@@ -116,6 +117,22 @@ const accountDigest = value => createHash('sha256').update(value).digest('hex');
 const inboxRoot = account => 'community-inbox-v1/recipient_' + accountDigest(account);
 const deletionJournal = subject => 'account-history/deletions/' + accountDigest(subject) + '.json';
 
+async function until(observe) {
+  const deadline = Date.now() + 14000;
+  let result;
+  do {
+    result = await observe();
+    if (result) return result;
+    await new Promise(resolve => setTimeout(resolve, 125));
+  } while (Date.now() < deadline);
+  assert.fail('The synthetic delivery did not finish in the fixture window');
+}
+
+function waitForReplyDelivery(f, response, podId = f.pod) {
+  const path = replyWorkPath(replyWorkId({ podId, replyId: response.data.data.entry.id }));
+  return until(async () => (await f.competitionStore.read(path))?.state === 'closed');
+}
+
 test('quiet meetup announcement survives a lost inbox write acknowledgement and preserves old Updates clients', { timeout: 45000 }, async t => {
   const f = await fixture(t);
   f.carol = await f.accountHistory.ensureAccount('carol');
@@ -156,16 +173,6 @@ test('quiet meetup announcement survives a lost inbox write acknowledgement and 
   const create = (request, input = createInput) => request(conversation(f.pod, 'entries'), { method: 'POST', input });
   const posted = await create(writer);
   assert.equal(posted.status, 201);
-  async function until(observe) {
-    const deadline = Date.now() + 14000;
-    let result;
-    do {
-      result = await observe();
-      if (result) return result;
-      await new Promise(resolve => setTimeout(resolve, 125));
-    } while (Date.now() < deadline);
-    assert.fail('The synthetic delivery did not finish in the fixture window');
-  }
   await until(() => lostAcknowledgement);
   await writer.close();
   f.ledger.fetch = fetchBefore;
@@ -337,7 +344,7 @@ test('negotiated owned Pod export pages include only the frozen account’s own 
   assert.equal(JSON.stringify(rows).includes(other), false);
 });
 
-test('Natural quiet Updates: actual reply publishes once and creates one owned exact-target item', async t => {
+test('Natural quiet Updates: reply returns while the one owned exact-target item is pending', { timeout: 45000 }, async t => {
   const f = await fixture(t), request = await f.open({ podFeedEnabled: true, communityUpdatesEnabled: true });
   const base = `/api/competitions/pods/${f.pod}/feed`, updates = '/api/community/updates';
   const list = account => request(updates + '/list', { method: 'POST', token: account === f.alice ? 'alice' : 'bob', input: { targetAccountId: account } });
@@ -345,8 +352,24 @@ test('Natural quiet Updates: actual reply publishes once and creates one owned e
   const posted = await request(base + '/posts', { method: 'POST', input: { targetAccountId: f.alice, createRequestId: 'natural_post_0001', content: { text: 'A real parent' } } });
   assert.equal(posted.status, 201); const parentId = posted.data.data.entry.id;
   const input = { targetAccountId: f.bob, createRequestId: 'natural_reply_001', content: { text: 'A real reply' } };
-  const replied = await request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input });
-  assert.equal(replied.status, 201); const replyId = replied.data.data.entry.id;
+  const release = Promise.withResolvers(), original = f.ledger.fetch;
+  let waiting = false, replied;
+  f.ledger.fetch = async (url, body) => {
+    if (body?.method === 'PUT' && new URL(url).pathname.includes(inboxRoot(f.alice) + '/rows/')) {
+      waiting = true;
+      await release.promise;
+    }
+    return original(url, body);
+  };
+  try {
+    const pending = request(base + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input });
+    await until(() => waiting);
+    replied = await pending;
+    assert.equal(replied.status, 201);
+    assert.deepEqual((await list(f.alice)).data.data.items, []);
+  } finally { release.resolve(); f.ledger.fetch = original; }
+  await waitForReplyDelivery(f, replied);
+  const replyId = replied.data.data.entry.id;
   const page = await list(f.alice); assert.equal(page.status, 200); assert.equal(page.data.data.items.length, 1);
   assert.deepEqual(page.data.data.items.map(item => [item.podId, item.postId, item.replyId, item.attention, item.read]), [[f.pod, parentId, replyId, 'quiet', false]]);
   const id = page.data.data.items[0].id;
@@ -389,6 +412,7 @@ test('Pod reply preferences keep existing history and publish a reply whose olde
   });
   const delivered = await reply(f.pod, first);
   assert.equal(delivered.status, 201);
+  await waitForReplyDelivery(f, delivered);
   const original = (await update('list')).data.data.items[0];
   assert.equal(original.replyId, delivered.data.data.entry.id);
   assert.equal((await update('read', { noticeId: original.id })).status, 204);
@@ -424,6 +448,7 @@ test('Pod reply preferences keep existing history and publish a reply whose olde
   assert.equal((await reply(f.pod, first)).status, 201);
   const deliveredOther = await reply(other.id, second);
   assert.equal(deliveredOther.status, 201);
+  await waitForReplyDelivery(f, deliveredOther, other.id);
   assert.equal((await set(true)).status, 204);
 
   const resumed = await reply(f.pod, first, replay);
@@ -432,6 +457,7 @@ test('Pod reply preferences keep existing history and publish a reply whose olde
   assert.deepEqual(await f.competitionStore.read(workPath), { schemaVersion: 1, state: 'closed' });
   const fresh = await reply(f.pod, first);
   assert.equal(fresh.status, 201);
+  await waitForReplyDelivery(f, fresh);
   const rows = (await update('list')).data.data.items;
   assert.deepEqual(rows.map(row => [row.replyId, row.read]).sort(), [[original.replyId, true],
     [deliveredOther.data.data.entry.id, false], [fresh.data.data.entry.id, false]].sort());
@@ -767,7 +793,9 @@ test('Community Updates activation HTTP: only owned notice derives exact canonic
   const reply = await request(feed + '/posts/' + parentId + '/comments', { method: 'POST', token: 'bob', input: { targetAccountId: f.bob, createRequestId: randomUUID(), content: { text: 'Real canonical reply' } } });
   assert.equal(reply.status, 201);
   const inbox = new CommunityInboxStore({ store: f.competitionStore });
-  const notice = await inbox.append(f.alice, { kind: 'pod-reply', podId: f.pod, postId: parentId, replyId: reply.data.data.entry.id, attention: 'quiet' });
+  await waitForReplyDelivery(f, reply);
+  const [notice] = (await inbox.list(f.alice)).items;
+  assert.equal(notice.replyId, reply.data.data.entry.id);
   const path = '/api/community/updates/open';
   assert.equal((await request(path, { method: 'POST', input: { targetAccountId: f.bob, noticeId: notice.id } })).status, 409);
   assert.equal((await request(path, { method: 'POST', input: { targetAccountId: f.alice, noticeId: notice.id, podId: f.pod } })).status, 400);
@@ -1588,6 +1616,7 @@ test('Community Updates pause preserves both exact openers and suppresses new wo
     { targetAccountId: f.bob, createRequestId: id, content: { text: 'A quiet reply' } });
   const oldReply = await reply(on, randomUUID());
   assert.equal(oldReply.status, 201);
+  await waitForReplyDelivery(f, oldReply);
   const createPlan = async title => {
     const saved = await post(on, conversation(f.pod, 'entries'), 'alice', {
       targetAccountId: f.alice, createRequestId: randomUUID(), kind: 'meetup',
@@ -1618,7 +1647,7 @@ test('Community Updates pause preserves both exact openers and suppresses new wo
   const earned = await reply(on, randomUUID());
   assert.equal(earned.status, 201);
   assert.equal((await change(on, pendingPlan, 'alice', 'invite', 1, randomUUID(), memberId)).status, 200);
-  assert.ok(interruptedWrites >= 2);
+  await until(() => interruptedWrites >= 2);
   assert.deepEqual((await update(on, 'list', 'alice')).data.data.items, [replyNotice]);
   assert.deepEqual((await update(on, 'list', 'bob')).data.data.items, [inviteNotice]);
   await on.close();

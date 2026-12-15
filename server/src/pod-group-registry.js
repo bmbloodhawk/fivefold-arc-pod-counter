@@ -1265,13 +1265,15 @@ export class PodGroupRegistry {
       });
       if (!exact(observed, ['admitted']) || typeof observed.admitted !== 'boolean') throw corrupt();
     }
-    await this.register(value);
+    // #withBoth checks both registrations immediately after enrollment and
+    // again after staging, including on failure.
+    await this.#enrollRoots(value);
     return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention));
   }
   async stageStory(input, content, selection, resolve) {
     const { scope: value, content: body } = captureGroupStage(input, content), selected = captureStoryIntent(selection);
     if (value.kind !== 'post' || selectedStorySource(selected) && typeof resolve !== 'function') throw invalid();
-    await this.register(value); return this.#withBoth(value, () => this.#point.stageStory(value, body, selected, resolve));
+    await this.#enrollRoots(value); return this.#withBoth(value, () => this.#point.stageStory(value, body, selected, resolve));
   }
   async prepareReplyDelivery(input, expiresAt) { const value = scope(input); return this.#withBoth(value, () => this.#point.prepareReplyDelivery(value, expiresAt)); }
   async cancelReplyDelivery(input, workId, abort = false) { const value = scope(input); return this.#withBoth(value, () => this.#point.cancelReplyDelivery(value, workId, abort)); }

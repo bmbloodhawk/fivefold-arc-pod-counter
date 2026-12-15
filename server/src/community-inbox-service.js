@@ -142,10 +142,10 @@ export class CommunityInboxService {
       throw unavailable();
     }
   }
-  async markRead(subject, target, input, { includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
+  async markRead(subject, target, input, { includeInvitations = false, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false } = {}) {
     const id = captureNotice(input);
     await this.#authority.run(subject, target, { capture: false }, async owner => {
-      try { await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges, includeMentions); }
+      try { await this.#inbox.markRead(owner, id, { includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions }); }
       catch (cause) { throw sourceFailure(cause); }
     });
     // A confirmed mark or missing owned item has the same no-content ACK.
@@ -162,13 +162,12 @@ export class CommunityInboxService {
     if (!this.#groups) throw unavailable();
     const completed = await this.#authority.run(subject, target, { capture: false }, async owner => {
       try {
-        const notice = await this.#inbox.get(owner, id);
-        if (!notice || notice.kind === 'pod-invitation' && (!includeInvitations || !this.#invitations)
-          || notice.kind === 'pod-meetup-announcement' && !includeAnnouncements
-          || notice.kind === 'pod-friendly-challenge' && (!includeFriendlyChallenges || !this.#friendlyChallenges)
-          || notice.kind === 'pod-mention' && !includeMentions) return null;
-        await this.#inbox.markRead(owner, id, includeAnnouncements, includeFriendlyChallenges, includeMentions);
-        return notice;
+        // Use only the row confirmed by the final recipient check. A notice
+        // withdrawn during the read must not supply a stale target.
+        return await this.#inbox.markRead(owner, id, {
+          includeInvitations: includeInvitations && Boolean(this.#invitations), includeAnnouncements,
+          includeFriendlyChallenges: includeFriendlyChallenges && Boolean(this.#friendlyChallenges), includeMentions,
+        });
       } catch (cause) { throw sourceFailure(cause); }
     });
     if (completed.data === null) throw error('INBOX_NOTICE_UNAVAILABLE', 404, 'That reply is unavailable.');

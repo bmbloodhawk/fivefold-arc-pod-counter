@@ -46,6 +46,20 @@ test('actual stage enrolls both exact tuple references before any point write an
   assert.ok(!JSON.stringify([...memory.values].filter(([path]) => path.startsWith('pod-group-registry-v1/'))).includes('PRIVATE_TEXT'));
 });
 
+test('stage checks both roots once between completed enrollment and the first point write', async () => {
+  const memory = new MemoryStore(), registry = await make(memory);
+  await registry.stage(scope(), { text: 'A message' });
+  const firstPoint = memory.calls.findIndex(([, path]) => path.startsWith('pod-group-v1/'));
+  assert.ok(firstPoint > 0);
+  const before = memory.calls.slice(0, firstPoint);
+  const lastEnrollment = before.findLastIndex(([method]) => method === 'update');
+  // After the Pod bucket is saved, a final author bucket check is needed even
+  // though author enrollment was checked earlier. A second copy adds no proof.
+  const checks = before.slice(lastEnrollment + 1).filter(([method, path]) =>
+    method === 'read' && path.includes('/author_') && path.includes('/buckets/'));
+  assert.equal(checks.length, 1);
+});
+
 test('partial two-index registration has no body and exact retry completes the same known tuple', async () => {
   const memory = new MemoryStore(), registry = await make(memory), target = scope();
   const update = memory.update.bind(memory); let fail = true;

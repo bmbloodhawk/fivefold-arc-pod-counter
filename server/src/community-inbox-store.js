@@ -534,7 +534,7 @@ export class CommunityInboxStore {
       await this.#change(rowPath(key, id, slot), raw => {
         if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'closed') throw closed();
         return raw === null ? { schemaVersion: 1, state: 'active', id, kind: 'pod-reply', podId: slot.podId, postId: slot.postId, replyId: slot.replyId,
-          createdAt: slot.createdAt, attention: 'quiet', read: false } : row(raw, key, id, slot);
+          createdAt: slot.createdAt, attention: 'quiet', read: false } : raw;
       }, raw => row(raw, key, id, slot));
     });
   }
@@ -547,7 +547,7 @@ export class CommunityInboxStore {
     if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key) || !noticeId(id)) throw invalid();
     const saved = await this.#run(key, () => this.#change(headPath(key), raw => {
       const current = head(raw); if (current && current.state !== 'active') throw closed();
-      const slot = this.#deliverySlot(key, current, id, workId, digest); if (slot.phase === 'visible') return current;
+      const slot = this.#deliverySlot(key, current, id, workId, digest); if (slot.phase === 'visible') return raw;
       const prefs = current.preferences ?? defaults(), witness = slot.admission;
       const pod = prefs.pods[slot.podId];
       const allowed = prefs.mode === 'quiet' && prefs.ownPostReplies && !pod?.muted && allowsPodReply(pod, slot.createdAt)
@@ -716,12 +716,20 @@ export class CommunityInboxStore {
       }, raw => row(raw, key, id, registered));
     }, (saved, current) => this.#registered(saved, key, current, true));
   }
-  async #notice(accountId, id, mark, includeAnnouncements = true, includeFriendlyChallenges = true, includeMentions = true) {
+  async #notice(accountId, id, mark, { includeInvitations = true, includeAnnouncements = true, includeFriendlyChallenges = true, includeMentions = true } = {}) {
     const key = recipient(accountId);
     if (!noticeId(id)) throw invalid();
+    const supported = (kind, slot) => {
+      if (!slot) return false;
+      if (kind === 'pod-reply') return !quietPhase(slot) && (!slot.phase || slot.phase === 'visible');
+      if (kind === 'pod-invitation') return includeInvitations && slot.invitationPhase === 'visible';
+      if (kind === 'pod-meetup-announcement') return includeAnnouncements && slot.announcementPhase === 'visible';
+      if (kind === 'pod-friendly-challenge') return includeFriendlyChallenges && slot.challengePhase === 'visible';
+      return kind === 'pod-mention' && includeMentions && slot.mentionPhase === 'visible';
+    };
     return this.#run(key, async before => {
       const registered = before?.notices[id];
-      if (!registered || registered.announcementPhase && !includeAnnouncements || registered.challengePhase && !includeFriendlyChallenges
+      if (!registered || registered.invitationPhase && !includeInvitations || registered.announcementPhase && !includeAnnouncements || registered.challengePhase && !includeFriendlyChallenges
         || registered.mentionPhase && !includeMentions
         || quietPhase(registered) && quietPhase(registered) !== 'visible' || registered.phase !== undefined && registered.phase !== 'visible'
         || podQuietPhase(registered) && before.retiredAnnouncementPods?.[hash(registered.podId)]) return null;
@@ -730,27 +738,30 @@ export class CommunityInboxStore {
         return this.#change(path, raw => {
           if (raw === null) return null;
           if (exact(raw, ['schemaVersion', 'state']) && raw.schemaVersion === 1 && raw.state === 'closed') throw closed();
-          return { ...row(raw, key, id, registered), read: true };
+          const saved = row(raw, key, id, registered);
+          // Legacy registrations may lack a kind. Check the actual row on
+          // every conditional retry, and leave existing read markers alone.
+          if (!supported(saved.kind, registered) || saved.read || registered.readAll) return raw;
+          return { ...saved, read: true };
         }, raw => raw === null ? null : row(raw, key, id, registered));
       }
       const raw = await io(() => this.store.read(path));
       return raw === null ? null : row(raw, key, id, registered);
-    }, (saved, current) => saved === null || ['pod-friendly-challenge', 'pod-mention'].includes(saved.kind)
-      && current.notices[saved.id]?.[podQuietFields[saved.kind]] !== 'visible' ? null : this.#registered(saved, key, current, true));
+    }, (saved, current) => saved && supported(saved.kind, current?.notices[id]) ? this.#registered(saved, key, current, true) : null);
   }
   async get(accountId, id) { return this.#notice(accountId, id, false); }
-  async markRead(accountId, id, includeAnnouncements = true, includeFriendlyChallenges = false, includeMentions = false) {
-    return this.#notice(accountId, id, true, includeAnnouncements, includeFriendlyChallenges, includeMentions);
+  async markRead(accountId, id, { includeInvitations = true, includeAnnouncements = true, includeFriendlyChallenges = false, includeMentions = false } = {}) {
+    return this.#notice(accountId, id, true, { includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions });
   }
   async markAllRead(accountId, includeInvitations = true, includeAnnouncements = false, includeFriendlyChallenges = false, includeMentions = false) {
     const key = recipient(accountId);
     await this.#run(key, async before => {
       if (!before) return;
-      const eligible = new Map(Object.entries(before.notices).filter(([, slot]) => slot.phase === 'visible'
+      const eligible = new Map(Object.entries(before.notices).filter(([, slot]) => !slot.readAll && (slot.phase === 'visible'
         || includeInvitations && slot.invitationPhase === 'visible'
         || (includeAnnouncements && slot.announcementPhase === 'visible' || includeFriendlyChallenges && slot.challengePhase === 'visible'
           || includeMentions && slot.mentionPhase === 'visible')
-          && !before.retiredAnnouncementPods?.[hash(slot.podId)]));
+          && !before.retiredAnnouncementPods?.[hash(slot.podId)])));
       const legacy = Object.entries(before.notices).filter(([, slot]) => slot.phase === undefined && !quietPhase(slot) && !slot.readAll);
       // Existing fixture/app rows have no publication phase. Validate their
       // exact leaves in bounded batches; a bare registration is not an item.
@@ -758,7 +769,7 @@ export class CommunityInboxStore {
         const batch = await io(() => Promise.all(legacy.slice(start, start + 20).map(async ([id, slot]) => {
           const raw = await this.store.read(rowPath(key, id, slot));
           if (raw === null) return null;
-          row(raw, key, id, slot); return [id, slot];
+          return row(raw, key, id, slot).kind === 'pod-reply' ? [id, slot] : null;
         })));
         for (const value of batch) if (value) eligible.set(...value);
       }
@@ -766,14 +777,17 @@ export class CommunityInboxStore {
       await this.#change(headPath(key), raw => {
         const current = head(raw); if (!current || current.state !== 'active') throw closed();
         const notices = { ...current.notices };
+        let changed = false;
         // Capture once outside this provider-retried callback. Neither a retry
         // nor an equal/older source timestamp can expand this action's set.
         for (const [id, captured] of eligible) {
           const slot = notices[id]; if (!slot || slot.phase === 'cancelled' || podQuietPhase(slot) && current.retiredAnnouncementPods?.[hash(slot.podId)]) continue;
           if (!isDeepStrictEqual(registrationData(slot), registrationData(captured))) throw corrupt();
+          if (slot.readAll) continue;
           notices[id] = { ...slot, readAll: true };
+          changed = true;
         }
-        return { ...current, notices };
+        return changed ? { ...current, notices } : raw;
       }, head);
     });
   }

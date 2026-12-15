@@ -262,8 +262,14 @@ async function deliveryFixture() {
   const delivery = new CommunityReplyDelivery({ invitationBlocks: new MeetupInvitationBlocks(f.accountHistory.store), registry: f.registry, inbox, accountHistory: f.accountHistory, competitions: f.competitions, now: () => 1000 });
   const service = new PodGroupService({ accountHistory: f.accountHistory, competitions: f.competitions, registry: f.registry, replyDelivery: delivery });
   const parent = (await service.createFeed('alice', f.accounts.alice, { podId: f.pod.id, kind: 'post', createRequestId: 'delivery_parent_01', content: { text: 'Parent' } })).data.entry;
-  const reply = (request = 'delivery_reply_01', who = 'bob') => service.createFeed(who, f.accounts[who], { podId: f.pod.id, kind: 'comment', parentId: parent.id, createRequestId: request, content: { text: 'Actual reply' } });
-  return { ...f, inbox, delivery, service, parent, reply };
+  const submit = (request = 'delivery_reply_01', who = 'bob') => service.createFeed(who, f.accounts[who], { podId: f.pod.id, kind: 'comment', parentId: parent.id, createRequestId: request, content: { text: 'Actual reply' } });
+  // Tests inspecting delivery outcomes must wait for the actual attempt, even
+  // when a deliberately failed attempt leaves the job for a later sweep.
+  const attempts = [], resume = delivery.resume.bind(delivery);
+  delivery.resume = id => { const pending = resume(id); attempts.push(pending); return pending; };
+  const settle = () => Promise.allSettled(attempts);
+  const reply = async (...args) => { const saved = await submit(...args); await settle(); return saved; };
+  return { ...f, inbox, delivery, service, parent, reply, submit, settle, attempts };
 }
 
 for (const phase of ['prepareReplyDelivery', 'publish']) {
@@ -281,33 +287,106 @@ for (const phase of ['prepareReplyDelivery', 'publish']) {
   });
 }
 
-test('quiet delivery yields once even when two publishers of the same reply stall', { timeout: 5000 }, async () => {
+test('quiet delivery shares one stalled attempt across publishers and retries, then yields to recovery', { timeout: 5000 }, async () => {
   const f = await deliveryFixture(), publish = holdOnce(f.registry, 'publish', value => value.kind === 'comment');
-  const first = f.reply();
+  let alerts = 0;
+  f.inbox.alertReply = () => { alerts++; };
+  const first = f.submit();
   await publish.entered;
-  const sending = holdOnce(f.inbox, 'materializeDelivery'), second = f.reply();
+  const sending = holdOnce(f.inbox, 'materializeDelivery'), second = f.submit();
   await sending.entered;
-  let retry;
   let results;
   try {
     assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
     assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
-    retry = holdOnce(f.inbox, 'materializeDelivery');
     publish.release();
-    await retry.entered;
+    results = await Promise.all([first, second]);
+    assert.deepEqual(await f.submit(), results[0]);
+    assert.equal(f.attempts.length, 1);
+    assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
     assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
     assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
   } finally {
-    publish.release(); sending.release(); retry?.release();
-    results = await Promise.all([first, second]);
+    publish.release(); sending.release(); await f.settle();
   }
   assert.deepEqual(results[0], results[1]);
+  assert.equal(alerts, 1);
   assert.deepEqual((await f.inbox.list(f.accounts.alice)).items.map(item => item.replyId), [results[0].data.entry.id]);
 });
 
+test('a late sender cannot revoke an Update already delivered and read before a block', { timeout: 5000 }, async () => {
+  const f = await deliveryFixture(), held = holdOnce(f.inbox, 'materializeDelivery');
+  const saved = await f.submit();
+  await held.entered;
+  let notice;
+  try {
+    await f.delivery.sweep();
+    await f.delivery.sweep();
+    [notice] = (await f.inbox.list(f.accounts.alice)).items;
+    assert.equal(notice.replyId, saved.data.entry.id);
+    await f.inbox.markRead(f.accounts.alice, notice.id);
+    await f.delivery.blocks.block(f.accounts.alice, f.accounts.bob, 'Player');
+  } finally { held.release(); await f.settle(); }
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, [{ ...notice, read: true }]);
+  // Explicit source erasure must still be able to remove the completed notice.
+  const source = await f.registry.inspectReplyDelivery(f.pod.id, saved.data.entry.id, f.parent.id);
+  await f.point.erase(source.scope);
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+});
+
+test('a delayed successful completion cannot overwrite interrupted cancellation or start an alert', { timeout: 5000 }, async () => {
+  const f = await deliveryFixture(), update = f.store.update.bind(f.store);
+  const closing = deferred(), release = deferred();
+  let alerts = 0, jobPath;
+  f.inbox.alertReply = () => { alerts++; };
+  f.store.update = async (path, change) => {
+    if (!jobPath && path.includes('community-reply-work-v1/jobs/') && change(structuredClone(f.store.values.get(path) ?? null)).state === 'closed') {
+      jobPath = path; closing.resolve(); await release.promise;
+    }
+    return update(path, change);
+  };
+  await f.submit();
+  await closing.promise;
+  const cancel = f.inbox.cancelDeliveryByKey.bind(f.inbox);
+  try {
+    await f.delivery.blocks.block(f.accounts.alice, f.accounts.bob, 'Player');
+    f.inbox.cancelDeliveryByKey = async () => { throw new Error('Interrupted cancellation'); };
+    await f.delivery.sweep();
+    await f.delivery.sweep();
+    assert.equal(f.store.values.get(jobPath).state, 'closing');
+  } finally { f.inbox.cancelDeliveryByKey = cancel; release.resolve(); await f.settle(); }
+  assert.equal(f.store.values.get(jobPath).state, 'closing');
+  assert.equal(alerts, 0);
+  await f.delivery.sweep();
+  assert.equal(f.store.values.get(jobPath).state, 'closed');
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+});
+
+for (const change of ['remove', 'mute', 'depart', 'block']) {
+  test(`reply stays saved while a later ${change} stops its pending Update`, { timeout: 5000 }, async () => {
+    const f = await deliveryFixture(), held = holdOnce(f.inbox, 'materializeDelivery');
+    const pending = f.submit();
+    await held.entered;
+    try {
+      const { data: { entry } } = await pending;
+      const current = await f.registry.inspectReplyDelivery(f.pod.id, entry.id, f.parent.id);
+      assert.equal(current.state, 'published');
+      assert.equal(current.decision.decision, 'owed');
+      assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+      if (change === 'remove') await f.service.removeFeed('bob', f.accounts.bob, { podId: f.pod.id, parentId: f.parent.id, id: entry.id });
+      if (change === 'mute') await f.inbox.setPreferences(f.accounts.alice, { podId: f.pod.id, muted: true });
+      if (change === 'depart') await f.leave('alice');
+      if (change === 'block') await f.delivery.blocks.block(f.accounts.alice, f.accounts.bob, 'Player');
+    } finally { held.release(); await f.settle(); }
+    await f.delivery.sweep();
+    assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+    assert.ok([...f.store.values].filter(([path]) => path.includes('community-reply-work-v1/jobs/')).every(([, job]) => job.state === 'closed'));
+  });
+}
+
 test('quiet delivery still checks the canonical job on a mismatched page while the original send is active', { timeout: 5000 }, async () => {
   const f = await deliveryFixture(), hold = holdOnce(f.inbox, 'materializeDelivery');
-  const pending = f.reply();
+  const pending = f.submit();
   await hold.entered;
   const page = f.store.page.bind(f.store);
   f.store.page = async (path, options) => {
@@ -320,7 +399,7 @@ test('quiet delivery still checks the canonical job on a mismatched page while t
   try {
     assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
     assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
-  } finally { hold.release(); await pending; }
+  } finally { hold.release(); await pending; await f.settle(); }
   assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
 });
 

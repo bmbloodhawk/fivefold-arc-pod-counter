@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { allowsPodReply, podReplyEpoch } from './community-inbox-store.js';
 import { groupIdForScope } from './pod-group-store.js';
 import { deliveryHash, deliveryRoute, deliveryChange, deliveryFailure, replyWorkId, replyWorkPath, workRecord, closeReplyWork } from './community-reply-state.js';
@@ -132,7 +133,7 @@ export class CommunityReplyDelivery {
     let source = await this.registry.inspectReplyDelivery(scope.podId, groupIdForScope(scope), scope.parentId), owed;
     if (!source) throw deliveryFailure();
     if (source.state === 'published') {
-      if (source.decision?.decision === 'owed') { try { await this.resume(source.decision.workId); } catch { /* Published source retains its durable obligation. */ } }
+      if (source.decision?.decision === 'owed') void this.#deliver(source.decision);
       return this.registry.readPublished(scope);
     }
     if (source.decision?.decision === 'aborted') throw aborted();
@@ -158,15 +159,34 @@ export class CommunityReplyDelivery {
       if (source?.state !== 'published') throw error;
       published = await this.registry.readPublished(scope);
     }
-    if (owed) {
-      const active = this.#inline.get(owed.workId) ?? { owed, pending: 0, yielded: false };
-      active.pending++;
-      this.#inline.set(owed.workId, active);
-      try { await this.resume(owed.workId); }
-      catch { /* Source publication already owns discoverable work. */ }
-      finally { if (--active.pending === 0) this.#inline.delete(owed.workId); }
-    }
+    // The published reply now owns the durable job. Finish the sender's
+    // authorization and response independently of recipient delivery.
+    if (owed) void this.#deliver(owed);
     return published;
+  }
+  async #deliver(owed) {
+    const active = this.#inline.get(owed.workId);
+    if (active && active.owed.recipientKey === owed.recipientKey && active.owed.noticeId === owed.noticeId
+      && active.owed.reservationDigest === owed.reservationDigest) return;
+    // A different binding must re-read the job without resetting its sweep yield.
+    if (!active) this.#inline.set(owed.workId, { owed, yielded: false });
+    try { await this.resume(owed.workId); }
+    catch { /* The bounded worker can resume interrupted delivery. */ }
+    finally { if (!active) this.#inline.delete(owed.workId); }
+  }
+  async #complete(job) {
+    let completed;
+    await deliveryChange(this.store, replyWorkPath(job.workId), raw => {
+      // The provider can retry after a competing cancellation or completion.
+      // Only the attempt that actually closes the bound job may request an alert.
+      completed = false;
+      const current = workRecord(raw);
+      if (current?.state === 'closing' || current?.state === 'closed') return raw;
+      if (!isDeepStrictEqual(current, job)) throw deliveryFailure();
+      completed = true;
+      return { schemaVersion: 1, state: 'closed' };
+    }, workRecord);
+    return completed;
   }
   async resume(id) {
     const job = workRecord(await this.store.read(replyWorkPath(id)));
@@ -190,7 +210,7 @@ export class CommunityReplyDelivery {
     // This does not reapply future-only preferences to an already visible item.
     if (slot.phase === 'visible') {
       if (!await this.#observe(job, slot)) { await this.#close(job, source); return; }
-      await deliveryChange(this.store, replyWorkPath(id), () => ({ schemaVersion: 1, state: 'closed' }), workRecord); return;
+      await this.#complete(job); return;
     }
     if (!await this.#observe(job, slot)) { await this.#close(job, source); return; }
     await this.inbox.materializeDelivery(job.recipientKey, noticeId, id, job.reservationDigest);
@@ -198,8 +218,7 @@ export class CommunityReplyDelivery {
     if (!await this.inbox.makeDeliveryVisible(job.recipientKey, noticeId, id, job.reservationDigest)) { await this.#close(job, source); return; }
     const recipient = await this.#observe(job, slot);
     if (!recipient) { await this.#close(job, source); return; }
-    await deliveryChange(this.store, replyWorkPath(id), () => ({ schemaVersion: 1, state: 'closed' }), workRecord);
-    this.inbox.alertReply?.(recipient.accountId, noticeId, slot, () => this.#observe(job, slot));
+    if (await this.#complete(job)) this.inbox.alertReply?.(recipient.accountId, noticeId, slot, () => this.#observe(job, slot));
   }
   #sweep;
   sweep() {

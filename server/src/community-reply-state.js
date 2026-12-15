@@ -68,12 +68,16 @@ export async function closeReplyWork(store, id, inbox, sourceDecision, preserveS
   const path = replyWorkPath(id);
   const saved = await deliveryChange(store, path, raw => {
     const current = workRecord(raw);
-    if (current === null || current.state === 'closed') return { schemaVersion: 1, state: 'closed' };
+    if (current === null) return { schemaVersion: 1, state: 'closed' };
+    if (current.state === 'closed' || current.state === 'closing') return raw;
     return { ...current, state: 'closing' };
   }, workRecord);
   const decision = replyDecision(sourceDecision);
   if (decision?.workId && decision.workId !== id || decision?.decision === 'owed' && saved.recipientKey
     && (saved.recipientKey !== decision.recipientKey || saved.reservationDigest !== decision.reservationDigest)) throw deliveryFailure();
+  // A late worker cannot undo another worker's completed delivery. Explicit
+  // source erasure still needs its saved route even after the job has closed.
+  if (saved.state === 'closed' && !preserveSource) return;
   const recipientKey = saved?.recipientKey ?? (decision?.decision === 'owed' ? decision.recipientKey : null);
   if (recipientKey) {
     const noticeId = decision?.decision === 'owed' ? decision.noticeId : 'notice_' + deliveryHash(JSON.stringify({ recipientKey, kind: 'pod-reply', podId: saved.podId, postId: saved.postId, replyId: saved.replyId }));

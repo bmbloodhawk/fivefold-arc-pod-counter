@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash } from 'node:crypto';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
-import { CommunityInboxStore } from '../src/community-inbox-store.js';
+import { CommunityInboxStore, inboxNoticeId } from '../src/community-inbox-store.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 
 const event = (n = 1) => ({ kind: 'pod-reply', podId: 'pod_private', postId: 'post_' + 'a'.repeat(64),
@@ -18,6 +18,42 @@ async function fixture(t, options) {
   };
   return { database, writer, inbox: (fetchImpl, now = () => 1000) => new CommunityInboxStore({ store: writer(fetchImpl), now }) };
 }
+
+test('reading an already marked Update or one covered by Mark all never repeats a PUT', async t => {
+  const f = await fixture(t), inbox = f.inbox();
+  const first = await inbox.append('acct_A', event(1)), second = await inbox.append('acct_A', event(2));
+  assert.equal((await inbox.markRead('acct_A', first.id)).read, true);
+  const repeat = async id => {
+    const before = f.database.calls.length;
+    assert.equal((await f.inbox().markRead('acct_A', id)).read, true);
+    assert.deepEqual(f.database.calls.slice(before).map(call => call.method), ['GET', 'GET', 'GET']);
+  };
+  await repeat(first.id);
+  await inbox.markAllRead('acct_A');
+  await repeat(second.id);
+});
+
+test('legacy registrations cannot authorize or mark a notice that requires its own visible phase', async t => {
+  const f = await fixture(t), writer = f.writer(), inbox = f.inbox(), owner = 'acct_A';
+  const planId = 'plan_' + 'a'.repeat(64), podId = 'pod_private', attention = 'quiet';
+  const supported = { includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true };
+  for (const value of [
+    { kind: 'pod-invitation', planId, planRevision: 1, invitationId: 'inv_' + 'b'.repeat(64) },
+    { kind: 'pod-meetup-announcement', planId },
+    { kind: 'pod-mention', postId: 'post_' + 'c'.repeat(64) },
+    { kind: 'pod-friendly-challenge', challengeId: 'challenge_' + 'd'.repeat(64) },
+  ]) {
+    const id = inboxNoticeId(key(owner), { ...value, podId });
+    await writer.update(root(owner) + '/head.json', () => ({ schemaVersion: 1, state: 'active', notices: { [id]: { createdAt: 1000, attention } } }));
+    await writer.update(root(owner) + '/rows/i_0000000000001000_' + id + '.json',
+      () => ({ schemaVersion: 1, state: 'active', id, ...value, podId, attention, createdAt: 1000, read: false }));
+    const start = f.database.calls.length;
+    assert.equal(await inbox.get(owner, id), null);
+    assert.equal(await inbox.markRead(owner, id, supported), null);
+    await inbox.markAllRead(owner, true, true, true, true);
+    assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'));
+  }
+});
 
 test('native preferences survive an unknown ACK without duplicate epochs and erase through fresh adapters', { timeout: 10000 }, async t => {
   const f = await fixture(t); let lost = false;
@@ -51,6 +87,13 @@ for (const failurePhase of ['row', 'retire-head']) test(`native delivered source
   await inbox.materializeDelivery(reserved.recipientKey, reserved.id, route.workId, reserved.reservationDigest);
   await inbox.makeDeliveryVisible(reserved.recipientKey, reserved.id, route.workId, reserved.reservationDigest);
   await deliveryChange(store, replyWorkPath(route.workId), () => ({ schemaVersion: 1, state: 'closed' }), workRecord);
+  await inbox.markAllRead('acct_A');
+  const start = f.database.calls.length;
+  await inbox.materializeDelivery(reserved.recipientKey, reserved.id, route.workId, reserved.reservationDigest);
+  assert.equal(await inbox.makeDeliveryVisible(reserved.recipientKey, reserved.id, route.workId, reserved.reservationDigest), true);
+  await inbox.markAllRead('acct_A');
+  assert.equal((await inbox.get('acct_A', reserved.id)).read, true);
+  assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'), 'late delivery and repeated Mark all should make no writes');
   await point.erase(parent); assert.equal((await point.readPublished(child)).content.text, 'Independent reply');
   let failed = false;
   const faulty = new PodGroupStore({ store: f.writer(async (url, options) => {
