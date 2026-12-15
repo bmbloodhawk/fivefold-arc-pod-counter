@@ -87,6 +87,48 @@ test('Home hides disabled controls and a busy Nearby check leaves independent bu
   assert.deepEqual(ok(await app.call(path)), { challenges: false, nearby: false, introductions: false, playingNow: true });
 });
 
+test('Nearby visit combines profile and enrolled controls with one sign-in and the same storage reads', async t => {
+  const f = await fixture(t), manifest = { ...f.manifest, pods: [] };
+  const app = await f.open({ nearbyPodTestManifest: manifest, publicIntroductionTestManifest: { accounts: manifest.accounts },
+    privateFollowTestManifest: { accounts: manifest.accounts }, nearbyRequestTestManifest: { ...manifest, plans: [] },
+    nearbyPlayerReportTestManifest: { accounts: manifest.accounts }, nearbyPodReportTestManifest: { accounts: manifest.accounts } });
+  const read = f.store.read.bind(f.store), paths = [];
+  f.store.read = key => { paths.push(key); return read(key); };
+  const original = ok(await app.call(prefix + '/profile')), expectedReads = paths.splice(0);
+  assert.deepEqual(Object.keys(original.data), ['profile']);
+  const headers = { 'x-nearby-visit': '1' }, before = f.verifications();
+  const visit = ok(await app.call(prefix + '/profile', { headers }));
+  assert.equal(f.verifications() - before, 1);
+  assert.deepEqual(paths, expectedReads);
+  const enabled = async path => (await app.call(path)).status === 200;
+  const pods = await enabled(prefix + '/pods/capability');
+  assert.deepEqual(visit, { ...original, data: { ...original.data, discovery: ok(await app.call(prefix + '/capability')),
+    controls: { requests: await enabled(prefix + '/requests/capability'), pods,
+      playerReports: await enabled(prefix + '/player-reports/capability'),
+      podReports: pods && await enabled(prefix + '/pod-reports/capability'),
+      podFollows: pods && await enabled('/api/community/follows/pod-capability') } } });
+  assert.equal((await app.call(prefix + '/profile', { headers, subject: 'unlisted' })).status, 403);
+  assert.equal((await app.call(prefix + '/profile', { headers: { ...headers, 'x-account-target': f.accounts.player } })).status, 409);
+  assert.equal((await app.call(prefix + '/profile', { headers, subject: null })).status, 401);
+  assert.deepEqual(ok(await app.call(prefix + '/profile')), original);
+});
+
+test('Nearby visit hides disabled controls, keeps Requests rate limits and bypasses storage when Nearby is off', async t => {
+  const f = await fixture(t), headers = { 'x-nearby-visit': '1' };
+  const disabled = await f.open({ nearbyTestManifest: undefined });
+  assert.equal((await disabled.call(prefix + '/profile', { headers })).status, 404);
+  assert.equal(f.verifications(), 0);
+  const app = await f.open();
+  assert.deepEqual(ok(await app.call(prefix + '/profile', { headers })).data.controls,
+    { requests: false, pods: false, playerReports: false, podReports: false, podFollows: false });
+  const busy = await f.open({ nearbyRequestTestManifest: { ...f.manifest, pods: [], plans: [] } });
+  for (let i = 0; i < 59; i++) ok(await busy.call(prefix + '/capability'));
+  assert.equal((await busy.call(prefix + '/profile', { headers })).status, 429);
+  const stale = await f.open({ nearbyRequestTestManifest: { ...f.manifest, pods: [], plans: [] } });
+  for (let i = 0; i < 59; i++) ok(await stale.call(prefix + '/capability'));
+  assert.equal((await stale.call(prefix + '/profile', { headers: { ...headers, 'x-account-target': f.accounts.player } })).status, 409);
+});
+
 test('mounted two-account zero-Pod publication, bounded browse and withdrawal preserve the private viewer', async t => {
   const f = await fixture(t), app = await f.open();
   assert.deepEqual(ok(await app.call(prefix + '/capability')), { enabled: true, syntheticOnly: true });

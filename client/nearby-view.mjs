@@ -25,7 +25,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const players = button('Players', () => chooseKind('player'));
   const pods = button('Pods', () => { if (current() && !pods.hidden) chooseKind('pod'); });
   pods.hidden = true;
-  const requests = button('Requests', () => { if (!locked() && mayLeaveEditor()) void showRequests(); }); requests.hidden = true;
+  const requests = button('Requests', () => { if (current() && requestEnabled && !locked() && mayLeaveEditor()) void showRequests(); }); requests.hidden = true;
   const listing = button('My public listing', () => { if (!locked() && mayLeaveEditor()) showPublication(); });
   nav.append(players, pods, requests, listing);
   const status = node('p', '', 'nearby-status'); status.setAttribute('role', 'status');
@@ -40,6 +40,11 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     if (kind !== type) browseLimit = browseStep;
     kind = type;
     void showList();
+  }
+  function lostAccess(error) {
+    if (closed || !isForeground() || !['NEARBY_AUTH', 'NEARBY_STALE'].includes(error?.code)) return false;
+    close(); onUnavailable?.(error.code);
+    return true;
   }
   function locked() {
     if (childView) return true;
@@ -245,7 +250,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         } else if (restoreScroll !== undefined) {
           (root.closest('.competition-content') ?? root).scrollTop = restoreScroll;
         }
-      } catch (error) { if (currentRead()) status.textContent = error.message; }
+      } catch (error) { if (!lostAccess(error) && currentRead()) status.textContent = error.message; }
       finally { if (current(view) && epoch === readEpoch) { list.removeAttribute('aria-busy'); more.disabled = false; } }
     }
     if (!doc.hidden) await load(browseLimit, { returning: true });
@@ -286,7 +291,11 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     content.append(node('p', blockCopy), actions);
   }
   function showPublication() {
-    const returnList = async () => { await showList(true); if (current() && !doc.hidden) listing.focus({ preventScroll: true }); };
+    const returnList = () => {
+      if (!current(view)) return;
+      void showList(true);
+      if (!doc.hidden) listing.focus({ preventScroll: true });
+    };
     const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
     publication = mountNearbyPublication({ root: content, handle, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
       onSaved: value => { profile = value; preferences = { deckExpectations: [...value.deckExpectations], availability: [...value.availability] }; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
@@ -437,7 +446,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       if (data.nextCursor) content.append(button('More requests', () => { if (!locked()) void showRequests(data.nextCursor); }));
       content.append(button('Refresh requests', () => { if (!locked()) void showRequests(); }));
       if (focusId && !doc.hidden) [...content.querySelectorAll('article')].find(el => el.dataset.requestId === focusId)?.querySelector('button')?.focus({ preventScroll: true });
-    } catch (error) { if (current(view)) status.textContent = error.message; }
+    } catch (error) { if (!lostAccess(error) && current(view)) status.textContent = error.message; }
   }
   function showRequest(request) {
     const view = draw('Private request', () => showRequests(pageCursor ?? null, request.id));
@@ -562,7 +571,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           for (const el of content.querySelectorAll('[data-pod-follow]')) el.hidden = false;
         }
       }
-    } catch { /* Keep Pods hidden when their capability check fails. */ }
+    } catch (error) { lostAccess(error); }
   }
   async function revealReports(type, openProbe) {
     if (!openProbe) return;
@@ -581,18 +590,26 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   const ready = (async () => {
     try {
       const capability = await handle.opened; if (!current() || !capability) { onUnavailable?.(); return; }
-      const data = await handle.profile(); if (!current()) return;
+      const data = capability.initial ?? await handle.profile(); if (!current()) return;
       areas = capability.areas ?? nearbyFixtureAreas;
       fictional = capability.syntheticOnly !== false;
       profile = data.profile; areaId = areas.some(area => area.id === profile.areaId) ? profile.areaId : null; preferences = { deckExpectations: [...profile.deckExpectations], availability: [...profile.availability] };
-      const requestCapability = await handle.requestCapability(); if (!current()) return;
-      requestEnabled = requestCapability?.enabled === true; requests.hidden = !requestEnabled;
-      const initialList = showList();
-      void revealPods();
-      void revealReports('player', probePlayerReport);
-      await initialList;
-      if (current()) nav.hidden = false;
-    } catch (error) { if (current()) { status.textContent = error.message; onUnavailable?.(error.code); } }
+      if (data.controls) {
+        requestEnabled = data.controls.requests;
+        pods.hidden = !data.controls.pods;
+        podFollows = data.controls.podFollows;
+        if (data.controls.playerReports) reportEnabled.add('player');
+        if (data.controls.podReports) reportEnabled.add('pod');
+      } else {
+        const requestCapability = await handle.requestCapability(); if (!current()) return;
+        requestEnabled = requestCapability?.enabled === true;
+        void revealPods();
+        void revealReports('player', probePlayerReport);
+      }
+      requests.hidden = !requestEnabled;
+      nav.hidden = false;
+      await showList();
+    } catch (error) { if (!lostAccess(error) && current()) { status.textContent = error.message; onUnavailable?.(error.code); } }
   })();
   return { ready, close, back, canClose, hasDrafts: dirty };
 }

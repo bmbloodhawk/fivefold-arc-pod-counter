@@ -18,6 +18,23 @@ const id = value => typeof value === 'string' && /^nearby_request_[a-f0-9]{64}$/
 const text = (value, max, empty = false) => typeof value === 'string' && (empty || !!value.trim()) && value.length <= max;
 const tags = (value, allowed) => Array.isArray(value) && value.length <= allowed.length && new Set(value).size === value.length && value.every(tag => allowed.includes(tag));
 const decks = ['precon', 'upgraded', 'high-power'];
+function capabilityData(value, response, discovery) {
+  const configured = discovery && Object.hasOwn(value ?? {}, 'areas');
+  const keys = configured ? ['enabled', 'syntheticOnly', 'areas'] : ['enabled', 'syntheticOnly'];
+  if (!exact(value, keys) || value.enabled !== true || typeof value.syntheticOnly !== 'boolean') fail();
+  if (configured ? !validNearbyAreas(value.areas, value.syntheticOnly) : discovery && !value.syntheticOnly) fail();
+  return discovery && response.headers.get('x-nearby-native-location') === '1' ? { ...value, nativeLocation: true } : value;
+}
+function visitData(data, response) {
+  if (exact(data, ['profile'])) { profile(data.profile); return data; } // Older server.
+  if (!exact(data, ['profile', 'discovery', 'controls'])) fail();
+  profile(data.profile);
+  const { controls } = data;
+  const keys = ['requests', 'pods', 'playerReports', 'podReports', 'podFollows'];
+  if (!exact(controls, keys) || !keys.every(key => typeof controls[key] === 'boolean')
+    || !controls.pods && (controls.podReports || controls.podFollows)) fail();
+  return { ...data, discovery: capabilityData(data.discovery, response, true) };
+}
 function profile(value) {
   if (!exact(value, ['revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
     || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
@@ -91,6 +108,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       sent = true;
       const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
         headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
+          ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
       check(state); const raw = await response.text(); check(state); if (raw.length > 1024 * 1024) fail();
       const result = JSON.parse(raw);
@@ -107,16 +125,11 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       }
       if (response.status !== 200) fail();
       let data = result;
-      if (call.capability) {
-        const configured = call.path === '/api/community/nearby/capability' && Object.hasOwn(result ?? {}, 'areas');
-        if (!(configured ? exact(result, ['enabled', 'syntheticOnly', 'areas']) && validNearbyAreas(result.areas, result.syntheticOnly)
-          : exact(result, ['enabled', 'syntheticOnly']) && typeof result.syntheticOnly === 'boolean'
-            && (call.path !== '/api/community/nearby/capability' || result.syntheticOnly)) || result.enabled !== true) fail();
-        if (call.path === '/api/community/nearby/capability' && response.headers.get('x-nearby-native-location') === '1') {
-          data = { ...result, nativeLocation: true };
-        }
+      if (call.capability) data = capabilityData(result, response, call.path === '/api/community/nearby/capability');
+      else if (call.envelope !== false) {
+        if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== state.pinned.targetAccountId) fail();
+        data = call.visit ? visitData(result.data, response) : result.data;
       }
-      else if (call.envelope !== false) { if (!exact(result, ['targetAccountId', 'data']) || result.targetAccountId !== state.pinned.targetAccountId) fail(); data = result.data; }
       call.validate?.(data);
       if (call.mutation) state.attempt = null;
       return structuredClone(data);
@@ -128,7 +141,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       throw cause?.code?.startsWith('NEARBY_') ? cause : failure('NEARBY_UNAVAILABLE');
     } finally { if (call.mutation) state.busy = false; }
   }
-  return { close() { retire(active); }, open() {
+  return { close() { retire(active); }, open({ visit = false } = {}) {
     retire(active); const lease = getAccountAccess();
     if (lease?.status !== 'authorized' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(lease.targetAccountId) || !lease.sessionKey
       || ![lease.hostEpoch, lease.profileEpoch, lease.viewGeneration].every(integer)) throw failure('NEARBY_AUTH');
@@ -179,7 +192,15 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           || fields.some(key => JSON.stringify(value[key]) !== JSON.stringify(body[key]))) fail();
       } });
     };
-    return { opened: call('/api/community/nearby/capability', undefined, { capability: true }), isCurrent: () => current(state), close: () => retire(state),
+    const capability = () => call('/api/community/nearby/capability', undefined, { capability: true });
+    const openVisit = async () => {
+      const { discovery, ...initial } = await call('/api/community/nearby/profile', undefined, { visit: true });
+      check(state);
+      const settings = discovery ?? await capability();
+      check(state);
+      return settings && { ...settings, initial };
+    };
+    return { opened: visit ? openVisit() : capability(), isCurrent: () => current(state), close: () => retire(state),
       hasUncertain: () => current(state) && !!state.attempt, retry: () => { check(state); if (!state.attempt) throw failure('NEARBY_INPUT'); return dispatch(state, state.attempt, true); },
       requestCapability: () => call('/api/community/nearby/requests/capability', undefined, { capability: true }),
       profile: () => call('/api/community/nearby/profile', undefined, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }),

@@ -2272,6 +2272,23 @@ export function podToPlayerConfigurationFromEnvironment(env) {
     podToPlayerActionKeyId: env.POD_POD_TO_PLAYER_ACTION_KEY_ID };
 }
 
+// Only server-selected button checks share the verified subject. Each route
+// still decides enrollment and admission, including on later use of a button.
+function communityButtons(subject, headers) {
+  const check = (path, route, service, admit, options) => {
+    const pathname = '/api/community/' + path;
+    return route({ req: { method: 'GET', url: pathname, headers }, url: new URL(pathname, 'http://localhost'),
+      service, admit, verifySubject: () => subject, ...options });
+  };
+  const enabled = async (...args) => {
+    try {
+      const result = await check(...args);
+      return result?.status === 200 && result.data?.enabled === true;
+    } catch { return false; }
+  };
+  return { check, enabled };
+}
+
 export function createRealtimeServer(options = {}) {
   const appEnv = options.appEnv ?? process.env.APP_ENV ?? "production";
   const renderCommit = process.env.RENDER_GIT_COMMIT ?? "";
@@ -2717,22 +2734,13 @@ export function createRealtimeServer(options = {}) {
         try { subject = await verifyPodSubject(req); }
         catch (cause) { return denied(cause?.status === 401 ? 401 : 503); }
         if (typeof subject !== 'string' || !subject.trim()) return denied(401);
-        // This fixed list only supplies button visibility. Each handler keeps its
-        // own enrollment and admission rules. Opening a feature checks again.
-        const enabled = async (path, route, service, admit, options) => {
-          const pathname = '/api/community/' + path + '/capability';
-          try {
-            const result = await route({ req: { method: 'GET', url: pathname, headers: req.headers },
-              url: new URL(pathname, url), service, admit, verifySubject: () => subject, ...options });
-            return result?.status === 200 && result.data?.enabled === true;
-          } catch { return false; }
-        };
+        const { enabled } = communityButtons(subject, req.headers);
         const [challenges, nearby, introductions, now] = await Promise.all([
-          enabled('private-challenges', podToPlayerRoute, privateChallenges, admitPrivateChallenges,
+          enabled('private-challenges/capability', podToPlayerRoute, privateChallenges, admitPrivateChallenges,
             { mode: privateChallengeMode, envelope: privateChallengeEnvelope }),
-          enabled('nearby', nearbyRoute, nearbyDiscovery, admitNearby),
-          enabled('introductions', publicIntroductionRoute, publicIntroductions, admitNearby),
-          enabled('playing-now', playingNowRoute, playingNow, admitPlayingNow),
+          enabled('nearby/capability', nearbyRoute, nearbyDiscovery, admitNearby),
+          enabled('introductions/capability', publicIntroductionRoute, publicIntroductions, admitNearby),
+          enabled('playing-now/capability', playingNowRoute, playingNow, admitPlayingNow),
         ]);
         return json(res, 200, { challenges, nearby, introductions, playingNow: now }, headers);
       }
@@ -2775,11 +2783,27 @@ export function createRealtimeServer(options = {}) {
         }
       }
       if (url.pathname.startsWith('/api/community/nearby') || req.url.startsWith('/api/community/nearby')) {
+        const visit = async subject => {
+          const { check, enabled } = communityButtons(subject, req.headers);
+          // Requests controls both Challenge and Block. Only a disabled route
+          // may be treated as absent when opening the list.
+          const requests = await check('nearby/requests/capability', nearbyRequestRoute, nearbyRequests, admitNearby);
+          if (requests.status !== 200 && requests.status !== 404) return requests;
+          const pods = await enabled('nearby/pods/capability', nearbyPodRoute, nearbyPodDiscovery, admitNearby);
+          const controls = {
+            requests: requests.status === 200 && requests.data.enabled === true, pods,
+            playerReports: await enabled('nearby/player-reports/capability', nearbyPlayerReportRoute, nearbyPlayerReports, admitNearbyPlayerReports),
+            podReports: pods && await enabled('nearby/pod-reports/capability', nearbyPodReportRoute, nearbyPodReports, admitNearbyPodReports),
+            podFollows: pods && await enabled('follows/pod-capability', privateFollowRoute, privateFollows, admitPrivateFollows),
+          };
+          return { status: 200, data: { discovery: { enabled: true, ...(stagingAreas ?? { syntheticOnly: true }) }, controls } };
+        };
         const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
-          readBody: limit => readJson(req, limit), admit: admitNearby });
+          readBody: limit => readJson(req, limit), admit: admitNearby, visit });
         if (nearby) {
-          if (req.method === 'GET' && req.url === '/api/community/nearby/capability' && nearby.status === 200) {
-            if (stagingAreas) nearby.data = { enabled: true, ...stagingAreas };
+          const capability = req.url === '/api/community/nearby/capability';
+          if (req.method === 'GET' && nearby.status === 200 && (capability || nearby.data?.data?.discovery)) {
+            if (capability && stagingAreas) nearby.data = { enabled: true, ...stagingAreas };
             if (localNearbyLocationFixture || useTownLocation) nearby.headers['x-nearby-native-location'] = '1';
           }
           return json(res, nearby.status, nearby.data, nearby.headers);

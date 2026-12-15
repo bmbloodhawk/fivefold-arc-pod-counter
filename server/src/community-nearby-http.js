@@ -8,7 +8,7 @@ const error = (status, code, message = 'Nearby is unavailable.') => reply(status
 // GET capability; GET/PUT profile (full state + expectedRevision); POST browse
 // ({areaId, preferences:{deckExpectations,availability}}). Own operations require
 // x-account-target. No request carries provider/account IDs or a client listing ID.
-export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit }) {
+export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit, visit }) {
   if (!url.pathname.startsWith(base) && !req.url.startsWith(base)) return null;
   const missing = () => error(404, 'NEARBY_UNAVAILABLE');
   if (!service) return missing();
@@ -30,7 +30,9 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192))
       : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit));
-    return reply(200, { targetAccountId: result.accountId, data: result.data });
+    const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;
+    if (opening && opening.status !== 200) return opening;
+    return reply(200, { targetAccountId: result.accountId, data: opening ? { ...result.data, ...opening.data } : result.data });
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED', 'Sign in to open Nearby.');
     const statuses = { NEARBY_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, ACCOUNT_INPUT: 400,

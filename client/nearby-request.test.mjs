@@ -128,6 +128,43 @@ test('a refused permission reduction preserves the exact earlier uncertain attem
 
 const desired = () => ({ expectedRevision: 0, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem', displayName: 'Mira', introduction: 'Precons welcome', deckExpectations: ['precon'], availability: ['sat-afternoon'] });
 const owned = body => { const { expectedRevision, ...fields } = body; return { revision: expectedRevision + 1, listingId: 'nl_own', ...fields }; };
+test('Nearby visit validates one profile, controls and area contract and refreshes the editor independently', async () => {
+  const f = fixture(), profile = owned(desired());
+  const controls = { requests: true, pods: true, playerReports: false, podReports: true, podFollows: false };
+  const discovery = { enabled: true, syntheticOnly: true };
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile, discovery, controls } }));
+  const handle = f.requests.open({ visit: true });
+  assert.deepEqual(await handle.opened, { ...discovery, initial: { profile, controls } });
+  assert.equal(f.calls.length, 1); assert.equal(f.calls[0].path, '/api/community/nearby/profile');
+  assert.equal(f.calls[0].init.headers['x-nearby-visit'], '1');
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile } }));
+  assert.deepEqual(await handle.profile(), { profile });
+  assert.equal(f.calls[1].init.headers['x-nearby-visit'], undefined);
+  const configured = { ...discovery, areas: [{ id: 'fixture-salem', label: 'Salem (Fixture North)', zip: '00001' }] };
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile, discovery: configured, controls } },
+    { headers: { 'x-nearby-native-location': '1' } }));
+  assert.deepEqual(await f.requests.open({ visit: true }).opened, { ...configured, nativeLocation: true, initial: { profile, controls } });
+  for (const item of [{ controls: { ...controls, pods: false } }, { controls: { ...controls, requests: 1 } },
+    { discovery: { ...discovery, syntheticOnly: false } }, { discovery: { ...configured, syntheticOnly: 'yes' } },
+    { controls: { ...controls, extra: true } }, { discovery: { ...discovery, nativeLocation: true } }, { discovery: null }]) {
+    f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile, discovery, controls, ...item } }));
+    await assert.rejects(f.requests.open({ visit: true }).opened, { code: 'NEARBY_UNAVAILABLE' });
+  }
+});
+
+test('Nearby visit accepts the older profile shape and rejects a late reply for a retired account', async () => {
+  const f = fixture(), profile = owned(desired()), discovery = { enabled: true, syntheticOnly: true };
+  f.respond(path => Response.json(path.endsWith('/profile') ? { targetAccountId: 'acct_viewer', data: { profile } } : discovery));
+  assert.deepEqual(await f.requests.open({ visit: true }).opened, { ...discovery, initial: { profile } });
+  assert.equal(f.calls.length, 2);
+  const sent = Promise.withResolvers(), response = Promise.withResolvers();
+  f.respond(() => { sent.resolve(); return response.promise; });
+  const handle = f.requests.open({ visit: true });
+  await sent.promise; f.retire(); response.resolve(Response.json({ targetAccountId: 'acct_viewer', data: { profile } }));
+  await assert.rejects(handle.opened, { code: 'NEARBY_STALE' });
+  assert.equal(f.calls.length, 3);
+});
+
 test('publication PUT uses exact captured fields and lost response retries the same revision/body', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   const body = desired(), result = owned(body); let lose = true;

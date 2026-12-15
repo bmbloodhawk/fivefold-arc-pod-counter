@@ -40,6 +40,73 @@ function createRoot() {
   return doc.createElement('div');
 }
 
+test('Nearby visit opens Requests while Players is loading and drops obsolete results or closes on account loss', async () => {
+  for (const stale of [false, true]) {
+    const root = createRoot(), held = Promise.withResolvers(), calls = [];
+    const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [] };
+    const controls = { requests: true, pods: true, playerReports: true, podReports: true, podFollows: true };
+    let active = true;
+    const view = mountNearbyView({ root, onUnavailable: code => calls.push(code), handle: {
+      opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls } }),
+      isCurrent: () => active, close() { active = false; },
+      browse() { calls.push('browse'); return held.promise; },
+      async pending() { calls.push('pending'); return { requests: [] }; },
+      async podCapability() { calls.push('pods'); },
+    } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(calls, ['browse']);
+    assert.equal(root.querySelector('nav').hidden, false);
+    const tab = text => root.querySelectorAll('button').find(el => el.textContent === text);
+    assert.equal(tab('Pods').hidden, false);
+    tab('Requests').click();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(tab('Refresh requests'));
+    if (stale) {
+      active = false;
+      held.reject(Object.assign(new Error(), { code: 'NEARBY_STALE' }));
+    } else held.resolve({ players: [], hasMore: false });
+    await view.ready;
+    if (stale) {
+      assert.deepEqual(calls, ['browse', 'pending', 'NEARBY_STALE']);
+      assert.equal(root.children.length, 0);
+    } else {
+      assert.deepEqual(calls, ['browse', 'pending']);
+      assert.ok(tab('Refresh requests'));
+      assert.equal(root.querySelector('h3').textContent, 'Requests');
+    }
+    view.close();
+  }
+});
+
+test('Nearby visit on older servers closes private content on a retired follow check and preserves focus across a slow return', async () => {
+  const root = createRoot(), follow = Promise.withResolvers(), held = Promise.withResolvers(), unavailable = [];
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [] };
+  let active = true, loads = 0;
+  const view = mountNearbyView({ root, onUnavailable: code => unavailable.push(code), handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile } }),
+    isCurrent: () => active, close() { active = false; },
+    requestCapability: async () => ({ enabled: true }), podCapability: async () => ({ enabled: true }),
+    podFollowCapability: () => follow.promise,
+    browse: async () => ++loads === 1 ? { players: [], hasMore: false } : held.promise,
+    pending: async () => ({ requests: [] }),
+  } });
+  await view.ready;
+  const tab = text => root.querySelectorAll('button').find(el => el.textContent === text);
+  tab('My public listing').click();
+  view.back();
+  assert.equal(loads, 2);
+  tab('Requests').click();
+  held.resolve({ players: [], hasMore: false });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(tab('Refresh requests'));
+  assert.equal(root.ownerDocument.activeElement, root.querySelector('h3'));
+  active = false;
+  follow.reject(Object.assign(new Error(), { code: 'NEARBY_AUTH' }));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(unavailable, ['NEARBY_AUTH']);
+  assert.equal(root.children.length, 0);
+});
+
 test('changing match preferences supersedes an in-flight expansion and resets the result count', async () => {
   const root = createRoot();
   const rows = Array.from({ length: 15 }, (_, index) => ({
