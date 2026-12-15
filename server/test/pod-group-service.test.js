@@ -281,6 +281,49 @@ for (const phase of ['prepareReplyDelivery', 'publish']) {
   });
 }
 
+test('quiet delivery yields once even when two publishers of the same reply stall', { timeout: 5000 }, async () => {
+  const f = await deliveryFixture(), publish = holdOnce(f.registry, 'publish', value => value.kind === 'comment');
+  const first = f.reply();
+  await publish.entered;
+  const sending = holdOnce(f.inbox, 'materializeDelivery'), second = f.reply();
+  await sending.entered;
+  let retry;
+  let results;
+  try {
+    assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
+    assert.deepEqual((await f.inbox.list(f.accounts.alice)).items, []);
+    retry = holdOnce(f.inbox, 'materializeDelivery');
+    publish.release();
+    await retry.entered;
+    assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
+    assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+  } finally {
+    publish.release(); sending.release(); retry?.release();
+    results = await Promise.all([first, second]);
+  }
+  assert.deepEqual(results[0], results[1]);
+  assert.deepEqual((await f.inbox.list(f.accounts.alice)).items.map(item => item.replyId), [results[0].data.entry.id]);
+});
+
+test('quiet delivery still checks the canonical job on a mismatched page while the original send is active', { timeout: 5000 }, async () => {
+  const f = await deliveryFixture(), hold = holdOnce(f.inbox, 'materializeDelivery');
+  const pending = f.reply();
+  await hold.entered;
+  const page = f.store.page.bind(f.store);
+  f.store.page = async (path, options) => {
+    const result = await page(path, options);
+    if (path === 'community-reply-work-v1/jobs.json') {
+      result.items[0].value = { ...result.items[0].value, reservationDigest: '0'.repeat(64) };
+    }
+    return result;
+  };
+  try {
+    assert.deepEqual(await f.delivery.sweep(), { visited: 1 });
+    assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+  } finally { hold.release(); await pending; }
+  assert.equal((await f.inbox.list(f.accounts.alice)).items.length, 1);
+});
+
 test('quiet delivery reads the parent once before preferences and again before visibility', async () => {
   const f = await deliveryFixture(), resolve = f.registry.resolvePublished.bind(f.registry);
   const preferences = f.inbox.preferences.bind(f.inbox), visible = f.inbox.makeDeliveryVisible.bind(f.inbox);

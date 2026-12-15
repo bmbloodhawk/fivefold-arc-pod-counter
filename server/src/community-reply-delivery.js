@@ -19,6 +19,7 @@ const scanAfter = value => {
 // Only canonical source creation and the bounded worker call this driver. Reads
 // never repair delivery. Jobs contain routes, not content or account identities.
 export class CommunityReplyDelivery {
+  #inline = new Map();
   constructor({ registry, inbox, accountHistory, competitions, invitationBlocks, now = Date.now, acceptNew = true } = {}) {
     this.blocks = invitationBlocks;
     if (typeof this.blocks?.between !== 'function' || !registry?.store || typeof inbox?.reserveDelivery !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
@@ -157,7 +158,14 @@ export class CommunityReplyDelivery {
       if (source?.state !== 'published') throw error;
       published = await this.registry.readPublished(scope);
     }
-    if (owed) { try { await this.resume(owed.workId); } catch { /* Source publication already owns discoverable work. */ } }
+    if (owed) {
+      const active = this.#inline.get(owed.workId) ?? { owed, pending: 0, yielded: false };
+      active.pending++;
+      this.#inline.set(owed.workId, active);
+      try { await this.resume(owed.workId); }
+      catch { /* Source publication already owns discoverable work. */ }
+      finally { if (--active.pending === 0) this.#inline.delete(owed.workId); }
+    }
     return published;
   }
   async resume(id) {
@@ -208,9 +216,18 @@ export class CommunityReplyDelivery {
     for (const item of page.items) {
       if (!/^reply_[a-f0-9]{64}$/.test(item.key) || previous !== null && item.key <= previous) throw deliveryFailure();
       previous = item.key;
-      // A validated closed job is terminal. Recheck all other work at its
-      // canonical location, including a missing or malformed page value.
-      try { if (workRecord(item.value)?.state === 'closed') continue; } catch { /* Re-read below. */ }
+      // Yield once to the initial delivery, including overlapping publishers.
+      // The next visit can recover it even if all senders are still stalled.
+      try {
+        const job = workRecord(item.value);
+        if (job?.state === 'closed') continue;
+        const active = this.#inline.get(item.key);
+        if (active && !active.yielded && job?.state === 'preparing' && job.workId === item.key
+          && job.recipientKey === active.owed.recipientKey && job.reservationDigest === active.owed.reservationDigest) {
+          active.yielded = true;
+          continue;
+        }
+      } catch { /* Re-read missing or malformed work below. */ }
       try { await this.resume(item.key); } catch { /* Keep the obligation, and advance past this failing key. */ }
     }
     if (page.nextCursor !== null && (page.items.length !== 20 || page.nextCursor !== previous)) throw deliveryFailure();
