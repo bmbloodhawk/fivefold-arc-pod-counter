@@ -34,9 +34,9 @@ export class CommunityReplyDelivery {
       return source;
     } catch (error) { if (definitive(error)) return null; throw error; }
   }
-  async #recipient(route, senderId, expectedKey, admission) {
+  async #recipient(route, senderId, { expectedKey, admission, resolvedParent } = {}) {
     try {
-      const parent = await this.registry.resolvePublished(route.podId, route.postId);
+      const parent = resolvedParent ?? await this.registry.resolvePublished(route.podId, route.postId);
       if (!parent) return null;
       if (parent.scope.kind !== 'post' || parent.entry.kind !== 'post' || parent.placement.key !== route.parentKey
         || parent.scope.ownerId !== parent.entry.ownerId) throw deliveryFailure();
@@ -59,7 +59,7 @@ export class CommunityReplyDelivery {
       || source.decision.workId !== job.workId || source.decision.recipientKey !== job.recipientKey
       || source.decision.reservationDigest !== job.reservationDigest || source.decision.noticeId !== noticeFor(job)) return null;
     if (await this.accounts.isAccountAvailable(source.scope.ownerId) !== true) return null;
-    return this.#recipient(job, source.scope.ownerId, job.recipientKey, slot.admission);
+    return this.#recipient(job, source.scope.ownerId, { expectedKey: job.recipientKey, admission: slot.admission });
   }
   async #close(job, source) { await closeReplyWork(this.store, job.workId, this.inbox, source?.decision ?? undefined); }
   async #job(route, expiresAt) {
@@ -79,7 +79,8 @@ export class CommunityReplyDelivery {
     if (!parent || parent.scope.ownerId === scope.ownerId) return undefined;
     const route = deliveryRoute({ workId: replyWorkId({ podId: scope.podId, replyId: source.placement.id }), podId: scope.podId,
       postId: scope.parentId, replyId: source.placement.id, replyKey: source.placement.key, parentKey: parent.placement.key });
-    const recipient = await this.#recipient(route, scope.ownerId);
+    // No await since resolving this parent. Recovery and delivery always read it afresh.
+    const recipient = await this.#recipient(route, scope.ownerId, { resolvedParent: parent });
     if (!recipient) return undefined;
     const prefs = await this.inbox.preferences(recipient.accountId);
     const pod = prefs.pods[scope.podId];
@@ -93,7 +94,7 @@ export class CommunityReplyDelivery {
     if (job.state !== 'preparing' || this.now() >= job.expiresAt) {
       await this.registry.cancelReplyDelivery(source.scope, route.workId, true); await this.#close({ ...route, ...job }, source); throw aborted();
     }
-    if (!recipient) recipient = await this.#recipient(route, source.scope.ownerId, job.recipientKey);
+    if (!recipient) recipient = await this.#recipient(route, source.scope.ownerId, { expectedKey: job.recipientKey });
     if (!recipient) { await this.registry.cancelReplyDelivery(source.scope, route.workId); await this.#close(job, source); return undefined; }
     prefs ??= await this.inbox.preferences(recipient.accountId);
     const pod = prefs.pods[route.podId];
@@ -166,7 +167,7 @@ export class CommunityReplyDelivery {
     if (job.state === 'closing' || !source || ['cancelled', 'aborted'].includes(source.decision?.decision)) { await this.#close(job, source); return; }
     if (source.state !== 'published') {
       if (source.decision?.decision !== 'preparing' || source.decision.workId !== id) { await this.#close(job, source); return; }
-      if (this.now() >= job.expiresAt || !await this.#recipient(job, source.scope.ownerId, job.recipientKey)) {
+      if (this.now() >= job.expiresAt || !await this.#recipient(job, source.scope.ownerId, { expectedKey: job.recipientKey })) {
         await this.registry.cancelReplyDelivery(source.scope, id, true);
         const after = await this.#source(job);
         if (after?.state === 'published') return this.resume(id);

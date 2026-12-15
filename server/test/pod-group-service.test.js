@@ -281,6 +281,23 @@ for (const phase of ['prepareReplyDelivery', 'publish']) {
   });
 }
 
+test('quiet delivery reads the parent once before preferences and again before visibility', async () => {
+  const f = await deliveryFixture(), resolve = f.registry.resolvePublished.bind(f.registry);
+  const preferences = f.inbox.preferences.bind(f.inbox), visible = f.inbox.makeDeliveryVisible.bind(f.inbox);
+  const observed = [];
+  f.registry.resolvePublished = async (...args) => {
+    if (args[1] === f.parent.id) observed.push('parent');
+    return resolve(...args);
+  };
+  f.inbox.preferences = async (...args) => { observed.push('preferences'); return preferences(...args); };
+  f.inbox.makeDeliveryVisible = async (...args) => { observed.push('visible'); return visible(...args); };
+  const saved = await f.reply();
+  assert.deepEqual(observed.slice(0, 2), ['parent', 'preferences']);
+  assert.ok(observed.slice(2, observed.indexOf('visible')).includes('parent'));
+  assert.ok(observed.indexOf('visible') > 1 && observed.slice(observed.indexOf('visible') + 1).includes('parent'));
+  assert.equal((await f.inbox.list(f.accounts.alice)).items[0].replyId, saved.data.entry.id);
+});
+
 test('quiet delivery suppression avoids the work namespace for self/off/mute/category-off and never catches up', async () => {
   const f = await deliveryFixture();
   await f.reply('delivery_self_01', 'alice');
