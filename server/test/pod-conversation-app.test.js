@@ -2681,7 +2681,7 @@ test('review source-last preflight rejects owner succession during final directo
   const pod = await f.competitionEraser.getPod(f.bob, f.pod);
   await f.competitionEraser.podMemberAction(f.alice, f.pod, { action: 'admin', targetId: pod.me, enabled: true });
   const resolve = f.registry.resolvePublished.bind(f.registry), directory = f.competitionEraser.directory.bind(f.competitionEraser);
-  let plans = 0, finalizing = false, dirs = 0;
+  let plans = 0, finalizing = false;
   const held = Promise.withResolvers(), released = Promise.withResolvers();
   f.registry.resolvePublished = async (...args) => {
     const value = await resolve(...args);
@@ -2690,7 +2690,9 @@ test('review source-last preflight rejects owner succession during final directo
   };
   f.competitionEraser.directory = async (...args) => {
     const value = await directory(...args);
-    if (finalizing && ++dirs === 2) { finalizing = false; held.resolve(); await released.promise; }
+    // The account lookup now reads two leaves. Hold the remaining full
+    // directory snapshot immediately before the final source Pod read.
+    if (finalizing) { finalizing = false; held.resolve(); await released.promise; }
     return value;
   };
   const pending = post('pod-to-pod-challenges/preflight', source);
