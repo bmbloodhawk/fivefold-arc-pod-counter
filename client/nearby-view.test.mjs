@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountNearbyView } from './nearby-view.mjs';
+import { mountNearbyPublication } from './nearby-publication-view.mjs';
 
 function createRoot() {
   const docListeners = new Map();
@@ -38,6 +39,72 @@ function createRoot() {
     createTextNode: textContent => ({ textContent })
   };
   return doc.createElement('div');
+}
+
+for (const pod of [false, true]) for (const action of ['switch', 'button', 'retry', 'conflict']) {
+  test('Withdrawing a ' + (pod ? 'Pod' : 'player') + ' listing preserves private edits · ' + action, async t => {
+    const root = createRoot(), requests = [], saved = [];
+    if (pod) {
+      const original = Object.getOwnPropertyDescriptor(globalThis, 'Option');
+      globalThis.Option = class { constructor(text, value) { this.textContent = text; this.value = value; } };
+      t.after(() => { if (original) Object.defineProperty(globalThis, 'Option', original); else delete globalThis.Option; });
+    }
+    const base = { revision: 2, discoverable: true, acceptChallenges: true, areaId: 'fixture-salem',
+      displayName: 'Published', introduction: 'Hi', deckExpectations: ['precon'], availability: [] };
+    const withdrawn = { ...base, revision: 3, discoverable: false };
+    const read = async () => ({ profile: base });
+    const write = async value => {
+      requests.push(structuredClone(value));
+      if (action === 'conflict') throw Object.assign(new Error('Details changed.'), { code: 'NEARBY_CONFLICT' });
+      if (action === 'retry' && requests.length === 1) throw Object.assign(new Error('Uncertain'), { code: 'NEARBY_UNKNOWN' });
+      const { expectedRevision, ...fields } = value;
+      return { profile: { ...fields, revision: expectedRevision + 1 } };
+    };
+    const handle = { opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+      ...(pod ? { podCapability: async () => ({ enabled: true }), ownPod: read, savePodProfile: (_, value) => write(value) }
+        : { profile: read, saveProfile: write }),
+      retry: async () => ({ profile: withdrawn }) };
+    const view = mountNearbyPublication({ root, handle, podId: pod ? 'pod_friday' : undefined, onSaved: value => saved.push(value) });
+    t.after(() => view.close());
+    await view.ready;
+    const button = label => root.querySelectorAll('button').find(el => el.textContent === label);
+    const name = () => root.querySelectorAll('input').find(el => el.id?.startsWith('nearby-public-'));
+    const schedule = () => root.querySelectorAll('input').find(el => el.value === 'sun-evening');
+    const toggle = () => root.querySelectorAll('input').find(el => el.type === 'checkbox');
+    const flush = () => new Promise(resolve => setImmediate(resolve));
+    name().value = 'New private draft'; name().dispatchEvent({ type: 'input' });
+    schedule().checked = true; schedule().change();
+    if (action !== 'button') { toggle().checked = false; toggle().change(); }
+    else button('Withdraw listing').click();
+    await flush();
+    if (action === 'conflict' || action === 'retry') {
+      assert.equal(toggle().checked, true);
+      assert.ok(root.querySelectorAll('p').some(node => node.textContent.includes('may still be visible')));
+      assert.equal(name().value, 'New private draft');
+      assert.equal(schedule().checked, true);
+      assert.deepEqual(saved, []);
+      if (action === 'conflict') {
+        button('Reload saved listing').click();
+        assert.ok(button('Discard draft and reload'));
+        assert.equal(view.canClose(), false);
+        return;
+      }
+      button('Retry same change').click(); await flush();
+    }
+    const { revision, ...fields } = base;
+    assert.deepEqual(requests, [{ expectedRevision: revision, ...fields, discoverable: false }]);
+    assert.deepEqual(saved, [withdrawn]);
+    assert.equal(toggle().checked, false);
+    assert.equal(name().value, 'New private draft');
+    assert.equal(schedule().checked, true);
+    assert.ok(view.isDirty());
+    assert.equal(view.canClose(), false);
+    root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+    button('Save private settings').click(); await flush();
+    assert.deepEqual(requests[1], { ...fields, expectedRevision: 3, discoverable: false,
+      displayName: 'New private draft', availability: ['sun-evening'] });
+    assert.equal(view.isDirty(), false);
+  });
 }
 
 test('Nearby visit opens Requests while Players is loading and drops obsolete results or closes on account loss', async () => {

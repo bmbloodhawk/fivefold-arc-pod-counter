@@ -48,6 +48,31 @@ test('device enrollment is explicit, replaces one generation and omits endpoints
   await assert.rejects(device('enable', 2, { endpoint, categories }));
 });
 
+test('a new browser can synchronize games before alerting without losing or replaying inbox items', async () => {
+  const { owner, devices, device, service, sent, tick, deliver, inbox } = await setup();
+  const registration = { endpoint, categories, syncGames: true };
+  await inbox.setPreferences(owner, { podId, mentions: true }, member);
+  const jobs = [];
+  inbox.notifyDevice = (...args) => { const job = service.notify(...args); jobs.push(job); return job; };
+  const send = async ms => { await deliver(tick(ms)); await new Promise(setImmediate); await Promise.all(jobs); };
+  await assert.rejects(device('enable', 0, { ...registration, syncGames: 1 }), { status: 400 });
+  const enabled = await device('enable', 0, registration);
+  await send(5000);
+  assert.equal((await inbox.list(owner)).items.length, 1);
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await device('enable', 0, registration), enabled);
+  const row = await devices.read(owner);
+  assert.equal(row.quietThrough, 61000);
+  assert.ok(!Object.hasOwn(row, 'syncGames'));
+  await send(55000);
+  assert.deepEqual(sent, []);
+  await send(1);
+  assert.deepEqual(sent, [[endpoint]]);
+  await device('enable', 1, { ...registration, endpoint: endpoint + 'other' });
+  await send(1);
+  assert.deepEqual(sent, [[endpoint]]);
+});
+
 test('one new opted-in mention causes one empty signal, never a catch-up or private payload', async () => {
   const { owner, device, inbox, service, deliver, tick, sent } = await setup();
   const jobs = [];

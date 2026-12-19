@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
@@ -102,6 +103,7 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
     addEventListener(name, callback) { this.listeners[name] = callback; }, close() { this.open = false; } });
   const meetupBlocks = { ...element(), remove() { delete context.accountMeetupInvitationBlocks; } };
   context = createContext({
+    retireBrowserSubscription,
     awardProfileEpoch: 0, profileLoadAttempt: 0, signOutInFlight: false, homeAccountSignedIn: !noToken, accountExportSession: null,
     signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     myGamesStatus: element(), myDecksStatus: element(), myGamesDialog: element(), myDecksDialog: element(),

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { Script, createContext, runInContext } from 'node:vm';
@@ -29,7 +30,7 @@ function accountFixture(t, providerSignOut = async () => {}) {
   const storage = { get length() { return records.size; }, key: index => [...records.keys()][index] ?? null,
     getItem: key => records.get(key) ?? null, setItem: (key, value) => records.set(key, value), removeItem: key => records.delete(key) };
   const context = createContext({
-    gameAlerts: { reconnect() {} },
+    gameAlerts: { reconnect() {} }, retireBrowserSubscription,
     accountSignedInStatus: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     signInButton: element(), myGamesButton: element(), myDecksButton: element(), signOutButton: element(),
     myGamesStatus: element(), myGamesContent: element(), exportAccountButton: element(), deleteAccountButton: element(),

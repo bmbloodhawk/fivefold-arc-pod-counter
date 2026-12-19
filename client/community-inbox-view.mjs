@@ -1,4 +1,4 @@
-import { subscriptionDigest } from './game-alert-pause.mjs?v=2';
+import { changeBrowserSubscription, signalDeviceChange, subscriptionDigest } from './game-alert-pause.mjs?v=3';
 
 const mounted = new WeakMap();
 
@@ -76,6 +76,10 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     const permission = await win.Notification.requestPermission();
     if (!live()) return;
     if (permission !== 'granted') { status.textContent = 'Alerts were not enabled. You can still check Updates.'; return; }
+    return changeBrowserSubscription(win, () => enroll(categories));
+  }
+  async function enroll(categories) {
+    if (!live()) return;
     const worker = await win.navigator.serviceWorker.getRegistration();
     if (!live()) return;
     const previous = await worker.pushManager.getSubscription();
@@ -108,16 +112,18 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     const subscription = await worker.pushManager.subscribe({ userVisibleOnly: true,
       applicationServerKey: Uint8Array.from(key, char => char.charCodeAt(0)) });
     if (!live()) { await subscription.unsubscribe(); return; }
-    return handle.setPush(true, pushDevice.generation, { endpoint: subscription.endpoint, categories });
+    // A lost acknowledgement or closed settings screen can still leave the
+    // device enrolled. Give games a chance to pause it in every case.
+    try {
+      return await handle.setPush(true, pushDevice.generation, { endpoint: subscription.endpoint, categories, syncGames: true });
+    } finally { signalDeviceChange(win); }
   }
   async function saveAlerts(context, categories) {
     try {
       const saved = categories.length ? await saveOnBrowser(categories) : await handle.setPush(false, pushDevice.generation);
       if (!saved || !live()) return;
       pushDevice = saved;
-      // Recheck any game in this browser without sharing account or subscription data.
-      win.dispatchEvent?.(new Event('community-device-changed'));
-      try { win.localStorage.setItem('fivefold-arc:alert-change', win.crypto.randomUUID()); } catch { /* Storage may be disabled. */ }
+      if (!saved.enabled) signalDeviceChange(win);
       status.textContent = saved.enabled ? 'Device alerts saved.' : 'Device alerts are off.';
     } catch (cause) {
       if (typeof cause?.code !== 'string' || !cause.code.startsWith('UPDATES_')) {
@@ -180,7 +186,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
   }
   function deviceChoices() {
     const group = node('fieldset'), choices = []; group.className = 'community-update-pod community-device-alerts';
-    group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” Alerts pause during games on this device and while you share Playing Now. You can still read Updates.'));
+    group.append(node('legend', 'Device alerts'), node('p', 'Alerts say “You have an update.” New devices stay quiet for the first minute while games reconnect. Alerts pause during games on this device and while you share Playing Now. You can still read Updates.'));
     if (pushDevice.enabled) group.append(node('p', 'Alerts are on for one device. Saving here replaces the previous device.'));
     const unmuted = [...podNames.keys()].map(id => preferences.pods[id] ?? {}).filter(pod => !pod.muted);
     const eligible = new Set();

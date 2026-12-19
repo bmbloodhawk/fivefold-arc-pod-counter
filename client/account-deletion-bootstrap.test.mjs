@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
 import { Script, createContext, runInContext } from 'node:vm';
@@ -106,7 +107,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     registration: { hasCapturedSession: () => false, retire() {} },
     document: { createElement: () => element() },
     clears: 0, resetAwardProfile() { context.awardProfileEpoch++; }, clearPrivateDeckState() { context.clears++; }, clearAccountAppearance() {},
-    gameAlerts: { reconnect() {} },
+    gameAlerts: { reconnect() {} }, retireBrowserSubscription,
     renderHomeAccount(value) { context.homeAccountSignedIn = value; }, applyAccountPreferences() {}, loadSetupDecks: async () => {},
     competitionHub: { authChanged() {} }, showView() {}, showJoinStep() {}, retireAccountExport() {},
     window: { confirm() { order.push('confirm'); return confirm; } },

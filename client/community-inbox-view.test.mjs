@@ -256,7 +256,7 @@ for (const browser of ['enrolled', 'different', 'conflict', 'signed out', 'new e
   button(f, 'Save alerts on this device').emit('click'); await flush();
   assert.deepEqual(edits, disabled ? [] : [[3, '0'.repeat(64), ['pod-reply']]]);
   assert.deepEqual(replacements, browser === 'different' || browser === 'new enrollment' ? ['unsubscribe', 'subscribe',
-    [true, 3, { endpoint: 'fixture-new', categories: ['pod-reply'] }]] : []);
+    [true, 3, { endpoint: 'fixture-new', categories: ['pod-reply'], syncGames: true }]] : []);
   if (browser === 'enrolled' || browser === 'different') assert.match(f.root.textContent, /Device alerts saved/);
   if (browser === 'conflict' || browser === 'enrolled elsewhere') assert.match(f.root.textContent, /Device alerts changed/);
   view.close();

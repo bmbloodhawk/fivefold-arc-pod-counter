@@ -58,17 +58,31 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   }
   async function save(change, retrying = false) {
     if (!current() || busy || !change) return;
+    const withdrawing = base.discoverable && !change.discoverable && !preview;
     const previous = uncertain; busy = true; controls(); message.textContent = 'Saving…';
     try {
       const data = await (retrying ? handle.retry() : podId ? handle.savePodProfile(podId, change) : handle.saveProfile(change));
       if (!current()) return;
-      uncertain = null; base = data.profile; draft = desired(base); preview = false; locationReady = base.discoverable; locationEpoch++;
-      busy = false; render(); message.textContent = base.discoverable ? base.acceptChallenges ? 'Listing published. Visible in Nearby.' : 'Listing saved. Hidden from Nearby while receiving challenges is off.' : 'Saved privately. Your listing is withdrawn.'; onSaved?.(structuredClone(base));
+      // Withdrawal sends only the last published fields. Keep edits on this
+      // device until the player explicitly previews and saves them.
+      uncertain = null; base = data.profile;
+      if (withdrawing) draft.discoverable = false;
+      else draft = desired(base);
+      preview = false; locationReady = base.discoverable; locationEpoch++;
+      busy = false; render();
+      message.textContent = base.discoverable
+        ? base.acceptChallenges ? 'Listing published. Visible in Nearby.' : 'Listing saved. Hidden from Nearby while receiving challenges is off.'
+        : changed() ? 'Listing withdrawn. Your edits are still here and haven’t been saved.' : 'Saved privately. Your listing is withdrawn.';
+      onSaved?.(structuredClone(base));
     } catch (error) {
       if (retired(error)) return;
-      message.focus();
       uncertain = error.code === 'NEARBY_UNKNOWN' ? change : previous;
-      message.textContent = error.message;
+      if (withdrawing) {
+        draft.discoverable = base.discoverable;
+        render();
+      }
+      message.textContent = (withdrawing ? 'Withdrawal unconfirmed. Your listing may still be visible. ' : '') + error.message;
+      message.focus();
       if (error.code === 'NEARBY_CONFLICT') {
         const refresh = button('Reload saved listing', () => {
           if (!changed()) { void reload(); return; }

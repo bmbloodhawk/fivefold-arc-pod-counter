@@ -1,5 +1,5 @@
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=5';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=6';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';

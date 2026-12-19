@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs';
-import { createGameAlertPause } from './game-alert-pause.mjs';
+import { createGameAlertPause, changeBrowserSubscription, retireBrowserSubscription, signalDeviceChange } from './game-alert-pause.mjs';
 
 const endpoint = 'https://example.test/fictional-subscription';
 const settle = () => new Promise(setImmediate);
-function setup(storage = new Map()) {
+function setup(storage = new Map(), browser = {}) {
   const requests = [], timers = new Map(), listeners = new Map();
   const signed = { uid: 'alice', targetAccountId: 'acct_alice', status: 'authorized', sessionKey: {},
     hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
@@ -30,6 +30,7 @@ function setup(storage = new Map()) {
     } } },
     tab: () => ({ getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k) }),
     timers: {
+      ...browser,
       addEventListener: (type, fn) => listeners.set(type, fn),
       setTimeout(fn, ms) { timers.set(fn, ms); return fn; },
       clearTimeout: fn => timers.delete(fn),
@@ -42,6 +43,85 @@ function setup(storage = new Map()) {
       assert.ok(fn, 'timer scheduled for ' + ms); timers.delete(fn); await fn(); await settle();
     } };
 }
+
+test('an active game notices enrollment even without cross-tab storage or a channel', async () => {
+  const Notification = { permission: 'default' };
+  const f = setup(new Map(), { PushManager: {}, Notification });
+  f.state.sub = null;
+  f.controller.update(true); await settle();
+  await f.fire(30000);
+  assert.deepEqual(f.requests, []);
+  Notification.permission = 'granted';
+  f.state.sub = { endpoint }; f.state.enabled = false; await f.fire(30000);
+  f.state.enabled = true; await f.fire(15000);
+  assert.equal(f.pauses()[0].paused, true);
+  const count = f.requests.length;
+  await f.fire(30000); await f.fire(30000);
+  assert.equal(f.requests.length, count, 'unchanged subscription costs no server checks');
+  f.state.sub = { endpoint: endpoint + '-new' }; await f.fire(30000);
+  assert.equal(f.pauses().length, 2);
+  assert.notEqual(f.pauses()[0].subscription, f.pauses()[1].subscription);
+  f.controller.update(false); await settle();
+  assert.equal(f.timers.size, 0);
+});
+
+test('a private browser can announce device changes without sending account or endpoint data', async () => {
+  const messages = [], channels = new Set();
+  class Channel {
+    constructor(name) { this.name = name; channels.add(this); }
+    postMessage(data) {
+      messages.push(data);
+      for (const peer of channels) if (this !== peer && peer.name === this.name) peer.onmessage?.({ data });
+    }
+    close() { channels.delete(this); }
+  }
+  const browser = { BroadcastChannel: Channel, get localStorage() { throw new Error('unavailable'); } };
+  const f = setup(new Map(), { BroadcastChannel: Channel });
+  f.state.sub = null;
+  f.controller.update(true); await settle();
+  f.state.sub = { endpoint }; f.state.enabled = false;
+  signalDeviceChange(browser); await settle();
+  assert.deepEqual(messages, ['changed']);
+  assert.deepEqual(f.pauses(), []);
+  f.state.enabled = true; await f.fire(15000);
+  assert.equal(f.pauses()[0].paused, true);
+  f.listeners.get('pagehide')({ persisted: true });
+  assert.equal(channels.size, 0);
+  f.listeners.get('pageshow')({ persisted: true }); await settle();
+  assert.deepEqual(f.pauses()[1], f.pauses()[0]);
+  assert.equal(channels.size, 1);
+});
+
+test('an early enrollment hint retries a disabled device a bounded number of times', async () => {
+  const f = setup();
+  f.state.enabled = false;
+  f.controller.update(true); await settle();
+  f.listeners.get('storage')({ key: 'fivefold-arc:alert-change' }); await settle();
+  for (let i = 0; i < 3; i++) await f.fire(15000);
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(f.pauses(), []);
+});
+
+for (const locks of ['available', 'denied', 'absent']) test('sign-out settles before the next browser enrollment · locks ' + locks, async () => {
+  const gate = Promise.withResolvers(), changes = [];
+  let current = { unsubscribe: async () => { changes.push('old'); current = null; } };
+  const worker = { pushManager: { getSubscription: async () => current } };
+  const navigator = { serviceWorker: { getRegistration: () => gate.promise } };
+  let tail = Promise.resolve();
+  if (locks === 'denied') Object.defineProperty(navigator, 'locks', { get() { throw new Error('denied'); } });
+  if (locks === 'available') navigator.locks = { request(name, fn) {
+    assert.equal(name, 'fivefold-arc:device-alerts');
+    return tail = tail.then(fn);
+  } };
+  const cleanup = retireBrowserSubscription({ navigator });
+  const enroll = changeBrowserSubscription({ navigator }, async () => {
+    current = { unsubscribe: async () => changes.push('new') };
+    changes.push('enrolled');
+  });
+  await settle(); assert.deepEqual(changes, []);
+  gate.resolve(worker); await Promise.all([cleanup, enroll]);
+  assert.deepEqual(changes, ['old', 'enrolled']);
+});
 
 test('a restored game waits for sign-in and enrollment without prompting or fetching the inbox', async () => {
   const { controller, state, signed, requests, pauses, fire, timers } = setup();

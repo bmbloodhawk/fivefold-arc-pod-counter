@@ -39,6 +39,9 @@ const hoursOf = row => row?.quietHours ? { quietHours: row.quietHours } : {};
 
 // Pauses belong to this device generation. A crashed tab cannot mute it forever.
 const pauseMs = 2 * 60 * 60 * 1000;
+// A newly enrolled browser may already have a game open in another tab.
+// Keep inbox delivery immediate while those tabs register their pauses.
+const enrollmentQuietMs = 60_000;
 const validSubscription = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const sameSubscription = (point, digest) => point?.endpoint && createHash('sha256').update(point.endpoint).digest('hex') === digest;
 const pauseId = id => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
@@ -86,8 +89,15 @@ export class CommunityWebPushDevices {
       if (current === generation + 1 && point.endpoint === registration?.endpoint
         && isDeepStrictEqual(point.categories, registration?.categories)) return raw;
       if (generation !== current || !version(current + 1)) throw fail('CONFLICT', 409);
-      const retained = registration && point?.endpoint === registration.endpoint && point.pauses ? { pauses: point.pauses } : {};
-      return { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0), ...registration, ...retained, ...(registration ? hoursOf(point) : {}) };
+      const next = { state: 'active', generation: current + 1, changedAt: Math.max(now, point?.changedAt ?? 0) };
+      if (!registration) return next;
+      next.endpoint = registration.endpoint;
+      next.categories = registration.categories;
+      if (point?.endpoint === next.endpoint) {
+        if (point.pauses) next.pauses = point.pauses;
+        if (point.quietThrough !== undefined) next.quietThrough = point.quietThrough;
+      } else if (registration.syncGames) next.quietThrough = this.now() + enrollmentQuietMs;
+      return { ...next, ...hoursOf(point) };
     }, { beforeWrite: confirm }));
     if (saved?.generation !== generation + 1 || saved.endpoint !== registration?.endpoint
       || !isDeepStrictEqual(saved.categories, registration?.categories)) throw fail('CONFLICT', 409);
@@ -175,7 +185,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
     async device(subject, target, operation, generation, registration) {
       const result = await authority.run(subject, target, { capture: false }, async owner => {
         if (subjects.get(subject) !== owner) throw fail('CONFLICT', 409);
-        if (operation === 'enable' && (!exact(registration, ['endpoint', 'categories'])
+        if (operation === 'enable' && (!exact(registration, ['endpoint', 'categories', ...(registration?.syncGames === true ? ['syncGames'] : [])])
           || !validPushEndpoint(registration.endpoint) || !validKinds(registration.categories))) throw fail('INPUT', 400);
         const confirm = async () => { if (!await available(owner)) throw fail('CONFLICT', 409); };
         const point = operation === 'state' ? await devices.read(owner)
