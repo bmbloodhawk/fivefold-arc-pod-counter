@@ -131,7 +131,10 @@ export class FirebasePlaytestLedger {
     attempt.catch(error => this.logger.error('Fivefold Arc completion archive write failed', error));
     return attempt;
   }
-  async readArchivedSource(gameId) { return archivedSource(await this.read(`playtests/${encodeURIComponent(gameId)}/recap.json`)); }
+  async readArchivedSource(gameId) {
+    const receipt = await this.read(`playtests/${encodeURIComponent(gameId)}/recap/_competitionSource.json`);
+    return archivedSource({ _competitionSource: receipt });
+  }
   async retrySourceArchive(source, recap) {
     if (recap) assertSameSource(archivedSource(recap), source);
     await this.createSourceArchive(recap || sourceArchive(source)); return { archived: true };
@@ -192,6 +195,9 @@ export class FirebasePlaytestLedger {
   note(note) { this.enqueue(`playtests/${encodeURIComponent(note.gameId)}/notes/${encodeURIComponent(note.noteId)}.json`, note, roomWriteKey(note)); }
   fieldTest(record) { this.enqueue(`field-tests/${encodeURIComponent(record.gameId)}.json`, record, roomWriteKey(record)); }
   async readRecovery(roomCode) { return this.read(`recovery/${encodeURIComponent(roomCode)}.json`); }
+  async readRecoveryCompletions(roomCode) {
+    return this.read(`recovery/${encodeURIComponent(roomCode)}/room/completedGames.json`);
+  }
   async readRecoverySave(roomCode) {
     const record = await this.readRecovery(roomCode);
     if (record == null) return null;

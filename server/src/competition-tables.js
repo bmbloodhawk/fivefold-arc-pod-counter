@@ -322,7 +322,12 @@ export class CompetitionTables {
       ? table.seats[room.hostSeatId].participantId : null;
     if (!live(before.members[hostId], directory)) throw competitionError('The current Table host must link an active membership.', 403);
     const current = Object.values(table.captures).find(item => item.gameId === room.gameId);
-    if (room.turn.gameStarted && !room.gameResult && current?.status === 'accepted') return { snapshot: this.service.snapshot(room) };
+    // A fresh registration also fences an older worker's in-flight idle check.
+    const trackCapture = () => this.pendingScopes.set(`${binding.kind}:${binding.id}`, { ...binding });
+    if (room.turn.gameStarted && !room.gameResult && current?.status === 'accepted') {
+      trackCapture();
+      return { snapshot: this.service.snapshot(room) };
+    }
     if (room.turn.gameStarted) return this.service.startGame(code, connectionId, input);
     if (input.baseVersion !== room.version) throw competitionError('Refresh the Table before starting.', 409, 'VERSION_CONFLICT');
     if (roster(room).length < 2 || room.turn.startingPlayerRoll?.status === 'rolling') throw competitionError('Finish Table setup before starting.', 409);
@@ -338,6 +343,7 @@ export class CompetitionTables {
       }
       // The durable accepted command is the eligibility boundary. Apply that same
       // command after a crash; do not mint a second game or silently reseal it.
+      trackCapture();
       return this.service.startGame(code, connectionId, input, { preparedGameId: interrupted.gameId });
     }
     const signature = rosterProof(room); const version = room.version;
@@ -383,7 +389,7 @@ export class CompetitionTables {
       if (room.version !== version || rosterProof(room) !== signature) throw competitionError('The roster changed. Review it before starting.', 409, 'VERSION_CONFLICT');
     } });
     const command = accepted.tables[key].captures[gameId];
-    this.pendingScopes.set(`${binding.kind}:${binding.id}`, binding);
+    trackCapture();
     try {
       if (room.version !== version || rosterProof(room) !== signature) throw competitionError('The roster changed. Review it before starting.', 409, 'VERSION_CONFLICT');
       return this.service.startGame(code, connectionId, input, { preparedGameId: command.gameId });
@@ -439,6 +445,7 @@ export class CompetitionTables {
   }
   async reconcile(kind, id) {
     const scope = await this.domain.readScope(kind, id);
+    let pending = false;
     for (const table of Object.values(scope.tables)) {
       for (const command of Object.values(table.captures)) {
         if (command.status !== 'accepted') continue;
@@ -455,8 +462,10 @@ export class CompetitionTables {
           const liveRoom = this.service.rooms.get(command.roomCode);
           let frozen = liveRoom?.completedGames?.find(item => item.gameId === command.gameId);
           if (!frozen?.source) {
-            const recovered = await this.ledger.readRecovery(command.roomCode);
-            frozen = recovered?.room?.completedGames?.find(item => item.gameId === command.gameId);
+            const games = this.ledger.readRecoveryCompletions
+              ? await this.ledger.readRecoveryCompletions(command.roomCode)
+              : (await this.ledger.readRecovery(command.roomCode))?.room?.completedGames;
+            frozen = games?.find(item => item.gameId === command.gameId);
           }
           source = frozen?.source;
           if (source) await this.ledger.retrySourceArchive(source, frozen.archiveRecap);
@@ -465,9 +474,12 @@ export class CompetitionTables {
           await this.capture(kind, id, table.key, command.gameId, source);
           const frozen = this.service.rooms.get(command.roomCode)?.completedGames?.find(item => item.gameId === command.gameId);
           if (frozen) delete frozen.archiveRecap;
+        } else {
+          pending = true;
         }
       }
     }
+    return { pending };
   }
   async capture(kind, id, key, gameId, source) {
     await this.domain.changeScope(kind, id, scope => {

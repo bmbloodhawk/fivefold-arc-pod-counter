@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Competitions } from '../src/competitions.js';
 import { CompetitionTables } from '../src/competition-tables.js';
+import { CompetitionRecovery } from '../src/competition-recovery.js';
 import { RoomService } from '../src/app.js';
 import { MemoryAccountHistoryStore } from '../src/account-history.js';
 import { MemoryPlaytestLedger } from '../src/playtest-ledger.js';
@@ -25,6 +26,25 @@ async function fixture({ ledger = new MemoryPlaytestLedger(), store = new Memory
   const finish = () => service.declareWinner(code, host, { winnerSeatId: 0, baseVersion: service.room(code).version });
   return { domain, service, tables, ledger, store, pod, host, guest, code, created, claimed, start, finish };
 }
+test('retiring an idle Pod cannot discard a start registered while its last read was pending', async () => {
+  const f = await fixture();
+  const worker = new CompetitionRecovery({ domain: f.domain, tables: f.tables });
+  const read = f.domain.readScope.bind(f.domain);
+  let reads = 0;
+  f.domain.readScope = async (...args) => {
+    const snapshot = await read(...args);
+    if (++reads === 2) await f.start();
+    return snapshot;
+  };
+  await worker.tick();
+  assert.equal(f.tables.pendingScopes.size, 1);
+  f.finish();
+  const game = f.service.room(f.code).gameId;
+  await worker.tick();
+  assert.equal((await read('pod', f.pod.id)).games[game].gameId, game);
+  assert.equal(f.tables.pendingScopes.size, 0);
+});
+
 async function publish(f, reverse = false, requestId = 'confirmation_0001') {
   await f.tables.reconcile('pod', f.pod.id);
   const scope = await f.domain.readScope('pod', f.pod.id);
@@ -211,8 +231,30 @@ test('an interrupted accepted start retries the reserved game ID after restart w
   const restarted = new CompetitionTables({ domain: new Competitions({ store: f.store }), service: f.service, ledger: f.ledger });
   await restarted.start(f.code, f.host, { baseVersion: room.version });
   assert.equal(room.gameId, gameId);
+  assert.equal(restarted.pendingScopes.size, 1);
   const state = await f.domain.readScope('pod', f.pod.id);
   assert.equal(Object.keys(state.tables[Object.keys(state.tables)[0]].captures).length, 1);
+});
+
+test('retry after a lost start acknowledgement restores background result capture', async () => {
+  const f = await fixture();
+  const worker = new CompetitionRecovery({ domain: f.domain, tables: f.tables });
+  await worker.tick();
+  assert.equal(f.tables.pendingScopes.size, 0);
+  const change = f.domain.changeScope.bind(f.domain);
+  f.domain.changeScope = async (...args) => {
+    const state = await change(...args);
+    if (Object.values(state.tables).some(table => Object.keys(table.captures).length)) throw new Error('Lost acknowledgement');
+    return state;
+  };
+  await assert.rejects(f.start(), /Lost acknowledgement/);
+  f.domain.changeScope = change;
+  await f.start();
+  const id = f.service.room(f.code).gameId;
+  f.finish();
+  await worker.tick();
+  assert.equal((await f.domain.readScope('pod', f.pod.id)).games[id]?.gameId, id);
+  assert.equal(f.tables.pendingScopes.size, 0);
 });
 
 test('correction requires the original host or an admin, retains revisions and replays later ratings', async () => {

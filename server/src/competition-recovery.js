@@ -25,19 +25,25 @@ export class CompetitionRecovery {
         try { await this.discover(); }
         catch (error) { this.logger.error('Competition recovery discovery remains pending', error.message); return; }
       }
-      const work = [...this.tables.pendingScopes];
+      const pending = this.tables.pendingScopes;
+      const work = [...pending];
       for (const [key, binding] of this.domain.scopeStore ? work.slice(0, 20) : work) {
         try {
-          await this.tables.reconcile(binding.kind, binding.id);
+          const result = await this.tables.reconcile(binding.kind, binding.id);
+          // An unresolved start guarantees another pass. Only a fresh scope
+          // observation can retire work, including starts arriving during repair.
+          if (result?.pending) continue;
           const scope = await this.domain.readScope(binding.kind, binding.id);
-          if (!Object.values(scope.tables).some(table => Object.values(table.captures).some(command => command.status === 'accepted'))) this.tables.pendingScopes.delete(key);
+          if (pending.get(key) === binding && !Object.values(scope.tables).some(table =>
+            Object.values(table.captures).some(command => command.status === 'accepted'))) pending.delete(key);
         } catch (error) {
-          if (error.code === 'POD_DELETED') this.tables.pendingScopes.delete(key);
-          else this.logger.error('Competition capture remains pending', error.message);
-        }
-        finally {
-          if (this.domain.scopeStore && this.tables.pendingScopes.has(key)) {
-            this.tables.pendingScopes.delete(key); this.tables.pendingScopes.set(key, binding);
+          if (error.code === 'POD_DELETED') {
+            if (pending.get(key) === binding) pending.delete(key);
+          } else this.logger.error('Competition capture remains pending', error.message);
+        } finally {
+          if (this.domain.scopeStore && pending.has(key)) {
+            const current = pending.get(key);
+            pending.delete(key); pending.set(key, current);
           }
         }
       }

@@ -38,6 +38,9 @@ test('Pod lifecycle works when RTDB deletes empty children and numeric seat maps
         for (const [path, value] of Object.entries(updates)) documents.set('/' + path + '.json', rtdb(value));
         return Response.json(updates);
       }
+      if (key.endsWith('/recap/_competitionSource.json')) {
+        return Response.json(documents.get(key.replace('/_competitionSource.json', '.json'))?._competitionSource ?? null);
+      }
       if (options.method !== 'PUT') return Response.json(documents.get(key) ?? null);
       if (options.headers['if-match'] === 'null_etag' && documents.has(key)) return new Response(null, { status: 412 });
       const value = rtdb(JSON.parse(options.body)); documents.set(key, value); return Response.json(value);

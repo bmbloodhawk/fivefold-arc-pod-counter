@@ -60,8 +60,11 @@ test('Firebase uses one conditional archive PUT initially; identical retries suc
     clientEmail: 'fixture', privateKey: 'fixture', logger: { error() {} },
     fetchImpl: async (url, options = {}) => {
       methods.push(options.method || 'GET');
-      if (options.method !== 'PUT') return Response.json(url.endsWith('/playtests.json')
-        ? { [value?.gameId]: { recap: value } } : value);
+      if (options.method !== 'PUT') {
+        if (url.endsWith('/playtests.json')) return Response.json({ [value?.gameId]: { recap: value } });
+        assert.equal(new URL(url).pathname, '/playtests/' + value.gameId + '/recap/_competitionSource.json');
+        return Response.json(value._competitionSource);
+      }
       assert.equal(options.headers['if-match'], 'null_etag');
       if (value) return Response.json(value, { status: 412 });
       value = JSON.parse(options.body); return Response.json(value);
