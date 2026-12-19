@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
-import { Competitions } from '../src/competitions.js';
+import { Competitions, digest } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
 import { PodGroupService } from '../src/pod-group-service.js';
@@ -211,8 +211,29 @@ test('Discussions bounds a foreign message open without reloading author or Pod 
   assert.equal(result.data.entries[0].author.label, 'Alice');
   const counts = prefix => paths.filter(path => path.startsWith(prefix)).length;
   assert.ok(counts('pod-group-registry-v1/') <= 20, 'duplicate registry reads');
-  assert.ok(counts('competitions/directory.json') <= 6, 'duplicate directory reads');
+  assert.equal(counts('competitions/directory.json'), 3, 'only author checks need the shared directory');
+  assert.equal(counts('competitions/directory/accounts/'), 3);
+  assert.equal(counts('competitions/directory/closed/'), 3);
   assert.ok(paths.length + f.store.pages.length <= 50, 'opening read budget');
+});
+
+for (const stage of [1, 2, 3]) for (const loss of ['closed', 'missing', 'binding failure', 'closure failure'])
+test('Discussions checks the viewer at observation ' + stage + ' · ' + loss, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post('alice', 'point_viewer', 'PRIVATE_ONLY');
+  const key = digest(f.accounts.carol), read = f.store.read.bind(f.store);
+  const paths = ['accounts', 'closed'].map(name => 'competitions/directory/' + name + '/' + key + '.json');
+  const counts = [0, 0];
+  f.store.read = async path => {
+    const index = paths.indexOf(path);
+    if (index < 0 || ++counts[index] !== stage) return read(path);
+    if (index === 0 && loss === 'missing') return null;
+    if (index === 1 && loss === 'closed') return true;
+    if (loss === ['binding failure', 'closure failure'][index]) throw new Error('PRIVATE_DIRECTORY');
+    return read(path);
+  };
+  await assert.rejects(f.service.openDiscussions('carol', { podId, limit: 1 }), loss.endsWith('failure') ? safeStatus(503) : denied);
+  assert.ok(counts.every(count => count >= stage));
 });
 
 for (const phase of ['after page', 'after account']) test('Discussions rejects a different active viewer ' + phase, { timeout: 5000 }, async t => {
@@ -230,6 +251,10 @@ for (const phase of ['after page', 'after account']) test('Discussions rejects a
   let remapped = false;
   f.store.read = async path => {
     const current = await read(path);
+    if (!remapped && path === 'competitions/directory/accounts/' + digest(f.accounts.carol) + '.json') {
+      remapped = true;
+      return other;
+    }
     if (!remapped && path === 'competitions/directory.json') {
       current.accounts[current.identities[viewer].accountKey] = other;
       remapped = true;
@@ -350,7 +375,7 @@ test('Discussions confirms all authors together and keeps unavailable names priv
   const open = () => f.service.openDiscussions('carol', { podId, limit: 4 });
   const labels = async () => (await open()).data.entries.map(entry => entry.author.label);
   assert.deepEqual(await labels(), ['Alice', 'Carol', 'Bob', 'Alice']);
-  assert.ok(directories <= 6, 'directory reads grew with author count');
+  assert.equal(directories, 3, 'only author checks use shared observations, independent of author count');
   const bob = await f.competitions.identity(f.accounts.bob);
   const dir = f.store.values.get('competitions/directory.json');
   delete dir.identities[bob];
@@ -426,7 +451,7 @@ test('Live Discussions delivers a foreign post once within the registration and 
   assert.deepEqual(data.entry.author, { label: 'Alice' });
   assert.deepEqual(data.entry.actions, { edit: false, cancel: false, remove: false });
   assert.equal(paths.filter(path => path.includes('/bodies/')).length, 1);
-  assert.ok(paths.filter(path => path === 'competitions/directory.json').length <= 6);
+  assert.equal(paths.filter(path => path === 'competitions/directory.json').length, 3);
   assert.ok(paths.length + f.store.pages.length <= 55);
 });
 
@@ -608,7 +633,8 @@ for (const count of [1, 2]) test('Discussions brackets each registration phase f
   const together = sequence => sequence.map(phase => Array.from({ length: count }, () => phase).flat());
   assert.deepEqual(phases, [
     pod, ...together([heads, buckets, heads]), ...(count > 1 ? together(retained) : []), pod,
-    pod, ...together([heads, buckets, heads, ...retained]), ...(count > 1 ? each([['author head']]) : []), pod,
+    pod, ...together([count === 1 ? ['author head'] : heads, buckets, heads, ...retained]),
+    ...(count > 1 ? [...each([['author head']]), pod] : []),
   ]);
 });
 
@@ -711,13 +737,43 @@ test('Discussions holds the final locator for row ' + heldIndex + ' during sibli
   assert.equal(entries[heldIndex].content.text, heldRow.content.text);
 });
 
+for (const live of [false, true]) for (const loss of ['closed Pod', 'missing bucket', 'failed read'])
+test('Single Discussion checks the final Pod head · ' + loss + (live ? ' live' : ' open'), { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id, { id, kind } = (await f.post('alice', 'pod_head', 'PRIVATE_HEAD')).data.entry;
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry), read = f.store.read.bind(f.store);
+  const prefix = 'pod-group-registry-v1/' + podId + '/';
+  let delivery = false, buckets = 0, stalled = false;
+  const entered = deferred(), release = deferred();
+  t.after(release.resolve);
+  f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+  f.store.read = async path => {
+    const value = await read(path);
+    if (delivery && path.startsWith(prefix + 'buckets/')) buckets++;
+    if (!stalled && buckets === 2 && path === prefix + 'head.json') {
+      stalled = true; entered.resolve(); await release.promise;
+      if (loss === 'missing bucket') return { ...value, buckets: { [value.buckets.b_00 ? 'b_01' : 'b_00']: true } };
+      if (loss === 'failed read') throw new Error('PRIVATE_FAILED_HEAD');
+    }
+    return value;
+  };
+  const pending = live ? f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind })
+    : f.service.openDiscussions('carol', { podId, limit: 1 });
+  await Promise.race([entered.promise, pending.then(() => assert.fail('missing final Pod check'))]);
+  if (loss === 'closed Pod') await f.registry.closePod(podId);
+  release.resolve();
+  if (loss === 'closed Pod') return assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' });
+  if (loss === 'failed read') return assert.rejects(pending, safeStatus(503));
+  if (live) return assert.rejects(pending, safeStatus(404));
+  assert.deepEqual((await pending).data.entries, []);
+});
+
 for (const live of [false, true]) for (const loss of ['root', 'author', 'leave', 'remove', 'account', 'identity', 'lost identity ack', 'other'])
 test('Single Discussion checks ' + loss + ' after the last locator snapshot · ' + (live ? 'live' : 'open'), { timeout: 5000 }, async t => {
   const f = await fixture(), podId = f.pod.id, { id, kind } = (await f.post('alice', 'single_final', 'PRIVATE_SINGLE')).data.entry;
   const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
   let delivery = false, locators = 0;
   f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
-  const held = holdOnce(f.store, 'read', path => delivery && path.endsWith('/locators/' + id + '.json') && ++locators === 3, true);
+  const held = holdOnce(f.store, 'read', path => delivery && path.endsWith('/locators/' + id + '.json') && ++locators === 2, true);
   t.after(() => { held.release(); held.restore(); });
   const pending = live ? f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind })
     : f.service.openDiscussions('carol', { podId, limit: 1 });
@@ -818,7 +874,7 @@ test('Discussions hides an erased post when the last author check returns an ear
   f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
   const held = holdOnce(f.store, 'read', path => {
     if (delivery && path.endsWith('/locators/' + post.data.entry.id + '.json')) locators++;
-    return locators === 3 && path.includes('/author_') && path.endsWith('/head.json');
+    return locators === 2 && path.includes('/author_') && path.endsWith('/head.json');
   }, true);
   t.after(() => { held.release(); held.restore(); });
   const opened = f.service.openDiscussions('carol', { podId: f.pod.id, limit: 1 });

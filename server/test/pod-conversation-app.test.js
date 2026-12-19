@@ -81,7 +81,15 @@ test('Discussions reads only the needed directory ranges and still checks closur
   const opened = await open();
   assert.equal(opened.status, 200);
   assert.equal(opened.data.data.entries[0].author.label, 'Alice');
-  const reads = f.databaseCalls.slice(start).filter(call => call.path === scoped);
+  const calls = f.databaseCalls.slice(start);
+  const reads = calls.filter(call => call.path === scoped);
+  const viewer = accountDigest(f.bob);
+  const leaves = calls.filter(call => call.path.startsWith('/staging/competitions/directory/'));
+  assert.deepEqual(leaves.map(call => {
+    assert.equal(call.method, 'GET');
+    return call.path;
+  }).sort(), ['accounts', 'closed'].flatMap(field => Array(3).fill('/staging/competitions/directory/' + field + '/' + viewer + '.json')));
+  assert.ok(calls.length <= 50, 'a foreign message must stay within the opening budget');
   assert.deepEqual(reads.map(call => {
     assert.equal(call.method, 'GET');
     assert.ok(call.responseBytes < Buffer.byteLength(JSON.stringify(whole)));
@@ -90,7 +98,7 @@ test('Discussions reads only the needed directory ranges and still checks closur
     assert.equal(query.get('orderBy'), '"$key"');
     assert.equal(query.get('startAt'), '"accounts"');
     return JSON.parse(query.get('endAt'));
-  }), ['closed', 'closed', 'identities', 'closed', 'closed', 'identities']);
+  }), ['identities', 'closed', 'identities']);
   assert.deepEqual(await f.competitionStore.read(directory), whole);
 
   // Even when a binding and its alias still exist, a closure wins.
@@ -98,7 +106,7 @@ test('Discussions reads only the needed directory ranges and still checks closur
   let observation = 0, retire;
   f.ledger.fetch = async (url, options) => {
     const target = new URL(url);
-    if (target.pathname === scoped && target.search && ++observation === 6) {
+    if (target.pathname === scoped && target.search && ++observation === 3) {
       if (retire === 'unavailable') return new Response('{}', { status: 503 });
       await f.competitionStore.update(directory, current => ({ ...current, closed: { [accountDigest(retire)]: true } }));
     }

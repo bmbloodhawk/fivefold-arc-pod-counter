@@ -81,8 +81,7 @@ export class PodGroupService {
   }
 
   async #member(accountId, podId, literalOwner, adminOnly = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
-    const initial = captureDirectory && expectedIdentity === undefined ? await this.competitions.sharedIdentityView?.('bindings') : null;
-    const identityId = expectedIdentity ?? (initial ? initial.identity(accountId) : await this.competitions.identity(accountId));
+    const identityId = expectedIdentity ?? await this.competitions.identity(accountId);
     let scope, view;
     try {
       // Only an observation can precede the fresh identity check. readScope may repair a deleted Pod.
@@ -91,7 +90,7 @@ export class PodGroupService {
     } finally {
       // A failed repeat observation must not hide the loss of the original viewer.
       if (scope || expectedIdentity !== undefined) {
-        view = captureDirectory ? await this.competitions.sharedIdentityView?.(captureDirectory) : null;
+        view = captureDirectory ? await this.competitions.sharedIdentityView?.('authors') : null;
         if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       }
     }
@@ -181,14 +180,13 @@ export class PodGroupService {
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     const discussions = purpose === 'discussions' || controls.discussions === true;
     let viewerIdentity;
-    // Keep the one-read directory observations for the bounded content path.
-    // A subscription carries no authors and can use the two small viewer rows.
-    const captureDirectory = discussions && purpose !== 'live-authorize';
-    const observe = controls.observe ?? (async (current, projection = 'bindings') => {
+    // A viewer alone only needs the account binding and closure marker.
+    // Capture the shared directory when projecting names for the whole page.
+    const observe = controls.observe ?? (async (current, captureAuthors = false) => {
       const expectedIdentity = discussions && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
         ? viewerIdentity : undefined;
       const checked = await this.#member(current, podId, undefined, false, {
-        readOnly: controls.readOnly === true, captureDirectory: captureDirectory && projection, expectedIdentity,
+        readOnly: controls.readOnly === true, captureDirectory: discussions && purpose !== 'live-authorize' && captureAuthors, expectedIdentity,
       });
       viewerIdentity ??= checked.member.identityId;
       if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
@@ -218,7 +216,7 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        const membership = await observe(current, 'authors');
+        const membership = await observe(current, true);
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,
@@ -244,7 +242,7 @@ export class PodGroupService {
     const confirmReader = async () => {
       try {
         await this.authority.confirm(subject, accountId);
-        finalMembership = await observe(accountId, false);
+        finalMembership = await observe(accountId);
       } catch (error) {
         finalAccessFailure = asFailure(error);
         throw finalAccessFailure;

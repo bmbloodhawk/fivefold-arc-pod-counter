@@ -447,13 +447,17 @@ export class PodGroupRegistry {
   }
   async #head(key) { return head(await io(() => this.store.read(headPath(key)))); }
   async #bucket(key, id) { return bucket(await io(() => this.store.read(bucketPath(key, id))), key, id); }
-  async #available(key) { const value = await this.#head(key); if (value && value.state !== 'active') throw closed(); }
+  async #available(key) {
+    const value = await this.#head(key);
+    if (value && value.state !== 'active') throw closed();
+    return value;
+  }
   async #assertOne(key, value) {
     const id = refKey(value);
     await this.#assertReference(key, id, bucketKey(id));
   }
-  async #assertActiveHead(key, part) {
-    const current = await this.#head(key);
+  async #assertActiveHead(key, part, observed) {
+    const current = observed === undefined ? await this.#head(key) : observed;
     if (!current || current.state !== 'active' || !current.buckets[part]) throw closed();
   }
   async #assertReference(key, id, part) {
@@ -1781,6 +1785,10 @@ export class PodGroupRegistry {
     // On a page, the ordered final observation waits for all registrations.
     // This provisional status alone can never authorize a response.
     if (enrollment && timing?.deferFinal) return observed;
+    if (enrollment) {
+      const { scope, placement } = captureGroupRemoval(originalScope, originalPlacement);
+      if (scope.podId !== id || placement.id !== recordId) throw corrupt();
+    }
     const after = enrollment
       ? await this.#point.observeDiscussionCandidate(id, recordId, originalPlacement?.key, 'final')
       : await this.#point.observePost(id, recordId, originalPlacement?.key);
@@ -1929,8 +1937,9 @@ export class PodGroupRegistry {
     const checks = await Promise.allSettled([check(authorKey), check(scope.podId)]);
     for (const result of checks) if (result.status === 'rejected') throw result.reason;
   }
-  async #discussionHeads(enrollment) {
-    return this.#discussionPair(enrollment, key => this.#assertActiveHead(key, enrollment.part));
+  async #discussionHeads(enrollment, podHead) {
+    return this.#discussionPair(enrollment, key =>
+      this.#assertActiveHead(key, enrollment.part, key === enrollment.scope.podId ? podHead : undefined));
   }
   async #readDiscussionReferences(enrollment, initialHeads) {
     if (!initialHeads) await this.#discussionHeads(enrollment);
@@ -2135,7 +2144,7 @@ export class PodGroupRegistry {
       || batch.authors === undefined && confirmAuthors !== undefined) throw invalid();
     const key = pod(id), discussionRows = batch.collection === 'discussions' && batch.candidates.length > 0;
     const siblings = discussionRows && batch.candidates.length > 1;
-    await this.#available(key);
+    const podHead = await this.#available(key);
     let result, failure, failed = false;
     try {
       let labels, firstHeads;
@@ -2146,7 +2155,7 @@ export class PodGroupRegistry {
         // Only start the first admitted root's lifetime checks early. Read
         // locators and buckets after identity, including a slow viewer denial.
         if (first?.discussions) {
-          const [authors, heads] = await Promise.allSettled([confirmAuthors(witnesses), this.#discussionHeads(first)]);
+          const [authors, heads] = await Promise.allSettled([confirmAuthors(witnesses), this.#discussionHeads(first, podHead)]);
           if (authors.status === 'rejected') throw authors.reason;
           labels = confirmedAuthorLabels(batch.authors, authors.value);
           firstHeads = heads;
@@ -2173,7 +2182,10 @@ export class PodGroupRegistry {
             : () => this.#assertBoth(candidate.scope);
           // Discussion roots just confirmed both exact registrations in stateOf.
           if (!candidate.enrollment?.discussions) await confirmEnrollment();
-          if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
+          // A single Discussion just checked its exact locator after all
+          // publication reads. Siblings still have a deferred final status.
+          const checkedPlacement = candidate.enrollment?.discussions && !siblings;
+          if (!checkedPlacement && !await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
             if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
               return { id: candidate.entry.id, kind: candidate.entry.kind, removed: true };
             }
@@ -2193,6 +2205,7 @@ export class PodGroupRegistry {
       if (discussionRows) {
         const captured = siblings && await checkDiscussionRows(batch.candidates, 2, deliver);
         const keys = batch.candidates.flatMap(row => row.removed ? [row.id] : [row.entry.id, row.enrollment.authorKey]);
+        keys.push(key);
         const checked = await this.#point.checkDiscussionPage(keys, async attempt => {
           if (attempt) firstHeads = undefined;
           const page = [];
@@ -2204,7 +2217,9 @@ export class PodGroupRegistry {
             if (typeof confirmReader !== 'function') throw invalid();
             await confirmReader();
           }
-          await this.#available(key);
+          // A single surviving body ended with a stronger check of the
+          // active Pod and its bucket. All other paths need their own read.
+          if (siblings || !page.length || page[0].removed) await this.#available(key);
           return page;
         });
         entries.push(...checked);
