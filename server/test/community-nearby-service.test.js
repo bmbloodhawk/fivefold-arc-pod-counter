@@ -104,7 +104,7 @@ test('viewer retirement during held browse supersedes the completed candidate re
   await entered.promise; await f.history.deleteAccount('viewer'); gate.release(); await denied;
 });
 
-test('a listing is a point-in-time observation; a later withdrawal during final viewer validation is excluded on fresh browse', async t => {
+test('withdrawal during final viewer validation excludes the player from pending and fresh browse results', async t => {
   const f = await fixture(); await f.profiles.save(f.accounts.player, { expectedRevision: 0, ...profile });
   const entered = deferred(), gate = deferred(); t.after(() => gate.release());
   const available = f.history.isAccountAvailable.bind(f.history); let viewerReads = 0;
@@ -115,7 +115,7 @@ test('a listing is a point-in-time observation; a later withdrawal during final 
   };
   const finding = f.service.browse('viewer', f.accounts.viewer, browse); await entered.promise;
   await f.profiles.save(f.accounts.player, { expectedRevision: 1, ...profile, discoverable: false });
-  gate.release(); assert.equal((await finding).data.players.length, 1);
+  gate.release(); assert.deepEqual((await finding).data.players, []);
   assert.deepEqual((await f.service.browse('viewer', f.accounts.viewer, browse)).data.players, []);
 });
 
