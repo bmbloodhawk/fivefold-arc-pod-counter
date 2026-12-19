@@ -24,6 +24,12 @@ export class ExistingAccountAuthority {
     return accountId;
   }
 
+  // Repeat one observation of a previously captured target after a slow read.
+  async confirm(providerSubject, target) {
+    if (typeof providerSubject !== 'string' || !providerSubject || !validTarget(target)) throw invalid();
+    return this.#observe(providerSubject, target);
+  }
+
   async run(providerSubject, target, options = {}, operation) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw invalid();
     const { capture = false } = options;

@@ -37,6 +37,20 @@ test('existing account lookup and validation never create, repair or migrate a p
   assert.deepEqual(f.backing.values, before);
 });
 
+test('final confirmation requires the original account and rechecks its mapping after availability', async () => {
+  const f = await fixture(), authority = await Authority(f.history);
+  await assert.rejects(authority.confirm('provider'), { code: 'ACCOUNT_INPUT' });
+  assert.equal(await authority.confirm('provider', f.accountId), f.accountId);
+  let changedDuringRead = false;
+  f.hold(async path => {
+    if (path !== f.progressPath || changedDuringRead) return;
+    changedDuringRead = true;
+    await f.history.deleteAccount('provider');
+  });
+  await assert.rejects(authority.confirm('provider', f.accountId), changed);
+  assert.equal(changedDuringRead, true);
+});
+
 test('availability accepts a new or native-pruned live profile and denies malformed or closed records', async () => {
   const f = await fixture();
   for (const account of [{ accountId: f.accountId }, { accountId: f.accountId, consentVersion: null }]) {

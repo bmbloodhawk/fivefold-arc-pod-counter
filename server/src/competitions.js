@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { invalidatePendingRead } from './pending-read.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
 import { cleanText, competitionError, competitionId as requiredId, digest, podRepresentationRevision } from './competition-values.js';
 import { CompetitionDirectoryView } from './competition-directory-view.js';
@@ -521,6 +522,7 @@ export class Competitions {
   async podMemberAction(accountId, id, { action, targetId, enabled, name } = {}) {
     const identityId = await this.identity(accountId);
     const directory = await this.scopeDirectory('pod', id, accountId);
+    let revoked;
     await this.changeScope('pod', id, scope => {
       this.assertDirectory(scope, directory);
       const me = this.member(scope, identityId);
@@ -534,6 +536,7 @@ export class Competitions {
           this.audit(scope, 'ownership_transferred', me.id, ownership.nextOwnerId);
         }
         delete me.adminOrder; delete me.adminSince;
+        revoked = me.id;
         me.status = 'left'; me.role = 'member'; this.audit(scope, 'member_left', me.id); return;
       }
       if (action === 'takeover') {
@@ -558,6 +561,7 @@ export class Competitions {
         if (target.id === me.id) throw competitionError('Use Leave Pod for your own membership.');
         if (ownership && (target.role === 'admin' || target.id === ownership.ownerId)) requirePodOwner(ownership, me.id);
         delete target.adminOrder; delete target.adminSince;
+        revoked = target.id;
         target.status = 'removed'; target.role = 'member'; target.removedVersion = scope.version;
         this.audit(scope, 'member_removed', me.id, target.id);
       } else if (action === 'admin' && typeof enabled === 'boolean') {
@@ -570,12 +574,17 @@ export class Competitions {
         }
         target.role = enabled ? 'admin' : 'member'; this.audit(scope, enabled ? 'admin_appointed' : 'admin_removed', me.id, target.id);
       } else throw competitionError('Choose a valid member action.');
-    }, { actorIdentityId: identityId });
+    }, { actorIdentityId: identityId }).finally(() => {
+      if (revoked) invalidatePendingRead(this.store, id + '/' + revoked);
+    });
     return action === 'leave' ? { left: true } : this.getPod(accountId, id);
   }
 
   async eraseAccount(accountId) {
-    if (this.identityStore) return this.identityStore.eraseAccount(accountId);
+    if (this.identityStore) {
+      try { return await this.identityStore.eraseAccount(accountId); }
+      finally { invalidatePendingRead(this.store, accountId); }
+    }
     const key = digest(accountId);
     await this.changeDirectory(directory => {
       const identityId = directory.accounts[key];
@@ -589,7 +598,7 @@ export class Competitions {
         }
       }
       return directory;
-    });
+    }).finally(() => invalidatePendingRead(this.store, accountId));
     return { erased: true };
   }
 }

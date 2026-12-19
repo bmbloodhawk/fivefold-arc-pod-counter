@@ -35,6 +35,7 @@ import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, priva
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
 import { PublicComePlay, comePlayId, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
 import { createComePlayReportRepository } from './public-come-play-report-service.js';
+import { invalidatePendingRead } from './pending-read.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -396,6 +397,19 @@ function confirmedAuthorLabels(authors, confirmed) {
     labels.set(owner, label);
   }
   return labels;
+}
+// Each registration check can itself issue a pair of reads. Bound the number
+// of concurrent rows, drain a failed group and preserve omissions by index.
+async function checkDiscussionRows(candidates, width, check) {
+  const rows = [];
+  for (let i = 0; i < candidates.length; i += width) {
+    const results = await Promise.allSettled(candidates.slice(i, i + width).map((candidate, j) => check(candidate, i + j)));
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason;
+      rows.push(result.value);
+    }
+  }
+  return rows;
 }
 // Cleanup enrollment only. Callers still supply verified identity, current source
 // admission and permissions; neither registry membership nor a scope ID grants them.
@@ -1733,12 +1747,12 @@ export class PodGroupRegistry {
     if (found.kind !== value.kind || found.podId !== id || groupIdForScope(found) !== recordId) throw corrupt();
     return found;
   }
-  async #postState(id, recordId, originalScope, originalPlacement, enrollment) {
+  async #postState(id, recordId, originalScope, originalPlacement, enrollment, timing) {
     // Only a previously admitted Discussions root has fixed registration
     // addresses. Finish both observations before interpreting either result.
     const pair = enrollment && await Promise.allSettled([
       this.#point.observeDiscussionCandidate(id, recordId, originalPlacement?.key, 'preliminary'),
-      this.#readDiscussionReferences(enrollment),
+      this.#readDiscussionReferences(enrollment, timing?.initialHeads),
     ]);
     if (pair && pair[0].status === 'rejected') throw pair[0].reason;
     const observed = pair ? pair[0].value : await this.#point.observePost(id, recordId, originalPlacement?.key);
@@ -1764,6 +1778,9 @@ export class PodGroupRegistry {
       }
     }
     catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED' && await closedAuthor()) return { removed: true }; throw error; }
+    // On a page, the ordered final observation waits for all registrations.
+    // This provisional status alone can never authorize a response.
+    if (enrollment && timing?.deferFinal) return observed;
     const after = enrollment
       ? await this.#point.observeDiscussionCandidate(id, recordId, originalPlacement?.key, 'final')
       : await this.#point.observePost(id, recordId, originalPlacement?.key);
@@ -1915,8 +1932,9 @@ export class PodGroupRegistry {
   async #discussionHeads(enrollment) {
     return this.#discussionPair(enrollment, key => this.#assertActiveHead(key, enrollment.part));
   }
-  async #readDiscussionReferences(enrollment) {
-    await this.#discussionHeads(enrollment);
+  async #readDiscussionReferences(enrollment, initialHeads) {
+    if (!initialHeads) await this.#discussionHeads(enrollment);
+    else if (initialHeads.status === 'rejected') throw initialHeads.reason;
     await this.#discussionPair(enrollment, key => this.#checkBucketReference(key, enrollment.id, enrollment.part));
   }
   async #confirmMemberEnrollment(enrollment) {
@@ -1960,8 +1978,8 @@ export class PodGroupRegistry {
     const key = pod(id), options = captureGroupFeed(key, input), page = await this.#feedResponse(key, options);
     return this.#prepareMember(requester, key, 'feed', page.candidates, page.nextCursor, { collection: 'feed' });
   }
-  async #discussionState(id, recordId, originalScope, originalPlacement, enrollment) {
-    try { return await this.#postState(id, recordId, originalScope, originalPlacement, enrollment); }
+  async #discussionState(id, recordId, originalScope, originalPlacement, enrollment, timing) {
+    try { return await this.#postState(id, recordId, originalScope, originalPlacement, enrollment, timing); }
     catch (error) { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') return null; throw error; }
   }
   async prepareMemberDiscussions(requester, id, input = {}, preference) {
@@ -1981,33 +1999,34 @@ export class PodGroupRegistry {
         nextCursor = tail.nextCursor;
         captureGroupDiscussions(key, { limit: 3, cursor: nextCursor });
       }
-      for (const candidate of page.candidates) {
+      // When a body precedes another slot, recheck the whole page after
+      // admission. A single trailing body after markers must stay last.
+      const recheck = page.candidates.slice(0, -1).some(candidate => candidate.entry);
+      const admittedRows = await checkDiscussionRows(page.candidates, recheck ? 2 : 1, async candidate => {
         const recordId = candidate.entry?.id ?? candidate.id;
         if (!candidate.removed) {
           // The bounded page captured this published body and exact placement.
-          // Enroll it now; the unchanged finalizer owns fresh state/erasure gates.
+          // Enroll it now. The finalizer checks current state before delivery.
           let admitted;
           try { admitted = await this.#admitMemberRow(candidate, true); }
           catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
-          if (admitted) { ready.push(admitted); continue; }
+          if (admitted) return admitted;
         }
         // Failed admission can still retain an anonymous published root. Keep
         // fallback failures observable, including a missing/corrupt author root.
         const state = await this.#discussionState(key, recordId, candidate.scope, candidate.placement);
-        if (!state) continue;
-        if (state.removed) ready.push({ id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true });
-        else if (candidate.removed) throw corrupt();
-      }
-      // A sole body after removal markers is already the last observation.
-      // Only an earlier body could have waited on a sibling after admission.
-      if (page.candidates.slice(0, -1).some(candidate => candidate.entry)) {
-        const confirmed = [];
-        for (const candidate of ready) {
-          if (candidate.removed) { confirmed.push(candidate); continue; }
-          try { await this.#confirmMemberEnrollment(candidate.enrollment); confirmed.push(candidate); }
+        if (!state) return;
+        if (state.removed) return { id: recordId, kind: candidate.entry?.kind ?? candidate.kind, removed: true };
+        if (candidate.removed) throw corrupt();
+      });
+      ready = admittedRows.filter(Boolean);
+      if (recheck) {
+        const confirmed = await checkDiscussionRows(ready, 2, async candidate => {
+          if (candidate.removed) return candidate;
+          try { await this.#confirmMemberEnrollment(candidate.enrollment); return candidate; }
           catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
-        }
-        ready = confirmed;
+        });
+        ready = confirmed.filter(Boolean);
       }
     } finally { await this.#available(key); }
     return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions', opening });
@@ -2082,7 +2101,29 @@ export class PodGroupRegistry {
     this.#memberBatches.set(projected, { ...batch, authors });
     return projected;
   }
-  async finalizeMemberResponse(requester, id, purpose, handle, confirmAuthors, parentId, liveBinding) {
+  // A sibling's delivery can outlast an earlier row's last observation.
+  // Keep only the captured body or a published removal marker. Never fetch
+  // replacement content, author names or another page here.
+  async #recheckDiscussionRow(candidate, entry) {
+    if (!entry || entry.removed) return entry;
+    const { scope, placement, enrollment } = candidate;
+    let state;
+    try { state = await this.#point.observeDiscussionCandidate(scope.podId, entry.id, placement.key, 'final'); }
+    catch (error) { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') return; throw error; }
+    if (state === null) return;
+    if (!exact(state, ['removed']) || typeof state.removed !== 'boolean') throw corrupt();
+    if (!state.removed) {
+      try {
+        await this.#assertActiveHead(enrollment.authorKey, enrollment.part);
+        return entry;
+      } catch (error) {
+        if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
+        if (!(await this.#discussionState(scope.podId, entry.id, scope, placement, enrollment))?.removed) return;
+      }
+    }
+    return { id: entry.id, kind: entry.kind, removed: true };
+  }
+  async finalizeMemberResponse(requester, id, purpose, handle, confirmAuthors, parentId, liveBinding, confirmReader) {
     const batch = this.#memberBatches.get(handle);
     if (!batch) throw invalid();
     // Every recognized attempt consumes the handle, including invalid bindings,
@@ -2092,31 +2133,40 @@ export class PodGroupRegistry {
       || (['comments', 'live-authorize', 'live-entry', 'selected-reply'].includes(purpose) ? batch.parentId !== parentId : parentId !== undefined)
       || batch.liveBinding !== liveBinding
       || batch.authors === undefined && confirmAuthors !== undefined) throw invalid();
-    const key = pod(id);
+    const key = pod(id), discussionRows = batch.collection === 'discussions' && batch.candidates.length > 0;
+    const siblings = discussionRows && batch.candidates.length > 1;
     await this.#available(key);
     let result, failure, failed = false;
     try {
-      let labels;
+      let labels, firstHeads;
       if (batch.authors !== undefined) {
         if (typeof confirmAuthors !== 'function') throw invalid();
         const witnesses = new Map([...batch.authors].map(([owner, value]) => [owner, { ...value }]));
-        labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses));
+        const first = batch.candidates.length === 1 && batch.candidates[0].enrollment;
+        // Only start the first admitted root's lifetime checks early. Read
+        // locators and buckets after identity, including a slow viewer denial.
+        if (first?.discussions) {
+          const [authors, heads] = await Promise.allSettled([confirmAuthors(witnesses), this.#discussionHeads(first)]);
+          if (authors.status === 'rejected') throw authors.reason;
+          labels = confirmedAuthorLabels(batch.authors, authors.value);
+          firstHeads = heads;
+        } else labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses));
       }
-      const entries = [];
       const rootCollection = batch.collection === 'feed' || batch.collection === 'discussions';
-      const stateOf = (recordId, candidate) => batch.collection === 'discussions'
-        ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement, candidate?.enrollment)
+      const stateOf = (recordId, candidate, timing) => batch.collection === 'discussions'
+        ? this.#discussionState(key, recordId, candidate?.scope, candidate?.placement, candidate?.enrollment, timing)
         : this.#postState(key, recordId, candidate?.scope, candidate?.placement);
-      for (const candidate of batch.candidates) {
+      const deliver = async candidate => {
         const rootCandidate = rootCollection || purpose === 'selected-reply' && (candidate.removed ? candidate.id : candidate.entry.id) === batch.parentId;
         if (candidate.removed === true) {
           if (!rootCandidate || !(await stateOf(candidate.id))?.removed) throw corrupt();
-          entries.push({ id: candidate.id, kind: candidate.kind, removed: true }); continue;
+          return { id: candidate.id, kind: candidate.kind, removed: true };
         }
         try {
           if (rootCandidate) {
-            const state = await stateOf(candidate.entry.id, candidate); if (!state) continue;
-            if (state.removed) { entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true }); continue; }
+            const state = await stateOf(candidate.entry.id, candidate, { initialHeads: firstHeads, deferFinal: siblings });
+            if (!state) return;
+            if (state.removed) return { id: candidate.entry.id, kind: candidate.entry.kind, removed: true };
           }
           const confirmEnrollment = candidate.enrollment
             ? () => this.#confirmMemberEnrollment(candidate.enrollment)
@@ -2125,18 +2175,43 @@ export class PodGroupRegistry {
           if (!candidate.enrollment?.discussions) await confirmEnrollment();
           if (!await io(() => this.#point.isRetained(candidate.scope, candidate.placement))) {
             if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
-              entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
+              return { id: candidate.entry.id, kind: candidate.entry.kind, removed: true };
             }
-            continue;
+            return;
           }
           await confirmEnrollment();
-          entries.push(labels === undefined ? candidate.entry
-            : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } });
+          return labels === undefined ? candidate.entry
+            : { ...candidate.entry, author: { label: labels.get(candidate.scope.ownerId) } };
         } catch (error) {
           if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error;
           if (rootCandidate && (await stateOf(candidate.entry.id, candidate))?.removed) {
-            entries.push({ id: candidate.entry.id, kind: candidate.entry.kind, removed: true });
+            return { id: candidate.entry.id, kind: candidate.entry.kind, removed: true };
           }
+        }
+      };
+      const entries = [];
+      if (discussionRows) {
+        const captured = siblings && await checkDiscussionRows(batch.candidates, 2, deliver);
+        const keys = batch.candidates.flatMap(row => row.removed ? [row.id] : [row.entry.id, row.enrollment.authorKey]);
+        const checked = await this.#point.checkDiscussionPage(keys, async attempt => {
+          if (attempt) firstHeads = undefined;
+          const page = [];
+          for (const [i, candidate] of batch.candidates.entries()) {
+            const row = siblings ? await this.#recheckDiscussionRow(candidate, captured[i]) : await deliver(candidate);
+            if (row) page.push(row);
+          }
+          if (siblings && batch.authors !== undefined) {
+            if (typeof confirmReader !== 'function') throw invalid();
+            await confirmReader();
+          }
+          await this.#available(key);
+          return page;
+        });
+        entries.push(...checked);
+      } else {
+        for (const candidate of batch.candidates) {
+          const entry = await deliver(candidate);
+          if (entry) entries.push(entry);
         }
       }
       if (purpose === 'live-authorize') {
@@ -2164,7 +2239,7 @@ export class PodGroupRegistry {
       }
     } catch (error) { failure = error; failed = true; }
     // A closed Pod denies even an empty page or a failed row observation.
-    await this.#available(key);
+    if (failed || !discussionRows) await this.#available(key);
     if (failed) throw failure;
     return result;
   }
@@ -2564,7 +2639,7 @@ export class PodGroupRegistry {
     return this.#change(headPath(key), current => {
       const row = head(current);
       return !row || row.state === 'closed' ? terminal() : row.state === 'closing' ? current : { ...row, state: 'closing' };
-    }, head);
+    }, head).finally(() => invalidatePendingRead(this.store, key));
   }
   async closeAuthor(owner) {
     const value = await this.#close(author(owner)); await this.#close(policyAuthor(digest(owner))); await this.#close(nearbyRequestAuthorRoot(owner));

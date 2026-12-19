@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { watchPendingRead, invalidatePendingRead } from './pending-read.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createPlanParticipation } from './pod-plan-participation.js';
 import { createPlanAttendance } from './pod-plan-attendance.js';
@@ -267,6 +268,18 @@ export function assertFollowingDiscussionCursor(podId, previous, next) {
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
 export class PodGroupStore {
+  async checkDiscussionPage(keys, check) {
+    // A second concurrent removal fails closed instead of making an
+    // unbounded number of storage requests. Always release the watch.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const finish = watchPendingRead(this.store, keys);
+      let page, changed;
+      try { page = await check(attempt); }
+      finally { changed = finish(); }
+      if (!changed || page.every(row => row.removed)) return page;
+    }
+    throw corrupt();
+  }
   #removalReceipts = new WeakMap();
   constructor({ store, now = Date.now } = {}) {
     if (typeof store?.read !== 'function' || typeof store?.update !== 'function' || typeof store?.page !== 'function' || typeof now !== 'function') {
@@ -572,20 +585,14 @@ export class PodGroupStore {
     }
     rows.sort((left, right) => left.key < right.key ? 1 : left.key > right.key ? -1 : 0);
     const selected = rows.slice(0, options.limit), more = rows.length > options.limit || pages.some(page => page.nextCursor !== null);
-    const candidates = [];
-    for (const [index, item] of selected.entries()) {
-      // After an empty opener, defer the untouched suffix once a body is ready
-      // for normal admission. Removed roots and skipped slots still count.
-      if (firstReadable && candidates.at(-1)?.entry) {
-        return { candidates, nextCursor: discussionCursor(podId, selected[index - 1].key) };
-      }
+    const capture = async item => {
       const { id } = item.ordered, kind = id.startsWith('plan_') ? 'meetup' : id.slice(0, id.indexOf('_'));
       if (item.source && (!exact(item.value, ['schemaVersion', 'id']) || item.value.schemaVersion !== 1 || item.value.id !== id)) throw corrupt();
       if (!item.source) {
         const saved = record(item.value, podId, item.key);
         if (saved.state !== 'published') {
-          if (saved.state === 'erased' && (await this.#observePost(podId, id, item.key))?.removed) candidates.push({ id, kind, removed: true });
-          continue;
+          if (saved.state === 'erased' && (await this.#observePost(podId, id, item.key))?.removed) return { id, kind, removed: true };
+          return;
         }
         if (saved.id !== id || saved.kind !== kind) throw corrupt();
         const value = checkedScope({ podId, ownerId: saved.ownerId, createRequestId: saved.createRequestId, kind });
@@ -593,15 +600,29 @@ export class PodGroupStore {
         if (raw === null) throw corrupt();
         const original = placement(raw, id); if (original.key !== item.key) throw corrupt();
         if (original.state === 'erased') {
-          if ((await this.#observePost(podId, id, item.key))?.removed) candidates.push({ id, kind, removed: true });
-        } else candidates.push({ scope: Object.freeze(value), entry: view(saved), placement: Object.freeze({ id, key: item.key }) });
-        continue;
+          if ((await this.#observePost(podId, id, item.key))?.removed) return { id, kind, removed: true };
+          return;
+        }
+        return { scope: Object.freeze(value), entry: view(saved), placement: Object.freeze({ id, key: item.key }) };
       }
       // Resolution already checks the post locator on both sides of the body.
       // Keep published removals as anonymous reply roots.
       const found = await this.#resolvePublished(podId, id, undefined, { discussionKey: item.key });
-      if (found?.removed) candidates.push({ id, kind, removed: true });
-      else if (found) candidates.push({ scope: Object.freeze(found.scope), entry: found.entry, placement: Object.freeze(found.placement) });
+      if (found?.removed) return { id, kind, removed: true };
+      if (found) return { scope: Object.freeze(found.scope), entry: found.entry, placement: Object.freeze(found.placement) };
+    };
+    // Capture at most one normal client batch together. The first-readable
+    // search must stop before touching the next body. Admit rows in page order.
+    const candidates = [], width = firstReadable ? 1 : 3;
+    for (let index = 0; index < selected.length; index += width) {
+      if (firstReadable && candidates.at(-1)?.entry) {
+        return { candidates, nextCursor: discussionCursor(podId, selected[index - 1].key) };
+      }
+      const results = await Promise.allSettled(selected.slice(index, index + width).map(capture));
+      for (const result of results) {
+        if (result.status === 'rejected') throw result.reason;
+        if (result.value) candidates.push(result.value);
+      }
     }
     return { candidates, nextCursor: more ? discussionCursor(podId, selected.at(-1).key) : null };
   }
@@ -1188,7 +1209,7 @@ export class PodGroupStore {
         if (expectedRevision !== undefined && saved.revision !== expectedRevision) throw conflict();
         const recipientKey = saved.mention?.eligible?.recipientKey;
         return recipientKey ? { ...tombstone(), mentionCleanup: recipientKey } : tombstone();
-      }, erasedRecord);
+      }, erasedRecord).finally(() => invalidatePendingRead(this.store, retained.id));
       if (removed.mentionCleanup) {
         // Keep one private cleanup key through the atomic text removal. A
         // repeated Remove or account erasure can settle the same notice.
@@ -1211,7 +1232,7 @@ export class PodGroupStore {
       const found = placement(current, retained.id);
       if (found.key !== retained.key) throw corrupt();
       return { ...found, state: 'erased' };
-    }, value => placement(value, retained.id));
+    }, value => placement(value, retained.id)).finally(() => invalidatePendingRead(this.store, retained.id));
     if (closed.state !== 'erased' || closed.key !== retained.key) throw corrupt();
     if (scope.kind === 'post' && closed.admission) await this.#settleAdmission(scope.podId, retained.id, closed);
     if (expectedRevision === undefined) await drain();
@@ -1248,7 +1269,7 @@ export class PodGroupStore {
       const found = current === null ? { schemaVersion: scope.kind === 'post' ? 2 : 1, key: '',
         ...(scope.kind === 'post' ? { published: false, admission: false } : {}) } : placement(current, id);
       return { ...found, state: 'erased' };
-    }, value => placement(value, id));
+    }, value => placement(value, id)).finally(() => invalidatePendingRead(this.store, id));
     if (closed.state !== 'erased') throw corrupt();
     if (scope.kind === 'post' && closed.admission) await this.#settleAdmission(scope.podId, id, closed);
     if (closed.key) {

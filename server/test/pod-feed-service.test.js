@@ -281,6 +281,64 @@ for (const removed of [true, false]) test('Discussions reuses the indexed post l
   assert.equal(bodies, removed ? 0 : 1);
 });
 
+for (const outcome of ['read', 'removal', 'failure']) test('Discussions captures at most three ordered roots together · ' + outcome,
+  { timeout: 5000 }, async t => {
+    const f = await fixture(), podId = f.pod.id, ids = [];
+    for (let i = 0; i < 5; i++) {
+      ids.unshift((await f.post('alice', 'history_group_' + i, 'Row ' + i)).data.entry.id); f.tick();
+    }
+    const read = f.store.read.bind(f.store), bodies = [], release = deferred(), entered = deferred();
+    t.after(release.resolve);
+    let pending = true;
+    f.store.read = async path => {
+      if (!path.includes('/bodies/')) return read(path);
+      const id = ids.find(id => path.endsWith(id + '.json'));
+      bodies.push(id);
+      if (id === ids[0]) { entered.resolve(); await release.promise; }
+      if (id === ids[1] && outcome === 'failure') throw new Error('PRIVATE_FAILED_ROW');
+      return read(path);
+    };
+    const opened = f.service.openDiscussions('carol', { podId, limit: 4 });
+    opened.then(() => { pending = false; }, () => { pending = false; });
+    await entered.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(bodies, ids.slice(0, 3));
+    assert.ok(pending, 'drain all outstanding reads before reporting any failure');
+    if (outcome === 'removal') await f.point.erase(f.scope('alice', 'history_group_3'));
+    release.resolve();
+    if (outcome === 'failure') {
+      await assert.rejects(opened, safeStatus(503));
+      assert.equal(bodies.length, 3);
+      return;
+    }
+    const { data } = await opened;
+    assert.deepEqual(data.entries.map(row => row.id), ids.slice(0, 4));
+    if (outcome === 'removal') assert.deepEqual(data.entries[1], { id: ids[1], kind: 'post', removed: true });
+    else assert.deepEqual(data.entries.map(row => row.content.text), ['Row 4', 'Row 3', 'Row 2', 'Row 1']);
+    const next = await f.service.discussions('carol', f.accounts.carol, { podId, limit: 3, cursor: data.nextCursor });
+    assert.deepEqual(next.data.entries.map(row => row.id), [ids[4]]);
+    assert.equal(next.data.nextCursor, null);
+  });
+
+test('the first readable continuation never starts a later body in the batch', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const old = (await f.post('alice', 'first_readable_old')).data.entry;
+  f.tick();
+  const latest = (await f.post('alice', 'first_readable_latest')).data.entry;
+  f.tick();
+  const removed = (await f.post('alice', 'first_readable_removed')).data.entry;
+  await f.point.erase(f.scope('alice', 'first_readable_removed'));
+  const read = f.store.read.bind(f.store), bodies = [];
+  f.store.read = path => { if (path.includes('/bodies/')) bodies.push(path); return read(path); };
+  const { data } = await f.service.openDiscussions('carol', { podId, limit: 1 }, { includeFollowing: true });
+  assert.deepEqual(data.entries, [{ id: removed.id, kind: 'post', removed: true }]);
+  assert.equal(data.following.entries[0].id, latest.id);
+  assert.equal(bodies.length, 1);
+  assert.ok(bodies[0].endsWith(latest.id + '.json'));
+  const next = await f.service.discussions('carol', f.accounts.carol, { podId, cursor: data.following.nextCursor });
+  assert.deepEqual(next.data.entries.map(row => row.id), [old.id]);
+});
+
 test('Discussions confirms all authors together and keeps unavailable names private', async () => {
   const f = await fixture(), podId = f.pod.id;
   for (const [i, subject] of ['alice', 'bob', 'carol', 'alice'].entries()) {
@@ -398,6 +456,113 @@ for (const loss of ['member', 'author', 'Pod', 'author registration', 'Pod regis
   });
 }
 
+for (const loss of ['none', 'author', 'post', 'Pod', 'registration', 'viewer']) test(
+  'Discussions starts only lifetime checks during final identity checks · ' + loss, { timeout: 5000 }, async t => {
+    const f = await fixture(), podId = f.pod.id, post = (await f.post()).data.entry;
+    const finalize = f.registry.finalizeMemberResponse.bind(f.registry), read = f.store.read.bind(f.store);
+    let delivery = false, started = false, waiting = true, authorHeads = 0, locators = 0, buckets = 0, bodies = 0;
+    const entered = deferred(), release = deferred();
+    t.after(release.resolve);
+    f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+    f.store.read = async path => {
+      if (delivery && waiting) {
+        if (path.includes('/author_') && path.endsWith('/head.json')) authorHeads++;
+        if (path.endsWith('/locators/' + post.id + '.json')) locators++;
+        if (path.includes('/buckets/')) buckets++;
+        if (path.includes('/bodies/')) bodies++;
+        if (path === 'competitions/directory.json' && !started) {
+          started = true;
+          const captured = await read(path);
+          entered.resolve(); await release.promise;
+          return captured;
+        }
+      }
+      return read(path);
+    };
+    const opening = f.service.openDiscussions('carol', { podId, limit: 1 });
+    await Promise.race([entered.promise, opening.then(() => assert.fail('missing final directory'))]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual({ authorHeads, locators, buckets, bodies }, { authorHeads: 1, locators: 0, buckets: 0, bodies: 0 });
+    waiting = false;
+    if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+    if (loss === 'post') await f.point.erase(f.scope('alice', 'feed_post_0001'));
+    if (loss === 'Pod') await f.registry.closePod(podId);
+    if (loss === 'registration' || loss === 'viewer') {
+      const bucket = [...f.store.values.keys()].find(path => path.includes('/author_') && path.includes('/buckets/'));
+      f.store.values.set(bucket, { private: 'PRIVATE_INVALID_REGISTRATION' });
+    }
+    if (loss === 'viewer') {
+      const viewer = await f.competitions.identity(f.accounts.carol), directory = f.store.values.get('competitions/directory.json');
+      directory.closed[directory.identities[viewer].accountKey] = true;
+    }
+    release.resolve();
+    if (loss === 'viewer') await assert.rejects(opening, denied);
+    else if (loss === 'Pod') await assert.rejects(opening, { code: 'GROUP_REGISTRY_CLOSED' });
+    else if (loss === 'registration') await assert.rejects(opening, safeStatus(503));
+    else if (loss === 'none') assert.equal((await opening).data.entries[0].content.text, 'Topic');
+    else assert.deepEqual((await opening).data.entries, [{ id: post.id, kind: 'post', removed: true }]);
+  });
+
+for (const kind of ['message', 'meetup']) for (const live of [false, true]) for (const hasReply of [false, true])
+for (const loss of ['root', 'author']) test(
+  'Removing a ' + kind + ' ' + loss + ' while the final identity check waits · ' + (live ? 'live' : 'open') + (hasReply ? ' with reply' : ' without reply'),
+  { timeout: 5000 }, async t => {
+    const f = await fixture(), podId = f.pod.id, createRequestId = 'remove_during_confirmation';
+    const content = kind === 'message' ? { text: 'PRIVATE_LATE' } : { title: 'PRIVATE_LATE', startsAt: 100000,
+      timeZone: 'UTC', place: { kind: 'remote', label: 'Saved place' }, status: 'scheduled' };
+    const { id } = (await f.service.create('alice', f.accounts.alice, { podId, kind, createRequestId, content })).data.entry;
+    if (hasReply) await f.comment('bob', id);
+    const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+    let delivery = false;
+    f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+    const held = holdOnce(f.store, 'read', path => delivery && path === 'competitions/directory.json', true);
+    t.after(() => { held.release(); held.restore(); });
+    const pending = live ? f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind })
+      : f.service.openDiscussions('carol', { podId, limit: 1 });
+    await Promise.race([held.entered, pending.then(() => assert.fail('missing identity check'))]);
+    await new Promise(resolve => setImmediate(resolve));
+    if (loss === 'author') await f.registry.eraseAuthor(f.accounts.alice);
+    else await f.point.erase(f.scope('alice', createRequestId, kind));
+    held.release();
+    if (live && !hasReply) await assert.rejects(pending, { status: 404, code: 'GROUP_CONTENT_UNAVAILABLE' });
+    else {
+      const { data } = await pending;
+      assert.deepEqual(live ? [data.entry] : data.entries, hasReply ? [{ id, kind, removed: true }] : []);
+    }
+  });
+
+for (const kind of ['post', 'message', 'meetup']) for (const loss of ['root', 'root with reply', 'author', 'member', 'account'])
+test('Discussions rechecks ' + kind + ' after a slower sibling · ' + loss, { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id, older = (await f.post('bob', 'older_sibling')).data.entry;
+  f.tick();
+  const createRequestId = 'newer_sibling', content = kind === 'meetup'
+    ? { title: 'PRIVATE_NEWER', startsAt: 100000, timeZone: 'UTC', place: { kind: 'remote', label: 'Saved place' }, status: 'scheduled' }
+    : { text: 'PRIVATE_NEWER' };
+  const { id } = (kind === 'post' ? await f.post('alice', createRequestId, content.text)
+    : await f.service.create('alice', f.accounts.alice, { podId, kind, createRequestId, content })).data.entry;
+  if (loss === 'root with reply') await f.comment('bob', id);
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  let delivery = false;
+  f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+  const held = holdOnce(f.store, 'read', path => delivery && path.endsWith('/locators/' + older.id + '.json'), true);
+  t.after(() => { held.release(); held.restore(); });
+  const opening = f.service.openDiscussions('carol', { podId, limit: 2 });
+  await Promise.race([held.entered, opening.then(() => assert.fail('missing delivery check for older row'))]);
+  if (loss === 'member') await f.leave('carol');
+  else if (loss === 'account') { await f.history.deleteAccount('carol'); await f.history.ensureAccount('carol'); }
+  else if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+  else if (kind === 'post') await f.service.removeFeed('alice', f.accounts.alice, { podId, id });
+  else await f.service.remove('alice', f.accounts.alice, { podId, id });
+  held.release();
+  if (loss === 'member') return assert.rejects(opening, denied);
+  if (loss === 'account') return assert.rejects(opening, { status: 409, code: 'ACCOUNT_TARGET_CHANGED' });
+  const { entries } = (await opening).data;
+  assert.equal(JSON.stringify(entries).includes('PRIVATE_NEWER'), false);
+  assert.equal(entries.at(-1).id, older.id);
+  // A normal removal records publication even for a message with no replies.
+  assert.deepEqual(entries.slice(0, -1), [{ id, kind, removed: true }]);
+});
+
 test('Discussions still validates the actual author registration at delivery', async () => {
   const f = await fixture(), podId = f.pod.id;
   await f.post();
@@ -417,15 +582,20 @@ for (const count of [1, 2]) test('Discussions brackets each registration phase f
   if (count === 2) { await f.post('bob', 'other_post_0001'); f.tick(); }
   const post = await f.post();
   const phases = [];
-  let active = 0;
+  let turn;
   f.store.read = async path => {
     if (!path.startsWith('pod-group-registry-v1/')) return read(path);
     const key = path.includes('/author_') ? 'author' : 'pod';
     const label = key + (path.endsWith('/head.json') ? ' head' : ' bucket');
-    if (active++ === 0) phases.push([]);
+    // Complete all reads started together in a single turn. Independent
+    // sibling callbacks otherwise run between each other's completions.
+    if (!turn) {
+      phases.push([]);
+      turn = new Promise(resolve => setImmediate(() => { turn = null; resolve(); }));
+    }
     phases.at(-1).push(label);
-    try { await new Promise(resolve => setImmediate(resolve)); return await read(path); }
-    finally { active--; }
+    await turn;
+    return read(path);
   };
   const response = await f.service.openDiscussions('carol', { podId: f.pod.id, limit: count });
   assert.equal(response.data.entries.length, count);
@@ -433,11 +603,12 @@ for (const count of [1, 2]) test('Discussions brackets each registration phase f
   const pod = ['pod head'], heads = ['author head', 'pod head'], buckets = ['author bucket', 'pod bucket'];
   const retained = [heads, ['pod bucket'], pod];
   const each = sequence => Array.from({ length: count }, () => sequence).flat();
-  // Both heads must settle before either bucket, then both buckets
-  // before either trailing head. A sibling needs another page-wide pass.
+  // Each sibling pair settles both heads before buckets, then both buckets
+  // before trailing heads. A last author check follows the page-wide pass.
+  const together = sequence => sequence.map(phase => Array.from({ length: count }, () => phase).flat());
   assert.deepEqual(phases, [
-    pod, ...each([heads, buckets, heads]), ...(count > 1 ? each(retained) : []), pod,
-    pod, ...each([heads, buckets, heads, ...retained]), pod,
+    pod, ...together([heads, buckets, heads]), ...(count > 1 ? together(retained) : []), pod,
+    pod, ...together([heads, buckets, heads, ...retained]), ...(count > 1 ? each([['author head']]) : []), pod,
   ]);
 });
 
@@ -480,9 +651,11 @@ for (const change of ['erase', 'replace', 'unpublish']) test('Discussions checks
   else await assert.rejects(pending, safeStatus(503));
 });
 
-for (const kind of ['message', 'meetup']) test('Discussions drops a ' + kind + ' removed during the final publication check', { timeout: 5000 }, async t => {
+for (const limit of [1, 2]) for (const kind of ['message', 'meetup'])
+test('Discussions drops a ' + kind + ' removed during the final publication check · limit ' + limit, { timeout: 5000 }, async t => {
   const f = await fixture(), podId = f.pod.id;
   const older = (await f.post()).data.entry; f.tick();
+  const sibling = limit === 2 && (await f.post('alice', 'healthy_sibling')).data.entry; f.tick();
   const content = kind === 'message' ? { text: 'PRIVATE_REVIEWED' } : { title: 'PRIVATE_REVIEWED', startsAt: 100000,
     timeZone: 'UTC', place: { kind: 'remote', label: 'Saved place' }, status: 'scheduled' };
   const { id } = (await f.service.create('bob', f.accounts.bob, { podId, kind, content, createRequestId: 'reviewed_root' })).data.entry;
@@ -493,7 +666,7 @@ for (const kind of ['message', 'meetup']) test('Discussions drops a ' + kind + '
   const proof = holdOnce(f.store, 'read', path => path.endsWith('/' + id + '/parent.json') && ++observations === 2, true);
   const close = holdOnce(f.store, 'update', path => path.endsWith('/locators/' + id + '.json'));
   t.after(() => { proof.release(); close.release(); proof.restore(); close.restore(); });
-  const opening = f.service.openDiscussions('carol', { podId, limit: 1 });
+  const opening = f.service.openDiscussions('carol', { podId, limit });
   await Promise.race([proof.entered, opening.then(() => assert.fail('missing final publication check'))]);
   const remove = f.service.decideReport('alice', f.accounts.alice, { podId, reportId, decision: 'remove', expectedRevision: 1 });
   await Promise.race([close.entered, remove.then(() => assert.fail('missing locator closure'))]);
@@ -502,7 +675,7 @@ for (const kind of ['message', 'meetup']) test('Discussions drops a ' + kind + '
   let cursor;
   try {
     const { data } = await opening;
-    assert.deepEqual(data.entries, []);
+    assert.deepEqual(data.entries.map(entry => entry.id), sibling ? [sibling.id] : []);
     cursor = data.nextCursor; assert.ok(cursor);
   }
   finally { close.release(); await remove; }
@@ -510,6 +683,116 @@ for (const kind of ['message', 'meetup']) test('Discussions drops a ' + kind + '
   assert.deepEqual(next.data.entries.map(entry => entry.id), [older.id]);
   const refreshed = await f.service.openDiscussions('carol', { podId, limit: 1 });
   assert.deepEqual(refreshed.data.entries, [{ id, kind, removed: true }]);
+});
+
+for (const heldIndex of [0, 1]) for (const loss of ['root', 'author', 'member', 'account'])
+test('Discussions holds the final locator for row ' + heldIndex + ' during sibling ' + loss + ' loss', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  const older = (await f.post('bob', 'older_late', 'Older')).data.entry; f.tick();
+  const newer = (await f.post('alice', 'newer_late', 'Newer')).data.entry;
+  const [heldRow, removed, owner] = heldIndex ? [older, newer, 'alice'] : [newer, older, 'bob'];
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  let delivery = false, locators = 0;
+  f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+  const held = holdOnce(f.store, 'read', path => delivery && path.endsWith('/locators/' + heldRow.id + '.json') && ++locators === 3, true);
+  t.after(() => { held.release(); held.restore(); });
+  const opening = f.service.openDiscussions('carol', { podId, limit: 2 });
+  await Promise.race([held.entered, opening.then(() => assert.fail('missing final locator'))]);
+  await new Promise(resolve => setImmediate(resolve));
+  if (loss === 'root') await f.service.removeFeed(owner, f.accounts[owner], { podId, id: removed.id });
+  if (loss === 'author') await f.registry.eraseAuthor(f.accounts[owner]);
+  if (loss === 'member') await f.leave('carol');
+  if (loss === 'account') await f.history.deleteAccount('carol');
+  held.release();
+  if (loss === 'member') return assert.rejects(opening, denied);
+  if (loss === 'account') return assert.rejects(opening, { status: 409, code: 'ACCOUNT_TARGET_CHANGED' });
+  const { entries } = (await opening).data;
+  assert.deepEqual(entries[1 - heldIndex], { id: removed.id, kind: 'post', removed: true });
+  assert.equal(entries[heldIndex].content.text, heldRow.content.text);
+});
+
+for (const live of [false, true]) for (const loss of ['root', 'author', 'leave', 'remove', 'account', 'identity', 'lost identity ack', 'other'])
+test('Single Discussion checks ' + loss + ' after the last locator snapshot · ' + (live ? 'live' : 'open'), { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id, { id, kind } = (await f.post('alice', 'single_final', 'PRIVATE_SINGLE')).data.entry;
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  let delivery = false, locators = 0;
+  f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
+  const held = holdOnce(f.store, 'read', path => delivery && path.endsWith('/locators/' + id + '.json') && ++locators === 3, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = live ? f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind })
+    : f.service.openDiscussions('carol', { podId, limit: 1 });
+  await Promise.race([held.entered, pending.then(() => assert.fail('missing final locator'))]);
+  if (loss === 'root') await f.service.removeFeed('alice', f.accounts.alice, { podId, id });
+  if (loss === 'author') await f.registry.closeAuthor(f.accounts.alice);
+  if (loss === 'leave' || loss === 'other') await f.leave(loss === 'leave' ? 'carol' : 'bob');
+  if (loss === 'remove') {
+    const scope = await f.competitions.observeScope('pod', podId);
+    const viewer = f.competitions.member(scope, await f.competitions.identity(f.accounts.carol));
+    await f.competitions.podMemberAction(f.accounts.alice, podId, { action: 'remove', targetId: viewer.id });
+  }
+  if (loss === 'account') await f.history.deleteAccount('carol');
+  if (loss === 'identity') await f.competitions.eraseAccount(f.accounts.carol);
+  if (loss === 'lost identity ack') {
+    const update = f.store.update.bind(f.store);
+    f.store.update = async (...args) => { await update(...args); throw new Error('Lost acknowledgement'); };
+    await assert.rejects(f.competitions.eraseAccount(f.accounts.carol), /Lost acknowledgement/);
+  }
+  held.release();
+  if (loss === 'account') return assert.rejects(pending, { status: 409, code: 'ACCOUNT_TARGET_CHANGED' });
+  if (['leave', 'remove', 'identity', 'lost identity ack'].includes(loss)) return assert.rejects(pending, denied);
+  const { data } = await pending;
+  const entry = live ? data.entry : data.entries[0];
+  if (loss === 'other') assert.equal(entry.content.text, 'PRIVATE_SINGLE');
+  else assert.deepEqual(entry, { id, kind, removed: true });
+});
+
+for (const loss of ['leave', 'account', 'leave uncertain', 'account uncertain', 'identity uncertain'])
+test('Discussion release denies a late ' + loss + ' during the final roster snapshot', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post('alice', 'roster_stall', 'PRIVATE_ROSTER');
+  let scopes = 0;
+  const held = holdOnce(f.competitions, 'observeScope', () => ++scopes === 2, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.service.openDiscussions('carol', { podId, limit: 1 });
+  await Promise.race([held.entered, pending.then(() => assert.fail('missing final roster'))]);
+  const account = loss.startsWith('account'), identity = loss.startsWith('identity');
+  const path = account ? 'account-history/verified-progress/' + f.accounts.carol + '.json'
+    : identity ? 'competitions/directory.json' : 'competitions/pods/' + podId + '.json';
+  const update = f.store.update.bind(f.store);
+  if (loss.includes('uncertain')) f.store.update = async (...args) => {
+    const result = await update(...args);
+    if (args[0] === path) throw new Error('Lost acknowledgement');
+    return result;
+  };
+  const change = account ? f.history.closeDeletionTarget(f.accounts.carol)
+    : identity ? f.competitions.eraseAccount(f.accounts.carol) : f.leave('carol');
+  if (loss.includes('uncertain')) await assert.rejects(change, /Lost acknowledgement/);
+  else await change;
+  held.release();
+  await assert.rejects(pending, account ? { status: 409, code: 'ACCOUNT_TARGET_CHANGED' } : denied);
+});
+
+test('Discussion page invalidations are scoped, bounded and cleared after failure', async () => {
+  const f = await fixture(), other = await fixture();
+  const first = (await f.post()).data.entry, second = (await f.post('bob', 'other_record')).data.entry;
+  const unrelated = (await other.post()).data.entry;
+  assert.equal(unrelated.id, first.id);
+  let attempts = 0;
+  const result = await f.point.checkDiscussionPage([first.id], async () => {
+    attempts++;
+    await f.point.erase(f.scope('bob', 'other_record'));
+    await other.point.erase(other.scope('alice', 'feed_post_0001'));
+    return [{ id: second.id }];
+  });
+  assert.deepEqual(result, [{ id: second.id }]);
+  assert.equal(attempts, 1);
+  await assert.rejects(f.point.checkDiscussionPage([first.id], async () => {
+    attempts++;
+    await f.point.erase(f.scope('alice', 'feed_post_0001'));
+    return [{ content: 'PRIVATE_STALE' }];
+  }), safeStatus(503));
+  assert.equal(attempts, 3);
+  assert.deepEqual(await f.point.checkDiscussionPage([first.id], async () => []), []);
 });
 
 test('Discussions checks author retirement after a slow first delivery status', { timeout: 5000 }, async t => {

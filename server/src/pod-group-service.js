@@ -1,4 +1,5 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { watchPendingRead } from './pending-read.js';
 import { readExternalAttendanceInvite } from './external-attendance.js';
 import { externalAttendanceInviteId } from './pod-plan-participation.js';
 import { captureMemberLive } from './pod-group-registry.js';
@@ -198,11 +199,22 @@ export class PodGroupService {
       if (purpose === 'remove' && safe.status === 503) safe.message = 'Removal may have applied. Check the same item before retrying its removal.';
       return safe;
     };
-    let accountId, result, finalMembership, failure, failed = false;
+    let accountId, result, finalMembership, failure, failed = false, finishAccount, finishMember;
+    const finishWatches = () => {
+      const accountChanged = finishAccount?.(), memberChanged = finishMember?.();
+      return accountChanged ? 'ACCOUNT_TARGET_CHANGED' : memberChanged ? 'COMPETITION_ACCESS' : null;
+    };
     try {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
         accountId = current;
-        await observe(current);
+        const initial = await observe(current);
+        // A revocation may complete while a later storage observation is
+        // returning an older snapshot. Watch only this viewer and Pod seat.
+        if (discussions) {
+          finishAccount = watchPendingRead(this.accountHistory.store ?? this.accountHistory, [current]);
+          finishMember = watchPendingRead(this.competitions.store ?? this.competitions,
+            [current, podId + '/' + initial.member.id]);
+        }
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
@@ -222,25 +234,37 @@ export class PodGroupService {
         if (!failed || !failure.code.startsWith('ACCOUNT_')) { failure = asFailure(error); failed = true; }
       }
     }
-    if (failed) throw failure;
+    if (failed) { finishWatches(); throw failure; }
     // A later Pod retention error cannot override an observed requester denial.
     let finalAccessFailure;
     const denyRequester = () => {
       finalAccessFailure = safeFailure({ code: 'COMPETITION_ACCESS' });
       return finalAccessFailure;
     };
+    const confirmReader = async () => {
+      try {
+        await this.authority.confirm(subject, accountId);
+        finalMembership = await observe(accountId, false);
+      } catch (error) {
+        finalAccessFailure = asFailure(error);
+        throw finalAccessFailure;
+      }
+    };
+    let revoked;
     // Account and trailing canonical-member observations have finished. Finalize
     // the original response using metadata only; never fetch fresh payload here.
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions), controls.parentId, controls.liveBinding); }
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions),
+        controls.parentId, controls.liveBinding, purpose === 'discussions' ? confirmReader : undefined); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.
       const safe = finalAccessFailure ?? asFailure(error);
       throw purpose === 'remove' && safe.status === 400 ? asFailure({ code: 'GROUP_CONTENT_STORAGE' }) : safe;
-    }
+    } finally { revoked = finishWatches(); }
+    if (revoked) throw asFailure({ code: revoked });
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
     return { targetAccountId: accountId, data: format(result, accountId, finalMembership.member.role === 'admin') };
   }
