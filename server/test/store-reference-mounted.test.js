@@ -38,9 +38,10 @@ async function fixture(t) {
     state: 'active', organizationId: 'fixture-org', venueId: 'fixture-venue-north', source }]));
   const manifest = { accounts: Object.entries(accounts).map(([providerSubject, accountId]) => ({ providerSubject, accountId })),
     grantIds: ['fixture-grant'], venueLinkIds: [...links.keys()] };
-  const counts = { verify: 0, grant: 0, link: 0 }, authority = {
+  const counts = { verify: 0, grant: 0, link: 0, pair: 0 }, authority = {
     async readGrant(id) { counts.grant++; return structuredClone(grants.get(id) ?? null); },
     async readVenueLink(id) { counts.link++; return structuredClone(links.get(id) ?? null); },
+    currentPair(grantId, linkId) { counts.pair++; return { grant: grants.get(grantId), link: links.get(linkId) }; },
   };
   const ensureAccount = history.ensureAccount.bind(history);
   history.ensureAccount = () => assert.fail('Store reference must not create an account.');
@@ -106,6 +107,11 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
   const expected = await f.groups.liveEntry('host', f.accounts.host,
     { podId: f.pod.id, id: f.plan.id, kind: 'meetup', surface: 'discussions' });
   const checks = [];
+  const currentPair = f.authority.currentPair.bind(f.authority);
+  const pairProbe = t.mock.method(f.authority, 'currentPair', (...ids) => {
+    checks.push('pair');
+    return currentPair(...ids);
+  });
   const readRepresentative = f.authority.readGrant.bind(f.authority);
   const readRevision = f.registry.reportSourceRevision.bind(f.registry);
   const representativeProbe = t.mock.method(f.authority, 'readGrant', async id => {
@@ -119,6 +125,7 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
     return revision;
   });
   const selected = await open(body);
+  pairProbe.mock.restore();
   representativeProbe.mock.restore();
   revisionProbe.mock.restore();
   assert.equal(selected.status, 200, selected.text);
@@ -126,7 +133,7 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
     reference: { podId: f.pod.id, planId: f.plan.id, revision: f.plan.revision }, entry: expected.data.entry,
   } });
   assert.ok(checks.includes('representative'));
-  assert.equal(checks.at(-1), 'revision', 'confirm the meetup after the final representative check');
+  assert.deepEqual(checks.slice(-2), ['revision', 'pair'], 'check both fixture records synchronously after the last revision');
   assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
   assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'), 'The selected meetup read must not write.');
 
@@ -148,8 +155,8 @@ test('mounted exact venue meetup requires ordinary membership and keeps the reta
   assert.equal((await open({ ...body, expectedRevision: f.plan.revision + 1 })).status, 403);
 });
 
-for (const change of ['grant revoked', 'grant replaced', 'venue link replaced']) test(
-  'exact venue meetup denies when ' + change + ' during the final canonical revision read',
+for (const heldRead of [1, 2]) for (const change of ['grant revoked', 'grant replaced', 'venue link replaced']) test(
+  'exact venue meetup denies when ' + change + ' during canonical revision read ' + heldRead,
   { timeout: 15000 }, async t => {
     const f = await fixture(t);
     const { call } = await f.open({ podConversationEnabled: true, podFeedEnabled: true,
@@ -160,9 +167,11 @@ for (const change of ['grant revoked', 'grant replaced', 'venue link replaced'])
 
     const entered = deferred(), release = deferred(), revision = f.registry.reportSourceRevision.bind(f.registry);
     t.after(() => release.release());
+    let reads = 0;
     f.registry.reportSourceRevision = async witness => {
       const observed = await revision(witness);
       assert.equal(observed, f.plan.revision);
+      if (++reads !== heldRead) return observed;
       entered.release();
       await release.promise;
       return observed;
@@ -187,7 +196,8 @@ for (const change of ['grant revoked', 'grant replaced', 'venue link replaced'])
 
 test('mounted default, invalid and non-test gates deny before account, authority or storage work and config reflects the same gate', { timeout: 20_000 }, async t => {
   const f = await fixture(t);
-  for (const options of [{ storeReferenceTestManifest: undefined }, { storeReferenceTestManifest: {} }, { appEnv: 'production' }, { appEnv: 'staging' }, { storeReferenceAuthority: null }]) {
+  for (const options of [{ storeReferenceTestManifest: undefined }, { storeReferenceTestManifest: {} }, { appEnv: 'production' }, { appEnv: 'staging' },
+    { storeReferenceAuthority: null }, { storeReferenceAuthority: { ...f.authority, currentPair: undefined } }]) {
     const { call } = await f.open(options), before = { ...f.counts }, calls = f.database.calls.length;
     assert.equal((await call('/api/competitions/config', { method: 'GET' })).data.storeReferencesEnabled, false);
     for (const headers of [{}, { 'x-event-viewer-token': 'not-a-store-grant' }]) {

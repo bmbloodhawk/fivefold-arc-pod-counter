@@ -118,21 +118,24 @@ class StoreReferences {
       const [currentGrant, currentLink] = await Promise.all([this.#grant(fixed, completed.accountId), this.#link(fixed)]);
       if (!isDeepStrictEqual(currentGrant, grant) || !isDeepStrictEqual(currentLink, link)) throw denied();
     };
+    let entry;
     if (exactMeetup) {
       // Recheck the captured venue authority before the ordinary member read
       // completes its final account, Pod and retained-source observations.
-      const entry = await this.#meetupEntry(subject, completed.accountId, witness, fixed.expectedRevision,
+      entry = await this.#meetupEntry(subject, completed.accountId, witness, fixed.expectedRevision,
         () => confirmLink().then(() => true, cause => {
           if (cause?.status === 403) return false;
           throw cause;
         }));
-      await confirmLink();
-      await this.#confirm(witness);
-      return { accountId: completed.accountId, data: { reference: witness.reference, entry } };
     }
-    await this.#confirm(witness);
     await confirmLink();
-    return { accountId: completed.accountId, data: { reference: witness.reference } };
+    await this.#confirm(witness);
+    // Both fixture records are in memory. Sample them together without
+    // suspending again after the last canonical source check.
+    let pair;
+    try { pair = this.authority.currentPair(grant.id, link.id); } catch { throw unavailable(); }
+    if (!isDeepStrictEqual(pair, { grant, link })) throw denied();
+    return { accountId: completed.accountId, data: { reference: witness.reference, ...(exactMeetup ? { entry } : {}) } };
   }
 }
 
@@ -144,6 +147,7 @@ export function createStoreReferences({ appEnv, manifest: value, accountHistory,
   if (!fixed || !(competitions instanceof Competitions) || !(registry instanceof PodGroupRegistry)
     || competitions.podContentEraser !== registry || competitions.store !== coordinateCompetitionWrites(registry.store)
     || typeof accountHistory?.existingAccount !== 'function' || typeof accountHistory?.isAccountAvailable !== 'function'
-    || typeof authority?.readGrant !== 'function' || typeof authority?.readVenueLink !== 'function') return null;
+    || typeof authority?.readGrant !== 'function' || typeof authority?.readVenueLink !== 'function'
+    || typeof authority?.currentPair !== 'function') return null;
   return new StoreReferences({ accountHistory, competitions, registry, authority, groups }, fixed);
 }
