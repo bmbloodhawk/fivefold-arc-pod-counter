@@ -373,7 +373,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       place: { kind: inputs.placeKind.value, label: inputs.placeLabel.value } };
   }
   const signature = model => JSON.stringify(Object.values(model.inputs).map(el => el.value));
-  const ownsPostFocus = model => model.form.contains(doc.activeElement) || doc.activeElement === doc.body || !doc.activeElement;
+  const ownsPostFocus = (model, startedOnSurface) => model.form.contains(doc.activeElement) || doc.activeElement === doc.body
+    || !doc.activeElement || (startedOnSurface && doc.activeElement === root);
   function submitForm(model) {
     if (!ready || reading || repliesReading() || action || uncertain) return;
     let body;
@@ -388,7 +389,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const send = row ? () => handle.edit(row.id, { requestId: createId(), expectedRevision: row.revision, content: body })
       : () => handle.create({ kind: model.kind, createRequestId: createId(), content: body, ...(mentionMemberId ? { mentionMemberId } : {}) });
     run({ send, operation: row ? 'edit' : 'create', composer: model, composeVisit: visit, preview: row ? undefined : (body.text ?? body.title),
-      canReveal: () => currentVisit() && unchanged() && (visit === null ? model.form.contains(doc.activeElement) : ownsPostFocus(model)), done: saved => {
+      canReveal: startedOnSurface => currentVisit() && unchanged()
+        && (visit === null ? model.form.contains(doc.activeElement) : ownsPostFocus(model, startedOnSurface)), done: saved => {
       if (!forms.has(model)) return;
       if (!unchanged()) {
         if (row) {
@@ -1177,6 +1179,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const keepOlderPage = job.reply && physicalRead?.mode === 'older' && physicalRead.epoch === uiEpoch;
     uiEpoch++;
     if (keepOlderPage) physicalRead.epoch = uiEpoch;
+    // WebKit can move focus from the textarea to the Discussions surface
+    // before a Post or Retry tap. A later move there must not claim focus.
+    const startedOnSurface = doc.activeElement === root;
     action = job; controls();
     if (job.invitation) job.invitation.notice.textContent = job.operation === 'blockMeetupInvitations' ? 'Blocking this host…'
       : again ? 'Retrying the same private invitation update…' : 'Updating private invitation…';
@@ -1228,7 +1233,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         mergeEntry(saved, true);
         if (job.operation === 'create') {
           delivery.textContent = ''; delivery.hidden = true;
-          if (job.canReveal()) revealId = saved.id;
+          if (job.canReveal(startedOnSurface)) revealId = saved.id;
         }
         job.done?.(saved);
       }
@@ -1411,7 +1416,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (postOpen !== model) return;
     const currentVisit = () => postOpen === model && postVisit === visit;
     run({ ...job, composeVisit: visit,
-      canReveal: () => currentVisit() && ownsPostFocus(model) && job.canReveal(),
+      canReveal: startedOnSurface => currentVisit() && ownsPostFocus(model, startedOnSurface) && job.canReveal(),
     });
   }
   function composerShortcut(model, label, dedicated = false) {

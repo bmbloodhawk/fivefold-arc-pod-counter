@@ -2457,7 +2457,7 @@ test('a held deck source read does not refocus the picker in a different compose
   mounted.close();
 });
 
-test('the dedicated deck composer holds Back while posting and retries the same unknown request', async () => {
+for (const surface of [false, true]) test('the dedicated deck composer holds Back and retries with ' + (surface ? 'surface' : 'body') + ' focus', async () => {
   const held = deferredView(), f = viewFixture();
   f.handle.deckFieldNoteSources = () => assert.fail('Note-only read a deck');
   f.behavior.create = () => held.promise;
@@ -2473,10 +2473,34 @@ test('the dedicated deck composer holds Back while posting and retries the same 
   held.reject(Object.assign(new Error(), { code: 'POD_GROUP_UNKNOWN' })); await settleView();
   const retry = viewButton(postScreen(f), 'Retry same request');
   assert.equal(retry.hidden, false);
-  retry.click(); f.document.activeElement = f.document.body; await settleView();
+  if (surface) f.root.focus();
+  retry.click();
+  if (!surface) f.document.activeElement = f.document.body;
+  await settleView();
   assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 1);
   assert.equal(postScreen(f).hidden, true); assert.equal(note.value, '');
   assert.equal(f.root.querySelector('.pod-group-history').querySelectorAll('article').length, 1);
+  mounted.close();
+});
+
+for (const focus of ['surface', 'elsewhere', 'later surface']) test('confirmed Post respects ' + focus + ' focus after a WebKit tap', async () => {
+  const held = deferredView(), f = viewFixture();
+  f.behavior.create = () => held.promise;
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click();
+  const field = viewField(f.root, 'Post');
+  field.value = 'Tapped Post';
+  if (focus !== 'later surface') f.root.focus();
+  viewButton(field.form, 'Post').click();
+  const other = f.document.createElement('button'); f.document.body.append(other);
+  if (focus === 'elsewhere') other.focus();
+  if (focus === 'later surface') f.root.focus();
+  held.resolve(confirmedPost('Tapped Post')); await settleView();
+  const article = f.root.querySelector('.pod-group-history').querySelector('article');
+  assert.ok(article.textContent.includes('Tapped Post'));
+  assert.equal(field.value, ''); assert.equal(f.calls.create.length, 1);
+  assert.equal(postScreen(f).hidden, focus === 'surface');
+  assert.equal(f.document.activeElement, focus === 'surface' ? article : focus === 'elsewhere' ? other : f.root);
   mounted.close();
 });
 

@@ -35,9 +35,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=11';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=8';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=50';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=51';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=30';
-import { mountPodGroupView } from './pod-group-view.mjs?v=58';
+import { mountPodGroupView } from './pod-group-view.mjs?v=59';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=6';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
@@ -4296,9 +4296,16 @@ accountInterfaceStyle.addEventListener('change', () => setInterfaceStyle(account
 dom.customLifeButton.addEventListener('click', () => { dom.customLifeAmount.value = ''; dom.customLifeDialog.showModal(); dom.customLifeAmount.focus(); }); dom.cancelCustomLifeButton.addEventListener('click', () => dom.customLifeDialog.close('cancel'));
 dom.customLifeForm.addEventListener('submit', event => { if (event.submitter?.value !== 'confirm') return; const form = new FormData(dom.customLifeForm); const amount = Number(form.get('amount')); if (!Number.isInteger(amount) || amount < 1 || amount > 999) { event.preventDefault(); dom.customLifeAmount.focus(); return; } const delta = form.get('direction') === 'subtract' ? -amount : amount; adjust(delta); });
 dom.radiationForm.addEventListener('submit', event => { if (event.submitter?.value !== 'confirm') return; event.preventDefault(); void resolveRadiation(); }); dom.radiationDialog.addEventListener('cancel', event => event.preventDefault());
-// iOS permits Web Audio only after a direct gesture. Prime the context on
-// every deliberate tap so a cue changed by another phone is ready too.
-document.addEventListener('pointerdown', () => prepareTurnCueAudio(false, cueMode(), true));
+// Starting Web Audio can block a browser's first tap. Keep Community
+// navigation silent when there is no Table. Prime on Table gestures so
+// iOS can still play a cue enabled by another player.
+function primeTurnCueOnTap(event) {
+  if (!state && !transport.roomCode && activeTableRecoveryEpoch === null && !pendingTableCreation
+    && event.target.closest?.('.home-account-actions, #competitionDialog')
+    && !event.target.closest('#podCreateTable, #podJoinTable, #podJoinTableForm, [data-join-active], [data-create-table], [data-join-table]')) return;
+  prepareTurnCueAudio(false, cueMode(), true);
+}
+document.addEventListener('pointerdown', primeTurnCueOnTap);
 document.addEventListener('pointerup', event => { const button = event.target.closest('button'); if (!button || button.disabled || button.hidden || !button.getClientRects().length) return; pulseTouchFeedback(); });
 dom.undoEliminationButton.addEventListener('click', () => void undoElimination());
 dom.endTurnButton.addEventListener('click', handoffTurn); dom.undoTurnButton.addEventListener('click', undoTurnHandoff); dom.pauseTurnButton.addEventListener('click', toggleTurnPause); dom.toggleTurnTrackingButton.addEventListener('click', toggleTurnTracking); dom.toggleTurnCuesButton.addEventListener('click', openTurnCueDialog); dom.turnCueForm.addEventListener('submit', async event => { if (event.submitter?.value !== 'confirm') return; event.preventDefault(); const mode = String(new FormData(dom.turnCueForm).get('cueMode') || 'off'); prepareTurnCueAudio(false, mode); if (await setTurnCue(mode)) dom.turnCueDialog.close('confirm'); }); dom.toggleDeviceCuesButton.addEventListener('click', () => { setDeviceTurnCues(!deviceTurnCuesEnabled()); render(); }); dom.toggleTouchFeedbackButton.addEventListener('click', () => { setTouchFeedback(!touchFeedbackEnabled()); render(); });

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import { commanderFallbackLabel, commanderSourceSections } from './commander-source-flow.js';
 
 const root = new URL('./', import.meta.url);
@@ -174,7 +175,30 @@ test('turn cues offer explicit sound and vibration modes with an iPhone support 
   assert.match(app, /function prepareTurnCueAudio\(preview = false, mode = cueMode\(\), force = false\)/);
   assert.match(app, /window\.webkitAudioContext/);
   assert.match(app, /prepareTurnCueAudio\(false, mode\);/);
-  assert.match(app, /document\.addEventListener\('pointerdown', \(\) => prepareTurnCueAudio\(false, cueMode\(\), true\)\);/);
+  assert.match(app, /document\.addEventListener\('pointerdown', primeTurnCueOnTap\);/);
+});
+
+test('Community taps leave audio alone unless Table entry, play or seat recovery needs the gesture', () => {
+  const source = app.match(/function primeTurnCueOnTap\(event\) \{[\s\S]*?\n\}/)?.[0];
+  assert.ok(source);
+  const calls = [];
+  const context = { state: null, transport: {}, activeTableRecoveryEpoch: null, pendingTableCreation: null,
+    cueMode: () => 'off', prepareTurnCueAudio: (...args) => calls.push(args) };
+  const prime = runInNewContext(source + '\nprimeTurnCueOnTap', context);
+  const tap = (...ancestors) => prime({ target: { closest: selectors => selectors.split(', ').some(s => ancestors.includes(s)) } });
+  tap('.home-account-actions');
+  tap('#competitionDialog');
+  assert.deepEqual(calls, []);
+  tap('#createPodButton');
+  tap('#joinPodButton');
+  for (const control of ['#podCreateTable', '#podJoinTable', '#podJoinTableForm', '[data-join-active]', '[data-create-table]', '[data-join-table]']) {
+    tap('#competitionDialog', control);
+  }
+  context.state = {}; tap('#competitionDialog'); context.state = null;
+  context.transport.roomCode = 'fixture'; tap('.home-account-actions'); context.transport.roomCode = null;
+  context.activeTableRecoveryEpoch = 0; tap('.home-account-actions'); context.activeTableRecoveryEpoch = null;
+  context.pendingTableCreation = {}; tap('#competitionDialog');
+  assert.deepEqual(calls, Array.from({ length: 12 }, () => [false, 'off', true]));
 });
 
 test('declaring an alternate winner offers an optional visible reason without a redundant celebration close button', () => {
