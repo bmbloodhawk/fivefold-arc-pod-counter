@@ -175,6 +175,7 @@ test('a lost declare acknowledgement replays the same server deadline after rest
 const revocations = [
   [2, 'withdrawal'], [2, 'expiry'], [2, 'viewer block'], [2, 'owner block'],
   [3, 'viewer block'], [3, 'owner block'], [3, 'viewer closure'], [3, 'owner closure'],
+  [4, 'withdrawal'], [4, 'renewal'], [4, 'viewer block'], [4, 'owner block'], [4, 'viewer closure'], [4, 'owner closure'],
 ];
 for (const [observation, revocation] of revocations) {
   test(`held declaration observation ${observation} observes ${revocation}`, { timeout: 30_000 }, async t => {
@@ -196,6 +197,9 @@ for (const [observation, revocation] of revocations) {
       await Promise.race([entered.promise, reading.then(result => assert.fail('Missing point wait: ' + result.raw))]);
       if (revocation === 'withdrawal') {
         status(await app.call(base + '/withdraw', { body: { expectedRevision: 1, requestId: 'held_playing_withdraw' } }));
+      } else if (revocation === 'renewal') {
+        f.setTime(f.now() + 1);
+        await start(app, { expectedRevision: 1, requestId: 'held_playing_renewal' });
       } else if (revocation === 'expiry') {
         f.setTime(point.expiresAt);
       } else if (revocation.endsWith('closure')) {
@@ -211,7 +215,95 @@ for (const [observation, revocation] of revocations) {
       response = await reading;
     }
     status(response, 404);
+    assert.equal(response.headers.has('x-playing-now-observed-at'), false);
+    assert.equal(response.raw.includes(point.id), false);
     status(await open(app, point), revocation === 'viewer closure' ? 409 : 404);
+  });
+}
+
+for (const change of ['lost withdrawal response', 'lost block response', 'unrelated block', 'exact retry', 'owner state', 'stale block']) {
+  test('Playing Now handles ' + change + ' during the final point response', { timeout: 30_000 }, async t => {
+    const f = await fixture(t), app = await f.mount(), point = await start(app);
+    const blocks = new MeetupInvitationBlocks(f.store);
+    const read = f.store.read.bind(f.store), update = f.store.update.bind(f.store);
+    const entered = Promise.withResolvers(), released = Promise.withResolvers();
+    const own = change === 'owner state', blocking = change === 'stale block';
+    let reads = 0;
+    f.store.read = async path => {
+      const result = await read(path);
+      if (path === pathFor(point.id) && ++reads === (own || blocking ? 2 : 4)) {
+        entered.resolve();
+        await released.promise;
+      }
+      return result;
+    };
+    const pending = own ? app.call(base + '/state') : blocking
+      ? app.call(base + '/block', { subject: 'viewer', body: { id: point.id, revision: point.revision } })
+      : open(app, point);
+    try {
+      await Promise.race([entered.promise, pending.then(() => assert.fail('Missing final point wait'))]);
+      if (change.startsWith('lost')) {
+        f.store.update = async (...args) => {
+          const result = await update(...args);
+          if (args[0] === pathFor(point.id) || args[0].includes('/meetup-invitation-blocks/')) throw new Error('Lost response');
+          return result;
+        };
+      }
+      if (change === 'unrelated block') await blocks.block(f.accounts.owner, f.accounts.outsider, 'Another player');
+      else if (change === 'exact retry') assert.deepEqual(await start(app), point);
+      else if (change === 'lost block response') await assert.rejects(blocks.block(f.accounts.owner, f.accounts.viewer, 'Viewer'), /Lost response/);
+      else status(await app.call(base + '/withdraw', { body: { expectedRevision: 1, requestId: 'late_withdrawal' } }),
+        change === 'lost withdrawal response' ? 503 : 200);
+    } finally { released.resolve(); }
+    const response = await pending;
+    if (change === 'unrelated block' || change === 'exact retry') assert.deepEqual(status(response).declaration, reference(point));
+    else {
+      status(response, own ? 409 : 404);
+      assert.equal(response.raw.includes(point.id), false);
+      assert.equal(response.headers.has('x-playing-now-observed-at'), false);
+      if (blocking) assert.deepEqual(await blocks.list(f.accounts.viewer), []);
+    }
+  });
+}
+
+for (const first of ['read', 'write']) for (const action of ['withdraw', 'block']) {
+  test('Playing Now denies stale ' + action + ' while its acknowledgement waits · ' + first + ' first', { timeout: 30_000 }, async t => {
+    const f = await fixture(t), app = await f.mount(), point = await start(app);
+    const read = f.store.read.bind(f.store), update = f.store.update.bind(f.store);
+    const prepared = Promise.withResolvers(), commit = Promise.withResolvers(), saved = Promise.withResolvers(), ack = Promise.withResolvers();
+    const captured = Promise.withResolvers(), release = Promise.withResolvers();
+    const target = action === 'withdraw' ? pathFor(point.id) : 'account-history/meetup-invitation-blocks/' + f.accounts.viewer + '.json';
+    let observations = 0, held = false;
+    f.store.read = async path => {
+      const value = await read(path);
+      if (path === pathFor(point.id) && ++observations === 4) { captured.resolve(); await release.promise; }
+      return value;
+    };
+    f.store.update = async (path, change, options) => {
+      if (path !== target || held) return update(path, change, options);
+      held = true;
+      const result = await update(path, change, { beforeWrite: async () => {
+        await options?.beforeWrite?.(); prepared.resolve(); await commit.promise;
+      } });
+      saved.resolve(); await ack.promise;
+      return result;
+    };
+    const write = () => app.call(base + '/' + action, action === 'withdraw'
+      ? { body: { expectedRevision: 1, requestId: 'held_ack_withdrawal' } }
+      : { subject: 'viewer', body: { id: point.id, revision: point.revision } });
+    let reading, writing;
+    try {
+      // The block action has point reads of its own. Count only the link open.
+      if (first === 'write') { writing = write(); await prepared.promise; observations = 0; }
+      reading = open(app, point);
+      await Promise.race([captured.promise, reading.then(() => assert.fail('Missing link wait'))]);
+      if (first === 'read') { writing = write(); await prepared.promise; }
+      commit.resolve(); await saved.promise;
+      status(await write());
+      release.resolve();
+      status(await reading, 404);
+    } finally { commit.resolve(); ack.resolve(); release.resolve(); }
+    status(await writing);
   });
 }
 

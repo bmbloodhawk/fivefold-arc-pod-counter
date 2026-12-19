@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks, blockVersionFields } from './meetup-invitation-blocks.js';
+import { watchPendingRead } from './pending-read.js';
 import {
   PlayingNow, capturePlayingNowChange, ownedPlayingNow, playingNowAccount, playingNowActive,
   playingNowError, playingNowId, playingNowIdFor, playingNowRevision, playingNowShape as shape,
@@ -41,8 +42,13 @@ class PlayingNowService {
   }
   async #owned({ accountId, data: point }) {
     const id = playingNowIdFor(accountId);
-    if (await this.history.isAccountAvailable(accountId) !== true) throw changed();
-    if (!isDeepStrictEqual(await this.points.read(id), point)) throw playingNowError('PLAYING_NOW_CONFLICT', 409);
+    const finish = watchPendingRead(this.history.store, [accountId, id, id + '/' + (point?.revision ?? 0)]);
+    try {
+      if (await this.history.isAccountAvailable(accountId) !== true) throw changed();
+      if (!isDeepStrictEqual(await this.points.read(id), point)) throw playingNowError('PLAYING_NOW_CONFLICT', 409);
+    } finally {
+      if (finish()) throw playingNowError('PLAYING_NOW_CONFLICT', 409);
+    }
     const observedAt = this.now(), declaration = ownedPlayingNow(id, point, observedAt);
     return { accountId, data: { declaration }, observedAt };
   }
@@ -59,6 +65,22 @@ class PlayingNowService {
     if (await this.history.isAccountAvailable(owner) !== true
       || await this.blocks.blocks(viewer, owner) || await this.blocks.blocks(owner, viewer)) throw unavailable();
   }
+  async #confirmVisible(viewer, id, point) {
+    // A final response may already be in flight when a local change commits.
+    // Keep the storage checks for other writers. These watches can only deny.
+    const finish = watchPendingRead(this.history.store, [id, id + '/' + point.revision, viewer, point.ownerId]);
+    const finishBlocks = viewer !== point.ownerId && this.blocks.watchBetween(viewer, point.ownerId);
+    try {
+      await this.#eligible(viewer, point.ownerId);
+      if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
+    } finally {
+      const revoked = finish(), blocked = finishBlocks && finishBlocks();
+      if (revoked || blocked) throw unavailable();
+    }
+    const observedAt = this.now();
+    if (!playingNowActive(point, observedAt)) throw unavailable();
+    return observedAt;
+  }
   block(subject, target, input) {
     if (!shape(input, ['id', 'revision', ...blockVersionFields(input)]) || !playingNowId(input.id) || !playingNowRevision(input.revision) || input.revision < 1) {
       throw playingNowError('PLAYING_NOW_INPUT', 400);
@@ -70,8 +92,7 @@ class PlayingNowService {
       if (point?.state !== 'active' || point.ownerId === viewer || !this.manifest.accounts.has(point.ownerId)) throw unavailable();
       if (!await this.blocks.blocks(viewer, point.ownerId)) {
         if (point.revision !== revision || !playingNowActive(point, this.now())) throw unavailable();
-        await this.#eligible(viewer, point.ownerId);
-        if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
+        await this.#confirmVisible(viewer, id, point);
         await this.blocks.block(viewer, point.ownerId, 'Playing Now ' + id.slice(-8), blockVersion);
       }
       return { id, blocked: true };
@@ -92,10 +113,7 @@ class PlayingNowService {
     if (!isDeepStrictEqual(await this.points.read(id), point) || !playingNowActive(point, this.now())) throw unavailable();
     // The point read can outlast account closure or a block. Recheck
     // eligibility, then visibility on the point and expiry after that wait.
-    await this.#eligible(accountId, point.ownerId);
-    if (!isDeepStrictEqual(await this.points.read(id), point)) throw unavailable();
-    const observedAt = this.now();
-    if (!playingNowActive(point, observedAt)) throw unavailable();
+    const observedAt = await this.#confirmVisible(accountId, id, point);
     return { accountId, data: { ...version, declaration: { id, revision, expiresAt: point.expiresAt }, ...(accountId === point.ownerId ? { canBlock: false } : {}) }, observedAt };
   }
 }

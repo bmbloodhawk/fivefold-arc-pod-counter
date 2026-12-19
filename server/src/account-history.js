@@ -2,7 +2,7 @@ import { VersionedAccountDeckStore, accountDeckPath, classifyAccountDeckRoot, de
 import { recordedAward, studioRewardStatus } from './studio-reward-evidence.js';
 import { createHash, randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from 'node:util';
-import { invalidatePendingRead } from './pending-read.js';
+import { beginReadInvalidation } from './pending-read.js';
 import { chooseMatchMoment, RECENT_ACCOLADE_LIMIT } from "./match-moments.js";
 import { preservePersonalMoment } from './personal-moment-values.js';
 import { APPEARANCE_ACHIEVEMENTS, DEEP_NIGHT_ACHIEVEMENT, NIGHT_SHIFT_ID, NIGHT_WATCH_REWARD, NIGHT_WATCH_SKIN_ID, nextAppearanceAchievement, PRISMATIC_CONFLUENCE_SKIN_ID, PRISMATIC_PATH_ACHIEVEMENT, PRISMATIC_PREREQUISITES } from "./appearance-milestones.js";
@@ -1171,8 +1171,9 @@ export class AccountHistory {
     await new PlayingNow(this.store).close(accountId);
     for (const path of [progressPath(accountId), explorationEnrollmentPath(accountId)]) {
       let result;
+      const finish = beginReadInvalidation(this.store, accountId);
       try { result = await this.store.update(path, () => ({ closed: true })); }
-      finally { invalidatePendingRead(this.store, accountId); }
+      finally { finish(); }
       if (!isDeepStrictEqual(result, { closed: true })) throw deletionUnavailable();
     }
     await new MeetupInvitationBlocks(this.store).erase(accountId);
@@ -1214,8 +1215,9 @@ export class AccountHistory {
     await new NearbyProfiles({ store: this.store }).close(accountId);
     await new PublicIntroductions({ store: this.store }).close(accountId);
     // Close progression before purge so an in-flight save cannot recreate it.
+    const finish = beginReadInvalidation(this.store, accountId);
     try { await this.store.update(progressPath(accountId), () => ({ closed: true })); }
-    finally { invalidatePendingRead(this.store, accountId); }
+    finally { finish(); }
     await this.store.update(explorationEnrollmentPath(accountId), () => ({ closed: true }));
     await new MeetupInvitationBlocks(this.store).erase(accountId);
     await this.eraseRetainedIntroductionReports(accountId);

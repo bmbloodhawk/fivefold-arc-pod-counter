@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { cleanText } from './competition-values.js';
+import { beginReadInvalidation, watchPendingRead } from './pending-read.js';
 
 const limit = 64;
 export const blockVersionFields = input => Object.hasOwn(input ?? {}, 'blockVersion')
@@ -77,6 +78,9 @@ export class MeetupInvitationBlocks {
   async between(a, b) {
     return a !== b && (await this.blocks(a, b) || await this.blocks(b, a));
   }
+  watchBetween(a, b) {
+    return watchPendingRead(this.store, [key(a, b), key(b, a)]);
+  }
   async blocks(owner, organizer) {
     const id = key(owner, organizer), value = await this.#read(owner);
     return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);
@@ -84,6 +88,7 @@ export class MeetupInvitationBlocks {
 
   async block(owner, organizer, organizerAlias, expectedVersion) {
     const id = key(owner, organizer), block = { id: 'block_' + randomUUID(), label: cleanText(organizerAlias, 'Organizer name') };
+    let finish;
     await this.#update(owner, value => {
       if (value.state === 'closed') throw closed();
       const blocks = value.blocks ?? {};
@@ -92,8 +97,9 @@ export class MeetupInvitationBlocks {
         throw failure('GROUP_CONTENT_CONFLICT', 409);
       }
       if (Object.keys(blocks).length >= limit) throw failure('GROUP_CONTENT_LIMIT', 409);
+      finish ??= beginReadInvalidation(this.store, id);
       return { ...value, blocks: { ...blocks, [id]: block } };
-    });
+    }).finally(() => finish?.());
   }
 
   async unblock(owner, blockId) {
