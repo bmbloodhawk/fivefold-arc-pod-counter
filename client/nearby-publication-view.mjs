@@ -12,6 +12,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   panel.className = 'nearby-view nearby-publication'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, locationEpoch = 0, locationPending = false, locationReady = false, preview = false, allowLeave = false;
   let nativeLocation = false, areas = nearbyFixtureAreas, fictional = true, manual = Boolean(podId);
+  let conflict = false, visibilityToggle;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (text, action) => { const el = node('button', text); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent();
@@ -32,7 +33,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   panel.append(message, retry, leave, body);
   function controls() {
     for (const el of body.querySelectorAll('button,input,textarea,select')) {
-      if (el.tagName === 'BUTTON' || el.tagName === 'SELECT' || el.type === 'checkbox') el.disabled = busy || !!uncertain;
+      if (el.tagName === 'BUTTON' || el.tagName === 'SELECT' || el.type === 'checkbox') el.disabled = busy || !!uncertain || (conflict && el === visibilityToggle);
       else el.readOnly = busy || !!uncertain;
     }
     retry.hidden = !uncertain; retry.disabled = busy;
@@ -52,12 +53,12 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
   async function reload() {
     if (!current() || busy || uncertain) return;
     busy = true; controls();
-    try { const data = await read(); if (!current()) return; base = data.profile; draft = desired(base); preview = false; locationReady = base.discoverable; locationEpoch++; render(); }
+    try { const data = await read(); if (!current()) return; base = data.profile; draft = desired(base); conflict = false; preview = false; locationReady = base.discoverable; locationEpoch++; render(); }
     catch (error) { if (!retired(error)) message.textContent = error.message; }
     finally { busy = false; if (current()) controls(); }
   }
   async function save(change, retrying = false) {
-    if (!current() || busy || !change) return;
+    if (!current() || busy || conflict || !change) return;
     const withdrawing = base.discoverable && !change.discoverable && !preview;
     const previous = uncertain; busy = true; controls(); message.textContent = 'Saving…';
     try {
@@ -77,41 +78,54 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     } catch (error) {
       if (retired(error)) return;
       uncertain = error.code === 'NEARBY_UNKNOWN' ? change : previous;
-      if (withdrawing) {
-        draft.discoverable = base.discoverable;
-        render();
-      }
-      message.textContent = (withdrawing ? 'Withdrawal unconfirmed. Your listing may still be visible. ' : '') + error.message;
+      if (withdrawing) draft.discoverable = base.discoverable;
+      conflict = error.code === 'NEARBY_CONFLICT' && !uncertain;
+      if (withdrawing || conflict || uncertain) render();
+      message.textContent = conflict ? (withdrawing ? 'Withdrawal unconfirmed.' : 'Your changes were not saved.')
+        : (withdrawing ? 'Withdrawal unconfirmed. Your listing may still be visible. ' : '') + error.message;
       message.focus();
-      if (error.code === 'NEARBY_CONFLICT') {
-        const refresh = button('Reload saved listing', () => {
-          if (!changed()) { void reload(); return; }
-          message.textContent = 'Your draft is still here. Discard it before reloading saved settings.';
-          body.append(button('Discard draft and reload', () => void reload()));
-        });
-        body.append(refresh);
-      }
     } finally { busy = false; if (current()) controls(); }
   }
   function render() {
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
+    const confirmed = !conflict && !uncertain;
+    // Back and Preview must not turn the stale profile into a visibility claim.
+    if (conflict) {
+      const discard = button('Discard draft and reload', () => void reload());
+      discard.hidden = true;
+      body.append(node('p', 'The saved listing changed. It may still be visible. Reload to check before changing visibility.'),
+        button('Reload saved listing', () => {
+          if (!changed()) { void reload(); return; }
+          message.textContent = 'Your draft is still here. Discard it before reloading saved settings.';
+          discard.hidden = false;
+          discard.focus();
+        }), discard);
+    }
     if (preview) {
       const labels = key => nearbyOptions[key].filter(([tag]) => draft[key].includes(tag)).map(([, label]) => label).join(', ') || 'None';
-      body.append(node('p', draft.discoverable ? 'Public fields chosen for this listing:' : 'These settings stay private.'), node('h4', draft.displayName || 'No public name'),
+      const description = confirmed ? (draft.discoverable ? 'Public fields chosen for this listing:' : 'These settings stay private.')
+        : uncertain ? 'Listing changes awaiting confirmation' : 'Your unsaved draft';
+      body.append(node('p', description), node('h4', draft.displayName || 'No public name'),
         node('p', draft.introduction), node('p', 'Area: ' + (areas.find(row => row.id === draft.areaId)?.label ?? 'None')),
         node('p', 'Deck expectations: ' + labels('deckExpectations')), node('p', 'Usually free: ' + labels('availability')),
         node('p', draft.acceptChallenges ? 'Receive new challenges: on' : 'Receive new challenges: off'),
         node('p', 'Your private account details, Pod roster, history and precise location are not included.'));
-      if (podId && draft.discoverable && draft.acceptChallenges) {
+      if (confirmed && podId && draft.discoverable && draft.acceptChallenges) {
         body.append(node('p', 'Players can privately follow this public listing. Hiding the listing ends those follows.'));
       }
-      if (draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
+      if (confirmed && draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
-      body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)), button('Back to edit', () => { preview = false; render(); })); controls(); return;
+      if (confirmed) body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)));
+      body.append(button('Back to edit', () => { preview = false; render(); })); controls(); return;
     }
     body.append(node('p', (fictional ? 'Fictional playtest. ' : '') + 'Only your chosen public name, short introduction, coarse playing area, deck expectations and usual times are published. Receiving challenges is a separate choice.'));
-    body.append(node('p', base.discoverable ? base.acceptChallenges ? 'Currently visible in Nearby.' : 'Publication is on. Hidden from Nearby while receiving challenges is off.' : 'Currently private. Your listing is withdrawn.'));
+    if (confirmed) {
+      const visibility = !base.discoverable ? 'Your listing was private at the last check.'
+        : base.acceptChallenges ? 'Your listing was visible in Nearby at the last check.'
+        : 'Your listing was hidden at the last check because receiving challenges was off.';
+      body.append(node('p', visibility));
+    }
     const form = node('form'); form.setAttribute('aria-label', 'Public listing settings'); body.append(form);
     if (!manual) form.append(node('p', fictional ? 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.'
       : 'Turning on discoverability checks your location once. Only the nearest supported town is shared. Check it before publishing.'));
@@ -127,11 +141,12 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       }
     });
     const areaLabel = node('p');
+    visibilityToggle = discoverable;
     function requestLocation() {
       if (!current()) return;
       const epoch = locationEpoch; locationPending = true; message.textContent = fictional ? 'Finding a fictional coarse area…' : 'Finding the nearest playing area…';
       const valid = () => current() && epoch === locationEpoch && locationPending && draft.discoverable;
-      const denied = () => { if (!valid()) return; locationPending = false; locationReady = false; draft.discoverable = false; discoverable.checked = false; updateLocation(); message.textContent = 'A usable area was not found. You remain private. Choose a city or ZIP in Nearby to browse privately.'; };
+      const denied = () => { if (!valid()) return; locationPending = false; locationReady = false; draft.discoverable = false; discoverable.checked = false; updateLocation(); message.textContent = 'A usable area was not found. Nothing was published by this attempt. Choose a city or ZIP in Nearby to browse privately.'; };
       const { hostname, pathname, search } = win.location;
       // Fictional coordinates are for the loopback app only.
       if (!nativeLocation || (fictional ? hostname !== '127.0.0.1' : !win.isSecureContext) || !['/', '/index.html'].includes(pathname) || search) { denied(); return; }
@@ -167,7 +182,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       preview = true; locationEpoch++; locationPending = false; render();
     });
     const submit = node('button', 'Preview listing'); submit.type = 'submit'; form.append(submit);
-    if (base.discoverable) body.append(button('Withdraw listing', () => { locationEpoch++; void save({ expectedRevision: base.revision, ...desired(base), discoverable: false }); }));
+    if (!conflict && base.discoverable) body.append(button('Withdraw listing', () => { locationEpoch++; void save({ expectedRevision: base.revision, ...desired(base), discoverable: false }); }));
     controls();
   }
   function canClose() {

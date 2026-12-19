@@ -41,22 +41,27 @@ function createRoot() {
   return doc.createElement('div');
 }
 
-for (const pod of [false, true]) for (const action of ['switch', 'button', 'retry', 'conflict']) {
+function listingRoot(t, pod) {
+  if (pod) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, 'Option');
+    globalThis.Option = class { constructor(text, value) { this.textContent = text; this.value = value; } };
+    t.after(() => { if (original) Object.defineProperty(globalThis, 'Option', original); else delete globalThis.Option; });
+  }
+  return createRoot();
+}
+
+for (const pod of [false, true]) for (const action of ['switch', 'button', 'retry', 'hidden retry', 'conflict']) {
   test('Withdrawing a ' + (pod ? 'Pod' : 'player') + ' listing preserves private edits · ' + action, async t => {
-    const root = createRoot(), requests = [], saved = [];
-    if (pod) {
-      const original = Object.getOwnPropertyDescriptor(globalThis, 'Option');
-      globalThis.Option = class { constructor(text, value) { this.textContent = text; this.value = value; } };
-      t.after(() => { if (original) Object.defineProperty(globalThis, 'Option', original); else delete globalThis.Option; });
-    }
-    const base = { revision: 2, discoverable: true, acceptChallenges: true, areaId: 'fixture-salem',
+    const root = listingRoot(t, pod), requests = [], saved = [];
+    const retry = action.endsWith('retry');
+    const base = { revision: 2, discoverable: true, acceptChallenges: action !== 'hidden retry', areaId: 'fixture-salem',
       displayName: 'Published', introduction: 'Hi', deckExpectations: ['precon'], availability: [] };
     const withdrawn = { ...base, revision: 3, discoverable: false };
     const read = async () => ({ profile: base });
     const write = async value => {
       requests.push(structuredClone(value));
       if (action === 'conflict') throw Object.assign(new Error('Details changed.'), { code: 'NEARBY_CONFLICT' });
-      if (action === 'retry' && requests.length === 1) throw Object.assign(new Error('Uncertain'), { code: 'NEARBY_UNKNOWN' });
+      if (retry && requests.length === 1) throw Object.assign(new Error('Uncertain'), { code: 'NEARBY_UNKNOWN' });
       const { expectedRevision, ...fields } = value;
       return { profile: { ...fields, revision: expectedRevision + 1 } };
     };
@@ -77,8 +82,10 @@ for (const pod of [false, true]) for (const action of ['switch', 'button', 'retr
     if (action !== 'button') { toggle().checked = false; toggle().change(); }
     else button('Withdraw listing').click();
     await flush();
-    if (action === 'conflict' || action === 'retry') {
+    if (action === 'conflict' || retry) {
       assert.equal(toggle().checked, true);
+      assert.equal(toggle().disabled, true);
+      assert.ok(!root.querySelectorAll('p').some(node => /Hidden from Nearby|Currently visible|at the last check/.test(node.textContent)));
       assert.ok(root.querySelectorAll('p').some(node => node.textContent.includes('may still be visible')));
       assert.equal(name().value, 'New private draft');
       assert.equal(schedule().checked, true);
@@ -95,6 +102,7 @@ for (const pod of [false, true]) for (const action of ['switch', 'button', 'retr
     assert.deepEqual(requests, [{ expectedRevision: revision, ...fields, discoverable: false }]);
     assert.deepEqual(saved, [withdrawn]);
     assert.equal(toggle().checked, false);
+    assert.equal(toggle().disabled, false);
     assert.equal(name().value, 'New private draft');
     assert.equal(schedule().checked, true);
     assert.ok(view.isDirty());
@@ -106,6 +114,86 @@ for (const pod of [false, true]) for (const action of ['switch', 'button', 'retr
     assert.equal(view.isDirty(), false);
   });
 }
+
+for (const pod of [false, true]) test('A stale ' + (pod ? 'Pod' : 'player') + ' preview keeps its warning, draft and reload across Back', async t => {
+  const root = listingRoot(t, pod), base = { revision: 0, discoverable: false, acceptChallenges: false, areaId: null,
+    displayName: '', introduction: '', deckExpectations: [], availability: [] };
+  let reads = 0, writes = 0;
+  const read = async () => {
+    if (++reads === 1) return { profile: base };
+    if (reads === 2) throw new Error('Reload failed');
+    return { profile: { ...base, revision: 1, discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'New public name' } };
+  };
+  const conflict = async () => { writes++; throw Object.assign(new Error('Details changed.'), { code: 'NEARBY_CONFLICT' }); };
+  const handle = { opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+    ...(pod ? { podCapability: async () => ({ enabled: true }), ownPod: read, savePodProfile: conflict }
+      : { profile: read, saveProfile: conflict }) };
+  const view = mountNearbyPublication({ root, handle, podId: pod ? 'pod_friday' : undefined });
+  t.after(() => view.close());
+  await view.ready;
+  const button = label => root.querySelectorAll('button').find(el => el.textContent === label);
+  const name = () => root.querySelectorAll('input').find(el => el.id?.startsWith('nearby-public-'));
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  const check = () => {
+    const status = root.querySelectorAll('p').map(el => el.textContent).join(' ');
+    assert.match(status, /may still be visible/);
+    assert.doesNotMatch(status, /Currently private|These settings stay private|You remain private|at the last check/);
+    assert.ok(button('Reload saved listing'));
+    const toggle = root.querySelectorAll('input').find(el => el.type === 'checkbox');
+    if (toggle) assert.equal(toggle.disabled, true);
+    assert.equal(button('Save private settings'), undefined);
+  };
+  name().value = 'Unsent edit'; name().dispatchEvent({ type: 'input' });
+  const preview = () => root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  preview(); button('Save private settings').click(); await flush(); check();
+  button('Back to edit').click(); check();
+  assert.equal(name().value, 'Unsent edit');
+  preview(); check(); view.back(); check();
+  button('Reload saved listing').click(); button('Reload saved listing').click();
+  assert.equal(reads, 1);
+  assert.equal(root.querySelectorAll('button').filter(el => el.textContent === 'Discard draft and reload').length, 1);
+  button('Discard draft and reload').click(); await flush();
+  check(); assert.equal(name().value, 'Unsent edit'); assert.equal(view.isDirty(), true);
+  button('Discard draft and reload').click(); await flush();
+  assert.equal(button('Reload saved listing'), undefined);
+  assert.equal(name().value, 'New public name'); assert.equal(view.isDirty(), false);
+  assert.ok(root.querySelectorAll('p').some(el => el.textContent === 'Your listing was visible in Nearby at the last check.'));
+  assert.equal(writes, 1);
+});
+
+for (const pod of [false, true]) test('An unconfirmed ' + (pod ? 'Pod publication' : 'private save') + ' keeps the original retry without a visibility claim', async t => {
+  const root = listingRoot(t, pod), base = { revision: 0, discoverable: false, acceptChallenges: pod, areaId: pod ? 'fixture-salem' : null,
+    displayName: 'Local name', introduction: '', deckExpectations: [], availability: [] };
+  let writes = 0, retries = 0;
+  const read = async () => ({ profile: base });
+  const write = async () => { writes++; throw Object.assign(new Error('Try again.'), { code: 'NEARBY_UNKNOWN' }); };
+  const handle = { opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+    ...(pod ? { podCapability: async () => ({ enabled: true }), ownPod: read, savePodProfile: write }
+      : { profile: read, saveProfile: write }),
+    retry: async () => { retries++; return { profile: { ...base, revision: 1, discoverable: pod } }; } };
+  const view = mountNearbyPublication({ root, handle, podId: pod ? 'pod_friday' : undefined });
+  t.after(() => view.close());
+  await view.ready;
+  const button = label => root.querySelectorAll('button').find(el => el.textContent === label);
+  const action = pod ? 'Publish listing' : 'Save private settings';
+  if (pod) {
+    const toggle = root.querySelectorAll('input').find(el => el.type === 'checkbox');
+    toggle.checked = true; toggle.change();
+  }
+  root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  button(action).click(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button(action), undefined);
+  assert.equal(button('Reload saved listing'), undefined);
+  assert.equal(button('Retry same change').hidden, false);
+  const status = root.querySelectorAll('p').map(el => el.textContent).join(' ');
+  assert.match(status, /awaiting confirmation/);
+  assert.doesNotMatch(status, /These settings stay private|at the last check|this public listing/);
+  button('Retry same change').click(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(button('Retry same change').hidden, true);
+  assert.equal(writes, 1); assert.equal(retries, 1);
+  assert.ok(root.querySelectorAll('p').some(el => el.textContent === (pod
+    ? 'Your listing was visible in Nearby at the last check.' : 'Your listing was private at the last check.')));
+});
 
 test('Nearby visit opens Requests while Players is loading and drops obsolete results or closes on account loss', async () => {
   for (const stale of [false, true]) {
