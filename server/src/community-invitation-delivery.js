@@ -144,7 +144,8 @@ export class CommunityInvitationDelivery {
     } else {
       const owner = source.recipientAccountId;
       if (deliveryHash(owner) !== job.recipientKey || slot.inviteUpdate.sentVersion !== job.sentVersion || slot.inviteUpdate.createdAt !== job.createdAt) throw storage();
-      const observe = async () => {
+      const observe = async watchSource => {
+        watchSource?.(source.found.scope.ownerId, slot.memberId, this.competitions.store);
         try {
           const prepared = await this.prepareOpen(owner, update);
           await this.finalizeOpen(owner, prepared);

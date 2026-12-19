@@ -2,6 +2,7 @@ import { PlayingNow, playingNowIdFor, playingNowActive } from './playing-now.js'
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 
 const kinds = ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'];
@@ -178,6 +179,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
   if (!accounts?.length || !devices || !inbox || !transport || typeof transport.send !== 'function'
     || !/^B[\w-]{86}$/.test(transport.publicKey)) return null;
   const playing = new PlayingNow(accountHistory.store);
+  const blocks = new MeetupInvitationBlocks(accountHistory.store);
   const subjects = new Map(accounts.map(p => [p.providerSubject, p.accountId]));
   const owners = new Map(accounts.map(p => [p.accountId, p.providerSubject]));
   const authority = new ExistingAccountAuthority({ accountHistory });
@@ -212,10 +214,19 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const fresh = () => notice && notice.createdAt > point.changedAt && notice.createdAt <= devices.now()
         && devices.now() - notice.createdAt < 60000;
       if (!fresh() || quietFor(point, notice.createdAt, devices.now()) || notice.read || !point.categories.includes(notice.kind)) return;
-      const valid = async () => await available(owner) && await observe() && eligible(await inbox.preferences(owner))
-        && !playingNowActive(await playing.read(playingNowIdFor(owner)), devices.now())
-        && isDeepStrictEqual(notice, await inbox.get(owner, id));
       const playingId = playingNowIdFor(owner);
+      // Producers know the sender and recipient membership while authorizing
+      // the source. Hold that pair only in memory until the last device read.
+      const sourceChecks = [];
+      const watchSource = (sender, memberId, membershipStore) => {
+        sourceChecks.push(watchPendingRead(accountHistory.store, [sender]));
+        if (sender !== owner) sourceChecks.push(blocks.watchBetween(owner, sender));
+        sourceChecks.push(watchPendingRead(membershipStore, [owner, sender, notice.podId + '/' + memberId]));
+        sourceChecks.push(watchPendingRead(inbox.store, [notice.podId, notice.postId, notice.replyId, notice.planId].filter(Boolean)));
+      };
+      const valid = async () => await available(owner) && await observe(watchSource) && eligible(await inbox.preferences(owner))
+        && !playingNowActive(await playing.read(playingId), devices.now())
+        && isDeepStrictEqual(notice, await inbox.get(owner, id));
       const deviceChanged = watchPendingRead(devices.store, [path(owner)]);
       const accountChanged = watchPendingRead(accountHistory.store, [owner, playingId, playingId + '/alerts']);
       const inboxChanged = inbox.watchAlert(owner, notice);
@@ -227,7 +238,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
         current = await devices.read(owner);
         if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt, devices.now()) || current.claims?.[id]?.token !== claim) return;
       } finally {
-        cancelled = [deviceChanged(), accountChanged(), inboxChanged()].some(Boolean);
+        cancelled = [deviceChanged(), accountChanged(), inboxChanged(), ...sourceChecks.map(finish => finish())].some(Boolean);
       }
       if (cancelled) return;
       try { await transport.send(current.endpoint); }

@@ -55,11 +55,12 @@ export class CommunityReplyDelivery {
       return { accountId, recipientKey, identityId, memberId: member.id, revision };
     } catch (error) { if (definitive(error)) return null; throw error; }
   }
-  async #observe(job, slot) {
+  async #observe(job, slot, watchSource) {
     const source = await this.#source(job);
     if (!source || source.state !== 'published' || source.decision?.decision !== 'owed'
       || source.decision.workId !== job.workId || source.decision.recipientKey !== job.recipientKey
       || source.decision.reservationDigest !== job.reservationDigest || source.decision.noticeId !== noticeFor(job)) return null;
+    watchSource?.(source.scope.ownerId, slot.admission.recipientMemberId, this.competitions.store);
     if (await this.accounts.isAccountAvailable(source.scope.ownerId) !== true) return null;
     return this.#recipient(job, source.scope.ownerId, { expectedKey: job.recipientKey, admission: slot.admission });
   }
@@ -218,7 +219,7 @@ export class CommunityReplyDelivery {
     if (!await this.inbox.makeDeliveryVisible(job.recipientKey, noticeId, id, job.reservationDigest)) { await this.#close(job, source); return; }
     const recipient = await this.#observe(job, slot);
     if (!recipient) { await this.#close(job, source); return; }
-    if (await this.#complete(job)) this.inbox.alertReply?.(recipient.accountId, noticeId, slot, () => this.#observe(job, slot));
+    if (await this.#complete(job)) this.inbox.alertReply?.(recipient.accountId, noticeId, slot, watch => this.#observe(job, slot, watch));
   }
   #sweep;
   sweep() {

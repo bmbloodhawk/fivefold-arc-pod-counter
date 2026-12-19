@@ -6,6 +6,11 @@ import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { CommunityInboxStore, mentionPreference } from '../src/community-inbox-store.js';
 import { CommunityWebPushDevices, createCommunityWebPush, validPushEndpoint } from '../src/community-web-push.js';
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
+import { CommunityMentionDelivery } from '../src/community-mention-delivery.js';
+import { Competitions } from '../src/competitions.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { PodGroupService } from '../src/pod-group-service.js';
 
 const endpoint = 'https://fcm.googleapis.com/fcm/send/' + 'example_'.repeat(4);
 const categories = ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'];
@@ -387,5 +392,52 @@ for (const change of ['pause', 'disable', 'mute', 'hours', 'category', 'playing'
     const allowed = ['another Pod', 'same enrollment', 'new notice', 'unrelated category'].includes(change);
     assert.deepEqual(sent, allowed ? [[endpoint]] : []);
     if (change !== 'retire Pod') assert.equal((await inbox.get(owner, notice.id)).read, change === 'read' || change === 'read all');
+  });
+}
+
+for (const change of ['block sender', 'block viewer', 'leave', 'sender closure', 'other block']) {
+  test(`a published mention respects ${change} while the device response is in flight`, async () => {
+    let time = 1000;
+    const now = () => time, store = new MemoryAccountHistoryStore(), podStore = new MemoryAccountHistoryStore();
+    const accountHistory = new AccountHistory({ store, now }), invitationBlocks = new MeetupInvitationBlocks(store);
+    const sender = await accountHistory.ensureAccount('sender'), viewer = await accountHistory.ensureAccount('viewer');
+    const registry = new PodGroupRegistry({ store: podStore, now });
+    const competitions = new Competitions({ store: podStore, now, podContentEraser: registry });
+    const { id: podId } = await competitions.createPod(sender, { name: 'Private', displayName: 'Sender' });
+    const invite = await competitions.invite(sender, 'pod', podId);
+    await competitions.joinPod(viewer, invite.token, { displayName: 'Viewer' });
+    const member = competitions.member(await competitions.observeScope('pod', podId), await competitions.identity(viewer));
+    const inbox = new CommunityInboxStore({ store: podStore, now });
+    const mentionDelivery = new CommunityMentionDelivery({ accountHistory, competitions, registry, inbox, invitationBlocks });
+    await mentionDelivery.enroll(viewer, podId, member.id);
+    await inbox.setPreferences(viewer, { podId, mentions: true }, { id: member.id, revision: member.membershipRevision ?? 0 });
+    const groups = new PodGroupService({ accountHistory, competitions, registry, mentionDelivery });
+    const devices = new CommunityWebPushDevices(store, now), sent = [];
+    const push = createCommunityWebPush({ accounts: [{ providerSubject: 'viewer', accountId: viewer }], devices, inbox,
+      accountHistory, transport: { publicKey, send: async (...args) => sent.push(args) } });
+    await push.device('viewer', viewer, 'enable', 0, { endpoint, categories, syncGames: true });
+    time += 61000;
+    const held = Promise.withResolvers(), release = Promise.withResolvers(), read = devices.read.bind(devices);
+    let job;
+    devices.read = async owner => {
+      const value = await read(owner);
+      if (value?.claims) { held.resolve(); await release.promise; }
+      return value;
+    };
+    inbox.notifyDevice = (...args) => (job = push.notify(...args));
+    await groups.createFeed('sender', sender, { podId, kind: 'post', mentionMemberId: member.id,
+      createRequestId: 'mention_after_opt_in', content: { text: 'Friday' } });
+    await new Promise(setImmediate);
+    assert.ok(job);
+    await Promise.race([held.promise, job.then(() => assert.fail('Missing post-claim device read'))]);
+    try {
+      if (change === 'block sender') await invitationBlocks.block(viewer, sender, 'Sender');
+      if (change === 'block viewer') await invitationBlocks.block(sender, viewer, 'Viewer');
+      if (change === 'leave') await competitions.podMemberAction(viewer, podId, { action: 'leave' });
+      if (change === 'sender closure') await accountHistory.closeDeletionTarget(sender);
+      if (change === 'other block') await invitationBlocks.block(viewer, await accountHistory.ensureAccount('other'), 'Other');
+    } finally { release.resolve(); await job; }
+    assert.deepEqual(sent, change === 'other block' ? [[endpoint]] : []);
+    assert.equal((await inbox.list(viewer)).items.length, 1);
   });
 }

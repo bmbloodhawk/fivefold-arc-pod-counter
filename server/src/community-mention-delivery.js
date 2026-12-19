@@ -137,7 +137,8 @@ export class CommunityMentionDelivery {
         if (accountId && accountKey(accountId) === recipientKey && accountId !== scope.ownerId) {
           const member = await this.#member(podId, accountId, marker.memberKey);
           if (member?.revision === membershipRevision) {
-            await this.inbox.deliverMention(accountId, notice, createdAt, member, witness, async () => {
+            await this.inbox.deliverMention(accountId, notice, createdAt, member, witness, async watchSource => {
+              watchSource?.(scope.ownerId, member.id, this.competitions.store);
               const current = await this.#read(podId, postId);
               return isDeepStrictEqual(current, saved) && isDeepStrictEqual(member, await this.#member(podId, accountId, marker.memberKey))
                 && !await this.blocks.between(scope.ownerId, accountId);

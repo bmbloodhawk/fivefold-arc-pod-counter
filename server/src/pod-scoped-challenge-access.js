@@ -182,12 +182,12 @@ export class PodScopedChallengeAccess {
     return this.#authorize(subject, target, input, invitationBlocks);
   }
 
-  authorizeTrustedRecipient(target, input, invitationBlocks) {
+  authorizeTrustedRecipient(target, input, invitationBlocks, watchSource) {
     if (typeof invitationBlocks?.between !== 'function') throw new TypeError('Friendly challenge Updates require organizer block authority.');
-    return this.#authorize(undefined, target, input, invitationBlocks, true);
+    return this.#authorize(undefined, target, input, invitationBlocks, true, watchSource);
   }
 
-  async #authorize(subject, target, { podId, planId, planRevision, senderMemberId, recipientMemberId, witness }, invitationBlocks, trusted = false) {
+  async #authorize(subject, target, { podId, planId, planRevision, senderMemberId, recipientMemberId, witness }, invitationBlocks, trusted = false, watchSource) {
     const implicitSender = Boolean(invitationBlocks && senderMemberId === undefined && witness === undefined);
     if (typeof podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)
       || !implicitSender && !challengeMemberId(senderMemberId) || !challengeMemberId(recipientMemberId)
@@ -226,6 +226,7 @@ export class PodScopedChallengeAccess {
         try { accountId = await this.registry.challengeContactAccount(before.recipient); }
         catch (error) { if (error?.code === 'GROUP_REGISTRY_CLOSED') throw missing(); throw error; }
         const organizer = plan.scope.ownerId;
+        watchSource?.(organizer, recipientMemberId, this.competitions.store);
         if (!accountId || digest(accountId) !== before.recipient.subjectKey
           || await this.accounts.isAccountAvailable(accountId) !== true || await this.accounts.isAccountAvailable(organizer) !== true
           || await invitationBlocks.between(accountId, organizer)) throw missing();

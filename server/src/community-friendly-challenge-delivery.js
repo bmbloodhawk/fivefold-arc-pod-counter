@@ -61,12 +61,12 @@ export class CommunityFriendlyChallengeDelivery {
     try { return await this.registry.readFriendlyChallengeUpdate(podId, id); }
     catch (error) { if (unavailable(error)) return null; throw error; }
   }
-  async #authorize(owner, point) {
+  async #authorize(owner, point, watchSource) {
     try {
       return await this.access.authorizeTrustedRecipient(owner, {
         podId: point.podId, planId: point.planId, planRevision: point.planRevision,
         witness: point.witness, senderMemberId: point.sender.memberId, recipientMemberId: point.recipient.memberId,
-      }, this.invitationBlocks);
+      }, this.invitationBlocks, watchSource);
     } catch (error) { if (unavailable(error)) return null; throw error; }
   }
   async resume(id) {
@@ -82,11 +82,11 @@ export class CommunityFriendlyChallengeDelivery {
         const bound = owner && digest(owner) === loc.recipientKey && await this.#authorize(owner, point);
         if (bound) {
           await this.inbox.deliverFriendlyChallenge(owner, source(loc.podId, id), point.createdAt,
-            { id: point.recipient.memberId, revision: bound.recipientRevision }, point.friendlyUpdate, async () => {
+            { id: point.recipient.memberId, revision: bound.recipientRevision }, point.friendlyUpdate, async watchSource => {
               const current = await this.#read(loc.podId, id);
               return Boolean(current?.friendlyUpdate && current.createdAt === point.createdAt
                 && isDeepStrictEqual(current.friendlyUpdate, point.friendlyUpdate)
-                && await this.#authorize(owner, current));
+                && await this.#authorize(owner, current, watchSource));
             });
         }
       }
