@@ -2,6 +2,7 @@ import { PlayingNow, playingNowIdFor, playingNowActive } from './playing-now.js'
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 
 const kinds = ['pod-friendly-challenge', 'pod-invitation', 'pod-mention', 'pod-reply'];
 const terminal = Object.freeze({ state: 'closed' });
@@ -71,18 +72,21 @@ const summary = point => ({ enabled: Boolean(point?.endpoint), categories: point
 export class CommunityWebPushDevices {
   constructor(store, now = Date.now) { this.store = store; this.now = now; }
   async read(owner) { return decode(await this.store.read(path(owner))); }
+  #update(owner, change, options) {
+    return updateWithInvalidation(this.store, path(owner), () => [path(owner)], change, options);
+  }
   async pending(owner) { return (await this.read(owner))?.state === 'active'; }
   async export(owner) {
     const row = await this.read(owner);
     return row?.state === 'active' ? { enabled: !!row.endpoint, changedAt: row.changedAt, categories: row.categories ?? [], ...hoursOf(row) } : undefined;
   }
   async erase(owner) {
-    const result = await this.store.update(path(owner), () => terminal);
+    const result = await this.#update(owner, () => terminal);
     if (!isDeepStrictEqual(result, terminal)) throw fail('UNAVAILABLE', 503);
   }
   async change(owner, generation, registration, confirm) {
     const now = this.now();
-    const saved = decode(await this.store.update(path(owner), raw => {
+    const saved = decode(await this.#update(owner, raw => {
       const point = decode(raw);
       if (point?.state === 'closed') throw fail('CLOSED', 409);
       const current = point?.generation ?? 0;
@@ -108,7 +112,7 @@ export class CommunityWebPushDevices {
     const subscription = input.subscription, categories = [...input.categories];
     const applied = point => point?.generation === generation + 1 && sameSubscription(point, subscription)
       && isDeepStrictEqual(point.categories, categories);
-    const saved = decode(await this.store.update(path(owner), raw => {
+    const saved = decode(await this.#update(owner, raw => {
       const point = decode(raw);
       if (applied(point)) return raw;
       if (!point?.endpoint || point.generation !== generation || !version(generation + 1)) throw fail('CONFLICT', 409);
@@ -121,7 +125,7 @@ export class CommunityWebPushDevices {
   async hours(owner, generation, input, confirm) {
     if (input !== null && !validHours(input)) throw fail('INPUT', 400);
     const hours = input && { ...input };
-    const saved = decode(await this.store.update(path(owner), raw => {
+    const saved = decode(await this.#update(owner, raw => {
       const point = decode(raw);
       if (!point?.endpoint) throw fail('CONFLICT', 409);
       if (point.generation === generation + 1 && isDeepStrictEqual(point.quietHours ?? null, hours)) return raw;
@@ -140,7 +144,7 @@ export class CommunityWebPushDevices {
     const { id, paused, subscription } = input;
     const matches = row => row?.generation === generation && sameSubscription(row, subscription);
     const now = this.now();
-    const saved = decode(await this.store.update(path(owner), raw => {
+    const saved = decode(await this.#update(owner, raw => {
       const point = decode(raw);
       if (!matches(point)) throw fail('CONFLICT', 409);
       if (!paused && !point.pauses?.[id]) return raw;
@@ -211,11 +215,21 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
       const valid = async () => await available(owner) && await observe() && eligible(await inbox.preferences(owner))
         && !playingNowActive(await playing.read(playingNowIdFor(owner)), devices.now())
         && isDeepStrictEqual(notice, await inbox.get(owner, id));
-      if (!await valid()) return;
-      const claim = await devices.claim(owner, point, notice);
-      if (!claim || !await valid()) return;
-      const current = await devices.read(owner);
-      if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt, devices.now()) || current.claims?.[id]?.token !== claim) return;
+      const playingId = playingNowIdFor(owner);
+      const deviceChanged = watchPendingRead(devices.store, [path(owner)]);
+      const accountChanged = watchPendingRead(accountHistory.store, [owner, playingId, playingId + '/alerts']);
+      const inboxChanged = inbox.watchAlert(owner, notice);
+      let current, cancelled;
+      try {
+        if (!await valid()) return;
+        const claim = await devices.claim(owner, point, notice);
+        if (!claim || !await valid()) return;
+        current = await devices.read(owner);
+        if (!fresh() || current?.generation !== point.generation || quietFor(current, notice.createdAt, devices.now()) || current.claims?.[id]?.token !== claim) return;
+      } finally {
+        cancelled = [deviceChanged(), accountChanged(), inboxChanged()].some(Boolean);
+      }
+      if (cancelled) return;
       try { await transport.send(current.endpoint); }
       catch (error) {
         if ([404, 410].includes(error?.statusCode)) await devices.change(owner, point.generation, null);

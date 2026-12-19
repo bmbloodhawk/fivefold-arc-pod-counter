@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { beginReadInvalidation } from './pending-read.js';
+import { beginReadInvalidation, updateWithInvalidation } from './pending-read.js';
 
 // A new explicit declaration or renewal grants two hours. Retain existing deadlines.
 export const playingNowTtl = 2 * 60 * 60_000;
@@ -64,9 +64,12 @@ export class PlayingNow {
   async change(owner, operation, intent, now) {
     const { expectedRevision, requestDigest } = intent, id = playingNowIdFor(owner);
     if (!time(now) || operation === 'declare' && !time(now + playingNowTtl)) throw storage();
-    let expected, finish;
+    let expected;
     try {
-      const saved = await this.store.update(path(id), raw => {
+      // Keep retries of the replacement visible. A new game also cancels
+      // alerts that have not yet been handed to the device provider.
+      const affected = () => [id + '/' + expectedRevision, ...(operation === 'declare' ? [id + '/alerts'] : [])];
+      const saved = await updateWithInvalidation(this.store, path(id), affected, raw => {
         const current = decode(raw, id);
         if (current?.state === 'closed') throw retired();
         if (current?.requestDigest === requestDigest) {
@@ -85,9 +88,6 @@ export class PlayingNow {
           requestDigest, declaredAt: operation === 'declare' ? now : current.declaredAt,
           expiresAt: operation === 'declare' ? now + playingNowTtl : current.expiresAt,
         };
-        // A retry may already be reading the replacement while this
-        // acknowledgement waits. Only retire the preceding revision.
-        finish ??= beginReadInvalidation(this.store, id + '/' + expectedRevision);
         return decode(expected, id);
       });
       if (expected === undefined || !isDeepStrictEqual(decode(saved, id), expected)) throw playingNowError('PLAYING_NOW_SAVE_UNKNOWN');
@@ -95,8 +95,6 @@ export class PlayingNow {
     } catch (cause) {
       if (['ACCOUNT_TARGET_CHANGED', 'PLAYING_NOW_CONFLICT', 'PLAYING_NOW_STORAGE', 'PLAYING_NOW_SAVE_UNKNOWN'].includes(cause?.code)) throw cause;
       throw playingNowError('PLAYING_NOW_SAVE_UNKNOWN');
-    } finally {
-      finish?.();
     }
   }
   async export(owner, now) {

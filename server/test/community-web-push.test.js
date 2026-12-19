@@ -344,3 +344,48 @@ test('web-only quiet hours reject malformed, stale, cross-account and disabled e
   await device('disable', 2);
   await assert.rejects(device('hours', 3, overnight), { status: 409 });
 });
+
+for (const change of ['pause', 'disable', 'mute', 'hours', 'category', 'playing', 'read', 'read all',
+  'unenroll', 'global off', 'retire Pod', 'another Pod', 'same enrollment', 'new notice', 'unrelated category']) {
+  test(`device alert after a delayed final snapshot respects ${change}`, async () => {
+    const { owner, store, device, devices, inbox, sent, tick, deliver, service } = await setup();
+    const subscription = createHash('sha256').update(endpoint).digest('hex');
+    await inbox.setPreferences(owner, { podId, mentions: true }, member);
+    const registration = { endpoint, categories, syncGames: true };
+    await device('enable', 0, registration);
+    await deliver(tick(61000));
+    const [notice] = (await inbox.list(owner)).items;
+    const read = devices.read.bind(devices), held = Promise.withResolvers(), release = Promise.withResolvers();
+    devices.read = async id => {
+      const value = await read(id);
+      if (value?.claims?.[notice.id]) { held.resolve(); await release.promise; }
+      return value;
+    };
+    const job = service.notify(owner, notice.id, prefs => !!mentionPreference(prefs, podId, member.id, member.revision), async () => true);
+    await Promise.race([held.promise, job.then(() => assert.fail('Missing the post-claim snapshot'))]);
+    const time = tick();
+    try {
+      switch (change) {
+        case 'pause': await device('quiet', 1, { id: randomUUID(), subscription, paused: true }); break;
+        case 'disable': await device('disable', 1); break;
+        case 'mute': await inbox.setPreferences(owner, { podId, muted: true }); break;
+        case 'hours': await device('hours', 1, { start: '00:00', end: '08:00', timeZone: 'UTC' }); break;
+        case 'category': await device('categories', 1, { categories: ['pod-reply'], subscription }); break;
+        case 'playing': await new PlayingNow(store).change(owner, 'declare',
+          capturePlayingNowChange({ expectedRevision: 0, requestId: 'playing_test_001' }), time); break;
+        case 'read': await inbox.markRead(owner, notice.id, { includeMentions: true }); break;
+        case 'read all': await inbox.markAllRead(owner, true, true, true, true); break;
+        case 'unenroll': await inbox.setPreferences(owner, { podId, mentions: false }, member); break;
+        case 'global off': await inbox.setPreferences(owner, { mode: 'off' }); break;
+        case 'retire Pod': await inbox.eraseMeetupAnnouncements(owner, podId, 5); break;
+        case 'another Pod': await inbox.setPreferences(owner, { podId: 'pod_other', muted: true }); break;
+        case 'same enrollment': await device('enable', 0, registration); break;
+        case 'new notice': await deliver(time); break;
+        case 'unrelated category': await inbox.setPreferences(owner, { podId, privateInvitations: true }, member); break;
+      }
+    } finally { release.resolve(); await job; }
+    const allowed = ['another Pod', 'same enrollment', 'new notice', 'unrelated category'].includes(change);
+    assert.deepEqual(sent, allowed ? [[endpoint]] : []);
+    if (change !== 'retire Pod') assert.equal((await inbox.get(owner, notice.id)).read, change === 'read' || change === 'read all');
+  });
+}

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 import { deliveryRoute, replyWorkPath, workRecord, closeReplyWork, cancelSourceBinding } from './community-reply-state.js';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
@@ -75,6 +76,32 @@ const podQuietKind = kind => Object.hasOwn(podQuietFields, kind);
 const podQuietField = slot => Object.values(podQuietFields).find(field => Object.hasOwn(slot ?? {}, field)) ?? null;
 const podQuietPhase = slot => slot?.[podQuietField(slot)];
 const quietPhase = slot => podQuietPhase(slot) ?? slot?.invitationPhase;
+const alertSettings = { 'pod-mention': 'mentions', 'pod-friendly-challenge': 'challenges', 'pod-invitation': 'invitations', 'pod-reply': 'replies' };
+
+// Invalidate only the affected recipient, Pod, category or notice. New items,
+// retry acknowledgements and changes in a different Pod must not cancel a send.
+function changedAlertKeys(path, before, after) {
+  if (before?.state !== 'active') return [];
+  if (after?.state !== 'active') return [path];
+  if (!path.endsWith('/head.json')) return !before.read && after.read ? [path] : [];
+  const previous = before.preferences, next = after.preferences, keys = [];
+  if (previous?.globalEpoch !== next?.globalEpoch) return [path];
+  if (previous?.replyEpoch !== next?.replyEpoch) keys.push(path + '/replies');
+  const pods = new Set([...Object.keys(previous?.pods ?? {}), ...Object.keys(next?.pods ?? {})]);
+  for (const id of pods) {
+    const a = previous?.pods?.[id], b = next?.pods?.[id], pod = path + '/' + id;
+    if ((a?.epoch ?? 0) !== (b?.epoch ?? 0)) keys.push(pod);
+    for (const setting of Object.values(alertSettings)) {
+      if (a?.[setting]?.epoch !== b?.[setting]?.epoch) keys.push(pod + '/' + setting);
+    }
+  }
+  for (const [id, slot] of Object.entries(before.notices ?? {})) {
+    const updated = after.notices?.[id];
+    if (!updated || !slot.readAll && updated.readAll || quietPhase(updated) === 'cancelled' && quietPhase(slot) !== 'cancelled'
+      || updated.phase === 'cancelled' && slot.phase !== 'cancelled') keys.push(path + '/' + id);
+  }
+  return keys;
+}
 const announcementPodCount = current => Object.keys(current?.retiredAnnouncementPods ?? {}).length
   + Object.values(current?.preferences?.pods ?? {}).filter(pod => pod.announcements || pod.challenges || pod.mentions).length;
 function removeAnnouncementPreference(prefs, podId) {
@@ -373,7 +400,7 @@ export class CommunityInboxStore {
   }
   async #change(path, change, check) {
     let expected;
-    const result = await io(() => this.store.update(path, raw => {
+    const result = await io(() => updateWithInvalidation(this.store, path, (before, after) => changedAlertKeys(path, before, after), raw => {
       const value = change(raw); expected = check(value); return value;
     }));
     const saved = check(result);
@@ -748,6 +775,12 @@ export class CommunityInboxStore {
       const raw = await io(() => this.store.read(path));
       return raw === null ? null : row(raw, key, id, registered);
     }, (saved, current) => saved && supported(saved.kind, current?.notices[id]) ? this.#registered(saved, key, current, true) : null);
+  }
+  watchAlert(accountId, notice) {
+    const key = recipient(accountId), path = headPath(key), pod = path + '/' + notice.podId;
+    const keys = [path, pod, pod + '/' + alertSettings[notice.kind], path + '/' + notice.id, rowPath(key, notice.id, notice)];
+    if (notice.kind === 'pod-reply') keys.push(path + '/replies');
+    return watchPendingRead(this.store, keys);
   }
   async get(accountId, id) { return this.#notice(accountId, id, false); }
   async markRead(accountId, id, { includeInvitations = true, includeAnnouncements = true, includeFriendlyChallenges = false, includeMentions = false } = {}) {
