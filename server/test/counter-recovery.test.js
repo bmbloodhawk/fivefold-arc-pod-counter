@@ -51,7 +51,7 @@ async function fixture(t, intercept = async () => null, options = {}) {
     const code = created.snapshot.code;
     app.service.claimSeat(code,guest,{seatId:1,name:'Guest'});
     app.service.startGame(code,host,{baseVersion:app.service.room(code).version});
-    await ledger.flush(); return {code,host,guest};
+    await ledger.flush(); return {code,host,guest,reclaimToken:created.reclaimToken};
   }
   return {...app,ledger,database,call,room,releases,origin,servers};
 }
@@ -186,6 +186,75 @@ for (const method of ['POST','PATCH']) {
     assert.equal(f.database.read('recovery/'+b.code+'.json').room.seats[0].counters.life,41);
     blocked.release(); assert.equal((await pending).status,200);
     assert.equal(f.database.read('recovery/'+a.code+'.json').room.seats[0].counters.life,41);
+  });
+}
+
+const lifeChange = { counter: 'life', delta: -2, operationId: 'first_life_change_0001' };
+const finalTap = { afterOperationId: lifeChange.operationId, delta: 1, operationId: 'last_life_change_0002' };
+
+test('a final life tap waits for the original save and can follow it only once on its own seat', { timeout: 10000 }, async t => {
+  const blocked = gate(), entered = gate();
+  let path;
+  const f = await fixture(t, async (url, options) => {
+    if (recoveryWrite(url, options, path)) { entered.release(); await blocked.promise; }
+  });
+  f.releases.push(blocked.release);
+  const { code, host, guest } = await f.room();
+  const after = (connection = host, input = finalTap) => f.call(code, 'adjust-after', connection, input);
+  assert.equal((await after()).status, 409);
+  path = '/recovery/' + code + '.json';
+  const initial = f.call(code, 'adjust', host, lifeChange);
+  await entered.promise;
+  assert.equal((await after(guest)).status, 409);
+  assert.equal((await after(host, { ...finalTap, afterOperationId: 'unrelated_life_change' })).status, 409);
+  const second = [after(), after()];
+  assert.equal((await Promise.race(second)).status, 409, 'only one tap may wait on this save');
+  assert.equal(f.service.room(code).seats[0].counters.life, 38);
+  blocked.release();
+  assert.equal((await initial).status, 200);
+  assert.deepEqual((await Promise.all(second)).map(result => result.status).sort(), [200, 409]);
+  assert.equal((await after()).status, 409);
+  assert.equal((await f.call(code, 'adjust', host, lifeChange)).data.deduplicated, true);
+  assert.equal((await after(host, { ...finalTap, operationId: 'extra_life_change_0003' })).status, 409);
+  const saved = f.database.read('recovery/' + code + '.json').room;
+  assert.equal(saved.seats[0].counters.life, 39);
+  assert.equal(saved.seats[1].counters.life, 40);
+});
+
+for (const cause of ['failed recovery', 'newer change', 'reset', 'reclaim', 'reclaim and return', 'absolute correction', 'expiry']) {
+  test('a final life tap fails closed across ' + cause, { timeout: 10000 }, async t => {
+    let path;
+    const f = await fixture(t, async (url, options) => recoveryWrite(url, options, path)
+      ? Response.json({ error: 'test outage' }, { status: 503 }) : null);
+    const { code, host, reclaimToken } = await f.room();
+    if (cause === 'failed recovery') path = '/recovery/' + code + '.json';
+    const first = await f.call(code, 'adjust', host, lifeChange);
+    assert.equal(first.status, path ? 503 : 200);
+    const room = f.service.room(code);
+    if (cause === 'expiry') {
+      const later = f.service.now() + 10_000;
+      t.mock.method(f.service, 'now', () => later);
+    }
+    if (cause === 'reset') f.service.resetRoom(code, host, { baseVersion: room.version });
+    if (cause === 'newer change') {
+      assert.equal((await f.call(code, 'adjust', host, { ...lifeChange, operationId: 'newer_life_change_0003' })).status, 200);
+    }
+    if (cause === 'absolute correction') {
+      assert.equal((await f.call(code, 'me', host, { baseVersion: room.version, counters: { life: 55 } }, 'PATCH')).status, 200);
+    }
+    if (cause.startsWith('reclaim')) {
+      const newOwner = f.service.createConnection().connectionId;
+      assert.equal((await f.call(code, 'reclaim', newOwner, { seatId: 0, reclaimToken })).status, 200);
+      assert.equal((await f.call(code, 'adjust-after', newOwner, finalTap)).status, 409);
+      if (cause === 'reclaim and return') {
+        assert.equal((await f.call(code, 'reclaim', host, { seatId: 0, reclaimToken })).status, 200);
+      }
+    }
+    const version = room.version;
+    const result = await f.call(code, 'adjust-after', host, finalTap);
+    assert.equal(result.status, cause === 'reclaim' ? 403 : 409);
+    assert.equal(room.version, version);
+    assert.equal(room.seats[0].recentOperationIds.has(finalTap.operationId), false);
   });
 }
 

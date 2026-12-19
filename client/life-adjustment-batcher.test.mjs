@@ -84,6 +84,39 @@ test('opposite life inputs cancel before sending and manual flush cancels its ti
   assert.deepEqual(sent, [{ delta: 1, operationId: 'operation-1' }]);
 });
 
+for (const alreadyHidden of [false, true]) {
+  test('on exit only one unsent burst follows the in-flight request, hidden first = ' + alreadyHidden, async () => {
+    const first = deferred(), ordinary = [], ending = [];
+    const { batcher } = createBatcher(input => { ordinary.push(input); return first.promise; });
+    batcher.add(-3);
+    const initial = batcher.flush();
+    batcher.add(1); batcher.add(1);
+    if (alreadyHidden) void batcher.flush();
+    batcher.flushOnExit(change => ending.push(change));
+    batcher.flushOnExit(change => ending.push(change));
+    first.resolve({ saved: true });
+    await initial; await batcher.pending;
+    assert.deepEqual(ordinary, [{ delta: -3, operationId: 'operation-1' }]);
+    assert.deepEqual(ending, [{ delta: 2, operationId: 'operation-2', afterOperationId: 'operation-1' }]);
+  });
+}
+
+for (const cause of ['cleared', 'pending chunks', 'multiple bursts', 'oversized', 'zero']) {
+  test('exit cannot bypass normal ordering for ' + cause, async () => {
+    const first = deferred();
+    const { batcher } = createBatcher(() => first.promise);
+    batcher.add(cause === 'pending chunks' ? 1000 : 1);
+    const initial = batcher.flush();
+    batcher.add(cause === 'oversized' ? -1000 : 1);
+    if (cause === 'multiple bursts') { void batcher.flush(); batcher.add(1); }
+    if (cause === 'zero') batcher.add(-1);
+    if (cause === 'cleared') batcher.clear();
+    batcher.flushOnExit(() => assert.fail('ineligible transfer'));
+    first.resolve({ blocked: true });
+    await initial; await batcher.pending;
+  });
+}
+
 test('flushes serialize their captured bursts while new inputs remain separately cancellable', async () => {
   const firstSend = deferred();
   const sent = [];

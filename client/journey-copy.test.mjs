@@ -40,6 +40,32 @@ test('shared life sends one net adjustment for a rapid correction burst', () => 
   assert.match(app, /if \(result\.ignored \|\| result\.local \|\| result\.locked\) \{ discardPending\(\); if \(result\.locked\) confirmLifeChange\(ownerPlayerId\); return result; \}/);
 });
 
+test('table navigation sends pending life before teardown and keeps normal background and return behavior', () => {
+  const source = app.slice(app.indexOf('let tablePageDeparting = false;'), app.indexOf("window.addEventListener('error', event => recordClientDiagnostic"));
+  const events = new Map(), log = [];
+  const listen = (name, callback) => events.set(name, callback);
+  const document = { visibilityState: 'visible', addEventListener: listen };
+  let pending = 1;
+  runInNewContext(source, {
+    window: { addEventListener: listen }, document,
+    lifeBatcher: { flush() { if (pending) log.push(pending--); }, flushOnExit() { log.push('exit'); this.flush(); } },
+    recordClientDiagnostic: kind => log.push(kind),
+    scheduleViewportMetrics: () => log.push('resize'), transport: { resume: () => log.push('resume') },
+  });
+  const visibility = state => { document.visibilityState = state; events.get('visibilitychange')(); };
+  events.get('pagehide')({ persisted: true });
+  assert.deepEqual(log, [1]);
+  visibility('hidden');
+  assert.deepEqual(log, [1]);
+  events.get('pageshow')();
+  visibility('visible');
+  assert.deepEqual(log.splice(1), ['visibility_changed', 'resize', 'resume']);
+  pending = 1;
+  visibility('hidden');
+  events.get('pagehide')({ persisted: false });
+  assert.deepEqual(log, [1, 1, 'visibility_changed', 'exit']);
+});
+
 test('turn status shows the shared table turn in its existing compact status row', () => {
   assert.match(app, /dom\.lastTurnSummary\.textContent = `TURN \$\{Math\.max\(1, Number\(state\.turn\.turnNumber\) \|\| 1\)\}/);
   assert.match(app, /turnNumber: 1/);

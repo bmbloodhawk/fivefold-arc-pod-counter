@@ -228,6 +228,93 @@ test('a delayed manual refresh returns the newer snapshot already received over 
   }
 });
 
+test('only identified life adjustments can finish across navigation, including the same-request retry', async t => {
+  const { RealtimeAdapter } = await import('./realtime.js');
+  const adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
+  const snapshot = { code: 'POD123', version: 7 };
+  Object.assign(adapter, { localMode: false, status: 'connected', connectionId: 'current-owner', roomCode: snapshot.code, snapshot });
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    requests.push({ path: new URL(url).pathname, ...options });
+    if (requests.length === 1) throw new TypeError('Lost first response');
+    return response({ snapshot });
+  });
+  const change = { counter: 'life', delta: -3, operationId: 'same-life-operation' };
+  await adapter.adjust(change);
+  assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0], requests[1]);
+  assert.equal(requests[0].keepalive, true);
+  assert.equal(requests[0].path, '/api/rooms/POD123/adjust');
+  assert.equal(requests[0].headers['X-Connection-Id'], 'current-owner');
+  assert.deepEqual(JSON.parse(requests[0].body), change);
+  await adapter.adjust({ counter: 'life', delta: 1 });
+  await adapter.adjust({ counter: 'poison', delta: 1, operationId: 'different-operation' });
+  await adapter.recordClientDiagnostic({ kind: 'visibility_changed' });
+  assert.equal(requests.length, 5);
+  assert.ok(requests.slice(2).every(request => !request.keepalive));
+  adapter.clearSession();
+  await adapter.adjust(change);
+  assert.equal(requests.length, 5);
+});
+
+for (const failure of ['rotated connection', 'unreadable receipt', 'wrong room']) {
+  test('life changes stay unconfirmed on ' + failure + ' without retrying on another connection', async t => {
+    const { RealtimeAdapter } = await import('./realtime.js');
+    const adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
+    const snapshot = { code: 'POD123', version: 7 };
+    Object.assign(adapter, { localMode: false, status: 'connected', connectionId: 'first', roomCode: snapshot.code, snapshot });
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      calls.push(options.headers['X-Connection-Id']);
+      if (failure === 'rotated connection') {
+        adapter.connectionId = 'second';
+        throw new TypeError('Lost response');
+      }
+      if (failure === 'unreadable receipt') return { ok: true, json: async () => { throw new SyntaxError(); } };
+      return response({ snapshot: { code: 'OTHER1', version: 8 } });
+    });
+    await assert.rejects(adapter.adjust({ counter: 'life', delta: 1, operationId: 'pending-life-change' }));
+    assert.deepEqual(calls, ['first']);
+    assert.equal(adapter.snapshot, snapshot);
+    adapter.clearSession();
+  });
+}
+
+for (const reason of ['same seat', 'connection changed', 'new session', 'disconnected', 'wrong request']) {
+  test('exit handoff is once-only and bound to the original in-flight life change, ' + reason, async t => {
+    const { RealtimeAdapter } = await import('./realtime.js');
+    const adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
+    const snapshot = { code: 'POD123', version: 7 };
+    Object.assign(adapter, { localMode: false, status: 'connected', connectionId: 'original', roomCode: snapshot.code, snapshot });
+    const pending = Promise.withResolvers(), calls = [];
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+      calls.push({ path: new URL(url).pathname, ...options });
+      if (calls.length === 1) return pending.promise;
+      throw new TypeError('Tab closed');
+    });
+    const operationId = 'first-life-change-001';
+    const saving = adapter.adjust({ counter: 'life', delta: -1, operationId });
+    if (reason === 'new session') adapter.clearSession();
+    if (reason === 'connection changed') adapter.connectionId = 'replacement';
+    if (reason === 'disconnected') adapter.status = 'disconnected';
+    const change = { afterOperationId: reason === 'wrong request' ? 'another-operation' : operationId,
+      operationId: 'final-life-change-002', delta: 2 };
+    adapter.finishLifeOnExit(change);
+    adapter.finishLifeOnExit(change);
+    pending.resolve(response({ snapshot }));
+    await saving;
+    adapter.finishLifeOnExit(change);
+    assert.equal(calls.length, reason === 'same seat' ? 2 : 1);
+    if (calls[1]) {
+      assert.equal(calls[1].path, '/api/rooms/POD123/adjust-after');
+      assert.equal(calls[1].keepalive, true);
+      assert.equal(calls[1].headers['X-Connection-Id'], 'original');
+      assert.deepEqual(JSON.parse(calls[1].body), change);
+    }
+    adapter.clearSession();
+  });
+}
+
 test('a locked post-game adjustment adopts confirmed state without interrupting the stream', async () => {
   const originals = Object.fromEntries(['fetch', 'EventSource', 'document', 'localStorage'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const playing = { code: 'POD123', version: 1, lifecycle: { status: 'playing' } };

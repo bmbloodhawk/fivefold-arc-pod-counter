@@ -179,16 +179,25 @@ export class RealtimeAdapter extends EventTarget {
     if (this.localMode) return { local: true };
     if (this.status !== 'connected' || !this.snapshot) return { blocked: true };
     const epoch = this.sessionEpoch;
+    const connectionId = this.connectionId;
+    const identifiedLife = counter === 'life' && Boolean(operationId);
+    if (identifiedLife) this.pendingLife = { epoch, connectionId, operationId };
     try {
       const body = { counter, delta, ...(commanderSourceId ? { commanderSourceId } : {}), ...(operationId ? { operationId } : {}) };
+      // A life tap may still be in flight when the page unloads. Keep the
+      // original operation ID and connection, with no replay on the new page.
+      const request = { method: 'POST', authenticated: true, body, keepalive: identifiedLife };
       let result;
-      try { result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, { method: 'POST', authenticated: true, body }); }
+      try { result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, request); }
       catch (error) {
         if (!this.#isCurrentSession(epoch)) return { ignored: true };
-        if (!operationId || error.status) throw error;
-        result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, { method: 'POST', authenticated: true, body });
+        if (!operationId || error.status || this.connectionId !== connectionId) throw error;
+        result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, request);
       }
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
+      if (identifiedLife && (result?.snapshot?.code !== this.roomCode || !Number.isSafeInteger(result.snapshot.version))) {
+        throw new Error('Could not confirm the life change.');
+      }
       this.#acceptSnapshot(result.snapshot, epoch); return result;
     } catch (error) {
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
@@ -197,7 +206,19 @@ export class RealtimeAdapter extends EventTarget {
         return { locked: true };
       }
       throw error;
+    } finally {
+      if (identifiedLife && this.pendingLife?.operationId === operationId) this.pendingLife = null;
     }
+  }
+
+  finishLifeOnExit({ afterOperationId, operationId, delta }) {
+    const pending = this.pendingLife;
+    if (!pending || pending.operationId !== afterOperationId || !this.#isCurrentSession(pending.epoch)
+      || this.status !== 'connected' || this.connectionId !== pending.connectionId || this.localMode) return;
+    this.pendingLife = null;
+    // Never retry on a replacement connection or replay from storage.
+    void this.#request(`/api/rooms/${this.roomCode}/adjust-after`, { method: 'POST', authenticated: true,
+      keepalive: true, body: { afterOperationId, operationId, delta } }).catch(() => {});
   }
 
   /** Owner-only commander count mutation. The server rejects a stale snapshot with 409. */
@@ -539,13 +560,13 @@ export class RealtimeAdapter extends EventTarget {
 
   #isCurrentSession(epoch) { return epoch === this.sessionEpoch && !this.stopped; }
 
-  async #request(path, { method = 'GET', authenticated = false, accountToken = null, body } = {}) {
+  async #request(path, { method = 'GET', authenticated = false, accountToken = null, body, keepalive = false } = {}) {
     const headers = {};
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (authenticated && this.connectionId) headers['X-Connection-Id'] = this.connectionId;
     if (accountToken) headers.Authorization = 'Bearer ' + accountToken;
     let response;
-    try { response = await fetch(`${this.apiBase}${path}`, { method, headers, cache: 'no-store', ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
+    try { response = await fetch(`${this.apiBase}${path}`, { method, headers, cache: 'no-store', ...(keepalive ? { keepalive } : {}), ...(body !== undefined ? { body: JSON.stringify(body) } : {}) }); }
     catch (cause) { const error = new Error('The pod server could not be reached.'); error.cause = cause; throw error; }
     const payload = await response.json().catch(() => ({}));
     if (!response.ok) {

@@ -134,8 +134,8 @@ test('activation pins the complete current local module graph and essential HTML
   assert.deepEqual(authFamily.map(path => url(path)), [url('account-auth.js?v=8')], 'one exact auth module URL owns the paired reader');
   assert.ok([...seen].some(path => url(path) === url('account-deletion-recovery.js?v=2')));
   const realtimeUrls = paths => [...paths].map(path => url(path)).filter(path => new URL(path).pathname.endsWith('/realtime.js'));
-  assert.deepEqual(realtimeUrls(seen), [url('realtime.js?v=97')]);
-  assert.deepEqual(realtimeUrls(shell), [url('realtime.js?v=97')]);
+  assert.deepEqual(realtimeUrls(seen), [url('realtime.js?v=98')]);
+  assert.deepEqual(realtimeUrls(shell), [url('realtime.js?v=98')]);
   for (const name of ['app.js', 'competition-ui.js', 'community-inbox-request.mjs', 'community-updates-flow.mjs',
     'pod-group-request.mjs', 'pod-group-view.mjs', 'pod-friendly-challenges-view.mjs']) {
     const versions = [...seen].map(path => url(path)).filter(path => new URL(path).pathname.endsWith('/' + name));

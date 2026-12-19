@@ -1,7 +1,7 @@
-import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=97';
+import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=98';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
-import { LifeAdjustmentBatcher } from './life-adjustment-batcher.js?v=74';
+import { LifeAdjustmentBatcher } from './life-adjustment-batcher.js?v=75';
 import { rollPhysicalD20s, stopPhysicalD20s } from './dice-roll-3d.js?v=114';
 import { connectionPresentation } from './connection-state.js?v=1';
 import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
@@ -4474,7 +4474,23 @@ transport.addEventListener('state', event => { if (event.detail?.seats?.length) 
 transport.addEventListener('state', event => { const roomCode = event.detail?.code; if (!roomCode || reportedDiagnostics.has(roomCode)) return; reportedDiagnostics.add(roomCode); setTimeout(() => recordClientDiagnostic('session_started'), 0); });
 transport.addEventListener('state', event => { if (event.detail?.seats?.length) void applySelectedAppearance(); });
 transport.addEventListener('state', event => competitionHub.observeTable(event.detail));
-document.addEventListener('visibilitychange', () => { recordClientDiagnostic('visibility_changed'); if (document.visibilityState === 'hidden') { void lifeBatcher.flush(); return; } scheduleViewportMetrics(); void transport.resume(); });
+// On reload WebKit can fire pagehide first. Submit the pending life change
+// immediately and skip the optional visibility report for a departing page.
+let tablePageDeparting = false;
+window.addEventListener('pagehide', event => {
+  tablePageDeparting = true;
+  if (event.persisted) void lifeBatcher.flush();
+  else lifeBatcher.flushOnExit(change => transport.finishLifeOnExit(change));
+});
+window.addEventListener('pageshow', () => { tablePageDeparting = false; });
+document.addEventListener('visibilitychange', () => {
+  const hidden = document.visibilityState === 'hidden';
+  if (hidden) void lifeBatcher.flush();
+  if (!tablePageDeparting) recordClientDiagnostic('visibility_changed');
+  if (hidden) return;
+  scheduleViewportMetrics();
+  void transport.resume();
+});
 window.addEventListener('error', event => recordClientDiagnostic('unhandled_error', { errorCode: diagnosticErrorCode(event.error) }));
 window.addEventListener('unhandledrejection', event => recordClientDiagnostic('unhandled_error', { errorCode: diagnosticErrorCode(event.reason) }));
 dom.startingRollCanvas?.addEventListener('webglcontextlost', () => recordClientDiagnostic('webgl_context_lost'));

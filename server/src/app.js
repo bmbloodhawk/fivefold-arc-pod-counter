@@ -2347,6 +2347,43 @@ export function createRealtimeServer(options = {}) {
     }
     return json(res, status, body);
   }
+  // A departing tab may have one more tap behind a pending life save.
+  // Only the connection that started the save may finish that sequence.
+  // Never persist or recreate this permission from a duplicate request.
+  const lifeSaves = new WeakMap();
+  function adjustRoom(res, code, connectionId, input) {
+    const result = service.adjustOwnSeat(code, connectionId, input);
+    if (result.deduplicated) return roomJson(res, 200, result);
+    const room = service.room(code);
+    const { connection, seatId } = service.requireOwner(room, connectionId);
+    const saved = roomJson(res, 200, result);
+    if (input.counter === 'life' && input.operationId && room.lifecycle?.status === 'playing') {
+      lifeSaves.set(connection, { code, seatId, gameId: room.gameId, version: result.snapshot.version, operationId: input.operationId,
+        expiresAt: service.now() + 10_000, claimed: false, confirmed: saved.then(() => true, () => false) });
+    } else lifeSaves.delete(connection);
+    return saved;
+  }
+  async function adjustAfter(res, code, connectionId, input) {
+    const refuse = () => Object.assign(new Error("The earlier life change could not be confirmed for this seat."), {
+      status: 409, code: "LIFE_CHANGE_UNCONFIRMED",
+    });
+    const { connection } = service.requireOwner(service.room(code), connectionId);
+    const previous = lifeSaves.get(connection);
+    if (!previous || previous.claimed || previous.code !== code || previous.operationId !== input?.afterOperationId
+      || typeof input.operationId !== 'string' || input.operationId === previous.operationId) throw refuse();
+    previous.claimed = true;
+    if (!await previous.confirmed) throw refuse();
+    const room = service.room(code);
+    const owner = service.requireOwner(room, connectionId);
+    // Reclaiming and returning to the same seat must not revive a stale tap.
+    if (service.now() >= previous.expiresAt || room.version !== previous.version || owner.connection !== connection
+      || owner.seatId !== previous.seatId || previous.gameId !== room.gameId
+      || lifeSaves.get(connection) !== previous || room.lifecycle?.status !== 'playing'
+      || !owner.seat.recentOperationIds.has(previous.operationId) || owner.seat.recentOperationIds.has(input.operationId)) throw refuse();
+    const result = service.adjustOwnSeat(code, connectionId, { counter: 'life', delta: input.delta, operationId: input.operationId });
+    lifeSaves.delete(connection);
+    return roomJson(res, 200, result);
+  }
   const sseClients = new Map();
   // A 16-player event can mean four simultaneous four-player pods behind one
   // venue NAT. Keep abuse protection, but leave enough headroom for every
@@ -3329,7 +3366,8 @@ export function createRealtimeServer(options = {}) {
           return await roomJson(res, 200, service.claimSeat(code, connectionId, { seatId: input?.seatId, reclaimToken: input?.reclaimToken }, { reclaimOnly: true }));
         }
         if (req.method === "PATCH" && parts[3] === "me") return await roomJson(res, 200, service.mutateOwnSeat(code, connectionId, await readJson(req)));
-        if (req.method === "POST" && parts[3] === "adjust") return await roomJson(res, 200, service.adjustOwnSeat(code, connectionId, await readJson(req)));
+        if (req.method === "POST" && parts[3] === "adjust") return await adjustRoom(res, code, connectionId, await readJson(req));
+        if (req.method === "POST" && parts.length === 4 && parts[3] === "adjust-after") return await adjustAfter(res, code, connectionId, await readJson(req));
         if (req.method === "POST" && parts[3] === "undo-elimination") return await roomJson(res, 200, service.undoElimination(code, connectionId, await readJson(req)));
         if (req.method === "POST" && parts[3] === "resolve-radiation") return await roomJson(res, 200, service.resolveRadiation(code, connectionId, await readJson(req)));
         if (req.method === "POST" && parts[3] === "reset") { const input = await readJson(req); return await roomJson(res, 200, competitionTables ? await competitionTables.reset(code, connectionId, input) : service.resetRoom(code, connectionId, input)); }
