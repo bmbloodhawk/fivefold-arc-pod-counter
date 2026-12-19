@@ -80,7 +80,8 @@ export class PodGroupService {
   }
 
   async #member(accountId, podId, literalOwner, adminOnly = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
-    const identityId = expectedIdentity ?? await this.competitions.identity(accountId);
+    const initial = captureDirectory && expectedIdentity === undefined ? await this.competitions.sharedIdentityView?.() : null;
+    const identityId = expectedIdentity ?? (initial ? initial.identity(accountId) : await this.competitions.identity(accountId));
     let scope, view;
     try {
       // Only an observation can precede the fresh identity check. readScope may repair a deleted Pod.
@@ -179,7 +180,10 @@ export class PodGroupService {
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     const discussions = purpose === 'discussions' || controls.discussions === true;
     let viewerIdentity;
-    const observe = controls.observe ?? (async (current, captureDirectory = false) => {
+    // Keep the one-read directory observations for the bounded content path.
+    // A subscription carries no authors and can use the two small viewer rows.
+    const captureDirectory = discussions && purpose !== 'live-authorize';
+    const observe = controls.observe ?? (async current => {
       const expectedIdentity = discussions && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
         ? viewerIdentity : undefined;
       const checked = await this.#member(current, podId, undefined, false, { readOnly: controls.readOnly === true, captureDirectory, expectedIdentity });
@@ -200,8 +204,7 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        // A live subscription has no authors to name. Recheck only the viewer.
-        const membership = await observe(current, discussions && purpose !== 'live-authorize');
+        const membership = await observe(current);
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,

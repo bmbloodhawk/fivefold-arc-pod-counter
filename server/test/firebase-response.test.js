@@ -57,10 +57,11 @@ test('immutable archive conflicts release the body before checking the existing 
   const recap = sourceArchive({ schemaVersion: 1, gameId: 'qa-fixture', completedAt: 100,
     starters: [], inferredOrder: null, originalOutcome: { winnerSeatId: null, finishingOrder: null } });
   const conflict = Response.json(recap, { status: 412 });
-  const ledger = ledgerWith(async (_url, options = {}) => {
+  const ledger = ledgerWith(async (url, options = {}) => {
     if (options.method === 'PUT') return conflict;
     assert.equal(conflict.bodyUsed, true);
-    return Response.json(recap);
+    assert.equal(new URL(url).pathname, '/playtests/qa-fixture/recap/_competitionSource.json');
+    return Response.json(recap._competitionSource);
   });
   await ledger.createSourceArchive(recap);
 });
@@ -79,9 +80,10 @@ test('a truncated conflict echo still verifies the original immutable archive', 
   const recap = sourceArchive({ schemaVersion: 1, gameId: 'qa-fixture', completedAt: 100,
     starters: [], inferredOrder: null, originalOutcome: { winnerSeatId: null, finishingOrder: null } });
   let reads = 0;
-  const ledger = ledgerWith(async (_url, options = {}) => {
+  const ledger = ledgerWith(async (url, options = {}) => {
     if (options.method === 'PUT') return truncatedResponse(412);
-    reads++; return Response.json(recap);
+    assert.equal(new URL(url).pathname, '/playtests/qa-fixture/recap/_competitionSource.json');
+    reads++; return Response.json(recap._competitionSource);
   });
   await ledger.createSourceArchive(recap);
   assert.equal(reads, 1);
