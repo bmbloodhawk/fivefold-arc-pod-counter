@@ -1,3 +1,4 @@
+import { updatePublication } from './pending-publication.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createHash } from 'node:crypto';
 
@@ -49,7 +50,7 @@ export class PublicIntroductions {
     if (!introductionShape(input, ['expectedRevision', ...fields]) || !revision(input.expectedRevision)) throw introductionFailure('INTRODUCTION_INPUT', 400);
     const fixed = desired(stateOf(input)), expectedRevision = input.expectedRevision, id = introductionIdFor(account); let expected;
     try {
-      const saved = await this.store.update(introductionPath(id), raw => {
+      const saved = await updatePublication(this.store, introductionPath(id), raw => {
         const current = decodeIntroduction(raw, id);
         if (current?.state === 'closed') throw introductionFailure('ACCOUNT_TARGET_CHANGED', 409);
         const base = current?.revision ?? 0;
@@ -69,7 +70,7 @@ export class PublicIntroductions {
   }
   async hide(id, source, reportId, beforeWrite) {
     if (!introductionReportId(reportId)) throw introductionFailure('INTRODUCTION_INPUT', 400);
-    const saved = await this.store.update(introductionPath(id), raw => {
+    const saved = await updatePublication(this.store, introductionPath(id), raw => {
       const current = decodeIntroduction(raw, id);
       if (!isDeepStrictEqual(current, source) || current?.state !== 'active' || !current.published
         || current.moderationReceipt || current.revision === Number.MAX_SAFE_INTEGER) throw introductionFailure('INTRODUCTION_CONFLICT', 409);
@@ -82,7 +83,7 @@ export class PublicIntroductions {
   async clearModerationReceipt(id, reportId, fenceRevision) {
     const canFence = current => fenceRevision !== undefined && current?.published === true && !current.moderationReceipt
       && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER;
-    const saved = await this.store.update(introductionPath(id), raw => {
+    const saved = await updatePublication(this.store, introductionPath(id), raw => {
       const current = decodeIntroduction(raw, id);
       if (current?.moderationReceipt === reportId) {
         const { moderationReceipt, ...retained } = raw;
@@ -96,7 +97,7 @@ export class PublicIntroductions {
     if (retained?.moderationReceipt === reportId || canFence(retained)) throw introductionFailure('INTRODUCTION_SAVE_UNKNOWN');
   }
   async close(account) {
-    const saved = await this.store.update(introductionPath(introductionIdFor(account)), () => ({ state: 'closed' }));
+    const saved = await updatePublication(this.store, introductionPath(introductionIdFor(account)), () => ({ state: 'closed' }));
     if (!isDeepStrictEqual(saved, { state: 'closed' })) throw introductionFailure('ACCOUNT_DELETION_UNAVAILABLE');
   }
 }

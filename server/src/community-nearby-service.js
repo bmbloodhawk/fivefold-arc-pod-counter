@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
-import { NearbyProfiles, decodeNearbyProfile } from './community-nearby-profiles.js';
+import { NearbyProfiles, decodeNearbyProfile, nearbyProfilePath } from './community-nearby-profiles.js';
+import { currentListings, watchPublication } from './pending-publication.js';
 import { nearbyAccountId, nearbyAreaId, nearbyCollectionPath } from './database-nearby-query.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
 import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
@@ -70,7 +71,7 @@ class NearbyDiscovery {
     if ((!allowOwnBlock && await this.blocks.blocks(viewer, accountId)) || await this.blocks.blocks(accountId, viewer)) return null;
     const current = await this.profiles.read(accountId);
     if (!isDeepStrictEqual(current, captured)) return null;
-    return { accountId, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+    return { accountId, point: captured, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
       deckExpectations: current.deckExpectations, availability: current.availability } };
   }
   async #resolvePlayer(viewer, input, allowOwnBlock = false) {
@@ -95,9 +96,12 @@ class NearbyDiscovery {
     let preferences;
     try { rankNearbyPlayers({ viewer: input.preferences, candidates: [], rotationDay: 0, limit }); preferences = structuredClone(input.preferences); }
     catch { throw failure('NEARBY_INPUT', 400); }
-    return this.#run(subject, target, async viewer => {
+    const { accountId, data: eligible } = await currentListings(track => this.#run(subject, target, async viewer => {
       try {
         const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer && this.manifest.accounts.has(row.accountId)), eligible = [];
+        for (const { accountId, captured } of candidates) {
+          track(captured, watchPublication(this.history.store, nearbyProfilePath(accountId), captured.revision, this.blocks, viewer, accountId));
+        }
         for (let offset = 0; offset < candidates.length; offset += 8) {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
@@ -105,13 +109,16 @@ class NearbyDiscovery {
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }
-        const rotationDay = Math.floor(this.now() / 86_400_000);
-        const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
-        const players = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay, limit })
-          .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
-        return limit === undefined ? { players } : { players, hasMore: eligible.length > limit };
+        return eligible;
       } catch { throw failure('NEARBY_STORAGE'); }
-    });
+    }));
+    try {
+      const rotationDay = Math.floor(this.now() / 86_400_000);
+      const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
+      const players = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay, limit })
+        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
+      return { accountId, data: limit === undefined ? { players } : { players, hasMore: eligible.length > limit } };
+    } catch { throw failure('NEARBY_STORAGE'); }
   }
 }
 

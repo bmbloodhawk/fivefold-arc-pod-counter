@@ -1,3 +1,4 @@
+import { updatePublication } from './pending-publication.js';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { nearbyDesiredProfile } from './community-nearby-profiles.js';
@@ -98,7 +99,7 @@ export class PodPublicListings {
   async commit(id, attempt) {
     const next = withoutReceipt(attempt.next);
     try {
-      const result = await this.store.update(podListingPath(id), raw => {
+      const result = await updatePublication(this.store, podListingPath(id), raw => {
         const current = decodePodListing(raw);
         if (isDeepStrictEqual(withoutReceipt(current), next)) return raw;
         if (current?.state === 'closed' || (current?.revision ?? 0) !== attempt.baseRevision) throw conflict();
@@ -116,7 +117,7 @@ export class PodPublicListings {
   }
   async hide(id, source, receipt, beforeWrite) {
     if (!reportReceipt(receipt)) throw bad();
-    const saved = await this.store.update(podListingPath(id), raw => {
+    const saved = await updatePublication(this.store, podListingPath(id), raw => {
       const current = decodePodListing(raw);
       if (!isDeepStrictEqual(current, source) || !current?.browseAreaId || current.moderationReceipt
         || current.revision === Number.MAX_SAFE_INTEGER) throw conflict();
@@ -129,7 +130,7 @@ export class PodPublicListings {
     const canFence = current => matches(current) && current.browseAreaId && !current.moderationReceipt
       && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER
       && isDeepStrictEqual(current.ownerBinding, binding);
-    const saved = await this.store.update(podListingPath(id), raw => {
+    const saved = await updatePublication(this.store, podListingPath(id), raw => {
       const current = decodePodListing(raw);
       if (matches(current) && current.moderationReceipt === receipt) {
         const { moderationReceipt, ...retained } = raw;
@@ -154,7 +155,7 @@ export class PodPublicListings {
   }
   async erase(value) {
     let expected;
-    const result = await this.store.update(podListingPath(value.podId), raw => {
+    const result = await updatePublication(this.store, podListingPath(value.podId), raw => {
       const current = decodePodListing(raw);
       if (current?.state === 'closed') { expected = current; return raw; }
       if ((current?.revision ?? 0) === Number.MAX_SAFE_INTEGER) throw bad();
@@ -167,7 +168,7 @@ export class PodPublicListings {
     return { erased: true };
   }
   async close(id) {
-    const saved = await this.store.update(podListingPath(id), raw => isDeepStrictEqual(raw, { state: 'closed' }) ? raw : { state: 'closed' });
+    const saved = await updatePublication(this.store, podListingPath(id), raw => isDeepStrictEqual(raw, { state: 'closed' }) ? raw : { state: 'closed' });
     if (!isDeepStrictEqual(saved, { state: 'closed' })) throw bad();
   }
 }

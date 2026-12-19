@@ -2,7 +2,8 @@ import { MeetupInvitationBlocks, blockVersionFields } from './meetup-invitation-
 import { isDeepStrictEqual } from 'node:util';
 import { AccountHistory } from './account-history.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
-import { PublicIntroductions, introductionId, introductionAccount, introductionShape as shape, introductionFailure as fail } from './public-introductions.js';
+import { PublicIntroductions, introductionId, introductionPath, introductionAccount, introductionShape as shape, introductionFailure as fail } from './public-introductions.js';
+import { watchPublication } from './pending-publication.js';
 
 function manifestOf(value) {
   if (!shape(value, ['accounts']) || !Array.isArray(value.accounts) || value.accounts.length < 1 || value.accounts.length > 50) return null;
@@ -55,9 +56,12 @@ class PublicIntroductionService {
     });
   }
   async #confirm(viewer, id, point) {
-    if (point?.state !== 'active' || !point.published || !this.manifest.accounts.has(point.ownerId)
-      || await this.history.isAccountAvailable(viewer) !== true || await this.history.isAccountAvailable(point.ownerId) !== true
-      || await this.blocks.between(viewer, point.ownerId) || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+    if (point?.state !== 'active' || !point.published || !this.manifest.accounts.has(point.ownerId)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+    const finish = watchPublication(this.history.store, introductionPath(id), point.revision, this.blocks, viewer, point.ownerId);
+    try {
+      if (await this.history.isAccountAvailable(viewer) !== true || await this.history.isAccountAvailable(point.ownerId) !== true
+        || await this.blocks.between(viewer, point.ownerId) || !isDeepStrictEqual(await this.points.read(id), point)) throw fail('INTRODUCTION_UNAVAILABLE', 404);
+    } finally { if (finish()) throw fail('INTRODUCTION_UNAVAILABLE', 404); }
   }
   open(subject, target, input) {
     if (!shape(input, ['introductionId']) || !introductionId(input.introductionId)) throw fail('INTRODUCTION_INPUT', 400);

@@ -35,7 +35,7 @@ import { PrivateFollows, privateFollowKind, capturePrivateFollowReference, priva
   privateFollowRoot, isPrivateFollowRoot, ownedPrivateFollow } from './private-follows.js';
 import { PublicComePlay, comePlayId, publicComePlayKind, captureComePlayReference, comePlayIdFor, ownedComePlay } from './public-come-play.js';
 import { createComePlayReportRepository } from './public-come-play-report-service.js';
-import { invalidatePendingRead } from './pending-read.js';
+import { beginReadInvalidation, watchPendingRead } from './pending-read.js';
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const plain = value => value && typeof value === 'object' && !Array.isArray(value)
@@ -773,6 +773,9 @@ export class PodGroupRegistry {
     const value = scope(input);
     if (value.kind !== podListingKind) throw invalid();
     await this.#available(authorOf(value)); await this.#available(value.podId);
+  }
+  watchPublicPodListing(id, owner) {
+    return watchPendingRead(this.store, [pod(id), author(owner)]);
   }
   async confirmPublicPodListing(input) {
     const value = scope(input);
@@ -2660,10 +2663,11 @@ export class PodGroupRegistry {
     });
   }
   async #close(key) {
+    const finish = beginReadInvalidation(this.store, key);
     return this.#change(headPath(key), current => {
       const row = head(current);
       return !row || row.state === 'closed' ? terminal() : row.state === 'closing' ? current : { ...row, state: 'closing' };
-    }, head).finally(() => invalidatePendingRead(this.store, key));
+    }, head).finally(finish);
   }
   async closeAuthor(owner) {
     const value = await this.#close(author(owner)); await this.#close(policyAuthor(digest(owner))); await this.#close(nearbyRequestAuthorRoot(owner));

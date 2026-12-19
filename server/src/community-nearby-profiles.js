@@ -1,3 +1,4 @@
+import { updatePublication } from './pending-publication.js';
 import { availabilityIds } from '../../client/nearby-preferences.mjs';
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -69,7 +70,7 @@ export class NearbyProfiles {
     if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
     let expected;
     try {
-      const result = await this.store.update(nearbyProfilePath(accountId), raw => {
+      const result = await updatePublication(this.store, nearbyProfilePath(accountId), raw => {
         const current = decodeNearbyProfile(raw);
         if (current?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
         const revision = current?.revision ?? 0, same = current && isDeepStrictEqual(desiredOf(current), desired);
@@ -89,7 +90,7 @@ export class NearbyProfiles {
   }
   async hide(accountId, source, receipt, beforeWrite) {
     if (!reportId(receipt)) throw failure('NEARBY_INPUT', 400);
-    const saved = await this.store.update(nearbyProfilePath(accountId), raw => {
+    const saved = await updatePublication(this.store, nearbyProfilePath(accountId), raw => {
       const current = decodeNearbyProfile(raw);
       if (!isDeepStrictEqual(current, source) || !current?.browseAreaId || current.moderationReceipt
         || current.revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);
@@ -102,7 +103,7 @@ export class NearbyProfiles {
     const matches = current => current?.state === 'active' && current.listingId === listingId;
     const canFence = current => matches(current) && current.browseAreaId && !current.moderationReceipt
       && current.revision === fenceRevision && current.revision < Number.MAX_SAFE_INTEGER;
-    const saved = await this.store.update(nearbyProfilePath(accountId), raw => {
+    const saved = await updatePublication(this.store, nearbyProfilePath(accountId), raw => {
       const current = decodeNearbyProfile(raw);
       if (matches(current) && current.moderationReceipt === receipt) {
         const { moderationReceipt, ...retained } = raw;
@@ -117,7 +118,7 @@ export class NearbyProfiles {
 
   async close(accountId) {
     try {
-      const saved = await this.store.update(nearbyProfilePath(accountId), raw => isDeepStrictEqual(raw, terminal) ? raw : { ...terminal });
+      const saved = await updatePublication(this.store, nearbyProfilePath(accountId), raw => isDeepStrictEqual(raw, terminal) ? raw : { ...terminal });
       if (!isDeepStrictEqual(saved, terminal)) throw new Error();
     } catch { throw failure('ACCOUNT_DELETION_UNAVAILABLE'); }
   }

@@ -91,3 +91,22 @@ for (const retireViewer of [false, true]) test(`a rejected batch waits for its o
   assert.equal(pendingProfile, 0); assert.equal(started.length, 8, 'A later batch started after a failed batch.');
   if (!retireViewer) assert.equal(viewerReads, 2);
 });
+
+test('a withdrawal during final viewer confirmation refills the page without counting the retired player', async () => {
+  const f = await fixture(2), existing = f.history.existingAccount.bind(f.history);
+  const held = deferred(), release = deferred();
+  let observations = 0;
+  f.history.existingAccount = async subject => {
+    const result = await existing(subject);
+    if (subject === 'viewer' && ++observations === 4) { held.release(); await release.promise; }
+    return result;
+  };
+  const pending = f.service.browse('viewer', f.viewer, browse, 1);
+  try {
+    await entered(held.promise);
+    await f.profiles.save(f.candidates[0], { ...desired, expectedRevision: 1, discoverable: false });
+  } finally { release.release(); }
+  const { data } = await pending;
+  assert.equal(data.hasMore, false);
+  assert.deepEqual(data.players.map(row => row.listingId), ['nl_batch_02']);
+});

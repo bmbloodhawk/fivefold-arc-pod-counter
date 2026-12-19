@@ -37,3 +37,20 @@ export function beginReadInvalidation(store, key) {
     else active.delete(key);
   };
 }
+
+// An update may retry its synchronous callback against different snapshots.
+// Keep each affected key guarded until that writer settles, including errors.
+export async function updateWithInvalidation(store, path, affected, change, options) {
+  const pending = new Map();
+  try {
+    return await store.update(path, raw => {
+      const value = change(raw);
+      if (value !== raw) for (const key of affected(raw, value)) {
+        if (!pending.has(key)) pending.set(key, beginReadInvalidation(store, key));
+      }
+      return value;
+    }, options);
+  } finally {
+    for (const finish of pending.values()) finish();
+  }
+}

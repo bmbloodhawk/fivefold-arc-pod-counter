@@ -8,7 +8,9 @@ import { rankNearbyPlayers } from './community-nearby-ranking.js';
 import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
 import { nearbyAccountId, nearbyAreaId } from './database-nearby-query.js';
 import { nearbyStagingCohortLimit, readNearbyStagingArea } from './community-nearby-staging.js';
-import { PodPublicListings, capturePodPublisherBinding, exactPodListingShape as shape, ownedPodListing,
+import { currentListings, watchPublication } from './pending-publication.js';
+import { watchPendingRead } from './pending-read.js';
+import { PodPublicListings, capturePodPublisherBinding, exactPodListingShape as shape, ownedPodListing, podListingPath,
   podListingFailure as failure, podListingId, podListingKind } from './community-nearby-pod-listings.js';
 
 function manifestOf(value) {
@@ -108,7 +110,7 @@ class NearbyPodDiscovery {
     } catch (cause) { if ([403, 404, 409].includes(cause?.status)) return null; throw cause; }
     const current = await this.listings.read(id);
     if (!isDeepStrictEqual(current, point)) return null;
-    return { id, accountId: account, point: current, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+    return { id, accountId: account, point, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
       deckExpectations: current.deckExpectations, availability: current.availability } };
   }
   async #area(areaId) {
@@ -141,18 +143,26 @@ class NearbyPodDiscovery {
     const area = input.areaId; let preferences;
     try { preferences = structuredClone(input.preferences); rankNearbyPlayers({ viewer: preferences, candidates: [], rotationDay: 0, limit }); }
     catch { throw failure('NEARBY_INPUT', 400); }
-    return this.#run(subject, target, async viewer => {
+    const { accountId, data: eligible } = await currentListings(track => this.#run(subject, target, async viewer => {
       const rows = await this.#area(area), eligible = [];
+      for (const { id, point } of rows) {
+        const { accountId: owner, memberId } = point.ownerBinding;
+        const publication = watchPublication(this.registry.store, podListingPath(id), point.revision, this.blocks, viewer, owner);
+        const registry = this.registry.watchPublicPodListing(id, owner);
+        const membership = watchPendingRead(this.competitions.store, [owner, id + '/' + memberId]);
+        track(point, () => [publication(), registry(), membership()].some(Boolean));
+      }
       for (let offset = 0; offset < rows.length; offset += 8) {
         const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
         if (completed.some(result => result.status === 'rejected')) throw failure();
         for (const result of completed) if (result.value) eligible.push(result.value);
       }
-      const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
-      const pods = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay: Math.floor(this.now() / 86_400_000), limit })
-        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
-      return limit === undefined ? { pods } : { pods, hasMore: eligible.length > limit };
-    });
+      return eligible;
+    }));
+    const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
+    const pods = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay: Math.floor(this.now() / 86_400_000), limit })
+      .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
+    return { accountId, data: limit === undefined ? { pods } : { pods, hasMore: eligible.length > limit } };
   }
 }
 export function createNearbyPodDiscovery({ appEnv, manifest, podPrivacyReady = false, accountHistory, competitions, registry, now = Date.now, cohortOnly = false } = {}) {
