@@ -162,7 +162,7 @@ export class PodGroupService {
     } finally {
       // A foreign lookup can outlast the viewer's membership observation. Check
       // the fixed viewer last, including on an empty page or a failed lookup.
-      const last = discussions ? await this.competitions.sharedIdentityView?.() : null;
+      const last = discussions && witnesses.size ? await this.competitions.sharedIdentityView?.() : null;
       if (await this.#authorIdentity(requester, last) !== viewer.identityId) throw denyRequester();
       // The final viewer observation may also see a retired author. It may
       // suppress a captured label, never supply a new name or restore one.
@@ -200,7 +200,8 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        const membership = await observe(current, discussions);
+        // A live subscription has no authors to name. Recheck only the viewer.
+        const membership = await observe(current, discussions && purpose !== 'live-authorize');
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,

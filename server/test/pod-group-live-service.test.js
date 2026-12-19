@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
-import { Competitions } from '../src/competitions.js';
+import { Competitions, digest } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
 import { PodGroupService } from '../src/pod-group-service.js';
@@ -56,6 +56,31 @@ async function fixture() {
     }),
     leave: subject => competitions.podMemberAction(accounts[subject], pod.id, { action: 'leave' }) };
 }
+
+test('joining Discussions reads only this viewer’s directory rows and still denies a closed binding', async () => {
+  const f = await fixture();
+  const key = digest(f.accounts.bob);
+  const paths = ['accounts', 'closed'].map(field => 'competitions/directory/' + field + '/' + key + '.json');
+  f.store.reads = [];
+  assert.equal((await f.authorization('bob', 'discussions')).data.podId, f.pod.id);
+  const reads = f.store.reads.filter(path => path.startsWith('competitions/directory'));
+  assert.deepEqual(reads, Array(5).fill(paths).flat());
+  // A stale binding alone never overrides the closure marker.
+  await f.store.write(paths[1], true);
+  await assert.rejects(f.authorization('bob', 'discussions'), safe(403));
+});
+
+test('a closure racing a Discussions viewer lookup overrides a previously read identity', async () => {
+  const f = await fixture();
+  const key = digest(f.accounts.bob);
+  const path = 'competitions/directory/closed/' + key + '.json';
+  const read = f.store.read.bind(f.store);
+  f.store.read = async key => {
+    if (key === path) await f.competitions.eraseAccount(f.accounts.bob);
+    return read(key);
+  };
+  await assert.rejects(f.authorization('bob', 'discussions'), safe(403));
+});
 
 test('live authorization checks only current metadata without history body or alias acquisition', async () => {
   const f = await fixture(), parent = await f.create('post'); await f.create('message');

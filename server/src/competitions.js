@@ -29,9 +29,9 @@ function normalizeScope(input) {
 }
 export const scopePath = (kind, id) => `competitions/${kind === 'pod' ? 'pods' : 'tournaments'}/${id}.json`;
 const directoryPath = 'competitions/directory.json';
-function directoryIdentity(directory, key) {
-  if (directory.closed[key] || !directory.accounts[key]) throw competitionError('You do not have access to this group.', 403, 'COMPETITION_ACCESS');
-  return directory.accounts[key];
+function directoryIdentity(identity, closed) {
+  if (closed || !identity) throw competitionError('You do not have access to this group.', 403, 'COMPETITION_ACCESS');
+  return identity;
 }
 const active = member => member?.status === 'active';
 const POD_CONTENT_ERASE_LIMIT = 20;
@@ -108,14 +108,23 @@ export class Competitions {
       });
       return dir.accounts[key];
     }
-    return directoryIdentity(await this.directory(), key);
+    // A binding is assigned once. Erasure permanently closes the key and
+    // removes the binding in one write. Either observation can deny access.
+    const [identity, closed] = await Promise.all([
+      this.store.read(`competitions/directory/accounts/${key}.json`),
+      this.store.read(`competitions/directory/closed/${key}.json`),
+    ]);
+    return directoryIdentity(identity, closed);
   }
   // One observation of the shared directory. Scoped identities must continue
   // through their own lookup and participant-directory paths.
   async sharedIdentityView() {
     if (this.identityStore) return null;
     const directory = await this.directory();
-    return { directory, identity: accountId => directoryIdentity(directory, digest(accountId)) };
+    return { directory, identity: accountId => {
+      const key = digest(accountId);
+      return directoryIdentity(directory.accounts[key], directory.closed[key]);
+    } };
   }
 
   async setAlias(identityId, scopeId, participantId, name) {

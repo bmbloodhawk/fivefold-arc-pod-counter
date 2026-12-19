@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Competitions } from '../src/competitions.js';
 import { CompetitionTables } from '../src/competition-tables.js';
+import { MemoryAccountHistoryStore } from '../src/account-history.js';
 import { RoomService } from '../src/app.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { archivedSource, sourceArchive } from '../src/competition-source.js';
@@ -19,9 +20,8 @@ function rtdb(value) {
   }
   return Object.fromEntries(entries);
 }
-class ShapeStore {
-  values = new Map();
-  async read(path) { return structuredClone(this.values.get(path) ?? null); }
+class ShapeStore extends MemoryAccountHistoryStore {
+  async read(path) { return structuredClone(await super.read(path)); }
   async update(path, change) {
     const next = rtdb(change(structuredClone(this.values.get(path) ?? null)));
     this.values.set(path, next); return structuredClone(next);
