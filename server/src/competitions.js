@@ -118,9 +118,11 @@ export class Competitions {
   }
   // One observation of the shared directory. Scoped identities must continue
   // through their own lookup and participant-directory paths.
-  async sharedIdentityView() {
+  async sharedIdentityView(projection) {
     if (this.identityStore) return null;
-    const directory = await this.directory();
+    const directory = projection && this.store.readIdentityDirectory
+      ? normalizeDirectory(await this.store.readIdentityDirectory(directoryPath, projection))
+      : await this.directory();
     return { directory, identity: accountId => {
       const key = digest(accountId);
       return directoryIdentity(directory.accounts[key], directory.closed[key]);
@@ -598,6 +600,9 @@ export function competitionStoreForEnvironment(store, environment) {
   const prefix = environment === 'production' ? '' : `${requiredId(environment)}/`;
   return {
     read: path => store.read(prefix + path),
+    ...(typeof store.readIdentityDirectory === 'function' ? {
+      readIdentityDirectory: (path, projection) => store.readIdentityDirectory(prefix + path, projection),
+    } : {}),
     update: (path, change, options) => store.update(prefix + path, change, options),
     ...(typeof store.page === 'function' ? { page: (path, options) => store.page(prefix + path, options) } : {}),
   };

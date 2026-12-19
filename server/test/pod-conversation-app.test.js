@@ -69,6 +69,56 @@ async function fixture(t) {
     joinMember: (account, displayName) => competitionEraser.joinPod(account, invite.token, { displayName }) };
 }
 
+test('Discussions reads only the needed directory ranges and still checks closure at delivery', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const path = '/api/competitions/pods/' + f.pod + '/discussions/open';
+  const open = () => request(path, { method: 'POST', token: 'bob', input: { limit: 1 } });
+  const created = await request(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, 'Only for members') });
+  assert.equal(created.status, 201);
+  const directory = 'competitions/directory.json', scoped = '/staging/' + directory;
+  const whole = await f.competitionStore.read(directory);
+  const start = f.databaseCalls.length;
+  const opened = await open();
+  assert.equal(opened.status, 200);
+  assert.equal(opened.data.data.entries[0].author.label, 'Alice');
+  const reads = f.databaseCalls.slice(start).filter(call => call.path === scoped);
+  assert.deepEqual(reads.map(call => {
+    assert.equal(call.method, 'GET');
+    assert.ok(call.responseBytes < Buffer.byteLength(JSON.stringify(whole)));
+    const query = new URLSearchParams(call.query);
+    assert.equal(query.size, 3);
+    assert.equal(query.get('orderBy'), '"$key"');
+    assert.equal(query.get('startAt'), '"accounts"');
+    return JSON.parse(query.get('endAt'));
+  }), ['closed', 'closed', 'identities', 'closed', 'closed', 'identities']);
+  assert.deepEqual(await f.competitionStore.read(directory), whole);
+
+  // Even when a binding and its alias still exist, a closure wins.
+  const fetch = f.ledger.fetch;
+  let observation = 0, retire;
+  f.ledger.fetch = async (url, options) => {
+    const target = new URL(url);
+    if (target.pathname === scoped && target.search && ++observation === 6) {
+      if (retire === 'unavailable') return new Response('{}', { status: 503 });
+      await f.competitionStore.update(directory, current => ({ ...current, closed: { [accountDigest(retire)]: true } }));
+    }
+    return fetch(url, options);
+  };
+  retire = 'unavailable';
+  const failed = await open();
+  assert.equal(failed.status, 503);
+  assert.ok(!JSON.stringify(failed.data).includes('Only for members'));
+  observation = 0; retire = f.alice;
+  const hidden = await open();
+  assert.equal(hidden.status, 200);
+  assert.equal(hidden.data.data.entries[0].author.label, 'Pod member unavailable');
+  await f.competitionStore.update(directory, () => whole);
+  observation = 0; retire = f.bob;
+  const denied = await open();
+  assert.equal(denied.status, 403);
+  assert.ok(!JSON.stringify(denied.data).includes('Only for members'));
+});
+
 test('only successful staging Discussion opens report numeric server and storage time', async t => {
   const f = await fixture(t);
   const path = '/api/competitions/pods/' + f.pod + '/discussions/open';

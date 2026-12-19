@@ -7,6 +7,7 @@ export function coordinateCompetitionWrites(store) {
   const pending = new Map();
   const coordinated = {
     read: (...args) => store.read(...args),
+    ...(typeof store.readIdentityDirectory === 'function' ? { readIdentityDirectory: (...args) => store.readIdentityDirectory(...args) } : {}),
     ...(typeof store.page === 'function' ? { page: (...args) => store.page(...args) } : {}),
     update(path, change, options) {
       const previous = pending.get(path) || Promise.resolve();

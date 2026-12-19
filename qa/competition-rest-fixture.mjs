@@ -67,6 +67,14 @@ export async function startCompetitionRestFixture({ delayMs = 0, beforeCondition
           const query = url.searchParams;
           if (query.get('shallow') === 'true' && [...query.keys()].length === 1) {
             if (current && typeof current === 'object') current = Array.isArray(current) ? current.map(() => true) : Object.fromEntries(Object.keys(current).map(key => [key, true]));
+          } else if (/^\/(?:[A-Za-z0-9_-]{1,100}\/)?competitions\/directory\.json$/.test(path) && query.get('startAt') === '"accounts"') {
+            const end = JSON.parse(query.get('endAt'));
+            if ([...query].length !== 3 || query.get('orderBy') !== '"$key"' || !['closed', 'identities'].includes(end)) {
+              throw new Error('Invalid identity directory range.');
+            }
+            const rows = Object.entries(current ?? {}).filter(([key]) =>
+              databaseKeyCompare(key, 'accounts') >= 0 && databaseKeyCompare(key, end) <= 0);
+            current = rows.length ? Object.fromEntries(rows.reverse()) : null;
           } else if (query.get('orderBy') === '"browseAreaId"') {
             const areaId = JSON.parse(query.get('equalTo'));
             if (/^\/(?:staging\/)?pod-public-listings-v1\.json$/.test(path)) podListingAreaQuery(areaId);

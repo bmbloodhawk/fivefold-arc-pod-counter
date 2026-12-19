@@ -80,7 +80,7 @@ export class PodGroupService {
   }
 
   async #member(accountId, podId, literalOwner, adminOnly = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
-    const initial = captureDirectory && expectedIdentity === undefined ? await this.competitions.sharedIdentityView?.() : null;
+    const initial = captureDirectory && expectedIdentity === undefined ? await this.competitions.sharedIdentityView?.('bindings') : null;
     const identityId = expectedIdentity ?? (initial ? initial.identity(accountId) : await this.competitions.identity(accountId));
     let scope, view;
     try {
@@ -90,7 +90,7 @@ export class PodGroupService {
     } finally {
       // A failed repeat observation must not hide the loss of the original viewer.
       if (scope || expectedIdentity !== undefined) {
-        view = captureDirectory ? await this.competitions.sharedIdentityView?.() : null;
+        view = captureDirectory ? await this.competitions.sharedIdentityView?.(captureDirectory) : null;
         if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       }
     }
@@ -147,7 +147,7 @@ export class PodGroupService {
       // Reacquire after account and membership checks. Never reuse a captured
       // directory at delivery or for the last requester observation.
       const foreign = discussions && [...witnesses].some(([owner, witness]) => owner !== requester && witness.identityId !== null);
-      const view = foreign ? await this.competitions.sharedIdentityView?.() : null;
+      const view = foreign ? await this.competitions.sharedIdentityView?.('bindings') : null;
       for (const [owner, witness] of witnesses) {
         const member = scope.members[witness.participantId];
         let label = unavailableAuthor;
@@ -163,7 +163,7 @@ export class PodGroupService {
     } finally {
       // A foreign lookup can outlast the viewer's membership observation. Check
       // the fixed viewer last, including on an empty page or a failed lookup.
-      const last = discussions && witnesses.size ? await this.competitions.sharedIdentityView?.() : null;
+      const last = discussions && witnesses.size ? await this.competitions.sharedIdentityView?.('authors') : null;
       if (await this.#authorIdentity(requester, last) !== viewer.identityId) throw denyRequester();
       // The final viewer observation may also see a retired author. It may
       // suppress a captured label, never supply a new name or restore one.
@@ -183,10 +183,12 @@ export class PodGroupService {
     // Keep the one-read directory observations for the bounded content path.
     // A subscription carries no authors and can use the two small viewer rows.
     const captureDirectory = discussions && purpose !== 'live-authorize';
-    const observe = controls.observe ?? (async current => {
+    const observe = controls.observe ?? (async (current, projection = 'bindings') => {
       const expectedIdentity = discussions && !this.competitions.identityStore && typeof this.competitions.observeScope === 'function'
         ? viewerIdentity : undefined;
-      const checked = await this.#member(current, podId, undefined, false, { readOnly: controls.readOnly === true, captureDirectory, expectedIdentity });
+      const checked = await this.#member(current, podId, undefined, false, {
+        readOnly: controls.readOnly === true, captureDirectory: captureDirectory && projection, expectedIdentity,
+      });
       viewerIdentity ??= checked.member.identityId;
       if (checked.member.identityId !== viewerIdentity) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       return checked;
@@ -204,7 +206,7 @@ export class PodGroupService {
         let data, sourceFailure, sourceFailed = false;
         try { data = await operation(current); } catch (error) { sourceFailure = error; sourceFailed = true; }
         // Access loss supersedes both stale payloads and source errors, even falsy ones.
-        const membership = await observe(current);
+        const membership = await observe(current, 'authors');
         if (sourceFailed) throw sourceFailure;
         if (purpose === 'remove') return data;
         return this.registry.projectMemberAuthors(current, podId, purpose, data,

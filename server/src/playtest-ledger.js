@@ -363,6 +363,16 @@ export class FirebasePlaytestLedger {
     return response.json();
   }
 
+  // One inclusive RTDB read. A page limit could silently omit a closure.
+  // The range also includes aliases, which sort between accounts and closed.
+  readIdentityDirectory(path, projection) {
+    if (!/^(?:[A-Za-z0-9_-]{1,100}\/)?competitions\/directory\.json$/.test(path)
+      || !['bindings', 'authors'].includes(projection)) throw new TypeError('Invalid identity directory read.');
+    const query = new URLSearchParams({ orderBy: '"$key"', startAt: '"accounts"',
+      endAt: projection === 'authors' ? '"identities"' : '"closed"' });
+    return this.read(path + '?' + query);
+  }
+
   // Fetch a bounded key range; never download a collection and paginate afterward.
   async page(path, options) {
     const request = keyPageRequest(path, options);
