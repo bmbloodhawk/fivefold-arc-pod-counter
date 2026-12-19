@@ -1,3 +1,8 @@
+export async function subscriptionDigest(crypto, endpoint) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(endpoint));
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 // Only the random pause ID survives a reload. The device generation and
 // subscription are checked again before each pause, renewal or release.
 const tabKey = 'fivefold-arc:alert-pause';
@@ -33,8 +38,7 @@ export function createGameAlertPause({ openDevice, getAccess, getSubscription, c
       if (access?.status !== 'authorized') return;
       const sub = await getSubscription();
       if (!sub?.endpoint) { if (id) id = null; return; }
-      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(sub.endpoint));
-      const subscription = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      const subscription = await subscriptionDigest(crypto, sub.endpoint);
       const fresh = getAccess();
       if (fresh?.status !== 'authorized' || fresh.targetAccountId !== access.targetAccountId || fresh.sessionKey !== access.sessionKey) return;
       handle = openDevice();

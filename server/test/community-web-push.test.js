@@ -181,6 +181,44 @@ test('category changes retain the game pause, device replacement and erasure dis
   assert.deepEqual(await devices.read(owner), { state: 'closed' });
 });
 
+test('editing categories keeps the enrolled browser quiet without a replacement or pause renewal', async () => {
+  const { owner, device, devices, service, tick, reply, notify, sent } = await enrolled();
+  const pause = pauseFor(), hours = { start: '12:00', end: '13:00', timeZone: 'UTC' };
+  await device('quiet', 1, pause);
+  await device('hours', 1, hours);
+  const path = '/api/community/updates/push/categories';
+  const req = { url: path, method: 'POST', headers: { 'content-type': 'application/json' } };
+  const change = { subscription: pause.subscription, categories: ['pod-reply'] };
+  const body = { targetAccountId: owner, expectedGeneration: 2, change };
+  let verified = 0;
+  const run = (input = body, options = {}) => communityPushFixtureRoute({ req, url: new URL(path, 'https://example.test'), service,
+    verifySubject: async () => { verified++; return 'alice'; }, admit: async () => true, readBody: async () => input, ...options });
+  assert.equal((await run(body, { service: { web: false } })).status, 404);
+  assert.equal(verified, 0);
+  assert.equal((await run(body, { verifySubject: async () => 'other' })).status, 403);
+  assert.notEqual((await run({ ...body, targetAccountId: 'acct_other' })).status, 200);
+  const before = await devices.read(owner);
+  for (const patch of [{ categories: [] }, { categories: ['pod-reply', 'pod-reply'] }, { categories: ['invalid'] }, { endpoint }, { subscription: endpoint }]) {
+    assert.equal((await run({ ...body, change: { ...change, ...patch } })).status, 400);
+  }
+  const different = { ...body, change: { ...change, subscription: 'a'.repeat(64) } };
+  const mismatch = await run(different);
+  assert.equal(mismatch.status, 409); assert.equal(mismatch.data.error.code, 'INBOX_PUSH_DIFFERENT_DEVICE');
+  assert.deepEqual(await devices.read(owner), before);
+  tick();
+  const saved = await run();
+  assert.equal(saved.status, 200);
+  assert.deepEqual(saved.data.data, { enabled: true, generation: 3, categories: ['pod-reply'], quietHours: hours, publicKey });
+  assert.deepEqual(await run(), saved);
+  assert.equal((await run(different)).data.error.code, 'INBOX_PUSH_CONFLICT');
+  assert.equal((await run({ ...body, change: { ...change, categories } })).status, 409);
+  await notify(await reply()); assert.deepEqual(sent, []);
+  await device('quiet', 3, pauseFor(false, pause.id));
+  await notify(await reply()); assert.deepEqual(sent, [[endpoint]]);
+  await device('disable', 3);
+  assert.equal((await run({ ...body, expectedGeneration: 4 })).data.error.code, 'INBOX_PUSH_CONFLICT');
+});
+
 test('only the enrolled account and current subscription can pause alerts through the web route', async () => {
   const { owner, service, device, tick } = await enrolled();
   const path = '/api/community/updates/push/quiet';

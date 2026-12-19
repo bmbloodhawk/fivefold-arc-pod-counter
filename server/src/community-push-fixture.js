@@ -168,7 +168,7 @@ const reject = (status, code) => reply(status, { error: { code, message: 'Device
 
 export async function communityPushFixtureRoute({ req, url, service, verifySubject, admit, readBody }) {
   const operation = url.pathname.slice(prefix.length + 1);
-  if (!service || req.method !== 'POST' || req.url !== prefix + '/' + operation || !['state', 'enable', 'disable'].includes(operation) && !(service.web && ['quiet', 'hours'].includes(operation))) {
+  if (!service || req.method !== 'POST' || req.url !== prefix + '/' + operation || !['state', 'enable', 'disable'].includes(operation) && !(service.web && ['quiet', 'hours', 'categories'].includes(operation))) {
     return reject(404, 'INBOX_PUSH_DISABLED');
   }
   if (!/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(String(req.headers['content-type'] ?? ''))) {
@@ -180,7 +180,8 @@ export async function communityPushFixtureRoute({ req, url, service, verifySubje
     if (!service.allowsSubject(subject)) return reject(403, 'INBOX_PUSH_FORBIDDEN');
     if (await admit({ req, subject, operation: operation === 'state' ? 'history' : 'markRead' }) !== true) return reject(429, 'INBOX_PUSH_RATE_LIMIT');
     const enrollment = service.web && operation === 'enable';
-    const field = enrollment ? 'registration' : operation === 'quiet' ? 'pause' : operation === 'hours' ? 'quietHours' : null;
+    const field = enrollment ? 'registration' : operation === 'quiet' ? 'pause' : operation === 'hours' ? 'quietHours'
+      : operation === 'categories' ? 'change' : null;
     const input = await readBody(enrollment ? 3072 : 1024);
     if (!exact(input, ['targetAccountId', ...(operation === 'state' ? [] : ['expectedGeneration']), ...(field ? [field] : [])]) || !accountId(input.targetAccountId)
       || operation !== 'state' && !generation(input.expectedGeneration)) return reject(400, 'INBOX_PUSH_INPUT');

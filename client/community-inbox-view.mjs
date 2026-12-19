@@ -1,3 +1,5 @@
+import { subscriptionDigest } from './game-alert-pause.mjs?v=2';
+
 const mounted = new WeakMap();
 
 export function mountCommunityInboxView({ root, handle, isForeground = () => true, onUnavailable, onOpenNotice, podNames = new Map() } = {}) {
@@ -67,43 +69,61 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     await handle.setPreferences(change); if (!live()) return; await loadPreferences();
     if (live()) { status.textContent = 'Update setting saved. Your past updates stay here.'; context.restore = () => preferenceControls[index]; }
   }
-  async function saveAlerts(context, categories) {
-    let registration;
-    if (categories.length) {
-      if (!win.Notification || !win.PushManager || !win.navigator.serviceWorker) {
-        status.textContent = 'Device alerts are unavailable here. Updates still work in the app.'; return;
-      }
-      try {
-        const permission = await win.Notification.requestPermission();
-        if (!live()) return;
-        if (permission !== 'granted') { status.textContent = 'Alerts were not enabled. You can still check Updates.'; return; }
-        const worker = await win.navigator.serviceWorker.getRegistration();
-        if (!live()) return;
-        // A browser may have belonged to a different account. Never reuse
-        // its endpoint for a new enrollment.
-        const previous = await worker.pushManager.getSubscription();
-        if (!live()) return;
-        if (previous) {
-          await previous.unsubscribe();
-          if (await worker.pushManager.getSubscription()) throw new Error('Previous registration is still active.');
-          if (!live()) return;
-        }
-        const key = win.atob(pushDevice.publicKey.replaceAll('-', '+').replaceAll('_', '/') + '=');
-        const subscription = await worker.pushManager.subscribe({ userVisibleOnly: true,
-          applicationServerKey: Uint8Array.from(key, char => char.charCodeAt(0)) });
-        if (!live()) { await subscription.unsubscribe(); return; }
-        registration = { endpoint: subscription.endpoint, categories };
-      } catch { status.textContent = 'Could not connect device alerts. Check Updates in the app.'; return; }
+  async function saveOnBrowser(categories) {
+    if (!win.Notification || !win.PushManager || !win.navigator.serviceWorker) {
+      status.textContent = 'Device alerts are unavailable here. Updates still work in the app.'; return;
     }
-    try {
-      const saved = await handle.setPush(!!registration, pushDevice.generation, registration);
+    const permission = await win.Notification.requestPermission();
+    if (!live()) return;
+    if (permission !== 'granted') { status.textContent = 'Alerts were not enabled. You can still check Updates.'; return; }
+    const worker = await win.navigator.serviceWorker.getRegistration();
+    if (!live()) return;
+    const previous = await worker.pushManager.getSubscription();
+    if (!live()) return;
+    if (previous) {
+      if (pushDevice.enabled) {
+        // Leave the subscription and all game pauses intact on the enrolled browser.
+        const digest = await subscriptionDigest(win.crypto, previous.endpoint);
+        if (!live()) return;
+        const edited = await handle.setPushCategories(pushDevice.generation, digest, categories);
+        if (!live() || edited !== null) return edited;
+      } else {
+        // A second tab may have enrolled this browser since settings opened.
+        const latest = await handle.pushState();
+        if (!live()) return;
+        if (!latest || latest.enabled || latest.generation !== pushDevice.generation) {
+          pushDevice = latest; drawPreferences();
+          status.textContent = 'Device alerts changed. Review the current setting.'; return;
+        }
+      }
+      const current = await worker.pushManager.getSubscription();
       if (!live()) return;
+      if (current?.endpoint !== previous.endpoint) throw new Error('Subscription changed.');
+      // Never reuse another browser account's subscription for a new enrollment.
+      await previous.unsubscribe();
+      if (await worker.pushManager.getSubscription()) throw new Error('Previous registration is still active.');
+      if (!live()) return;
+    }
+    const key = win.atob(pushDevice.publicKey.replaceAll('-', '+').replaceAll('_', '/') + '=');
+    const subscription = await worker.pushManager.subscribe({ userVisibleOnly: true,
+      applicationServerKey: Uint8Array.from(key, char => char.charCodeAt(0)) });
+    if (!live()) { await subscription.unsubscribe(); return; }
+    return handle.setPush(true, pushDevice.generation, { endpoint: subscription.endpoint, categories });
+  }
+  async function saveAlerts(context, categories) {
+    try {
+      const saved = categories.length ? await saveOnBrowser(categories) : await handle.setPush(false, pushDevice.generation);
+      if (!saved || !live()) return;
       pushDevice = saved;
       // Recheck any game in this browser without sharing account or subscription data.
       win.dispatchEvent?.(new Event('community-device-changed'));
       try { win.localStorage.setItem('fivefold-arc:alert-change', win.crypto.randomUUID()); } catch { /* Storage may be disabled. */ }
       status.textContent = saved.enabled ? 'Device alerts saved.' : 'Device alerts are off.';
     } catch (cause) {
+      if (typeof cause?.code !== 'string' || !cause.code.startsWith('UPDATES_')) {
+        if (live()) status.textContent = 'Could not connect device alerts. Check Updates in the app.';
+        return;
+      }
       if (cause?.code !== 'UPDATES_PUSH_CHANGED') throw cause;
       const current = await handle.pushState(); if (!live()) return;
       pushDevice = current; status.textContent = cause.message;

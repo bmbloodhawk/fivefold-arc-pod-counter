@@ -57,6 +57,7 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         if (response.status === 401) { retire(state); throw new UpdatesError('UPDATES_AUTH'); }
         if (['ACCOUNT_TARGET_CHANGED', 'ACCOUNT_TARGET_REQUIRED', 'INBOX_CLOSED', 'INBOX_PUSH_CLOSED'].includes(code)) { retire(state); throw new UpdatesError('UPDATES_STALE'); }
         if (operation === 'push/state' && ['INBOX_PUSH_DISABLED', 'INBOX_PUSH_FORBIDDEN', 'INBOX_HTTP_NOT_FOUND'].includes(code)) return null;
+        if (operation === 'push/categories' && response.status === 409 && code === 'INBOX_PUSH_DIFFERENT_DEVICE') return null;
         if (operation.startsWith('push/') && code === 'INBOX_PUSH_CONFLICT') throw new UpdatesError('UPDATES_PUSH_CHANGED');
         if (operation === 'preferences/set' && code === 'INBOX_LIMIT') throw new UpdatesError('UPDATES_SETTING_LIMIT');
         if (operation === 'open' && [403, 404].includes(response.status)) throw new UpdatesError('UPDATES_TARGET_UNAVAILABLE');
@@ -140,6 +141,11 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
       pinnedLease() { check(state); return state.lease; },
       async preferences() { check(state); return send(state, 'preferences', {}); },
       async pushState() { return send(state, 'push/state', {}); },
+      async setPushCategories(expectedGeneration, subscription, categories) {
+        if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1 || typeof subscription !== 'string'
+          || !/^[a-f0-9]{64}$/.test(subscription) || !Array.isArray(categories) || !categories.length) throw invalid();
+        return send(state, 'push/categories', { expectedGeneration, change: { subscription, categories: [...categories] } });
+      },
       async setQuietHours(expectedGeneration, quietHours) {
         if (!Number.isSafeInteger(expectedGeneration) || expectedGeneration < 1 || quietHours !== null && !validHours(quietHours)) throw invalid();
         return send(state, 'push/hours', { expectedGeneration, quietHours: quietHours && { ...quietHours } });

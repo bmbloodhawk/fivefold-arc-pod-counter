@@ -479,7 +479,7 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
     const alive = () => current(view) && !view.closedThread;
     const replies = node('ol', undefined, 'pod-private-challenge-list');
     const liveStatus = status(), rows = new Map();
-    let stream, reading = false, refreshQueued = false, manualQueued = false;
+    let stream, reading = false, refreshQueued = false, manualQueued = false, updateComposer;
     view.stopLive = () => { stream?.close(); stream = undefined; };
     view.status.textContent = 'Opening private challenge…';
 
@@ -523,6 +523,7 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
         const { data } = await transport.open(id);
         if (!alive()) return;
         replaceReplies(data.replies);
+        updateComposer();
         if (manual) {
           liveStatus.textContent = 'Challenge refreshed.';
           startLive();
@@ -547,28 +548,67 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
       const label = node('label', 'Reply');
       const message = node('textarea'); message.required = true; message.maxLength = 8192; message.name = 'reply'; message.rows = 3;
       message.value = replyDrafts.get(draftKey) ?? '';
-      let composing = false;
+      const send = button('Send reply', undefined, 'submit'), limit = status();
+      let composing = false, finishing = false, full = false;
+      limit.tabIndex = -1;
+      const discard = button('Discard reply draft', () => {
+        if (!alive() || !full || composing || busy || uncertain) return;
+        message.value = ''; replyDrafts.delete(draftKey); updateComposer(true);
+      });
+      discard.hidden = limit.hidden = true;
+      updateComposer = (submitted = false) => {
+        if (!full && rows.size < 40) return;
+        full = true;
+        const focused = doc.activeElement;
+        send.remove();
+        if (limit.hidden) {
+          limit.hidden = false;
+          limit.textContent = 'This challenge has reached its 40-reply limit. Existing replies remain available.';
+        }
+        if (composing || finishing) return;
+        message.readOnly = true;
+        form.hidden = discard.hidden = !message.value;
+        if (focused === send || form.hidden && form.contains(focused)
+          || submitted && (focused === view.retry || focused === doc.body)) limit.focus({ preventScroll: true });
+      };
       message.addEventListener('compositionstart', () => { composing = true; });
-      message.addEventListener('compositionend', () => { composing = false; });
-      message.addEventListener('input', () => {
+      message.addEventListener('compositionend', () => {
+        composing = false;
+        if (!full) return;
+        // Some keyboards deliver the last input after compositionend.
+        finishing = true;
+        setTimeout(() => {
+          if (!alive()) return;
+          finishing = false; rememberDraft(); updateComposer();
+        }, 0);
+      });
+      function rememberDraft() {
         if (!alive()) return;
         replyDrafts.delete(draftKey);
         if (message.value) replyDrafts.set(draftKey, message.value);
         if (replyDrafts.size > 8) replyDrafts.delete(replyDrafts.keys().next().value);
-      });
+      }
+      message.addEventListener('input', () => { rememberDraft(); if (alive() && full) updateComposer(); });
       label.append(message);
-      form.append(label, button('Send reply', undefined, 'submit'));
+      form.append(label, send, discard);
       form.addEventListener('submit', event => {
         event.preventDefault();
-        if (!alive() || composing || !message.value.trim()) return;
+        if (!alive() || full || composing || !message.value.trim()) return;
         if (new TextEncoder().encode(message.value).length > 8192) { view.status.textContent = 'Reply is too long.'; return; }
         const input = { requestId: createId(), text: message.value };
         void write(view, { transport, progress: 'Sending reply…', send: () => transport.reply(id, input), complete: result => {
           message.value = ''; replyDrafts.delete(draftKey);
           const row = add(result.reply);
           if (row.parentNode !== replies) replies.append(row);
-          view.status.textContent = 'Reply sent.'; message.focus();
-        }, failed: error => { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') closeUnavailable(); } });
+          updateComposer(true);
+          view.status.textContent = 'Reply sent.';
+          if (!full) message.focus();
+        }, failed: error => {
+          if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') closeUnavailable();
+          else if (error?.code === 'GROUP_CONTENT_LIMIT') {
+            full = true; view.status.textContent = ''; updateComposer(true); void refresh();
+          }
+        } });
       });
       const actions = node('div', undefined, 'pod-group-actions');
       actions.append(button('Refresh thread', () => { if (!busy && !uncertain) void refresh(true); }));
@@ -579,7 +619,8 @@ export function createPodFriendlyChallengesView({ root, discussions, api, member
           failed: error => { if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') closeUnavailable(); } });
       }));
       replaceReplies(data.replies);
-      view.content.append(...(transport.represented ? [representedPreview(data.representation)] : []), node('h4', meetup.title), node('p', transport === api ? date(meetup.startsAt) : meetupDate(meetup), 'pod-group-text'), replies, form, actions, liveStatus);
+      updateComposer();
+      view.content.append(...(transport.represented ? [representedPreview(data.representation)] : []), node('h4', meetup.title), node('p', transport === api ? date(meetup.startsAt) : meetupDate(meetup), 'pod-group-text'), replies, limit, form, actions, liveStatus);
       startLive();
     }
 

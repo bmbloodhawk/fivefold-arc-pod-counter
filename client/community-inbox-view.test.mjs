@@ -221,6 +221,47 @@ test('device alerts check actual Pod choices before browser permission and alway
   assert.deepEqual(changes, [{ enabled: false, generation: 1 }]); view.close();
 });
 
+for (const browser of ['enrolled', 'different', 'conflict', 'signed out', 'new enrollment', 'enrolled elsewhere']) test('save alerts with an existing subscription · ' + browser, async () => {
+  const f = fixture(), win = f.document.defaultView, edits = [], replacements = [];
+  const device = { enabled: true, generation: 3, categories: ['pod-mention'], publicKey: 'B' + 'a'.repeat(86) };
+  const saved = { ...device, generation: 4, categories: ['pod-reply'] };
+  let current = { endpoint: 'fixture-current', unsubscribe: async () => { replacements.push('unsubscribe'); current = null; } };
+  const manager = { getSubscription: async () => current, subscribe: async () => {
+    replacements.push('subscribe'); return { endpoint: 'fixture-new' };
+  } };
+  win.Notification = { requestPermission: async () => 'granted' }; win.atob = atob; win.PushManager = {};
+  win.navigator = { serviceWorker: { getRegistration: async () => ({ pushManager: manager }) } };
+  win.crypto = { subtle: { digest: async (_, bytes) => { assert.equal(new TextDecoder().decode(bytes), 'fixture-current'); return new Uint8Array(32); } } };
+  let reads = 0;
+  const disabled = browser === 'new enrollment' || browser === 'enrolled elsewhere';
+  f.handle.pushState = async () => {
+    reads++;
+    if (browser === 'enrolled elsewhere' && reads > 1) return saved;
+    return disabled ? { ...device, enabled: false, categories: [] } : device;
+  };
+  f.handle.preferences = async () => ({ data: { preferences: { mode: 'quiet', ownPostReplies: true, pods: {} } } });
+  f.handle.setPushCategories = async (...args) => {
+    edits.push(args);
+    if (browser === 'signed out') f.current = false;
+    if (browser === 'conflict') throw { code: 'UPDATES_PUSH_CHANGED', message: 'Device alerts changed.' };
+    return browser === 'enrolled' ? saved : null;
+  };
+  f.handle.setPush = async (...args) => { replacements.push(args); return saved; };
+  const { mountCommunityInboxView } = await import('./community-inbox-view.mjs');
+  const view = mountCommunityInboxView({ root: f.root, handle: f.handle, podNames: new Map([['pod_friday', 'Friday Pod']]) });
+  await view.ready;
+  button(f, 'Load update settings').emit('click'); await flush();
+  all(f.root).find(el => el.value === 'pod-mention').checked = false;
+  all(f.root).find(el => el.value === 'pod-reply').checked = true;
+  button(f, 'Save alerts on this device').emit('click'); await flush();
+  assert.deepEqual(edits, disabled ? [] : [[3, '0'.repeat(64), ['pod-reply']]]);
+  assert.deepEqual(replacements, browser === 'different' || browser === 'new enrollment' ? ['unsubscribe', 'subscribe',
+    [true, 3, { endpoint: 'fixture-new', categories: ['pod-reply'] }]] : []);
+  if (browser === 'enrolled' || browser === 'different') assert.match(f.root.textContent, /Device alerts saved/);
+  if (browser === 'conflict' || browser === 'enrolled elsewhere') assert.match(f.root.textContent, /Device alerts changed/);
+  view.close();
+});
+
 test('quiet hours can be saved and cleared independently of alert enrollment and category drafts', async () => {
   const f = fixture(), changes = [];
   let device = { enabled: true, generation: 3, categories: ['pod-mention'], publicKey: 'fixture' };

@@ -39,6 +39,8 @@ const hoursOf = row => row?.quietHours ? { quietHours: row.quietHours } : {};
 
 // Pauses belong to this device generation. A crashed tab cannot mute it forever.
 const pauseMs = 2 * 60 * 60 * 1000;
+const validSubscription = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+const sameSubscription = (point, digest) => point?.endpoint && createHash('sha256').update(point.endpoint).digest('hex') === digest;
 const pauseId = id => typeof id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(id);
 const quietFor = (point, createdAt, now) => point.quietHours && scheduledQuiet(point.quietHours, createdAt, now)
   || createdAt <= Math.max(point.changedAt, point.quietThrough ?? 0)
@@ -91,6 +93,21 @@ export class CommunityWebPushDevices {
       || !isDeepStrictEqual(saved.categories, registration?.categories)) throw fail('CONFLICT', 409);
     return saved;
   }
+  async categories(owner, generation, input, confirm) {
+    if (!exact(input, ['subscription', 'categories']) || !validSubscription(input.subscription) || !validKinds(input.categories)) throw fail('INPUT', 400);
+    const subscription = input.subscription, categories = [...input.categories];
+    const applied = point => point?.generation === generation + 1 && sameSubscription(point, subscription)
+      && isDeepStrictEqual(point.categories, categories);
+    const saved = decode(await this.store.update(path(owner), raw => {
+      const point = decode(raw);
+      if (applied(point)) return raw;
+      if (!point?.endpoint || point.generation !== generation || !version(generation + 1)) throw fail('CONFLICT', 409);
+      if (!sameSubscription(point, subscription)) throw fail('DIFFERENT_DEVICE', 409);
+      return { ...point, categories, generation: generation + 1, changedAt: Math.max(this.now(), point.changedAt) };
+    }, { beforeWrite: confirm }));
+    if (!applied(saved)) throw fail('CONFLICT', 409);
+    return saved;
+  }
   async hours(owner, generation, input, confirm) {
     if (input !== null && !validHours(input)) throw fail('INPUT', 400);
     const hours = input && { ...input };
@@ -109,10 +126,9 @@ export class CommunityWebPushDevices {
   }
   async quiet(owner, generation, input, confirm) {
     if (!exact(input, ['id', 'subscription', 'paused']) || !pauseId(input.id) || typeof input.paused !== 'boolean'
-      || typeof input.subscription !== 'string' || !/^[a-f0-9]{64}$/.test(input.subscription)) throw fail('INPUT', 400);
+      || !validSubscription(input.subscription)) throw fail('INPUT', 400);
     const { id, paused, subscription } = input;
-    const matches = row => row?.endpoint && row.generation === generation
-      && createHash('sha256').update(row.endpoint).digest('hex') === subscription;
+    const matches = row => row?.generation === generation && sameSubscription(row, subscription);
     const now = this.now();
     const saved = decode(await this.store.update(path(owner), raw => {
       const point = decode(raw);
@@ -165,6 +181,7 @@ export function createCommunityWebPush({ accounts, devices, inbox, accountHistor
         const point = operation === 'state' ? await devices.read(owner)
           : operation === 'hours' ? await devices.hours(owner, generation, registration, confirm)
           : operation === 'quiet' ? await devices.quiet(owner, generation, registration, confirm)
+          : operation === 'categories' ? await devices.categories(owner, generation, registration, confirm)
           : await devices.change(owner, generation, operation === 'enable' ? registration : null, confirm);
         if (point?.state === 'closed') throw fail('CLOSED', 409);
         return { ...summary(point), publicKey: transport.publicKey };

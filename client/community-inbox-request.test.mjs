@@ -171,6 +171,22 @@ test('Updates request rejects mismatched metadata, unsafe receipts and nonempty 
   await assert.rejects(handle.markRead(f.item.id), error => error.code === 'UPDATES_UNAVAILABLE');
 });
 
+test('only a current device mismatch permits fresh enrollment after a category edit', async () => {
+  const f = fixture(), categories = ['pod-reply'], subscription = digest('browser');
+  const handle = (await load(f)).open(); await handle.opened;
+  let code = 'INBOX_PUSH_DIFFERENT_DEVICE', status = 409;
+  f.fetch = async () => Response.json({ error: { code } }, { status });
+  assert.equal(await handle.setPushCategories(3, subscription, categories), null);
+  assert.equal(f.calls.at(-1).path, '/api/community/updates/push/categories');
+  assert.deepEqual(f.calls.at(-1).body, { targetAccountId: f.lease.targetAccountId, expectedGeneration: 3, change: { subscription, categories } });
+  status = 503;
+  await assert.rejects(handle.setPushCategories(3, subscription, categories), { code: 'UPDATES_UNAVAILABLE' });
+  status = 409; code = 'INBOX_PUSH_CONFLICT';
+  await assert.rejects(handle.setPushCategories(3, subscription, categories), { code: 'UPDATES_PUSH_CHANGED' });
+  f.current = null;
+  await assert.rejects(handle.setPushCategories(3, subscription, categories), stale);
+});
+
 test('quiet hours pin the signed-in account, validate the response and reject a stale save', async () => {
   const f = fixture(), hours = { start: '20:30', end: '06:00', timeZone: 'America/Los_Angeles' };
   const device = { enabled: true, generation: 3, categories: ['pod-mention'], publicKey: 'B' + 'a'.repeat(86) };

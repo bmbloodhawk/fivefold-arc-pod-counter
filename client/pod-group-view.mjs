@@ -6,7 +6,7 @@ import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
 import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=3';
 import { attendanceSlots, attendanceParticipant, guestSeatReference } from './pod-attendance-values.mjs?v=3';
 
-import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=7';
+import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=8';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
 
 const mounted = new WeakMap();

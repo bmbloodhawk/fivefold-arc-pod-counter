@@ -2228,6 +2228,71 @@ test('Updates announcement, mention and reply views keep their exact live source
   }
 });
 
+for (const at of ['open', 'live refresh', 'late input', 'send', 'retry', 'rejection']) test('private challenge reaches 40 replies at ' + at, async () => {
+  const { root, document } = viewFixture();
+  const discussions = document.createElement('section'), trigger = document.createElement('button');
+  discussions.append(trigger); root.append(discussions);
+  const id = 'challenge_' + 'a'.repeat(64), content = viewMeeting('Private Friday plan');
+  const replies = Array.from({ length: 40 }, (_, i) => ({ id: 'challenge_reply_' + i.toString(16).padStart(64, '0'),
+    text: 'Private reply ' + (i + 1), createdAt: i + 1, isMine: false }));
+  let count = at === 'open' ? 40 : 39, writes = 0, hooks;
+  const api = {
+    pending: async () => ({ data: { items: [{ id, role: 'recipient', title: content.title, memberId: 'member_sender', startsAt: content.startsAt }] } }),
+    open: async () => ({ data: { id, role: 'recipient', plan: { id: viewId('meetup', 'f'), revision: 1, content }, replies: replies.slice(0, count) } }),
+    async reply() {
+      writes++; count = 40;
+      if (at === 'retry') throw { code: 'POD_GROUP_UNKNOWN' };
+      if (at === 'rejection') throw { code: 'GROUP_CONTENT_LIMIT' };
+      return { data: { reply: replies[39] } };
+    },
+    async retry() { return { data: { reply: replies[39] } }; },
+    subscribe(_id, stream) { hooks = stream; return { close() {} }; },
+  };
+  const view = createPodFriendlyChallengesView({ root, discussions, api, members: [], live: () => true, createId: () => 'final_local_reply' });
+  view.pending(trigger); await settleView();
+  viewButton(root, content.title).click(); await settleView();
+  if (at !== 'open') {
+    const input = viewField(root, 'Reply'), form = input.form;
+    input.focus();
+    const type = () => { input.value = 'Keep this draft'; input.dispatchEvent({ type: 'input' }); input.setSelectionRange(4, 8); };
+    if (at !== 'late input') type();
+    if (at === 'live refresh' || at === 'late input') {
+      input.dispatchEvent({ type: 'compositionstart' });
+      count = 40; hooks.onRefresh(); await settleView();
+      assert.equal(document.activeElement, input);
+      assert.ok(!input.readOnly);
+      input.dispatchEvent({ type: 'compositionend' });
+      if (at === 'late input') { assert.ok(!input.readOnly && !form.hidden); type(); }
+      await new Promise(resolve => setTimeout(resolve, 0));
+      assert.equal(document.activeElement, input);
+      assert.deepEqual([input.selectionStart, input.selectionEnd], [4, 8]);
+    } else {
+      form.requestSubmit(); await settleView();
+      if (at === 'retry') {
+        hooks.onRefresh(); await settleView();
+        const retry = viewButton(root, 'Retry same request'); retry.focus(); retry.click(); await settleView();
+      }
+    }
+    if (at !== 'send' && at !== 'retry') {
+      assert.equal(input.value, 'Keep this draft'); assert.ok(input.isConnected && input.readOnly);
+      assert.equal(form.hidden, false); assert.equal(view.hasDrafts(), true);
+      form.requestSubmit(); await settleView();
+      const discard = viewButton(root, 'Discard reply draft'); discard.focus(); discard.click();
+    } else assert.equal(input.value, '');
+    assert.equal(form.hidden, true);
+    assert.equal(view.hasDrafts(), false);
+    assert.equal(document.activeElement.getAttribute('role'), 'status');
+    assert.match(document.activeElement.textContent, /40-reply limit/);
+  }
+  assert.equal(writes, ['send', 'retry', 'rejection'].includes(at) ? 1 : 0);
+  assert.match(root.textContent, /40-reply limit/);
+  assert.match(root.textContent, /Private reply 40/);
+  assert.equal(viewButton(root, 'Send reply'), undefined);
+  assert.equal(viewButton(root, 'Decline challenge').disabled, false);
+  assert.equal(viewButton(root, 'Refresh thread').disabled, false);
+  view.close();
+});
+
 test('private live refresh preserves the reply composer and reconnects a queued manual refresh', async () => {
   const { root, document } = viewFixture();
   const discussions = document.createElement('section'), trigger = document.createElement('button');
