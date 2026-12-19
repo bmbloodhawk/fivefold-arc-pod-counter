@@ -141,13 +141,16 @@ export class PodGroupService {
     return witnesses;
   }
 
-  async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester, discussions) {
+  async #confirmAuthors(witnesses, requester, { scope, member: viewer }, denyRequester, discussionPurpose) {
     const labels = new Map();
     try {
       // Reacquire after account and membership checks. Never reuse a captured
       // directory at delivery or for the last requester observation.
-      const foreign = discussions && [...witnesses].some(([owner, witness]) => owner !== requester && witness.identityId !== null);
-      const view = foreign ? await this.competitions.sharedIdentityView?.('bindings') : null;
+      const foreign = discussionPurpose && [...witnesses].some(([owner, witness]) => owner !== requester && witness.identityId !== null);
+      // One author needs just its binding and closure marker here. Keep
+      // the final shared observation of viewer, author and profile below.
+      const single = discussionPurpose === 'discussions' && witnesses.size === 1;
+      const view = foreign && !single ? await this.competitions.sharedIdentityView?.('bindings') : null;
       for (const [owner, witness] of witnesses) {
         const member = scope.members[witness.participantId];
         let label = unavailableAuthor;
@@ -163,7 +166,7 @@ export class PodGroupService {
     } finally {
       // A foreign lookup can outlast the viewer's membership observation. Check
       // the fixed viewer last, including on an empty page or a failed lookup.
-      const last = discussions && witnesses.size ? await this.competitions.sharedIdentityView?.('authors') : null;
+      const last = discussionPurpose && witnesses.size ? await this.competitions.sharedIdentityView?.('authors') : null;
       if (await this.#authorIdentity(requester, last) !== viewer.identityId) throw denyRequester();
       // The final viewer observation may also see a retired author. It may
       // suppress a captured label, never supply a new name or restore one.
@@ -254,7 +257,7 @@ export class PodGroupService {
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions),
+        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions ? purpose : null),
         controls.parentId, controls.liveBinding, purpose === 'discussions' ? confirmReader : undefined); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An

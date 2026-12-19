@@ -1911,7 +1911,8 @@ export class PodGroupRegistry {
     const authorKey = author(scope.ownerId), id = refKey(scope), part = bucketKey(id);
     return Object.freeze({ scope, placement, authorKey, id, part, discussions });
   }
-  async #admitMemberRow({ scope, placement, entry }, discussions = false) {
+  async #admitMemberRow({ scope, placement, entry }, discussionCount = 0) {
+    const discussions = discussionCount > 0;
     const enrollment = this.#memberEnrollment(scope, placement, discussions);
     if (discussions) {
       // Read both exact registrations here and again at delivery.
@@ -1926,7 +1927,12 @@ export class PodGroupRegistry {
     finally {
       // A Discussion registration can retire only through author or Pod
       // closure. Check both after the locator, even when its read failed.
-      if (discussions) await this.#discussionHeads(enrollment);
+      if (discussionCount === 1 && retained === true) {
+        // End a single admission with the Pod check, after the author.
+        // It also proves this row's bucket is still registered.
+        await this.#assertActiveHead(enrollment.authorKey, enrollment.part);
+        await this.#assertActiveHead(scope.podId, enrollment.part);
+      } else if (discussions) await this.#discussionHeads(enrollment);
       else await this.#confirmMemberEnrollment(enrollment);
     }
     if (typeof retained !== 'boolean') throw corrupt();
@@ -1994,7 +2000,7 @@ export class PodGroupRegistry {
   async prepareMemberDiscussions(requester, id, input = {}, preference) {
     if (!ownerId(requester)) throw invalid();
     const key = pod(id), options = captureGroupDiscussions(key, input); await this.#available(key);
-    let ready = [], nextCursor, opening;
+    let ready = [], nextCursor, opening, checkedPod = false;
     try {
       const page = await readMemberDiscussionPage(this.#point, key, options, preference); nextCursor = page.nextCursor;
       captureGroupDiscussions(key, { ...options, cursor: nextCursor });
@@ -2017,7 +2023,7 @@ export class PodGroupRegistry {
           // The bounded page captured this published body and exact placement.
           // Enroll it now. The finalizer checks current state before delivery.
           let admitted;
-          try { admitted = await this.#admitMemberRow(candidate, true); }
+          try { admitted = await this.#admitMemberRow(candidate, page.candidates.length); }
           catch (error) { if (error?.code !== 'GROUP_REGISTRY_CLOSED') throw error; }
           if (admitted) return admitted;
         }
@@ -2037,7 +2043,10 @@ export class PodGroupRegistry {
         });
         ready = confirmed.filter(Boolean);
       }
-    } finally { await this.#available(key); }
+      checkedPod = page.candidates.length === 1 && Boolean(ready[0]?.enrollment);
+    } finally {
+      if (!checkedPod) await this.#available(key);
+    }
     return this.#prepareMember(requester, key, 'discussions', ready, nextCursor, { collection: 'discussions', opening });
   }
   async prepareMemberComments(requester, id, parentId, input = {}) {

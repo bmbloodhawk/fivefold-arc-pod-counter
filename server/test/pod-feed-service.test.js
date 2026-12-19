@@ -211,10 +211,48 @@ test('Discussions bounds a foreign message open without reloading author or Pod 
   assert.equal(result.data.entries[0].author.label, 'Alice');
   const counts = prefix => paths.filter(path => path.startsWith(prefix)).length;
   assert.ok(counts('pod-group-registry-v1/') <= 20, 'duplicate registry reads');
-  assert.equal(counts('competitions/directory.json'), 3, 'only author checks need the shared directory');
-  assert.equal(counts('competitions/directory/accounts/'), 3);
-  assert.equal(counts('competitions/directory/closed/'), 3);
+  assert.equal(counts('competitions/directory.json'), 2, 'capture and final confirmation stay shared');
+  for (const field of ['accounts', 'closed']) {
+    const prefix = 'competitions/directory/' + field + '/';
+    assert.equal(counts(prefix + digest(f.accounts.carol) + '.json'), 3);
+    assert.equal(counts(prefix + digest(f.accounts.alice) + '.json'), 1);
+  }
   assert.ok(paths.length + f.store.pages.length <= 50, 'opening read budget');
+});
+
+for (const loss of ['closed', 'remapped', 'binding failure', 'closure failure'])
+test('Discussions keeps a single author check effective through delivery · ' + loss, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post();
+  const other = await f.competitions.identity(f.accounts.bob);
+  const read = f.store.read.bind(f.store);
+  const field = loss === 'closed' || loss === 'closure failure' ? 'closed' : 'accounts';
+  const path = 'competitions/directory/' + field + '/' + digest(f.accounts.alice) + '.json';
+  let checks = 0;
+  f.store.read = async target => {
+    if (target !== path) return read(target);
+    checks++;
+    if (loss.endsWith('failure')) throw new Error('PRIVATE_AUTHOR_CHECK');
+    // Only this observation changes. The final directory still names Alice.
+    return loss === 'closed' ? true : other;
+  };
+  const open = f.service.openDiscussions('carol', { podId, limit: 1 });
+  if (loss.endsWith('failure')) await assert.rejects(open, safeStatus(503));
+  else assert.equal((await open).data.entries[0].author.label, 'Pod member unavailable');
+  assert.equal(checks, 1);
+});
+
+test('Single Discussion checks Pod closure after the last admission author read', { timeout: 5000 }, async t => {
+  const f = await fixture(), podId = f.pod.id;
+  await f.post();
+  let heads = 0;
+  const held = holdOnce(f.store, 'read', path => path.includes('/author_') && path.endsWith('/head.json') && ++heads === 2, true);
+  t.after(() => { held.release(); held.restore(); });
+  const pending = f.registry.prepareMemberDiscussions(f.accounts.carol, podId, { limit: 1 });
+  await Promise.race([held.entered, pending.then(() => assert.fail('missing trailing author read'))]);
+  await f.registry.closePod(podId);
+  held.release();
+  await assert.rejects(pending, { code: 'GROUP_REGISTRY_CLOSED' });
 });
 
 for (const stage of [1, 2, 3]) for (const loss of ['closed', 'missing', 'binding failure', 'closure failure'])
@@ -411,9 +449,9 @@ for (const fail of [false, true]) test('Discussions checks the requester after f
   f.registry.finalizeMemberResponse = (...args) => { final = true; return finalize(...args); };
   f.store.read = async path => {
     const value = await read(path);
-    if (final && !changed && path === 'competitions/directory.json') {
+    if (final && !changed && path === 'competitions/directory/accounts/' + digest(f.accounts.alice) + '.json') {
       changed = true;
-      const dir = f.store.values.get(path);
+      const dir = f.store.values.get('competitions/directory.json');
       dir.closed[dir.identities[viewer].accountKey] = true;
       if (fail) throw new Error('PRIVATE_FOREIGN_LOOKUP');
     }
@@ -495,7 +533,7 @@ for (const loss of ['none', 'author', 'post', 'Pod', 'registration', 'viewer']) 
         if (path.endsWith('/locators/' + post.id + '.json')) locators++;
         if (path.includes('/buckets/')) buckets++;
         if (path.includes('/bodies/')) bodies++;
-        if (path === 'competitions/directory.json' && !started) {
+        if (path === 'competitions/directory/accounts/' + digest(f.accounts.alice) + '.json' && !started) {
           started = true;
           const captured = await read(path);
           entered.resolve(); await release.promise;
@@ -505,7 +543,7 @@ for (const loss of ['none', 'author', 'post', 'Pod', 'registration', 'viewer']) 
       return read(path);
     };
     const opening = f.service.openDiscussions('carol', { podId, limit: 1 });
-    await Promise.race([entered.promise, opening.then(() => assert.fail('missing final directory'))]);
+    await Promise.race([entered.promise, opening.then(() => assert.fail('missing author check'))]);
     await new Promise(resolve => setImmediate(resolve));
     assert.deepEqual({ authorHeads, locators, buckets, bodies }, { authorHeads: 1, locators: 0, buckets: 0, bodies: 0 });
     waiting = false;
@@ -540,7 +578,8 @@ for (const loss of ['root', 'author']) test(
     const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
     let delivery = false;
     f.registry.finalizeMemberResponse = (...args) => { delivery = true; return finalize(...args); };
-    const held = holdOnce(f.store, 'read', path => delivery && path === 'competitions/directory.json', true);
+    const check = live ? 'competitions/directory.json' : 'competitions/directory/accounts/' + digest(f.accounts.alice) + '.json';
+    const held = holdOnce(f.store, 'read', path => delivery && path === check, true);
     t.after(() => { held.release(); held.restore(); });
     const pending = live ? f.service.liveEntry('carol', f.accounts.carol, { podId, surface: 'discussions', id, kind })
       : f.service.openDiscussions('carol', { podId, limit: 1 });
@@ -632,7 +671,7 @@ for (const count of [1, 2]) test('Discussions brackets each registration phase f
   // before trailing heads. A last author check follows the page-wide pass.
   const together = sequence => sequence.map(phase => Array.from({ length: count }, () => phase).flat());
   assert.deepEqual(phases, [
-    pod, ...together([heads, buckets, heads]), ...(count > 1 ? together(retained) : []), pod,
+    pod, ...together([heads, buckets]), ...(count > 1 ? together([heads, ...retained]) : [['author head']]), pod,
     pod, ...together([count === 1 ? ['author head'] : heads, buckets, heads, ...retained]),
     ...(count > 1 ? [...each([['author head']]), pod] : []),
   ]);

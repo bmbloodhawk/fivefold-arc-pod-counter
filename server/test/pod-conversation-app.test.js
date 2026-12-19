@@ -88,7 +88,8 @@ test('Discussions reads only the needed directory ranges and still checks closur
   assert.deepEqual(leaves.map(call => {
     assert.equal(call.method, 'GET');
     return call.path;
-  }).sort(), ['accounts', 'closed'].flatMap(field => Array(3).fill('/staging/competitions/directory/' + field + '/' + viewer + '.json')));
+  }).sort(), ['accounts', 'closed'].flatMap(field => [viewer, viewer, viewer, accountDigest(f.alice)]
+    .map(key => '/staging/competitions/directory/' + field + '/' + key + '.json')).sort());
   assert.ok(calls.length <= 50, 'a foreign message must stay within the opening budget');
   assert.deepEqual(reads.map(call => {
     assert.equal(call.method, 'GET');
@@ -98,7 +99,7 @@ test('Discussions reads only the needed directory ranges and still checks closur
     assert.equal(query.get('orderBy'), '"$key"');
     assert.equal(query.get('startAt'), '"accounts"');
     return JSON.parse(query.get('endAt'));
-  }), ['identities', 'closed', 'identities']);
+  }), ['identities', 'identities']);
   assert.deepEqual(await f.competitionStore.read(directory), whole);
 
   // Even when a binding and its alias still exist, a closure wins.
@@ -106,7 +107,7 @@ test('Discussions reads only the needed directory ranges and still checks closur
   let observation = 0, retire;
   f.ledger.fetch = async (url, options) => {
     const target = new URL(url);
-    if (target.pathname === scoped && target.search && ++observation === 3) {
+    if (target.pathname === scoped && target.search && ++observation === 2) {
       if (retire === 'unavailable') return new Response('{}', { status: 503 });
       await f.competitionStore.update(directory, current => ({ ...current, closed: { [accountDigest(retire)]: true } }));
     }
