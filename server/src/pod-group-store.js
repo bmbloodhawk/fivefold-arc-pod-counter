@@ -494,13 +494,19 @@ export class PodGroupStore {
   async #observePost(podId, id, expectedKey, discussionPhase) {
     const captured = captureGroupId({ podId, id });
     if (!['post', 'message', 'meetup'].includes(captured.kind)) throw invalid();
-    const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
+    // A captured Discussion key already pins the publication check. Settle
+    // both reads before interpreting the locator, including on failure.
+    const locating = io(() => this.store.read(postLocatorPath(podId, id)));
+    const earlyProof = discussionPhase === 'final' && captured.kind !== 'post' && parsedKey(expectedKey)?.id === id
+      ? this.#legacyCertificate(podId, id, expectedKey) : null;
+    if (earlyProof) await Promise.allSettled([locating, earlyProof]);
+    const raw = await locating;
     if (raw === null) return null;
     const row = placement(raw, id);
     if (expectedKey !== undefined && row.key && row.key !== expectedKey) throw corrupt();
     if (captured.kind !== 'post') {
       const readState = () => io(() => this.store.read(bodyPath(podId, row.key).slice(0, -5) + '/state.json'));
-      const publication = this.#legacyCertificate(podId, id, row.key || expectedKey);
+      const publication = earlyProof ?? this.#legacyCertificate(podId, id, row.key || expectedKey);
       // Moderation can remove the body before closing the locator. On the
       // final observation read its state only after publication is settled.
       let status;
@@ -509,7 +515,15 @@ export class PodGroupStore {
       if (proof.status === 'rejected') throw proof.reason;
       const certificate = proof.value;
       if (certificate && (!row.key || row.key !== certificate.key)) throw corrupt();
-      if (row.state === 'erased') return certificate ? { removed: true } : null;
+      const removed = async () => {
+        // The first reply or an explicit removal can certify the thread
+        // while the locator is in flight. Erasure alone proves nothing.
+        if (certificate) return { removed: true };
+        if (!earlyProof || !await this.#legacyCertificate(podId, id, expectedKey)) return null;
+        if (!row.key) throw corrupt();
+        return { removed: true };
+      };
+      if (row.state === 'erased') return removed();
       if (stateRead.status === 'rejected') throw stateRead.reason;
       const state = stateRead.value;
       if (!['published', 'staged', 'erased'].includes(state) && state !== null) throw corrupt();
@@ -517,7 +531,7 @@ export class PodGroupStore {
       if (afterRaw === null) throw corrupt();
       const after = placement(afterRaw, id); if (after.key !== row.key) throw corrupt();
       if (discussionPhase === 'final' && state === 'erased' && after.state === 'open') throw unavailable();
-      return after.state === 'erased' ? certificate ? { removed: true } : null : state === 'published' ? { removed: false } : null;
+      return after.state === 'erased' ? removed() : state === 'published' ? { removed: false } : null;
     }
     return row.published ? { removed: row.state === 'erased' } : null;
   }

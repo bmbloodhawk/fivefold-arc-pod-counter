@@ -322,6 +322,77 @@ test(`legacy observation overlaps metadata but waits for ${held} and the last lo
   assert.deepEqual([...started], ['certificate']);
 });
 
+for (const kind of ['message', 'meetup']) for (const erasedAt of ['first locator', 'last locator'])
+test('final Discussion check keeps the first reply when a ' + kind + ' is erased at the ' + erasedAt, { timeout: 10000 }, async t => {
+  const f = await native(t), root = scope(kind, 'slow_locator_root');
+  const content = kind === 'message' ? { text: 'Original' } : { title: 'Original', startsAt: 100000,
+    timeZone: 'UTC', place: { kind: 'remote', label: 'Online' }, status: 'scheduled' };
+  await f.left.stage(root, content);
+  const { id } = await f.left.publish(root, 1);
+  const { key } = await f.left.resolveRemoval(root, id);
+  const read = f.leftStore.read.bind(f.leftStore), release = deferred(), checked = deferred(), held = deferred();
+  let locations = 0, proofs = 0, states = 0;
+  f.leftStore.read = async path => {
+    if (path === locator(root) && ++locations === 1) {
+      const snapshot = erasedAt === 'last locator' && await read(path);
+      held.resolve();
+      await release.promise;
+      return snapshot || read(path);
+    }
+    if (path.endsWith('/parent.json') && ++proofs === 1) {
+      const saved = await read(path);
+      checked.resolve(saved);
+      return saved;
+    }
+    if (path.endsWith('/state.json')) states++;
+    return read(path);
+  };
+  const opening = f.left.observeDiscussionCandidate(root.podId, id, key, 'final');
+  try {
+    assert.equal(proofs, 1, 'start publication check with the locator');
+    assert.equal(await checked.promise, null);
+    await held.promise;
+    assert.equal(states, 0, 'do not read state while the locator is pending');
+    const reply = scope('comment', 'first_slow_reply', { parentId: id, ownerId: 'acct_bob' });
+    await f.right.stage(reply, { text: 'Independent reply' });
+    await f.right.publish(reply, 1);
+    await f.right.erase(root);
+  } finally { release.resolve(); await opening; }
+  assert.deepEqual(await opening, { removed: true });
+  assert.equal(proofs, 2);
+  assert.equal(locations, erasedAt === 'first locator' ? 1 : 2);
+  assert.equal(states, erasedAt === 'first locator' ? 0 : 1);
+  const thread = await f.right.commentCandidates(root.podId, id);
+  assert.equal(thread.parentRemoved, true);
+  assert.equal(thread.candidates[0].entry.content.text, 'Independent reply');
+});
+
+test('final Discussion check does not invent a thread for an erased message without a publication certificate', async () => {
+  const f = await fixture(), root = scope('message'), { id } = await f.publish(root);
+  const { key } = await f.point.resolveRemoval(root, id);
+  await f.point.erase(root);
+  f.store.reads.length = 0;
+  assert.equal(await f.point.observeDiscussionCandidate(root.podId, id, key, 'final'), null);
+  assert.equal(f.store.reads.filter(path => path.endsWith('/parent.json')).length, 2);
+  assert.equal(f.store.reads.some(path => path.endsWith('/state.json')), false);
+});
+
+test('final Discussion locator failure takes precedence and drains a late proof error', async () => {
+  const f = await fixture(), root = scope('message'), { id } = await f.publish(root);
+  const { key } = await f.point.resolveRemoval(root, id);
+  const failure = await f.point.observePost(root.podId, 'invalid').catch(error => error);
+  const paths = [];
+  f.store.read = async path => {
+    paths.push(path);
+    if (path === locator(root)) throw failure;
+    await new Promise(resolve => setImmediate(resolve));
+    throw new Error('private certificate failure');
+  };
+  await assert.rejects(f.point.observeDiscussionCandidate(root.podId, id, key, 'final'), error => error === failure);
+  assert.equal(paths.length, 2);
+  assert.ok(paths[1].endsWith('/parent.json'));
+});
+
 for (const first of ['certificate', 'state']) test('legacy observation consumes both failures when ' + first + ' fails first', async () => {
   const f = await fixture(), root = scope('message'), { id } = await f.publish(root);
   const certificateError = await f.point.observePost(root.podId, 'invalid').catch(error => error);
