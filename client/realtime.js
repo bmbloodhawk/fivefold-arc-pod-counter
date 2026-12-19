@@ -181,27 +181,32 @@ export class RealtimeAdapter extends EventTarget {
     const epoch = this.sessionEpoch;
     const connectionId = this.connectionId;
     const identifiedLife = counter === 'life' && Boolean(operationId);
+    const lifeEpoch = identifiedLife ? this.snapshot.lifeEpoch : undefined;
     if (identifiedLife) this.pendingLife = { epoch, connectionId, operationId };
     try {
       const body = { counter, delta, ...(commanderSourceId ? { commanderSourceId } : {}), ...(operationId ? { operationId } : {}) };
+      if (lifeEpoch) body.lifeEpoch = lifeEpoch;
       // A life tap may still be in flight when the page unloads. Keep the
       // original operation ID and connection, with no replay on the new page.
-      const request = { method: 'POST', authenticated: true, body, keepalive: identifiedLife };
+      const request = { method: 'POST', authenticated: true, body, keepalive: Boolean(lifeEpoch) };
       let result;
       try { result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, request); }
       catch (error) {
         if (!this.#isCurrentSession(epoch)) return { ignored: true };
+        if (lifeEpoch && lifeEpoch !== this.snapshot?.lifeEpoch) return { ignored: true };
         if (!operationId || error.status || this.connectionId !== connectionId) throw error;
         result = await this.#request(`/api/rooms/${this.roomCode}/adjust`, request);
       }
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
-      if (identifiedLife && (result?.snapshot?.code !== this.roomCode || !Number.isSafeInteger(result.snapshot.version))) {
+      if (lifeEpoch && lifeEpoch !== this.snapshot?.lifeEpoch) return { ignored: true };
+      if (identifiedLife && (result?.snapshot?.code !== this.roomCode || !Number.isSafeInteger(result.snapshot.version)
+        || (lifeEpoch && result.snapshot.lifeEpoch !== lifeEpoch))) {
         throw new Error('Could not confirm the life change.');
       }
       this.#acceptSnapshot(result.snapshot, epoch); return result;
     } catch (error) {
       if (!this.#isCurrentSession(epoch)) return { ignored: true };
-      if (error.status === 409 && ['GAME_NOT_PLAYING', 'FINISH_PENDING'].includes(error.code) && error.payload?.snapshot) {
+      if (error.status === 409 && ['GAME_NOT_PLAYING', 'FINISH_PENDING', 'LIFE_GAME_CHANGED'].includes(error.code) && error.payload?.snapshot) {
         this.#acceptSnapshot(error.payload.snapshot, epoch);
         return { locked: true };
       }

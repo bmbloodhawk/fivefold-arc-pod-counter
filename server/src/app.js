@@ -177,6 +177,9 @@ function roomProtocolVersion(value) {
 }
 
 function encodedHash(hash) { return Buffer.from(hash).toString("base64url"); }
+// Public game discriminator for delayed taps. It grants no seat authority
+// and stays stable when turn timers shift or a saved room is restored.
+function lifeEpoch(room) { return encodedHash(tokenHash("life:" + room.gameId)).slice(0, 16); }
 function decodedHash(hash) { return Buffer.from(String(hash), "base64url"); }
 
 function json(res, status, body, extraHeaders = {}) {
@@ -817,6 +820,7 @@ export class RoomService {
     return {
       code: room.code,
       version: room.version,
+      lifeEpoch: lifeEpoch(room),
       protocolVersion: room.protocolVersion,
       hostSeatId: room.hostSeatId,
       config: { ...room.config },
@@ -1404,6 +1408,11 @@ export class RoomService {
   adjustOwnSeat(code, connectionId, input = {}) {
     const room = this.room(code); this.requireNoPendingFinish(room);
     const { seat } = this.requireOwner(room, connectionId);
+    if (input.lifeEpoch !== undefined && input.lifeEpoch !== lifeEpoch(room)) {
+      throw Object.assign(new Error("The table has moved to another game."), {
+        status: 409, code: "LIFE_GAME_CHANGED", snapshot: this.snapshot(room),
+      });
+    }
     if (["complete", "intermission"].includes(room.lifecycle?.status)) throw Object.assign(new Error("Counters are locked while this game is complete or being set up"), { status: 409, code: "GAME_NOT_PLAYING", snapshot: this.snapshot(room) });
     const operationId = input.operationId;
     if (operationId !== undefined && (typeof operationId !== "string" || operationId.length < 16 || operationId.length > 128)) {

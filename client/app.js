@@ -1,4 +1,4 @@
-import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=98';
+import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
 import { LifeAdjustmentBatcher } from './life-adjustment-batcher.js?v=75';
@@ -758,7 +758,9 @@ async function reconcileTableWriteError(error) {
 }
 const lifeBatcher = new LifeAdjustmentBatcher({ delayMs: 300, send: async ({ delta, operationId }) => {
   const epoch = transport.sessionEpoch, roomCode = transport.roomCode, ownerPlayerId = state?.ownerPlayerId;
-  const currentTable = () => epoch === transport.sessionEpoch && roomCode === transport.roomCode && ownerPlayerId === state?.ownerPlayerId;
+  const lifeEpoch = transport.snapshot?.lifeEpoch;
+  const currentTable = () => epoch === transport.sessionEpoch && roomCode === transport.roomCode
+    && ownerPlayerId === state?.ownerPlayerId && lifeEpoch === transport.snapshot?.lifeEpoch;
   const discardPending = () => { lifeBatcher.clear(); optimisticLifeDelta = 0; };
   // The transport applies its snapshot before resolving. Remove this just-sent
   // amount first so the authoritative response cannot be visually double-counted.
@@ -4465,8 +4467,11 @@ dom.commanderDamageDetails.addEventListener('click', () => { const player = acti
 $('#quickFeedbackForm').addEventListener('submit', async event => { event.preventDefault(); const response = event.submitter?.value; const until = Date.now() + (response === 'skip' ? 30 : 7) * 24 * 60 * 60 * 1000; localStorage.setItem('fivefold-arc:quick-feedback-until', String(until)); if (response !== 'skip') await transport.recordQuickFeedback({ response }); $('#quickFeedbackDialog').close(); });
 dom.viewCelebrationButton.addEventListener('click', () => { shownVictoryKey = null; dom.gameMenu.hidden = true; renderVictory(); });
 transport.addEventListener('status', event => { renderConnection(event.detail); renderMutationAvailability(); if (dom.nextGameConfirmDialog.open) renderNextGameConfirmation(); });
+let observedLifeEpoch;
 transport.addEventListener('state', event => {
-  if (!countersLocked(event.detail?.lifecycle, event.detail?.pendingFinish)) return;
+  const changedGame = observedLifeEpoch !== event.detail?.lifeEpoch;
+  observedLifeEpoch = event.detail?.lifeEpoch;
+  if (!changedGame && !countersLocked(event.detail?.lifecycle, event.detail?.pendingFinish)) return;
   lifeBatcher.clear();
   optimisticLifeDelta = 0;
 });

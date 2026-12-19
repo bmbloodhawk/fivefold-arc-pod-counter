@@ -192,6 +192,34 @@ for (const method of ['POST','PATCH']) {
 const lifeChange = { counter: 'life', delta: -2, operationId: 'first_life_change_0001' };
 const finalTap = { afterOperationId: lifeChange.operationId, delta: 1, operationId: 'last_life_change_0002' };
 
+test('life taps stay with the game they came from after reset and a fresh start', async t => {
+  const f = await fixture(t);
+  const { code, host, guest } = await f.room();
+  const room = f.service.room(code);
+  const previous = f.service.snapshot(room).lifeEpoch;
+  assert.match(previous, /^[A-Za-z0-9_-]{16}$/);
+  assert.notEqual(previous, room.gameId);
+  const change = { ...lifeChange, lifeEpoch: previous };
+  assert.equal((await f.call(code, 'adjust', host, change)).status, 200);
+  assert.equal(f.service.snapshot(room).lifeEpoch, previous, 'ordinary play preserves the game');
+  const late = { ...change, operationId: 'delayed_tap_from_old_game' };
+  f.service.resetRoom(code, host, { baseVersion: room.version });
+  assert.equal((await f.call(code, 'adjust', guest, late)).status, 409);
+  f.service.startGame(code, host, { baseVersion: room.version });
+  const current = f.service.snapshot(room).lifeEpoch, version = room.version;
+  assert.notEqual(current, previous);
+  for (const [owner, body] of [[guest, late], [host, change]]) {
+    const rejected = await f.call(code, 'adjust', owner, body);
+    assert.equal(rejected.status, 409);
+    assert.equal(rejected.data.error.code, 'LIFE_GAME_CHANGED');
+    assert.equal(rejected.data.snapshot.lifeEpoch, current);
+    assert.equal(room.version, version);
+  }
+  assert.deepEqual(room.seats.slice(0, 2).map(seat => seat.counters.life), [40, 40]);
+  assert.equal((await f.call(code, 'adjust', guest, { ...late, lifeEpoch: current })).status, 200);
+  assert.equal(room.seats[1].counters.life, 38);
+});
+
 test('a final life tap waits for the original save and can follow it only once on its own seat', { timeout: 10000 }, async t => {
   const blocked = gate(), entered = gate();
   let path;

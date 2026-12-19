@@ -231,7 +231,7 @@ test('a delayed manual refresh returns the newer snapshot already received over 
 test('only identified life adjustments can finish across navigation, including the same-request retry', async t => {
   const { RealtimeAdapter } = await import('./realtime.js');
   const adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
-  const snapshot = { code: 'POD123', version: 7 };
+  const snapshot = { code: 'POD123', version: 7, lifeEpoch: 'current-game' };
   Object.assign(adapter, { localMode: false, status: 'connected', connectionId: 'current-owner', roomCode: snapshot.code, snapshot });
   const requests = [];
   t.mock.method(globalThis, 'fetch', async (url, options) => {
@@ -246,7 +246,7 @@ test('only identified life adjustments can finish across navigation, including t
   assert.equal(requests[0].keepalive, true);
   assert.equal(requests[0].path, '/api/rooms/POD123/adjust');
   assert.equal(requests[0].headers['X-Connection-Id'], 'current-owner');
-  assert.deepEqual(JSON.parse(requests[0].body), change);
+  assert.deepEqual(JSON.parse(requests[0].body), { ...change, lifeEpoch: snapshot.lifeEpoch });
   await adapter.adjust({ counter: 'life', delta: 1 });
   await adapter.adjust({ counter: 'poison', delta: 1, operationId: 'different-operation' });
   await adapter.recordClientDiagnostic({ kind: 'visibility_changed' });
@@ -314,6 +314,24 @@ for (const reason of ['same seat', 'connection changed', 'new session', 'disconn
     adapter.clearSession();
   });
 }
+
+test('a tap from the previous game adopts the new snapshot without sending another adjustment', async t => {
+  const { RealtimeAdapter } = await import('./realtime.js');
+  const adapter = new RealtimeAdapter({ apiBase: 'https://pod.test' });
+  const snapshot = { code: 'POD123', version: 7, lifeEpoch: 'game-one' };
+  Object.assign(adapter, { localMode: false, status: 'connected', connectionId: 'host', roomCode: snapshot.code, snapshot });
+  const next = { ...snapshot, version: 9, lifeEpoch: 'game-two' };
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push(JSON.parse(options.body));
+    return { ok: false, status: 409, json: async () => ({ error: { code: 'LIFE_GAME_CHANGED' }, snapshot: next }) };
+  });
+  const tap = { counter: 'life', delta: -1, operationId: 'old-life-operation' };
+  assert.deepEqual(await adapter.adjust(tap), { locked: true });
+  assert.deepEqual(calls, [{ ...tap, lifeEpoch: 'game-one' }]);
+  assert.equal(adapter.snapshot, next);
+  adapter.clearSession();
+});
 
 test('a locked post-game adjustment adopts confirmed state without interrupting the stream', async () => {
   const originals = Object.fromEntries(['fetch', 'EventSource', 'document', 'localStorage'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));

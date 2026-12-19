@@ -40,6 +40,30 @@ test('shared life sends one net adjustment for a rapid correction burst', () => 
   assert.match(app, /if \(result\.ignored \|\| result\.local \|\| result\.locked\) \{ discardPending\(\); if \(result\.locked\) confirmLifeChange\(ownerPlayerId\); return result; \}/);
 });
 
+test('a suspended table drops queued taps when it resumes in another game', async () => {
+  const { LifeAdjustmentBatcher } = await import('./life-adjustment-batcher.js');
+  const events = new Map(), sent = [], first = Promise.withResolvers();
+  const lifeBatcher = new LifeAdjustmentBatcher({ operationId: () => 'test-life-operation',
+    send: change => { sent.push(change.delta); return first.promise; } });
+  const context = { transport: { addEventListener: (name, callback) => events.set(name, callback) },
+    lifeBatcher, optimisticLifeDelta: 0, countersLocked: () => false };
+  const start = app.indexOf('let observedLifeEpoch');
+  const source = app.slice(start, app.indexOf("transport.addEventListener('state', event => { if (event.detail?.seats", start));
+  runInNewContext(source, context);
+  const game = lifeEpoch => events.get('state')({ detail: { lifeEpoch } });
+  game('first');
+  lifeBatcher.add(-3); const saving = lifeBatcher.flush();
+  lifeBatcher.add(1); context.optimisticLifeDelta = 1;
+  game('first');
+  assert.equal(lifeBatcher.delta, 1);
+  const suspended = lifeBatcher.flush();
+  game('second');
+  assert.equal(context.optimisticLifeDelta, 0);
+  first.resolve({ saved: true });
+  await Promise.all([saving, suspended]);
+  assert.deepEqual(sent, [-3]);
+});
+
 test('table navigation sends pending life before teardown and keeps normal background and return behavior', () => {
   const source = app.slice(app.indexOf('let tablePageDeparting = false;'), app.indexOf("window.addEventListener('error', event => recordClientDiagnostic"));
   const events = new Map(), log = [];
