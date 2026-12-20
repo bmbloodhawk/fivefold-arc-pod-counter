@@ -610,7 +610,7 @@ export function createCompetitionHub(adapter) {
       <div id="podConversationSurface" class="pod-discussion-surface" data-surface="${selected}"></div></section>`, returnToPod);
     const root = content.querySelector('#podConversationSurface');
     const navigation = navigationEpoch, stamp = viewStamp;
-    let retired = false, disposed = false, mounted;
+    let retired = false, disposed = false, mounted, draftPaused = false;
     const isScreenCurrent = () => navigation === navigationEpoch && stamp === viewStamp && dialog.open;
     const dispose = () => {
       retired = true;
@@ -624,12 +624,21 @@ export function createCompetitionHub(adapter) {
       }
     };
     const owner = { close: dispose, back: returnToPod, isScreenCurrent, surface: selected,
+      pauseDraft() {
+        if (selected !== 'discussions' || venueSource || !mounted?.pauseDraft?.(() => {
+          draftPaused = false;
+          if (current()) heading.textContent = pod.name;
+        })) return false;
+        draftPaused = true;
+        heading.textContent = 'Discussions'; message('');
+        return true;
+      },
       hasPrivateChallenge: () => mounted?.hasPrivateChallenge?.() === true,
       hasComePlay: () => mounted?.hasComePlay?.() === true, canClose: () => mounted?.canClose?.() !== false,
       hasDrafts: () => Boolean(mounted?.hasDrafts?.()), focusDraft: () => mounted?.focusDraft?.(),
       handleBack: () => current() && mounted?.blocksBack?.() === true };
     const current = () => !retired && conversation === owner && isScreenCurrent() && (!venueSource || venueSource.isCurrent())
-      && (!document.hidden || owner.hasPrivateChallenge() || owner.hasComePlay())
+      && (!document.hidden || draftPaused || owner.hasPrivateChallenge() || owner.hasComePlay())
       && content.querySelector('#podConversationSurface') === root;
     const onBack = () => { if (current()) void run(returnToPod); };
     const onUnavailable = () => {
@@ -1452,7 +1461,8 @@ export function createCompetitionHub(adapter) {
     if(!document.hidden)return;
     retireReportScreen();
     // Brief app switches keep private code inputs, drafts and the same pending attempt.
-    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'public-review', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface) && conversation?.hasPrivateChallenge?.() !== true && conversation?.hasComePlay?.() !== true) retireConversation();
+    if (!['private-challenges', 'nearby', 'nearby-publication', 'public-introduction', 'come-play', 'come-play-browse', 'public-review', 'playing-now', 'introduction-report', 'come-play-report', 'nearby-player-report', 'nearby-pod-report', 'external-attendance'].includes(conversation?.surface)
+      && !conversation?.hasPrivateChallenge?.() && !conversation?.hasComePlay?.() && !conversation?.pauseDraft?.()) retireConversation();
     viewerRequestController?.abort(); viewerRequestController = null;
     stopInviteScanner();const panel=content.querySelector('#podInviteScanPanel');if(panel)panel.hidden=true;
   });

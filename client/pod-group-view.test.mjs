@@ -1073,6 +1073,115 @@ for (const mode of ['reply', 'edit', 'outside viewport']) test('Live reply prese
   mounted.close();
 });
 
+function switchDiscussionApp(f, mounted, hidden, restored) {
+  f.document.hidden = hidden;
+  f.document.visibilityState = hidden ? 'hidden' : 'visible';
+  if (hidden) assert.equal(mounted.pauseDraft(restored), true);
+  f.document.dispatchEvent({ type: 'visibilitychange' });
+}
+
+test('Discussions app switch protects the draft and cursor until a fresh read, including a switch during open', async () => {
+  const opening = deferredView(), check = deferredView(), f = viewFixture([], { opened: opening.promise });
+  const streams = []; let restored = 0;
+  f.handle.subscribe = () => { const stream = { close() { this.closed = true; } }; streams.push(stream); return stream; };
+  f.behavior.history = () => check.promise;
+  const mounted = f.mount({ discussions: true });
+  viewButton(f.root, 'Share a post').click();
+  const input = viewField(f.root, 'Post'); input.value = 'one two three'; input.setSelectionRange(4, 7);
+  input.dispatchEvent({ type: 'compositionstart' }); f.root.scrollTop = 45;
+  switchDiscussionApp(f, mounted, true, () => restored++);
+  assert.equal(viewField(f.root, 'Post'), undefined); assert.equal(f.calls.history.length, 0);
+  assert.equal(f.document.activeElement, f.document.body); input.form.requestSubmit();
+  opening.resolve(viewDTO([viewEntry('a', 'PRIVATE')])); await mounted.ready;
+  assert.equal(f.root.textContent.includes('PRIVATE'), false); assert.equal(streams.length, 0);
+  switchDiscussionApp(f, mounted, false); await settleView();
+  assert.deepEqual(f.calls.history, [[{ limit: 1 }]]);
+  assert.equal(viewField(f.root, 'Post'), undefined); assert.equal(restored, 0);
+  check.resolve(viewDTO([viewEntry('a', 'PRIVATE')])); await settleView();
+  assert.equal(restored, 1); assert.equal(viewField(f.root, 'Post'), input);
+  assert.equal(f.document.activeElement, input); assert.equal(input.value, 'one two three');
+  assert.deepEqual([input.selectionStart, input.selectionEnd, f.root.scrollTop], [4, 7, 45]);
+  input.form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 0);
+  input.dispatchEvent({ type: 'compositionend' });
+  switchDiscussionApp(f, mounted, true); assert.equal(streams.length, 1); assert.equal(streams[0].closed, true);
+  input.form.requestSubmit(); assert.equal(f.calls.create.length, 0);
+  switchDiscussionApp(f, mounted, false); await settleView();
+  assert.equal(streams.length, 2); assert.equal(f.calls.create.length, 0);
+  input.form.requestSubmit(); await settleView(); assert.equal(f.calls.create.length, 1);
+  assert.equal(f.calls.create[0][0].content.text, 'one two three');
+  mounted.close(); assert.equal(input.value, '');
+});
+
+test('Discussions preserves a reply and its parent through an offline return and a second app switch', async () => {
+  const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView();
+  f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });
+  const mounted = f.mount({ discussions: true }); await mounted.ready; viewButton(f.root, 'Replies').click(); await settleView();
+  const input = viewField(f.root, 'Reply'); input.value = 'Draft reply'; input.focus(); input.setSelectionRange(3, 3);
+  const blur = input.blur.bind(input);
+  let finished = false;
+  input.dispatchEvent({ type: 'compositionstart' });
+  input.blur = () => {
+    if (input.isConnected) { input.dispatchEvent({ type: 'compositionend' }); finished = true; }
+    blur();
+  };
+  f.behavior.history = () => held.promise;
+  switchDiscussionApp(f, mounted, true); switchDiscussionApp(f, mounted, false); await settleView();
+  assert.ok(finished);
+  switchDiscussionApp(f, mounted, true);
+  f.behavior.history = async () => { throw new Error('offline'); };
+  switchDiscussionApp(f, mounted, false); await settleView();
+  held.resolve(viewDTO([parent])); await settleView();
+  assert.equal(viewField(f.root, 'Reply'), undefined); assert.equal(f.root.textContent.includes('Root'), false);
+  const middle = viewEntry('b', 'While away'), newest = viewEntry('c', 'Newest');
+  f.behavior.history = () => viewDTO([newest], 'more');
+  input.getBoundingClientRect = () => ({ top: 120 - f.root.scrollTop, bottom: 170 - f.root.scrollTop });
+  viewButton(f.root, 'Try again').click(); await settleView();
+  assert.equal(viewField(f.root, 'Reply'), input); assert.equal(input.value, 'Draft reply'); assert.equal(input.selectionStart, 3);
+  assert.equal(input.getBoundingClientRect().top, 0);
+  assert.match(f.root.textContent, /Live updates may be missing/);
+  assert.match(f.root.textContent, /Refresh replies to check/);
+  assert.equal(f.calls.retry.length, 0); assert.equal(f.calls.history.length, 3);
+  f.behavior.history = () => viewDTO([newest, middle, parent]);
+  viewButton(f.root, 'Refresh').click(); await settleView();
+  assert.match(f.root.textContent, /While away/); assert.ok(f.root.contains(input)); assert.equal(input.value, 'Draft reply');
+  assert.equal(input.closest('article').dataset.entryId, parent.id);
+  mounted.close();
+});
+
+test('Discussions returning from a switch never resends an uncertain post', async () => {
+  const f = viewFixture(), write = deferredView();
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  viewButton(f.root, 'Share a post').click();
+  const input = viewField(f.root, 'Post'); input.value = 'One attempt';
+  f.behavior.create = () => write.promise;
+  input.form.requestSubmit(); await settleView();
+  switchDiscussionApp(f, mounted, true);
+  write.reject({ code: 'POD_GROUP_UNKNOWN' }); await settleView();
+  switchDiscussionApp(f, mounted, false); await settleView();
+  assert.equal(f.calls.create.length, 1); assert.equal(f.calls.retry.length, 0);
+  assert.equal(viewField(f.root, 'Post'), input); assert.equal(input.value, 'One attempt');
+  assert.equal(viewButton(f.root, 'Retry same request').hidden, false);
+  mounted.close();
+});
+
+for (const cause of ['account', 'pagehide', 'access denied', 'navigation']) test('Discussions discards hidden draft on ' + cause, async () => {
+  const f = viewFixture(), check = deferredView(); let restored = 0;
+  const mounted = f.mount({ discussions: true }); await mounted.ready;
+  assert.equal(mounted.pauseDraft(), false);
+  viewButton(f.root, 'Share a post').click();
+  const input = viewField(f.root, 'Post'); input.value = 'Private';
+  f.behavior.history = () => check.promise;
+  switchDiscussionApp(f, mounted, true, () => restored++); switchDiscussionApp(f, mounted, false); await settleView();
+  if (cause === 'account') f.setCurrent(false);
+  if (cause === 'pagehide') f.document.defaultView.dispatchEvent({ type: 'pagehide' });
+  if (cause === 'navigation') mounted.close();
+  if (cause === 'access denied') { f.setCurrent(false); check.reject({ code: 'COMPETITION_ACCESS' }); }
+  else check.resolve(viewDTO([]));
+  await settleView();
+  assert.equal(restored, 0); assert.equal(input.value, ''); assert.equal(f.root.textContent, '');
+  assert.equal(f.calls.close, 1); assert.equal(f.calls.create.length, 0);
+});
+
 test('Discussions latest history settlement keeps a reply draft that became protected while the read waited', async () => {
   const parent = viewEntry('a', 'Root'), f = viewFixture([parent]), held = deferredView();
   f.handle.comments = async parentId => ({ ...viewDTO([]), data: { podId: 'pod_view', parentId, parentRemoved: false, entries: [], nextCursor: null } });

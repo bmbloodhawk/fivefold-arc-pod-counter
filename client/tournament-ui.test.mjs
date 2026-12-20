@@ -7,7 +7,7 @@ import { finishedTableTransition, finishingChoices, parseCompetitionFragment, to
 import { createTournamentRefresh } from './tournament-refresh.mjs';
 import * as spectator from './tournament-spectator.mjs';
 import { mountPodGroupView } from './pod-group-view.mjs';
-import { createPodGroupRequest } from './pod-group-request.mjs';
+import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
 
 const source = (await readFile(new URL('./competition-ui.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 function extract(from, to) {
@@ -912,12 +912,62 @@ function conversationDOM(root, document) {
     addEventListener(type, listener) { if (!this.listeners.has(type)) this.listeners.set(type, new Set()); this.listeners.get(type).add(listener); }
     click() { if (!this.disabled && !this.hidden) for (const listener of this.listeners.get('click') ?? []) listener({ currentTarget: this }); }
     focus() { document.activeElement = this; }
+    scrollIntoView() {}
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
   }
   document.createElement = tag => new Node(tag);
   root.ownerDocument = document; root.children = []; root.append = Node.prototype.append;
   const descendants = node => (node.children ?? []).flatMap(child => [child, ...descendants(child)]);
   return { descendants: () => descendants(root) };
 }
+
+for (const outcome of ['allowed', 'revoked', 'signed out', 'no draft']) test('Pod hub restores a private draft only after authorization · ' + outcome, async t => {
+  let f, tree, mounted, respond;
+  const calls = [], success = { targetAccountId: 'acct_alice', data: { podId: 'pod_conversation', entries: [], nextCursor: null } };
+  const client = createPodDiscussionsRequest({
+    getAccountAccess: () => f.lease, isAccountAccessCurrent: lease => lease === f.lease,
+    getAccountToken: async () => 'fixture', fetchImpl: async (url, options) => {
+      calls.push({ url, options });
+      if (url.endsWith('/open')) return Response.json(success);
+      if (url.endsWith('/history')) return new Promise(resolve => { respond = resolve; });
+      throw new Error('Unexpected write');
+    },
+  });
+  t.after(() => mounted?.close());
+  f = await conversationHub({ flag: true, feedFlag: true, mount() {}, feedMount() {}, discussionsMount(args) {
+    tree = conversationDOM(args.root, f.document);
+    const handle = client.open(args.podId, { limit: 1, firstReadable: true });
+    mounted = mountPodGroupView({ ...args, handle: { ...handle, subscribe: undefined }, discussions: true });
+    return mounted;
+  } });
+  const title = f.elements.get('#competitionTitle');
+  f.content.querySelector('#podConversation').click(); await f.settle(); await mounted.ready;
+  tree.descendants().find(el => el.tagName === 'BUTTON' && el.textContent === 'Share a post').click();
+  const editor = () => tree.descendants().find(el => el.tagName === 'TEXTAREA');
+  const input = editor();
+  if (outcome !== 'no draft') input.value = 'Unsent only';
+  input.setSelectionRange(2, 4);
+  f.hidden(true); assert.equal(editor(), undefined);
+  if (outcome === 'no draft') {
+    assert.equal(title.textContent, 'Conversation closed'); assert.equal(calls.length, 1); return;
+  }
+  assert.equal(title.textContent, 'Discussions');
+  f.hidden(false); await f.settle();
+  assert.equal(editor(), undefined); assert.equal(calls.length, 2);
+  assert.equal(calls[1].url, '/api/competitions/pods/pod_conversation/discussions/history');
+  assert.equal(calls[1].options.cache, 'no-store');
+  assert.deepEqual(JSON.parse(calls[1].options.body), { targetAccountId: 'acct_alice', limit: 1 });
+  if (outcome === 'signed out') f.hub.authChanged(false);
+  respond(outcome === 'revoked' ? Response.json({ error: { code: 'COMPETITION_ACCESS', message: 'Denied' } }, { status: 403 }) : Response.json(success));
+  await f.settle();
+  assert.equal(calls.length, 2);
+  if (outcome === 'allowed') {
+    assert.equal(title.textContent, 'Friday Pod'); assert.equal(editor(), input); assert.equal(input.value, 'Unsent only');
+    assert.equal(f.document.activeElement, input); assert.deepEqual([input.selectionStart, input.selectionEnd], [2, 4]);
+    f.pagehide();
+  }
+  assert.equal(editor(), undefined); assert.equal(input.value, '');
+});
 
 test('actual Pod hub callback mounts the real message view with the captured client and returns through header Back', async t => {
   let f, rendered, handle, tree; const requests = [];

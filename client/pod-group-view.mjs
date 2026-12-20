@@ -1,4 +1,4 @@
-import { watchOlderBoundary, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=4';
+import { watchOlderBoundary, HISTORY_OPEN_SIZE, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=4';
 import { createPodReplies } from './pod-replies-view.mjs?v=5';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
@@ -118,7 +118,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   const editor = node('div', undefined, 'pod-group-editor');
   const historyEnd = node('p', discussions ? 'You reached the beginning of these discussions.' : 'You reached the beginning of this conversation.'); historyEnd.tabIndex = -1;
   const forms = new Set(), rowControls = [];
-  let owner;
+  let owner, paused;
   function release(callback) {
     try { callback(); } catch { /* A failed host teardown cannot keep private UI alive. */ }
   }
@@ -126,6 +126,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (closed) return;
     closed = true; selectedReply = selectedInvitation = undefined; uiEpoch++; postVisit++; postOpen = null; postPosition = null; physicalRead = null; stopStream(); release(() => stopOlder?.()); incoming.clear(); removedIds.clear(); articles.clear(); representedPreflights.clear();
     for (const thread of replies.values()) thread.close(); replies.clear(); order.clear(); selectedReplies = null;
+    paused?.panel.remove(); paused = null;
     doc.removeEventListener('visibilitychange', visibility);
     win?.removeEventListener('pagehide', unavailable);
     if (mounted.get(root) === owner) mounted.delete(root);
@@ -147,15 +148,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   function unavailable() {
     if (closed) return;
-    const wasOwner = mounted.get(root) === owner && section.parentNode === root;
+    const wasOwner = mounted.get(root) === owner && (paused?.panel ?? section).parentNode === root;
     close();
     if (wasOwner && !mounted.has(root) && typeof onUnavailable === 'function') release(onUnavailable);
   }
   function live() {
     if (closed) return false;
     try {
-      if (mounted.get(root) === owner && section.parentNode === root && root.isConnected !== false
-        && (planChild || !doc.hidden && doc.visibilityState !== 'hidden') && !root.closest?.('[hidden]')
+      if (mounted.get(root) === owner && (paused?.panel ?? section).parentNode === root && root.isConnected !== false
+        && (paused || planChild || !doc.hidden && doc.visibilityState !== 'hidden') && !root.closest?.('[hidden]')
         && isForeground() === true && handle.isCurrent() === true && !closed && mounted.get(root) === owner) return true;
     } catch { /* A failed foreground or lease observation retires the private view. */ }
     unavailable(); return false;
@@ -208,7 +209,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     incoming.clear();
   }
   function startStream() {
-    if (!live() || planChild || streamDisabled || typeof handle.subscribe !== 'function') return;
+    if (!live() || paused || planChild || streamDisabled || typeof handle.subscribe !== 'function') return;
     stopStream(); const generation = streamGeneration;
     const current = () => live() && generation === streamGeneration;
     const selected = selectedReplies;
@@ -246,7 +247,65 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       removedIds.delete(removedIds.keys().next().value); missed();
     }
   }
-  function visibility() { live(); }
+  // Keep the original editors off the page, scoped to this one open view. This
+  // preserves selection and pending input without writing private drafts to storage.
+  function pauseDraft(restored) {
+    if (closed || !discussions || !doc.hidden || planChild || friendlyView?.active() || invitation || seating || reportForm
+      || selectedReply || selectedInvitation || selectedMeetup || selectedPost || updatesRootId) return false;
+    if (paused) { paused.check = null; return true; }
+    if (!hasDrafts() || !handle.isCurrent()) return false;
+    const panel = node('div'), notice = node('p', 'Checking Pod access…');
+    notice.setAttribute('role', 'status');
+    const retry = button('Try again', resumeDraft);
+    retry.hidden = true; panel.append(notice, retry);
+    const host = root.closest?.('.competition-content') ?? root;
+    const field = section.contains(doc.activeElement) ? doc.activeElement : null;
+    paused = { panel, notice, retry, restored, host, top: host.scrollTop, field, fieldTop: field?.getBoundingClientRect?.().top,
+      start: field?.selectionStart, end: field?.selectionEnd, direction: field?.selectionDirection };
+    stopStream();
+    // Removing a focused composing field can swallow compositionend. Let the
+    // keyboard finish while the form can still receive the event.
+    field?.blur?.();
+    section.remove(); root.append(panel);
+    return true;
+  }
+  async function resumeDraft() {
+    if (!paused || paused.check || doc.hidden || !live()) return;
+    const saved = paused, check = {};
+    saved.check = check; saved.retry.hidden = true; saved.notice.textContent = 'Checking Pod access…';
+    const current = () => paused === saved && saved.check === check && !doc.hidden && live();
+    try {
+      // Typing can start before open finishes. Only a fresh target-bound read
+      // on the original handle confirms the player can still see this Pod.
+      if (!ready) await handle.opened;
+      if (!current()) return;
+      const result = await handle.history({ limit: HISTORY_OPEN_SIZE });
+      if (!current()) return;
+      // A one-row access check cannot fill a gap in a retained page. Apply
+      // edits/removals in place and signal Refresh for unseen posts or replies.
+      for (const row of result.data.entries) mergeEntry(row, false);
+      selectedReplies?.markMissed();
+    } catch {
+      if (!current()) return;
+      saved.check = null; saved.retry.hidden = false;
+      saved.notice.textContent = 'Couldn’t check Pod access. Your draft is here while you stay on this screen.';
+      return;
+    }
+    paused = null;
+    saved.panel.remove(); root.append(section); saved.restored?.();
+    drawRows(); controls(); startStream();
+    if (!live()) return;
+    saved.host.scrollTop = saved.top;
+    const field = saved.field;
+    if (field && section.contains(field) && !field.closest?.('[hidden]')) {
+      if (saved.fieldTop !== undefined) saved.host.scrollTop += field.getBoundingClientRect().top - saved.fieldTop;
+      field.focus({ preventScroll: true });
+      if (Number.isInteger(saved.start)) field.setSelectionRange(saved.start, saved.end, saved.direction);
+    }
+  }
+  function visibility() {
+    if (live() && paused && !doc.hidden) void resumeDraft();
+  }
   const refresh = button('Refresh', () => load('latest'));
   const older = button('Load older', () => { if (nextCursor) load('older'); });
   const continuation = button('Continue to older ' + historyLabel, () => { if (nextCursor && physicalPages.length >= HISTORY_WINDOW_PAGES) load('continue'); });
@@ -843,7 +902,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   let planProbesStarted = false;
   function checkPlanCapabilities(rows) {
-    if (planProbesStarted || !discussions || selectedReply || selectedInvitation || !live() || !rows.some(row => ownScheduledMeetup(row) && nearPlan(row))) return;
+    if (paused || planProbesStarted || !discussions || selectedReply || selectedInvitation || !live() || !rows.some(row => ownScheduledMeetup(row) && nearPlan(row))) return;
     planProbesStarted = true;
     if (typeof comePlay?.probe === 'function' && typeof comePlay?.mount === 'function') {
       try { comePlayProbe = comePlay.probe(); void comePlayProbe.opened.then(capability => {
@@ -891,7 +950,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     drainPrivatePreflights();
   }
   function drainPrivatePreflights() {
-    if (!live() || planChild) return;
+    if (!live() || paused || planChild) return;
     for (const record of privatePreflights.values()) {
       if (privatePreflightsRunning >= 1) break;
       if (record.state !== 'waiting' || !nearPlan(record.row) || !currentPrivatePreflight(record)) continue;
@@ -914,7 +973,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
   }
   function drainPreflights() {
-    if (!live() || planChild) return;
+    if (!live() || paused || planChild) return;
     for (const record of representedPreflights.values()) {
       if (preflightsRunning >= 2) break;
       if (record.state !== 'waiting' || !nearPlan(record.row) || !currentPreflight(record)) continue;
@@ -1110,7 +1169,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     });
   }
   async function load(mode, buffer = false) {
-    if (!live() || physicalRead || reading || repliesReading() || action || mode !== 'latest' && uncertain) return false;
+    if (!live() || paused || physicalRead || reading || repliesReading() || action || mode !== 'latest' && uncertain) return false;
     if ((mode === 'continue' || mode === 'newer') && (edit || invitation || seating || [...replies.values()].some(thread => thread.protected))) {
       status.textContent = 'Finish or discard your edit and close the invitation before changing history windows.'; return false;
     }
@@ -1173,7 +1232,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
   }
   async function run(job, again = false) {
-    if (!live() || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
+    if (!live() || paused || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
     // A reply changes only its thread. Keep a current older page eligible,
     // without reviving a page invalidated by an earlier timeline change.
     const keepOlderPage = job.reply && physicalRead?.mode === 'older' && physicalRead.epoch === uiEpoch;
@@ -1511,19 +1570,22 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   doc.addEventListener('visibilitychange', visibility);
   win?.addEventListener('pagehide', unavailable);
   if (win?.MutationObserver) {
-    observer = new win.MutationObserver(visibility);
+    observer = new win.MutationObserver(live);
     for (let el = root; el; el = el.parentElement) observer.observe(el, { childList: true, attributes: true, attributeFilter: ['hidden'] });
   }
-  try { unsubscribe = onAuthChange?.(visibility); } catch { unavailable(); }
+  try { unsubscribe = onAuthChange?.(live); } catch { unavailable(); }
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
   const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value || model.inputs.mentionMemberId?.value);
-  return { close, ready: start(), hasPrivateChallenge: () => Boolean(planChild && planChild.kind !== 'come-play'), hasComePlay: () => planChild?.kind === 'come-play',
+  const hasDrafts = () => planChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts);
+  return { close, ready: start(), pauseDraft, hasDrafts, hasPrivateChallenge: () => Boolean(planChild && planChild.kind !== 'come-play'), hasComePlay: () => planChild?.kind === 'come-play',
     canClose: () => planChild?.view?.canClose?.() !== false, blocksBack() {
+    if (paused) return false;
     if (planChild) return planChild.view.back() === true;
     if (postOpen && live()) { leavePostComposer(); return true; }
     return friendlyView?.back() === true || deckNotePosting();
-  }, hasDrafts: () => planChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts),
+  },
     focusDraft() {
+      if (paused) return;
       if (planChild?.view.hasDrafts()) { planChild.view.focusDraft(); return; }
       const pending = action?.composer ?? uncertain?.composer;
       const model = [postOpen, pending].find(value => value && hasRootDraft(value)) ?? [...forms].find(hasRootDraft);
