@@ -1,8 +1,78 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deckFit, compareDecks, rankDeckPairs, tableFit, missingPreferenceDetails, nearbyPairPriority } from './deck-fit.mjs';
+import { deckFit, compareDecks, rankDeckPairs, tableFit, coordinatedTableFit, missingPreferenceDetails, nearbyPairPriority } from './deck-fit.mjs';
 
 const mine = { bracket: 3, pace: 8, consistency: 'medium' };
+const seat = (pace, backup) => ({ deck: { ...mine, pace },
+  alternatives: backup ? [{ ...mine, pace: backup }] : [] });
+
+test('coordinated swaps resolve both ends of a table and return only private comparison details', () => {
+  const seats = [seat(5, 8), seat(8), seat(11, 8)];
+  Object.assign(seats[0].alternatives[0], { commander: 'Secret', deckId: 'Private', list: ['Hidden'] });
+  const original = structuredClone(seats), current = tableFit(seats);
+  const result = coordinatedTableFit(seats);
+  assert.deepEqual(result, { seats: [0, 2], label: 'Good fit',
+    pairs: tableFit([seat(8), seat(8), seat(8)]).pairs });
+  assert.deepEqual(seats, original);
+  assert.deepEqual(tableFit(seats), current);
+});
+
+test('coordinated swaps must beat no change and every safe solo without worsening an individual pair', () => {
+  assert.equal(coordinatedTableFit([seat(8, 9), seat(8, 9)]), null);
+  assert.equal(coordinatedTableFit([seat(5, 11), seat(11, 10)]), null);
+  // A swap to 7 and 9 removes both gaps with 8, but spoils a good pairing.
+  assert.equal(coordinatedTableFit([seat(5, 7), seat(5, 9), seat(8)]), null);
+  // A later single-seat plan ties the earlier two-seat plan.
+  const tied = [seat(5, 11), seat(5, 11), seat(11, 5)];
+  assert.equal(coordinatedTableFit(tied), null);
+  // A safe solo still counts when the backup lacks optional information
+  // unrelated to any active preference, gap or warning.
+  tied[2].deck.combo = 'none';
+  assert.ok(tableFit(tied).suggestions.some(option => option.seat === 2 && option.label === 'Good fit'));
+  assert.equal(coordinatedTableFit(tied), null);
+});
+
+test('coordinated ties prefer fewer changes and then a stable seat order', () => {
+  const seats = [seat(5, 11), seat(5, 11), seat(11, 5), seat(11, 5)];
+  assert.deepEqual(coordinatedTableFit(seats).seats, [0, 1]);
+  seats.unshift(seat(5, 11));
+  assert.deepEqual(coordinatedTableFit(seats).seats, [3, 4]);
+});
+
+test('coordinated swaps keep skill and opponent choices and cannot omit conflict evidence or warnings', () => {
+  const seats = [seat(5, 8), seat(8), seat(11, 8)];
+  seats[1].preferences = { similarSkill: true };
+  seats[1].deck.skill = 5;
+  seats[0].deck.skill = 1;
+  seats[0].alternatives[0].skill = 5;
+  assert.equal(coordinatedTableFit(seats), null);
+  for (const [before, preferences] of [
+    [{ power: 70 }, {}], [{ earliest: 3 }, {}], [{}, { earliest: 6, early: 'warn' }],
+    [{ combo: 'supported' }, { combos: 'avoid-easy' }], [{ disruption: ['stax'] }, { disruption: { stax: 'avoid' } }],
+    [{ disruptionLevel: 'heavy' }, { maxDisruption: 'moderate' }],
+  ]) {
+    const plan = [seat(5, 8), seat(8), seat(11, 8)];
+    Object.assign(plan[0].deck, before);
+    plan[2].preferences = preferences;
+    assert.equal(coordinatedTableFit(plan), null);
+  }
+});
+
+test('coordinated search reaches the last of 64 plans and refuses oversized inputs', () => {
+  const seats = Array.from({ length: 6 }, () => ({
+    deck: { ...mine, disruption: ['stax'] }, alternatives: [{ ...mine, disruption: ['none'] }],
+    preferences: { disruption: { stax: 'avoid' } },
+  }));
+  const result = coordinatedTableFit(seats);
+  assert.deepEqual(result.seats, [0, 1, 2, 3, 4, 5]);
+  assert.equal(result.pairs.length, 15);
+  assert.ok(result.pairs.every(pair => pair.eligible && pair.label === 'Good fit'));
+  assert.equal(coordinatedTableFit(seats.slice(0, 1)), null);
+  assert.equal(coordinatedTableFit([...seats, seats[0]]), null);
+  seats[0].alternatives.push(mine);
+  assert.equal(coordinatedTableFit(seats), null);
+});
+
 test('similar complete pilot estimates fit within one turn', () => {
   const { label, reasons } = deckFit(mine, { ...mine, pace: 9 });
   assert.equal(label, 'Good fit');

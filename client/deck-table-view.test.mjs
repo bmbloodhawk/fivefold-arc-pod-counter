@@ -238,3 +238,31 @@ test('returning to turn four preserves the original comparison and Enjoy explain
   view.click('Compare all seats');
   assert.equal(view.text(), original);
 });
+
+test('joint backups are an optional preview with their own comparisons, leaving every original untouched', () => {
+  const view = mount();
+  view.select('Players', 3);
+  view.click('Seat 1');
+  view.deck(5);
+  view.click('Add a backup');
+  view.deck(8, 1);
+  view.click('Next seat');
+  view.deck(8);
+  view.click('Next seat');
+  view.deck(11);
+  view.click('Add a backup');
+  view.deck(8, 1);
+  view.click('Compare all seats');
+  view.get('h3', 'Table fit · Likely power gap');
+  assert.match(view.text(), /switch together.*Seat 1 backup.*Seat 3 backup.*Proposed table · Good fit.*Compare one swap at a time/);
+  assert.match(view.text(), /Compare the proposed lineup.*Seat 1 turn 8, Seat 3 turn 8.*Original seat comparisons.*Seat 1 turn 5, Seat 3 turn 11/);
+  view.click('Review seats');
+  for (const [i, turn] of [5, 8, 11].entries()) {
+    view.click('Seat ' + (i + 1));
+    assert.equal(view.get('label', 'Usual win threat').children[0].value, String(turn));
+    if (i === 0) view.click('Remove backup');
+    view.click('Done');
+  }
+  view.click('Compare all seats');
+  assert.doesNotMatch(view.text(), /switch together|Compare the proposed lineup/);
+});

@@ -213,6 +213,20 @@ function hidesAvoidance(before, after, rules = {}) {
     rules.disruption?.[tag] === 'avoid' && before?.disruption?.includes(tag));
 }
 
+// Widening permits a gap, but a suggested swap should never move
+// that gap onto another seat or hide it behind a missing estimate.
+function safeSolo(seats, current, next, seat, deck) {
+  return !next.pairs.some((pair, i) => {
+    if (pair.a !== seat && pair.b !== seat) return false;
+    const prior = current.pairs[i];
+    if (!pair.eligible && prior.eligible) return true;
+    if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
+    const other = seats[pair.a === seat ? pair.b : pair.a];
+    return prior.label === 'Likely power gap' && hidesGap(seats[seat].deck, deck, other.deck)
+      || !prior.eligible && hidesAvoidance(seats[seat].deck, deck, other.preferences);
+  });
+}
+
 export function tableFit(seats) {
   const current = evaluate(seats);
   const suggestions = [];
@@ -220,17 +234,7 @@ export function tableFit(seats) {
     let best = current, choice;
     row.alternatives?.forEach((deck, alternative) => {
       const next = evaluate(seats.map((entry, i) => i === seat ? { ...entry, deck } : entry));
-      // Widening permits a gap, but a suggested swap should never move
-      // that gap onto another seat or hide it behind a missing estimate.
-      if (next.pairs.some((pair, i) => {
-        if (pair.a !== seat && pair.b !== seat) return false;
-        const prior = current.pairs[i];
-        if (!pair.eligible && prior.eligible) return true;
-        if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
-        const other = seats[pair.a === seat ? pair.b : pair.a];
-        return prior.label === 'Likely power gap' && hidesGap(row.deck, deck, other.deck)
-          || !prior.eligible && hidesAvoidance(row.deck, deck, other.preferences);
-      })) return;
+      if (!safeSolo(seats, current, next, seat, deck)) return;
       if (byRank(next, best) >= 0) return;
       best = next;
       choice = { seat, alternative, label: next.label };
@@ -238,4 +242,62 @@ export function tableFit(seats) {
     if (choice) suggestions.push(choice);
   });
   return { label: current.label, eligible: current.eligible, pairs: current.pairs, suggestions };
+}
+
+// A coordinated plan must stand on its own evidence. In particular, two
+// players dropping the same field cannot make a known difference disappear.
+function usableBackup(before, after, opponents) {
+  if (!known(after?.bracket, 5) || !known(after.pace, 20) || !levels.includes(after.consistency)) return false;
+  if (known(before?.power, 100) && !known(after.power, 100)
+    || known(before?.minimum, 5) && !known(after.minimum, 5)
+    || known(before?.earliest, 20) && !known(after.earliest, 20)
+    || comboKnown(before?.combo) && !comboKnown(after.combo)
+    || intensity.includes(before?.disruptionLevel) && !intensity.includes(after.disruptionLevel)
+    || before?.disruption?.length && !after.disruption?.length) return false;
+  const turn = earliestTurn(before);
+  return opponents.every(({ preferences = {} }) =>
+    !missingPreferenceDetails(after, preferences).length
+    && !(turn && turn < thresholdFor(preferences) && !known(after.earliest, 20)));
+}
+
+// Private scratchpad only. Each seat has one primary and at most one
+// backup, so even a full table requires at most 64 evaluations including
+// the original and single-seat options. Preferences and skill stay seated.
+export function coordinatedTableFit(seats) {
+  if (!Array.isArray(seats) || seats.length < 2 || seats.length > 6) return null;
+  const options = [];
+  for (const [index, row] of seats.entries()) {
+    if (!row || row.alternatives !== undefined && (!Array.isArray(row.alternatives) || row.alternatives.length > 1)) return null;
+    const backup = row.alternatives?.[0];
+    if (backup) options.push({ index, deck: { ...backup, skill: row.deck?.skill } });
+  }
+  if (options.length < 2) return null;
+  const usable = new Set(options.filter(({ index, deck }) =>
+    usableBackup(seats[index].deck, deck, seats.filter((_, i) => i !== index))).map(option => option.index));
+  if (usable.size < 2) return null;
+  const current = evaluate(seats);
+  let best = current, swaps = [];
+  for (let mask = 1; mask < 2 ** options.length; mask++) {
+    const plan = seats.slice(), changed = [];
+    options.forEach(({ index, deck }, bit) => {
+      if (!(mask & (1 << bit))) return;
+      changed.push(index);
+      plan[index] = { ...seats[index], deck };
+    });
+    const solo = changed.length === 1;
+    if (!solo && changed.some(index => !usable.has(index))) continue;
+    const next = evaluate(plan);
+    if (!next.eligible) continue;
+    if (solo) {
+      if (!safeSolo(seats, current, next, changed[0], plan[changed[0]].deck)) continue;
+    } else if (next.pairs.some((pair, i) => gaps.indexOf(pair.label) > gaps.indexOf(current.pairs[i].label))) continue;
+    const order = byRank(next, best);
+    // Equal outcomes favor no change, then a solo change, then fewer
+    // backups. Equal-sized plans keep the first mask in seat order.
+    if (order < 0 || order === 0 && changed.length < swaps.length) {
+      best = next;
+      swaps = changed;
+    }
+  }
+  return swaps.length > 1 ? { seats: swaps, label: best.label, pairs: best.pairs } : null;
 }

@@ -1,5 +1,5 @@
 import { playstyleLabels, disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { tableFit } from './deck-fit.mjs?v=9';
+import { coordinatedTableFit, tableFit } from './deck-fit.mjs?v=10';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);
@@ -189,6 +189,20 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
     else actions.append(button('Compare all seats', result, true));
     panel.append(deckFields(row.deck), alternate, settings, actions);
   }
+  function appendComparisons(target, comparisons, expandCaution) {
+    const pairs = [...comparisons].sort((a, b) => Number(a.eligible) - Number(b.eligible));
+    const firstCaution = pairs.find(pair => !pair.eligible || pair.label === 'Talk first' || pair.label === 'Likely power gap');
+    for (const pair of pairs) {
+      const first = seatName(pair.a), second = seatName(pair.b);
+      const detail = section(first + ' and ' + second + ' · ' + pair.label + (pair.eligible ? '' : ' · Outside preferences'));
+      detail.open = expandCaution && pair === firstCaution;
+      const reasons = node('ul');
+      for (const reason of pair.reasons) reasons.append(node('li', reason
+        .replace('Your deck', first).replace('Their deck', second).replace('you ', first + ' ').replace('them ', second + ' ')));
+      detail.append(reasons);
+      target.append(detail);
+    }
+  }
   function result() {
     const planned = seats.slice(0, count).map(({ deck, preferences, alternatives, skill }) => ({
       deck: { ...deck, skill }, preferences, alternatives: alternatives.map(option => ({ ...option, skill })),
@@ -197,6 +211,20 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
     show('Table fit · ' + fit.label);
     panel.append(help('Every pair counts. Missing details need a conversation. No selections change here.'));
     if (!fit.eligible) panel.append(node('strong', 'Some seats are outside the selected preferences.'));
+    const together = coordinatedTableFit(planned);
+    if (together) {
+      const card = node('div', '', 'nearby-card');
+      card.append(node('h4', 'If these players switch together'),
+        help(together.seats.length === planned.length ? 'Everyone could try their backup.'
+          : 'Everyone else keeps their original deck.'));
+      for (const i of together.seats) {
+        card.append(node('p', seatName(i) + ' backup · ' + summary(planned[i].alternatives[0])));
+      }
+      const preview = section('Compare the proposed lineup');
+      appendComparisons(preview, together.pairs, false);
+      card.append(node('strong', 'Proposed table · ' + together.label), preview);
+      panel.append(card);
+    }
     if (fit.suggestions.length) {
       const card = node('div', '', 'nearby-card');
       card.append(node('h4', 'Optional swaps'), help('Consider one at a time. Each assumes everyone else keeps their planned deck.'));
@@ -205,21 +233,14 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
         card.append(node('p', seatName(suggestion.seat) + ' could try the backup · ' + summary(deck)),
           help('Table after that swap · ' + suggestion.label));
       }
-      panel.append(card);
+      if (together) {
+        const solo = section('Compare one swap at a time');
+        solo.append(card);
+        panel.append(solo);
+      } else panel.append(card);
     }
-    panel.append(node('h4', 'Seat comparisons'));
-    const pairs = fit.pairs.sort((a, b) => Number(a.eligible) - Number(b.eligible));
-    const firstCaution = pairs.find(pair => !pair.eligible || pair.label === 'Talk first' || pair.label === 'Likely power gap');
-    for (const pair of pairs) {
-      const first = seatName(pair.a), second = seatName(pair.b);
-      const detail = section(first + ' and ' + second + ' · ' + pair.label + (pair.eligible ? '' : ' · Outside preferences'));
-      detail.open = pair === firstCaution;
-      const reasons = node('ul');
-      for (const reason of pair.reasons) reasons.append(node('li', reason
-        .replace('Your deck', first).replace('Their deck', second).replace('you ', first + ' ').replace('them ', second + ' ')));
-      detail.append(reasons);
-      panel.append(detail);
-    }
+    panel.append(node('h4', together ? 'Original seat comparisons' : 'Seat comparisons'));
+    appendComparisons(panel, fit.pairs, true);
     panel.append(button('Review seats', overview));
   }
   function back() {
