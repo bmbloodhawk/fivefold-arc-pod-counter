@@ -610,3 +610,20 @@ test('cross-instance matching retires empty versions on creation, rename and arc
   assert.deepEqual(latest.data, { versions: [{ deckId, revision: 2, hasList: true, minimum: 0 }] });
   await latest.cancel();
 });
+
+test('a remote cancellation during the first friend list read suppresses the withdrawn alias', async t => {
+  const { writer, observer, alice, bob } = await fixture(t);
+  const browse = await writer.json('alice', nearby + 'browse', { areaId, preferences }, 'POST', { 'x-nearby-matching': '1' });
+  const [{ listingId, publicationRevision, choice }] = browse.data.players;
+  await writer.json('alice', social + 'change', { action: 'offer', target: { kind: 'player', areaId, listingId, publicationRevision },
+    choiceToken: choice.choiceVersion, requestId: 'first_offer' });
+  const pending = await writer.snapshot('alice', 'list', {});
+  const [{ revision }] = pending.data.friendships;
+  await pending.cancel();
+  await expectRetiredFirstRead(observer, 'list', {}, path => path.includes('/friend-pairs-v1/'),
+    () => writer.json('alice', social + 'change', { ...alice, action: 'cancel', revision, requestId: 'first_cancel' }),
+    [bob.friendId]);
+  const fresh = await observer.snapshot('bob', 'list', {});
+  assert.deepEqual(fresh.data.friendships, []);
+  await fresh.cancel();
+});

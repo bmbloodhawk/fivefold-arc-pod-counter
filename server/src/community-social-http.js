@@ -187,7 +187,9 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
         // first frame. The periodic callback performs only one scoped pass.
         // A transcript can retain its history while losing a name or send
         // permission. Keep an empty settings-only inbox on the cheaper path.
-        const confirm = operation === 'read' || operation === 'thread' || operation === 'messages'
+        // Every nonempty list has displayed contributors. Offers and message
+        // requests may be withdrawn while another peer is still loading.
+        const confirm = collection || operation === 'thread' || operation === 'messages'
           || operation === 'inbox' && result.data.conversations?.length;
         if (confirm && !await check()) return failure(409, 'CONFLICT');
         onRecheck(check);

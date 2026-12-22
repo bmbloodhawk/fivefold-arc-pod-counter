@@ -52,7 +52,8 @@ test('only selected successful streams register rechecks, preserving lookup and 
     assert.equal(await check(), true);
     content = 'replaced';
     assert.equal(await check(), false);
-    const expected = ['read', 'thread', 'messages'].includes(operation) ? 5 : 4;
+    const expected = ['read', 'thread', 'messages', 'list', 'following', 'mentions',
+      'message-requests', 'message-permissions'].includes(operation) ? 5 : 4;
     assert.equal(calls, expected);
     assert.equal(f.state.verified, expected);
     assert.equal(f.state.admitted, 1);
