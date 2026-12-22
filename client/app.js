@@ -1,12 +1,12 @@
 import { communityScreenLoader } from './community-screen-loader.mjs?v=1';
 import { createDeckGameNotes, clearDeckGameNotes } from './deck-game-notes.mjs?v=1';
 import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
-import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=3';
-import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=10';
-import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=3';
-import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=17';
+import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=4';
+import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=11';
+import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=4';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=18';
 import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=16';
-import { mountDeckMatch } from './deck-match.mjs?v=14';
+import { mountDeckMatch } from './deck-match.mjs?v=15';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
@@ -29,17 +29,17 @@ import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=26';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=3';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=25';
-import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=10';
-import { mountNearbyView } from './nearby-view.mjs?v=70';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=26';
+import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=11';
+import { mountNearbyView } from './nearby-view.mjs?v=71';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=20';
-import { mountPublicReportReview } from './public-report-review-view.mjs?v=9';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=21';
+import { mountPublicReportReview } from './public-report-review-view.mjs?v=10';
 import { createPublicReviewRequest, createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
-  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=20';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=19';
+  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=21';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=20';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=5';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=13';
@@ -189,11 +189,11 @@ const competitionHub = createCompetitionHub({
   mountMyResponses: lazyScreen(() => import('./community-my-responses.mjs?v=1'),
     ({ mountMyResponses }, options) => mountMyResponses(options)),
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), { includeVersions: false })(),
-  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=18'),
+  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=19'),
     ({ mountPrivateDeckLists, createPrivateDeckListsRequest }, options, open) => mountPrivateDeckLists({ ...options,
       gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
       handle: open(createPrivateDeckListsRequest(privateChallengeOptions)) })),
-  openPersonalMessages: lazyScreen(() => import('./community-personal-messages.mjs?v=10'),
+  openPersonalMessages: lazyScreen(() => import('./community-personal-messages.mjs?v=11'),
     ({ mountPersonalMessages, createPersonalMessagesRequest }, options, open) => mountPersonalMessages({ ...options,
       loadDecks: matchingDeckReader(currentPersonalAccess()),
       handle: open(createPersonalMessagesRequest(privateChallengeOptions)) })),

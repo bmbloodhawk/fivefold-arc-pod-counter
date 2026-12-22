@@ -53,6 +53,16 @@ test('private lists are owner-only, never alter My Decks metadata, and reject in
   assert.equal([...f.store.values].filter(([, value]) => JSON.stringify(value).includes('Sol Ring')).length, 1);
 });
 
+test('known punctuated names round trip privately and rejected notes preserve the saved revision', async () => {
+  const f = await setup(), { deckId } = f;
+  const text = '1 Summon: G.F. Ifrit\n1 Circle of Protection: Red';
+  assert.deepEqual(await f.save(0, text), { deckId, revision: 1 });
+  await assert.rejects(f.save(1, text + ': personal note'), invalid);
+  assert.deepEqual(await f.read(), { deckId, revision: 1, text });
+  assert.deepEqual((await f.offline.export(f.ids.alice)).personalDeckLists, [{ deckId, revision: 1, text }]);
+  assert.equal((await f.offline.export(f.ids.bob)).personalDeckLists, undefined);
+});
+
 test('canonical list changes increment once, lost acknowledgements replay, stale clears never overwrite newer text', async () => {
   const f = await setup(), { deckId } = f;
   assert.deepEqual(await f.clear(0), { deckId, revision: 0 });

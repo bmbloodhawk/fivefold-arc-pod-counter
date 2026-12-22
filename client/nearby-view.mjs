@@ -1,7 +1,7 @@
 import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
 import { mountDeckSelection } from './deck-selection.mjs?v=16';
-import { mountDeckMatch } from './deck-match.mjs?v=14';
+import { mountDeckMatch } from './deck-match.mjs?v=15';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=11';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
@@ -431,7 +431,8 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       excluded.textContent = !staleFallback() ? '' : 'Your listing changed or no longer matches your temporary deck selection. '
         + (handle.profile ? 'Refresh Nearby' : 'Reopen Nearby') + ' or choose private decks to resume suggestions.';
       if (!visible.length) return;
-      for (const item of visible) item.rank = item.update();
+      const ranks = {};
+      for (const item of visible) item.rank = item.update(ranks);
       const hidden = visible.filter(item => item.card.hidden).length;
       if (hidden && !staleFallback()) excluded.textContent = selectedDecks?.length === 0
         ? 'Choose an available deck in Match preferences to see suggestions.'
@@ -543,6 +544,21 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
         more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
+        function myDecks() {
+          // An empty active selection never falls back to the public listing.
+          if (selectedDecks) return selectedDecks;
+          const activeWindow = schedule?.deckWindow;
+          const published = profile.matching?.roster;
+          const available = published && activeWindow && activeWindow.publicationRevision === profile.revision
+            ? activeWindow.positions.map(i => published[i]) : published;
+          return available?.map(matching => ({ label: matching.commander, matching }));
+        }
+        function rankWithoutSummary() {
+          // Missing and explicitly unknown summaries carry the same evidence.
+          const mine = myDecks()?.map(item => item.matching) ?? [profile.matching];
+          const best = rankDeckPairs(mine, [{}], deckRules)[0];
+          return best ? nearbyPairPriority(mine[best.mine], {}, deckRules) : [1, 1];
+        }
         fitViews.length = 0;
         for (const row of rows) {
           if (type === 'player' && passed.has(row.listingId) && !['matched', 'interested'].includes(row.choice?.state)) continue;
@@ -570,9 +586,9 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
             const labels = { ready: 'Ready now', planning: 'Planning a game', connections: 'Open to connections', unavailable: 'Unavailable' };
             card.append(node('p', labels[row.availabilityMode], 'nearby-help'));
           }
-          if (type === 'player' && !row.matching) fitViews.push({ card, update() {
+          if (type === 'player' && !row.matching) fitViews.push({ card, update(ranks) {
             card.hidden = (outsideMode() || staleFallback() || selectedDecks?.length === 0) && !existing;
-            return matched ? [0] : [1, 0, 2, 2, 0, 0];
+            return matched ? [0] : (ranks.missing ??= rankWithoutSummary());
           } });
           if (row.matching) {
             const summary = node('strong'), warning = node('p', '', 'nearby-help');
@@ -589,13 +605,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
                 details.replaceChildren();
                 return matched ? [0] : [1, 1];
               }
-              // Use a public summary only if local choices are disabled.
-              // An empty active selection never falls back to the public listing.
-              const activeWindow = schedule?.deckWindow;
-              const published = profile.matching?.roster;
-              const available = published && activeWindow && activeWindow.publicationRevision === profile.revision
-                ? activeWindow.positions.map(i => published[i]) : published;
-              const mine = selectedDecks ?? available?.map(matching => ({ label: matching.commander, matching }));
+              const mine = myDecks();
               const myLabels = mine && pairingLabels(mine.map(deck => deck.label));
               const pairs = mine || row.matching.roster
                 ? rankDeckPairs(mine ? mine.map(item => item.matching) : [profile.matching], theirs, deckRules) : null;

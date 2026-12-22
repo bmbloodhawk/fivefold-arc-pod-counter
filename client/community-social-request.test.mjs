@@ -298,6 +298,14 @@ test('discussion reaction counts and own choice must agree without revealing ide
   }
 });
 
+test('a full personal feed rejects a new share as a limit without suggesting the source changed', async t => {
+  const { handle, replies } = fixture(t);
+  replies.publish = Response.json({ error: { code: 'COMMUNITY_SOCIAL_LIMIT', message: 'Private detail' } }, { status: 409 });
+  await assert.rejects(handle.publish({ ...publish, sharedPostId: 'personal_post_' + 'b'.repeat(64) }),
+    { code: 'COMMUNITY_SOCIAL_LIMIT', message: 'The post limit has been reached.' });
+  assert.equal(handle.hasUncertain(), false);
+});
+
 test('personal shares send just the public post pointer alongside the new post and keep receipts free of attribution', async t => {
   const { handle, calls, replies } = fixture(t);
   const sharedPostId = 'personal_post_' + 'b'.repeat(64);

@@ -1,3 +1,4 @@
+import { knownPunctuation } from './deck-punctuation.mjs?v=1';
 import { referencePairs, appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
 import { landDraws } from './deck-land-draws.mjs?v=1';
 import { deckNameKey as key, roleRules } from './deck-match-rules.mjs?v=1';
@@ -223,7 +224,7 @@ export function inspectDeckList(text, index, catalog) {
     if (line.length > 512) { skipped++; continue; }
     const entry = /^(?:([1-9]\d{0,2})x?\s+)?(.+)$/i.exec(line);
     const name = entry?.[2].replace(/\s+(?:\([a-z0-9]{2,8}\)\s+\S+|#|\*F\*|\[).*/i, '').trim();
-    if (!name || name.length > 160 || !/\p{L}/u.test(name) || /[<>:\t]|^\d+\s/.test(name)) { skipped++; continue; }
+    if (!name || name.length > 160 || !/\p{L}/u.test(name) || name.includes(':') && !knownPunctuation(name) || /[<>\t]|^\d+\s/.test(name)) { skipped++; continue; }
     const quantity = Number(entry[1] ?? 1);
     count += quantity;
     const id = key(name);

@@ -1,4 +1,5 @@
-import { normalizePrivateDeckList } from './community-private-deck-values.mjs?v=1';
+import { knownPunctuation } from './deck-punctuation.mjs?v=1';
+import { normalizePrivateDeckList } from './community-private-deck-values.mjs?v=2';
 
 export const deckCsvBytes = 128 * 1024;
 
@@ -85,7 +86,7 @@ export function parseDeckCsv(input) {
   for (const row of rows) {
     if (row.length !== header.length || Object.values(fields).some(index => row[index].includes('\n'))) fail();
     const quantity = row[fields.quantity].trim(), name = row[fields.name].trim();
-    if (!/^[1-9]\d{0,2}$/.test(quantity) || !name || /^[=+@-]|[\p{L}\d]\.[\p{L}\d]|\/\/\S/u.test(name)) fail();
+    if (!/^[1-9]\d{0,2}$/.test(quantity) || !name || !knownPunctuation(name) && /^[=+@-]|[\p{L}\d]\.[\p{L}\d]|\/\/\S/u.test(name)) fail();
     const group = isCommander(row, fields) ? commanders : deck;
     group.push(quantity + ' ' + name);
     cardCount += Number(quantity);

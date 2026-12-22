@@ -713,6 +713,32 @@ test('public listing previews optional estimates and leaves unsolicited requests
   view.close();
 });
 
+test('Nearby keeps server order for missing and explicitly unrated summaries with the same evidence', async t => {
+  const unknown = { bracket: 0, pace: 0, consistency: 'unknown' };
+  const rated = { bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'none', disruption: [] };
+  for (const matching of [rated, { ...rated, roster: [{ ...unknown, commander: 'Example', earliest: 0, combo: 'unknown', disruption: [] }] }]) {
+    const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+    const root = createRoot();
+    const players = [{ matching: unknown }, {}, { matching: { ...unknown, earliest: 0, combo: 'unknown', disruption: [] } }, {}]
+      .map((row, i) => ({ ...row, reasons: [], introduction: '', displayName: 'Player ' + i, listingId: 'nl_' + i }));
+    const view = mountNearbyView({ root, openSocial() {}, handle: {
+      opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+      async browse() { return { players }; },
+    } });
+    t.after(view.close);
+    await view.ready;
+    const visible = () => root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId);
+    const original = players.map(row => row.listingId);
+    assert.deepEqual(visible(), original);
+    for (const [label, value] of [['Player experience', '5'], ['Stax', 'avoid'], ['Earlier threats', 'avoid'], ['Deck range', 'wide']]) {
+      const field = root.querySelectorAll('select').find(el => el.getAttribute('aria-label') === label);
+      field.value = value;
+      field.dispatchEvent({ type: 'change' });
+      assert.deepEqual(visible(), original);
+    }
+  }
+});
+
 test('ranking keeps matches first and unrated players ahead of a likely power gap', async () => {
   const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
   const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };

@@ -2,6 +2,8 @@
 
 The player supplies a list they may use. Paste or type quantities and names, or load TXT or DEC files up to 16 KiB. CSV uses a separate reader with a 128 KiB input cap. Converted lists must fit the same 16 KiB limit as manual input. Changes stay in the editor until Save list. Saving a private list does not publish it.
 
+A small [list of exact card names](../client/deck-punctuation.mjs) allows punctuation that resembles a note, link or set code. Examples include Summon: Bahamut and Circle of Protection: Red. Matching ignores case and accepts curly apostrophes. Review new exceptions when refreshing the card index. Retain previous entries so saved lists remain readable. Clients and recovery builds that reject colons may be unable to open or export these lists. Verify reader compatibility before enabling saves.
+
 ## Text export coverage
 
 The editor offers a conversion preview for a subset of annotated text exports. These examples are synthetic.

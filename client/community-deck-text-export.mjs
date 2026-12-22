@@ -1,4 +1,5 @@
-import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
+import { knownPunctuation } from './deck-punctuation.mjs?v=1';
+import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=2';
 
 // Only recognized metadata can be discarded. A custom category can describe
 // another board or contain a private note, so require review of those rows.
@@ -30,7 +31,7 @@ function card(line, index) {
     name = name.slice(0, tag.index);
   }
   name = name.replace(/ \*F\*$/, '').replace(/ \([a-z0-9]{2,8}\) \d{1,6}[a-z]?$/i, '');
-  if (decoration.test(name) || /[:;|]|^[=+@-]| --| \/\/ notes?\b/i.test(name) || otherBoard.test(name)) {
+  if (!knownPunctuation(name) && (decoration.test(name) || /[\p{L}\d]\.[\p{L}\d]|[:;|]|^[=+@-]| --| \/\/ notes?\b/iu.test(name) || otherBoard.test(name))) {
     fail(index, 'Remove notes or unsupported annotations. Use a set and collector number like (CMM) 410.');
   }
   return { text: quantity + ' ' + name, quantity, commander, annotated: name !== original };
@@ -42,7 +43,7 @@ export function parseDeckTextExport(input) {
   if (!decoration.test(input)) return null;
   const lines = input.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').split('\n');
   for (const [i, raw] of lines.entries()) {
-    if (/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\uFFFD<>]|[\p{L}\d]\.[\p{L}\d]|\/\/\S|:\/\//u.test(raw)) {
+    if (/[\p{Cc}\p{Cf}\p{Cs}\u2028\u2029\uFFFD<>]|\/\/\S|:\/\//u.test(raw)) {
       fail(i + 1, 'Remove links or invalid characters.');
     }
     if (/^(?:notes?\b|\/\/)| -- | \/\/ notes?\b/i.test(raw.trim())) fail(i + 1, 'Remove comments and notes.');

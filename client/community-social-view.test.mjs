@@ -474,6 +474,94 @@ for (const audience of ['friends', 'only-me', 'public']) test('link share to ' +
   view.close();
 });
 
+async function rejectedShare(code, uncertain = false, selected = 'public') {
+  const { root, state, handle, options } = fixture();
+  const shareSource = { postId: 'personal_post_' + 'c'.repeat(64) };
+  const reject = () => { throw Object.assign(new Error('Failed'), { code: 'COMMUNITY_SOCIAL_' + code }); };
+  handle.publish = async input => {
+    state.writes.push(input);
+    if (input.sharedPostId) reject();
+  };
+  state.unknown = uncertain;
+  const view = mountCommunitySocial({ ...options, mode: 'compose', shareSource });
+  await view.ready;
+  const [audience, topic] = selects(root);
+  root.byTag('textarea').value = '  My private note  ';
+  topic.value = 'advice';
+  audience.value = selected;
+  root.byTag('form').fire('submit');
+  if (selected === 'public') root.button('Post publicly').fire();
+  await settle();
+  return { view, root, state, handle, reject };
+}
+
+test('a rejected link share can become a standalone Friends draft with a fresh request only on explicit submission', async () => {
+  const { view, root, state } = await rejectedShare('CONFLICT');
+  assert.match(root.text(), /Couldn’t share this link/);
+  const stale = root.button('Keep draft without link');
+  view.back();
+  root.button('Keep editing').fire();
+  stale.fire();
+  assert.equal(selects(root)[0].value, 'public');
+  const oldForm = root.byTag('form');
+  root.button('Keep draft without link').fire();
+  oldForm.fire('submit');
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.changes, 0);
+  assert.equal(root.byTag('textarea').value, '  My private note  ');
+  assert.deepEqual(selects(root).map(field => field.value), ['friends', 'advice']);
+  assert.doesNotMatch(root.text(), /Sharing a link|Keep draft without link/);
+  root.byTag('form').fire('submit');
+  await settle();
+  assert.equal(state.writes.length, 2);
+  assert.equal(state.writes[0].createRequestId, 'request_1');
+  assert.deepEqual(state.writes[1], { text: 'My private note', audience: 'friends', topic: 'advice', createRequestId: 'request_2' });
+  assert.equal(state.changes, 1);
+  view.close();
+});
+
+test('keeping a draft without its link never broadens Only me to Friends', async () => {
+  const { view, root, state } = await rejectedShare('CONFLICT', false, 'only-me');
+  root.button('Keep draft without link').fire();
+  assert.equal(selects(root)[0].value, 'only-me');
+  assert.equal(state.writes.length, 1);
+  root.byTag('form').fire('submit');
+  await settle();
+  assert.deepEqual(state.writes[1], { text: 'My private note', audience: 'only-me', topic: 'advice', createRequestId: 'request_2' });
+  view.close();
+});
+
+test('uncertain share delivery keeps the frozen retry and warns about an earlier copy after a conflicting retry', async () => {
+  const { view, root, state, handle, reject } = await rejectedShare('CONFLICT', true);
+  assert.match(root.text(), /Check Mine/);
+  assert.equal(root.button('Keep draft without link'), undefined);
+  assert.equal(view.canClose(), false);
+  assert.match(root.text(), /Check Mine/);
+  handle.retry = async () => { state.unknown = false; reject(); };
+  root.button('Retry same action').fire();
+  await settle();
+  assert.equal(state.writes.length, 1);
+  assert.match(root.text(), /Check Mine/);
+  root.button('Keep draft without link').fire();
+  assert.match(root.text(), /Check Mine/);
+  view.back();
+  assert.doesNotMatch(root.text(), /hasn’t been sent/);
+  assert.equal(state.writes.length, 1);
+  view.close();
+});
+
+test('a post limit or general error keeps the linked draft and offers no link removal', async () => {
+  for (const code of ['LIMIT', 'UNAVAILABLE']) {
+    const { view, root, state } = await rejectedShare(code);
+    if (code === 'LIMIT') assert.match(root.text(), /post limit.*draft.*Mine/);
+    assert.equal(root.button('Keep draft without link'), undefined);
+    assert.equal(root.byTag('textarea').value, '  My private note  ');
+    assert.match(root.text(), /Sharing a link/);
+    assert.equal(state.writes.length, 1);
+    view.close();
+  }
+});
+
 test('Invite to chat opens only a current public author confirmation and passes no copied text', () => {
   const { options, state } = fixture(), opened = [];
   const render = patch => renderPersonalPost({ ...options, entry: { ...publicPost, ...patch }, onInvite: row => opened.push(row) });

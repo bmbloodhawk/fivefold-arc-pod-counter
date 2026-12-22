@@ -1,5 +1,5 @@
 import { weeklyZonePreview, formatWeeklyWindow } from './weekly-zone-preview.mjs?v=1';
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=9';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=10';
 import { appendNearbyPreferences, availabilityIds } from './nearby-preferences.mjs?v=2';
 
 const labels = { normal: 'No temporary status', ready: 'Ready now', planning: 'Planning',

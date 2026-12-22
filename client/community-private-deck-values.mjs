@@ -1,3 +1,4 @@
+import { knownPunctuation } from './deck-punctuation.mjs?v=1';
 // One format for the editor and the server. Never silently drop a sideboard,
 // a private annotation, or an invalid card line and save the remaining rows.
 export const privateDeckListBytes = 16_384;
@@ -27,7 +28,8 @@ export function normalizePrivateDeckList(input) {
     const entry = /^([1-9]\d{0,2})x? (.+)$/i.exec(line);
     if (!entry) fail();
     const [, amount, name] = entry;
-    if (name.length > 160 || !/\p{L}/u.test(name) || /^\d+ |[:#\[\]]|(?:^| )\/\/[^ ]/u.test(name)
+    if (name.length > 160 || !/\p{L}/u.test(name) || name.includes(':') && !knownPunctuation(name)
+      || /^\d+ |[#\[\]]|(?:^| )\/\/[^ ]/u.test(name)
       || /(?:www\.|moxfield\.com|archidekt\.com)/i.test(name)) fail();
     total += Number(amount);
     if (total > 1000) throw new Error('Use at most 1,000 cards.');

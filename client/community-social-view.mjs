@@ -38,7 +38,8 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
   const { make, button, status, requestId } = elements(root);
   // Retain only the reference while composing. Source access and attribution
   // are rechecked independently for the writer and each later reader.
-  const sharedPostId = mode === 'compose' ? shareSource?.postId : undefined;
+  let sharedPostId = mode === 'compose' ? shareSource?.postId : undefined;
+  let shareConflict = false, checkMine = false;
   const following = mode === 'following';
   const refreshLabel = following ? 'Refresh following' : 'Refresh friends';
   const panel = make('section', undefined, 'community-social'), body = make('div');
@@ -66,14 +67,16 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
   }
   function canClose() {
     if (writing || pending) {
-      status.textContent = writing ? 'Wait for this action to finish.' : 'Retry this action or leave without checking.';
+      status.textContent = writing ? 'Wait for this action to finish.' : 'Retry this action or leave without checking.'
+        + (sharedPostId ? ' Check Mine before posting again.' : '');
       return false;
     }
     if (mode !== 'compose' || !draft?.text.trim() || !current()) return true;
     status.textContent = '';
     confirmation = compose;
     const keep = button('Keep editing', compose);
-    body.replaceChildren(make('h3', 'Discard this draft?'), make('p', 'Your post hasn’t been sent.'),
+    body.replaceChildren(make('h3', 'Discard this draft?'), make('p', checkMine
+      ? 'Your share may already be posted. Check Mine before posting again.' : 'Your post hasn’t been sent.'),
       actions(keep, button('Discard draft', () => {
         if (!current()) return;
         draft = confirmation = undefined;
@@ -109,6 +112,10 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
       status.textContent = error.message || 'That action did not finish.';
       if (handle.hasUncertain()) {
         pending = true;
+        if (sharedPostId) {
+          checkMine = true;
+          status.textContent += ' Check Mine before posting again.';
+        }
         body.append(actions(button('Retry same action', () => save(operation, input, true)), button('Leave without checking', () => {
           pending = false;
           draft = undefined;
@@ -116,8 +123,12 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
         }, 'text-action')));
       } else {
         pending = false;
-        if (operation === 'publish') compose();
-        else body.append(button(refreshLabel, () => list()));
+        if (operation === 'publish') {
+          shareConflict = !!sharedPostId && error.code === 'COMMUNITY_SOCIAL_CONFLICT';
+          if (shareConflict) status.textContent = checkMine ? 'Couldn’t confirm the share.' : 'Couldn’t share this link.';
+          if (error.code === 'COMMUNITY_SOCIAL_LIMIT') status.textContent = 'You’ve reached the post limit. Your draft is still here. Review your posts in Mine.';
+          compose();
+        } else body.append(button(refreshLabel, () => list()));
       }
       return;
     }
@@ -129,9 +140,18 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
       onChange?.();
     } else await list('Saved.');
   }
-  function compose() {
+  function compose(focusDraft = false) {
     confirmation = undefined;
     const form = make('form', undefined, 'social-compose');
+    if (checkMine) form.append(make('p', 'Your earlier share may already be posted. Check Mine before posting again.', 'competition-help'));
+    if (shareConflict) form.append(button('Keep draft without link', () => {
+      if (!current()) return;
+      sharedPostId = undefined;
+      shareConflict = false;
+      if (draft.audience === 'public') draft.audience = 'friends';
+      status.textContent = 'Link removed. Review your draft and audience before posting.';
+      compose(true);
+    }));
     if (sharedPostId) form.append(make('p', 'Sharing a link to a public post. The original stays separate and may become unavailable.', 'competition-help'));
     const label = make('label', sharedPostId ? 'Add your own words' : 'Your post'), field = make('textarea');
     field.maxLength = 500; field.rows = 5; field.required = true; field.autocomplete = 'off';
@@ -193,6 +213,7 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
     });
     body.replaceChildren(form);
     update();
+    if (focusDraft) field.focus();
   }
   function favoriteControl(article, row, friendId, displayName) {
     const error = make('p', '', 'social-status');
