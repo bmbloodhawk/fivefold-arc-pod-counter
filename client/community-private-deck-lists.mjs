@@ -1,5 +1,5 @@
 import { appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=8';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=9';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckTextExport } from './community-deck-text-export.mjs?v=1';

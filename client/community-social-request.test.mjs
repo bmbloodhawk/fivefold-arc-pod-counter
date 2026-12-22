@@ -657,3 +657,27 @@ test('own replies and reactions accept only bounded owner data and exact withdra
   assert.deepEqual(await handle.retry(), { saved: true });
   assert.deepEqual(JSON.parse(calls.at(-1).options.body), { token: ref, requestId: action.requestId });
 });
+
+test('private replacement sends only the original ID and pins retry to that post', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const input = { postId };
+  assert.throws(() => handle.makePrivate({ ...input, text: 'other' }));
+  assert.throws(() => handle.makePrivate({ ...input, audience: 'public' }));
+  await assert.rejects(handle.makePrivate(input), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  input.postId = 'personal_post_' + 'c'.repeat(64);
+  replies['make-private'] = { saved: true };
+  await handle.retry();
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { postId });
+});
+
+test('a full response page of escaped text fits and private replacement reports the record limit', async t => {
+  const { handle, replies } = fixture(t);
+  const items = Array.from({ length: 20 }, (_, index) => ({
+    token: index.toString(16).padStart(64, '0'), kind: 'reply', createdAt: 8640000000000000, text: '"'.repeat(500),
+  }));
+  replies['my-responses'] = { items, hasMore: true };
+  assert.deepEqual((await handle.myResponses({ offset: 0 })).items, items);
+  replies['make-private'] = Response.json({ error: { code: 'COMMUNITY_SOCIAL_LIMIT', message: 'Limit' } }, { status: 409 });
+  await assert.rejects(handle.makePrivate({ postId }), { code: 'COMMUNITY_SOCIAL_LIMIT' });
+  assert.equal(handle.hasUncertain(), false);
+});

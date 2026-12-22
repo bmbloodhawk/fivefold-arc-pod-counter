@@ -104,7 +104,7 @@ async function fixture(t, extras = [], rehearsal = false) {
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
-  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
+  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'make-private', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
     'weekly-schedule', 'set-weekly-schedule', 'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
@@ -425,6 +425,7 @@ test('personal moderation restricts review to a granted third person and hides o
   const decide = { reportId, action: 'hide', requestId: 'hide_reported_item' };
   assert.deepEqual(await app.mutate('reviewer', 'decide', decide), { state: 'hidden' });
   await Promise.all([context.retired(), thread.retired(), feed.retired()]);
+  assert.equal((await app.request('alice', social + 'make-private', { postId })).status, 409);
   const remaining = await app.snapshot('bob', 'read');
   assert.deepEqual(remaining.posts.map(row => row.text), ['Keep visible']);
   await remaining.cancel();
@@ -707,6 +708,94 @@ test('Pod contact requires consent, grants no deck access and retires the open t
 
 const publicOriginal = { createRequestId: 'original_public', text: 'Original public text', audience: 'public' };
 const shareDraft = sharedPostId => ({ createRequestId: 'my_comment', text: 'My own comment', audience: 'public', sharedPostId });
+
+test('mounted make-private replaces a friends post only for its author and never recreates a deleted replacement', async t => {
+  const f = await fixture(t), app = await f.open();
+  await app.connect();
+  const body = { ...draft, topic: 'game' };
+  const { post } = await app.mutate('alice', 'publish', body);
+  const original = { postId: post.postId };
+  const before = await app.snapshot('bob', 'read');
+  assert.equal(before.posts[0].postId, post.postId);
+  assert.equal((await app.request('bob', social + 'make-private', original)).status, 409);
+  assert.equal((await app.request('alice', social + 'make-private', original, 'POST', { 'x-account-target': f.ids.bob })).status, 409);
+  assert.equal((await app.request('alice', social + 'make-private', { ...original, audience: 'public' })).status, 400);
+  const makePrivate = () => app.mutate('alice', 'make-private', original);
+  assert.deepEqual(await makePrivate(), { saved: true });
+  await before.retired();
+  assert.deepEqual(await makePrivate(), { saved: true });
+  assert.equal((await app.request('alice', social + 'publish', body)).status, 409);
+  const after = await app.snapshot('bob', 'read'), mine = await app.snapshot('alice', 'read');
+  assert.deepEqual(after.posts, []);
+  const [{ postId }] = mine.posts;
+  assert.notEqual(postId, post.postId);
+  assert.deepEqual(mine.posts, [{ ...post, postId, audience: 'only-me' }]);
+  await Promise.all([after.cancel(), mine.cancel()]);
+  assert.equal((await app.request('alice', social + 'make-private', { postId })).status, 409);
+  await app.mutate('alice', 'remove', { postId });
+  assert.deepEqual(await makePrivate(), { saved: true });
+  const final = await app.snapshot('alice', 'read');
+  assert.deepEqual(final.posts, []);
+  await final.cancel();
+});
+
+test('mounted make-private retires public attribution, reports and nested threads while retaining withdrawal of own replies', async t => {
+  const f = await fixture(t, ['reviewer']), app = await f.open();
+  await f.store.write('account-history/personal-report-grants-v1/' + f.ids.reviewer + '.json',
+    { scope: 'personal-content', revision: 1, active: true });
+  const { post } = await app.mutate('alice', 'publish', publicOriginal);
+  const { postId } = post, owner = { postId, authorRef: post.authorRef };
+  const initial = await app.snapshot('bob', 'read');
+  const source = { postId, authorRef: initial.posts[0].authorRef };
+  await initial.cancel();
+  await app.mutate('bob', 'discuss', { ...source, action: 'reply', text: 'Parent', requestId: 'public_parent' });
+  const parent = await app.snapshot('alice', 'thread', owner);
+  const parentId = parent.replies[0].replyId;
+  await parent.cancel();
+  await app.mutate('alice', 'discuss', { ...owner, action: 'reply', parentId, text: 'Child', requestId: 'public_child' });
+  await app.mutate('bob', 'save', { ...source, action: 'save', requestId: 'save_original' });
+  const { post: note } = await app.mutate('bob', 'publish', shareDraft(postId));
+  const report = { ...source, reason: 'spam', requestId: 'original_report' };
+  await app.mutate('bob', 'report', report);
+  const { items: [{ reportId }] } = await app.mutate('reviewer', 'queue', { offset: 0 });
+  const review = await app.snapshot('reviewer', 'review', { reportId });
+  assert.equal(review.item.text, post.text);
+  const feed = await app.snapshot('bob', 'read'), thread = await app.snapshot('bob', 'thread', source);
+  assert.equal(feed.posts.find(row => row.postId === note.postId).sharedFrom.postId, postId);
+  assert.equal(feed.posts.find(row => row.postId === postId).saved, true);
+  assert.equal(thread.replies[1].parentId, parentId);
+  assert.deepEqual(await app.mutate('alice', 'make-private', { postId }), { saved: true });
+  await Promise.all([feed.retired(), thread.retired(), review.retired()]);
+  const after = await app.snapshot('bob', 'read');
+  assert.deepEqual(after.posts, [{ ...note, sharedFrom: null }]);
+  await after.cancel();
+  const retired = await app.snapshot('reviewer', 'review', { reportId });
+  assert.equal(retired.item, null);
+  assert.equal(retired.canHide, false);
+  assert.equal(retired.canDecline, true);
+  await retired.cancel();
+  const mine = await app.snapshot('alice', 'read');
+  const replacement = mine.posts.find(row => row.mine);
+  assert.notEqual(replacement.postId, postId);
+  assert.equal(replacement.audience, 'only-me');
+  await mine.cancel();
+  const fresh = await app.snapshot('alice', 'thread', { ...owner, postId: replacement.postId });
+  assert.deepEqual(fresh.replies, []);
+  await fresh.cancel();
+  for (const id of [postId, replacement.postId]) {
+    const target = { ...source, postId: id };
+    assert.equal((await app.request('bob', social + 'thread', target, 'POST', { accept: 'text/event-stream' })).status, 409);
+    assert.equal((await app.request('bob', social + 'discuss', { ...target, action: 'reply', parentId,
+      text: 'Delayed', requestId: 'late_public_reply' })).status, 409);
+    assert.equal((await app.request('bob', social + 'report', { ...report, ...target, requestId: 'late_report' })).status, 409);
+  }
+  for (const [actor, text] of [['bob', 'Parent'], ['alice', 'Child']]) {
+    const [{ token, text: retained }] = (await app.mutate(actor, 'my-responses', { offset: 0 })).items;
+    assert.equal(retained, text);
+    assert.deepEqual(await app.mutate(actor, 'withdraw-response', { token, requestId: 'withdraw_' + actor }), { saved: true });
+    assert.deepEqual((await app.mutate(actor, 'my-responses', { offset: 0 })).items, []);
+  }
+});
 
 test('mounted personal shares require public originals, preserve the new audience and never copy into a thread or receipt', async t => {
   const f = await fixture(t, ['carol']), app = await f.open();

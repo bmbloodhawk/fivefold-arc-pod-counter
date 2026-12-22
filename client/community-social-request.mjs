@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=8';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=9';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 
@@ -6,6 +6,7 @@ const messages = {
   AUTH: 'Sign in to use Community.', STALE: 'Your account changed. Reopen Community.',
   BUSY: 'Finish the current action first.', INPUT: 'Check the details and try again.',
   CONFLICT: 'This changed. Refresh before trying again.', UNKNOWN: 'The change may have been saved. Retry the same action to check.',
+  LIMIT: 'The post limit has been reached.',
   UNAVAILABLE: 'Community is unavailable. Please try again.',
 };
 const failure = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
@@ -346,6 +347,12 @@ export function createCommunitySocialRequest(options) {
         const selected = body.audience, topic = body.topic, expected = body.text.trim();
         return call('publish', body, data => {
           if (!exact(data, ['post']) || !post(data.post) || !data.post.mine || data.post.audience !== selected || data.post.topic !== topic || data.post.text !== expected) throw failure('UNAVAILABLE');
+        }, true);
+      },
+      makePrivate(body) {
+        if (!exact(body, ['postId']) || !postId(body.postId)) throw failure('INPUT');
+        return call('make-private', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
         }, true);
       },
       remove(body) {

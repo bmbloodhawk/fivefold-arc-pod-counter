@@ -1,5 +1,5 @@
 import { normalizePrivateDeckList } from './community-private-deck-values.mjs?v=1';
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=8';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=9';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 

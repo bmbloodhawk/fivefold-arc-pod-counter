@@ -607,3 +607,26 @@ test('View public posts passes only the followed reference and cannot reopen dur
   assert.deepEqual(opened, [{ filter: 'Following', authorRef }]);
   view.close();
 });
+
+test('private replacement needs confirmation, only offers narrowing and retires the original', async () => {
+  const { root, state, handle, options } = fixture();
+  handle.makePrivate = async input => state.writes.push(input);
+  const show = patch => renderPersonalPost({ ...options, entry: { ...publicPost, ...patch } });
+  assert.equal(show({}).button('Make private'), undefined);
+  assert.equal(show({ mine: true, audience: 'only-me' }).button('Make private'), undefined);
+  for (const audience of ['friends', 'public']) {
+    const card = show({ mine: true, audience });
+    card.button('Make private').fire();
+    assert.match(card.text(), /Only me.*permanently.*saves.*share notes/);
+    const stale = card.button('Replace with private copy');
+    card.button('Cancel').fire();
+    stale.fire();
+    assert.equal(state.writes.length, state.changes);
+    card.button('Make private').fire();
+    card.button('Replace with private copy').fire();
+    await settle();
+    assert.equal(root.contains(card), false);
+  }
+  assert.deepEqual(state.writes, [{ postId: 'post' }, { postId: 'post' }]);
+  assert.equal(state.changes, 2);
+});

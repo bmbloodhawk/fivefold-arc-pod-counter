@@ -52,7 +52,9 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       } else {
         const raw = await response.text();
         check(state);
-        if (raw.length > 8192) throw fail('UNAVAILABLE');
+        // Twenty owner replies may each include 500 escaped quotes plus metadata.
+        const limit = prefix === 'COMMUNITY_SOCIAL' && call.operation === 'my-responses' ? 24576 : 8192;
+        if (raw.length > limit) throw fail('UNAVAILABLE');
         value = JSON.parse(raw);
       }
       if (!response.ok) {
@@ -68,7 +70,7 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
         }
         if (['block', 'message-request', 'message-permission'].includes(call.operation)
           && response.status === 409 && errorCode === 'GROUP_CONTENT_LIMIT') throw fail('BLOCK_FULL', response.status);
-        if (call.operation === 'submit' && response.status === 409 && errorCode === code('LIMIT') && messages.LIMIT) throw fail('LIMIT', response.status);
+        if (['submit', 'make-private'].includes(call.operation) && response.status === 409 && errorCode === code('LIMIT') && messages.LIMIT) throw fail('LIMIT', response.status);
         throw fail(response.status === 409 ? 'CONFLICT' : 'UNAVAILABLE', response.status);
       }
       if (response.status !== 200) throw fail('UNAVAILABLE');

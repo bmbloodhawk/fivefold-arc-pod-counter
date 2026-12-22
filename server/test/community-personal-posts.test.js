@@ -328,3 +328,90 @@ test('a failed author read waits for its sibling before releasing guards', async
   await failure;
   assert.equal(finished, true);
 });
+
+test('make-private replaces Friends and Public IDs atomically and delayed retries cannot recreate a deleted copy', async () => {
+  for (const input of [draft, open]) {
+    const f = await fixture();
+    f.befriend(true);
+    const body = { ...input, topic: 'result' };
+    const original = await f.send(body), { postId } = original;
+    const change = () => f.service['make-private']('alice', f.alice, { postId });
+    const guards = [];
+    assert.equal((await f.read('bob', (store, keys) => guards.push(watchPendingRead(store, keys)))).length, 1);
+    const update = f.store.update.bind(f.store);
+    let writes = 0;
+    f.store.update = (key, apply, options) => update(key, raw => {
+      const next = apply(raw);
+      if (next !== raw) {
+        writes++;
+        assert.equal(next.posts[postId], false);
+        assert.deepEqual(Object.values(next.posts).filter(Boolean).map(row => row.audience), ['only-me']);
+      }
+      return next;
+    }, options);
+    assert.deepEqual(await change(), { accountId: f.alice, data: { saved: true } });
+    assert.deepEqual((await change()).data, { saved: true });
+    assert.equal(writes, 1);
+    f.store.update = update;
+    assert.ok(guards.map(finish => finish()).some(Boolean));
+    await assert.rejects(f.send(body), conflict);
+    assert.equal(await personalPostSource(f.store, f.alice, postId), undefined);
+    const [copy] = await f.read('alice');
+    assert.notEqual(copy.postId, postId);
+    assert.deepEqual(copy, { ...original, postId: copy.postId, audience: 'only-me' });
+    assert.deepEqual(await f.read('bob'), []);
+    await f.remove(copy);
+    const before = structuredClone(f.store.values);
+    assert.deepEqual((await change()).data, { saved: true });
+    assert.deepEqual(await f.read('alice'), []);
+    assert.deepEqual(f.store.values, before);
+  }
+});
+
+test('make-private preserves a share note after source loss, with no copied attribution or private source access', async () => {
+  const f = await fixture(), original = await f.send(open);
+  const shared = await byBob(f, { ...note, sharedPostId: original.postId });
+  await f.remove(original);
+  await f.service['make-private']('bob', f.bob, { postId: shared.postId });
+  const [copy] = await f.read('bob');
+  assert.deepEqual(copy, { ...shared, postId: copy.postId, audience: 'only-me', sharedFrom: null });
+  assert.deepEqual(await f.read('alice'), []);
+  const { posts } = await exportPersonalPosts(f.store, f.bob);
+  assert.equal(posts.length, 1);
+  assert.ok(!JSON.stringify(posts).includes(original.postId));
+  assert.equal(await personalPostSource(f.store, f.bob, shared.postId), undefined);
+});
+
+test('make-private rejects closed, hidden, foreign, removed and already private sources and any supplied body changes', async () => {
+  const f = await fixture(), post = await f.send(open), mine = await f.send(privateDraft), removed = await f.send(draft);
+  const change = input => f.service['make-private']('alice', f.alice, input);
+  const { postId } = post;
+  await assert.rejects(f.service['make-private']('bob', f.bob, { postId }), conflict);
+  await assert.rejects(f.service['make-private']('bob', f.alice, { postId }), { code: 'ACCOUNT_TARGET_CHANGED' });
+  for (const input of [{ postId, audience: 'public' }, { postId, text: 'Changed' }, {}, { postId: 'invalid' }]) {
+    await assert.rejects(change(input), { status: 400 });
+  }
+  await f.remove(removed);
+  await moderatePersonalPost(f.store, { authorId: f.alice, postId }, 'report', 'hide');
+  const before = structuredClone(f.store.values);
+  for (const item of [post, mine, removed]) await assert.rejects(change({ postId: item.postId }), conflict);
+  assert.deepEqual(f.store.values, before);
+  await erasePersonalPosts(f.store, f.alice);
+  await assert.rejects(change({ postId }), conflict);
+});
+
+test('make-private confirms identity at commit and respects lifetime capacity without dropping a live source', async () => {
+  const f = await fixture(), { postId } = await f.send(open);
+  const change = () => f.service['make-private']('alice', f.alice, { postId });
+  const confirm = f.discovery.authority.confirm.bind(f.discovery.authority);
+  f.discovery.authority.confirm = async () => { throw Object.assign(new Error(), { code: 'ACCOUNT_TARGET_CHANGED' }); };
+  await assert.rejects(change(), { code: 'ACCOUNT_TARGET_CHANGED' });
+  f.discovery.authority.confirm = confirm;
+  const key = [...f.store.values.keys()].find(key => key.includes('/personal-posts-v1/'));
+  const row = structuredClone(f.store.values.get(key));
+  for (let i = 1; i < 128; i++) row.posts['personal_post_' + digest(['deleted', i])] = false;
+  await f.store.write(key, row);
+  await assert.rejects(change(), { code: 'COMMUNITY_SOCIAL_LIMIT' });
+  assert.equal((await f.read('bob'))[0].postId, postId);
+  assert.deepEqual(f.store.values.get(key), row);
+});

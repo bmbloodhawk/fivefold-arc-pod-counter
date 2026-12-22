@@ -366,6 +366,16 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
         controls.append(invite);
       }
     }
+    if (entry.mine && ['friends', 'public'].includes(entry.audience) && handle.makePrivate) {
+      controls.append(button('Make private', () => {
+        if (!current()) return;
+        const cancel = button('Cancel', show);
+        controls.replaceChildren(make('p', 'Replace this post with an Only me copy? This closes the original discussion permanently.'),
+          make('p', 'Replies, reactions and saves stay behind. Other people may still have copies or their own share notes.'),
+          cancel, button('Replace with private copy', () => submit('make-private')));
+        cancel.focus();
+      }, 'text-action'));
+    }
     if (entry.mine) controls.append(button('Delete post', () => {
       if (!current()) return;
       const cancel = button('Cancel', show);
@@ -380,7 +390,7 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
       status.textContent = 'Finish the current action first.';
       return;
     }
-    const deleting = operation === 'remove';
+    const deleting = operation === 'remove', replacing = operation === 'make-private';
     controls.replaceChildren();
     status.textContent = deleting ? 'Deleting…' : 'Saving…';
     changing.add(handle);
@@ -388,6 +398,7 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
     try {
       settled = onBeforeRemove?.(operation);
       if (retry) await handle.retry();
+      else if (replacing) await handle.makePrivate({ postId: entry.postId });
       else if (deleting) await handle.remove({ postId: entry.postId });
       else if (operation === 'save') await handle.save({ action: entry.saved ? 'unsave' : 'save',
         authorRef: entry.authorRef, postId: entry.postId, requestId: requestId() });
@@ -395,7 +406,9 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
         ...(!entry.following ? { postId: entry.postId } : {}), requestId: requestId() });
     } catch (error) {
       if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
-      status.textContent = error.message || 'Could not save this change.';
+      status.textContent = replacing && error.code === 'COMMUNITY_SOCIAL_LIMIT'
+        ? 'No space for a private copy. Your audience has not changed. You can still delete this post.'
+        : error.message || 'Could not save this change.';
       if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
         controls.append(button(deleting ? 'Retry delete' : 'Retry same action', () => submit(operation, true)));
       } else show();
@@ -405,7 +418,7 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
       if (typeof settled === 'function') settled();
     }
     if (!current()) return;
-    if (deleting) article.remove();
+    if (deleting || replacing) article.remove();
     else if (operation === 'save') status.textContent = entry.saved ? 'Removed from Saved.' : 'Saved privately.';
     else status.textContent = entry.following ? 'Unfollowed.' : 'Following public posts.';
     onChange?.(operation);

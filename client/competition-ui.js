@@ -785,7 +785,8 @@ export function createCompetitionHub(adapter) {
             if (!content.contains(root) || !canRedraw()) return;
             void run(() => socialScreen('thread', { postId, authorRef }, returnFeed));
           };
-          const afterChange = operation => authorRef && initialFilter === 'Following' && operation === 'follow'
+          const afterChange = operation => operation === 'make-private' ? () => communityScreen(undefined, false, 'Mine')
+            : authorRef && initialFilter === 'Following' && operation === 'follow'
             ? previous : returnFeed;
           const article = adapter.renderPersonalPost({ root, entry: personal, handle: social,
             onInvite: adapter.openPersonalMessages && (source => {

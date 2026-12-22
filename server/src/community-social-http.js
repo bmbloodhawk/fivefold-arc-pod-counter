@@ -141,7 +141,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
   const stream = isCommunitySocialStream(req.url);
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || contributions || responses || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || contributions || responses || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'make-private', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -149,7 +149,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   try {
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
-    if (!admit({ subject, operation: ['withdraw-contribution', 'withdraw-response'].includes(operation) ? 'remove'
+    if (!admit({ subject, operation: ['withdraw-contribution', 'withdraw-response', 'make-private'].includes(operation) ? 'remove'
       : capability || stream || deckEvidence || ['my-contributions', 'my-responses', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     const target = req.headers['x-account-target'];
     if (capability) {

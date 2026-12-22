@@ -249,6 +249,28 @@ export class CommunityPersonalPosts {
     });
   }
 
+  async ['make-private'](subject, target, input) {
+    if (!exact(input, ['postId']) || !validId(input.postId)) throw invalid();
+    const { postId } = input;
+    return this.#run(subject, target, async owner => {
+      // Separate from publish IDs so a client-supplied createRequestId cannot
+      // claim the replacement. Both tombstones survive delayed retries.
+      const replacement = 'personal_post_' + digest(['private-replacement-v1', owner, postId]);
+      await change(this.store, owner, () => [path(owner), postId], raw => {
+        const row = decode(raw, owner), original = row.posts?.[postId];
+        if (hidden(row, postId)) throw conflict();
+        const prior = row.posts?.[replacement];
+        if (original === false && (prior === false || prior?.audience === 'only-me')) return raw;
+        if (!original || original.audience === 'only-me' || prior !== undefined) throw conflict();
+        if (Object.keys(row.posts).length >= maxRequests) throw failure('LIMIT', 409);
+        // Retain only the owner's note and its existing reference. Whether
+        // the referenced original is still readable is resolved on feed read.
+        return { ...row, posts: { ...row.posts, [postId]: false, [replacement]: { ...original, audience: 'only-me' } } };
+      }, () => this.discovery.authority.confirm(subject, owner));
+      return { saved: true };
+    });
+  }
+
   async remove(subject, target, input) {
     if (!exact(input, ['postId']) || !validId(input.postId)) throw invalid();
     const { postId } = input;
