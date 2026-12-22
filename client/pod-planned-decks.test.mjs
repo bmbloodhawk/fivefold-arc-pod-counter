@@ -126,7 +126,7 @@ test('private opponent preferences flag known decks without a viewer plan, never
   const field = root.field('Earlier threats');
   assert.equal(root.field('Earliest acceptable threat').value, '4');
   assert.match(root.text(), /Earlier threats · Deck 1 · Krenko \(turn 3\)/);
-  assert.doesNotMatch(root.text(), /Outside your preferences|Enjoy|Deck range|Player experience/);
+  assert.doesNotMatch(root.text(), /Outside your preferences|Categories you enjoy|Deck range|Player experience/);
   root.set('Earlier threats', 'avoid');
   assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
   root.set('Earliest acceptable threat', '3');
@@ -154,6 +154,55 @@ test('private opponent preferences flag known decks without a viewer plan, never
   const fresh = await screen(t, { ...snapshot, others });
   assert.equal(fresh.root.field('Resource denial').value, 'tolerate');
   assert.equal(fresh.root.field('Earlier threats').value, 'warn');
+});
+
+test('meetup Enjoy highlights only declared categories before choosing a deck and never overrides Avoid', async t => {
+  const others = [{ ...deck, disruption: ['chaos', 'control', 'stax'] }, second];
+  const { root, state, view } = await screen(t, { ...snapshot, others });
+  for (const title of ['Chaos', 'Control', 'Stax', 'Resource denial']) {
+    assert.deepEqual(root.field(title).children.map(option => option.value), ['tolerate', 'enjoy', 'avoid']);
+    assert.equal(root.field(title).value, 'tolerate');
+  }
+  root.set('Chaos', 'enjoy');
+  root.set('Control', 'enjoy');
+  const highlights = root.tree().find(el => el.textContent.startsWith('Categories you enjoy'));
+  assert.equal(highlights.textContent, 'Categories you enjoy · Deck 1 · Krenko (Chaos, Control)');
+  assert.match(root.text(), /Ask about missing details · Deck 2 · Tatyova \(disruption categories\)/);
+  assert.match(root.text(), /Plans not shared · 2/);
+  assert.doesNotMatch(root.text(), /Outside your preferences/);
+  root.set('Stax', 'avoid');
+  assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
+  assert.doesNotMatch(root.text(), /disruption categories, disruption categories/);
+  assert.equal(highlights.textContent, 'Categories you enjoy · Deck 1 · Krenko (Chaos, Control)');
+  root.set('Chaos', 'tolerate');
+  root.set('Control', 'tolerate');
+  assert.equal(highlights.hidden, true);
+  assert.equal(highlights.textContent, '');
+  assert.equal(view.hasDrafts(), false);
+  assert.equal(state.streams.length, 1);
+  assert.deepEqual(state.receipts, []);
+});
+
+test('meetup Enjoy stays private in pair details and candidate previews and clears on a new visit', async t => {
+  const table = { ...snapshot, own: deck, others: [{ ...second, disruption: ['resource-denial'] }], unknown: 0 };
+  const { root, state, view } = await screen(t, table, { deckChoices: alternatives });
+  const pair = root.tree().find(el => el.tag === 'details' && el.children[0].textContent.includes(' and '));
+  pair.open = true; pair.fire('toggle');
+  root.set('Copy a summary', '0');
+  const initial = pair.children[0].textContent;
+  root.set('Resource denial', 'enjoy');
+  assert.equal(pair.children[0].textContent, initial);
+  assert.match(root.text(), /Categories you enjoy · Deck 1 · Tatyova \(Resource denial\)/);
+  assert.equal(root.text().match(/You enjoy this\./g)?.length, 2);
+  assert.doesNotMatch(root.text(), /The other player enjoys this|Outside your preferences/);
+  assert.deepEqual(state.receipts, []);
+  root.button('Edit my plan').fire(); root.submit();
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [saved]);
+  view.close();
+  const fresh = await screen(t, table);
+  assert.equal(fresh.root.field('Resource denial').value, 'tolerate');
+  assert.doesNotMatch(fresh.root.text(), /Categories you enjoy/);
 });
 
 test('missing opponent details prompt a question before sharing a plan, without implying a conflict', async t => {

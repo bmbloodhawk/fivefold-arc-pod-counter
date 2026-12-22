@@ -80,6 +80,8 @@ function linkExplanation(source, ownLinked, replaceLinked = false) {
   return '';
 }
 const seat = n => n ? 'Deck ' + n : 'Your deck';
+// Only the viewer supplies preferences in a meetup comparison.
+const viewerReason = reason => reason.replace('The other player enjoys this.', 'You enjoy this.');
 function declaration(commander = '', source = {}) {
   return { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0, earliest: source.earliest ?? 0,
     ...(Object.hasOwn(source, 'disruptionLevel') ? { disruptionLevel: source.disruptionLevel } : {}),
@@ -295,7 +297,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       const details = node('details');
       details.append(node('summary', seat(pair.b) + ' · ' + snapshot.others[pair.b - 1].commander + ' · ' + pair.label
         + (compareDecks({}, snapshot.others[pair.b - 1], preferences).eligible ? '' : ' · Outside your preferences')));
-      for (const reason of pair.reasons) details.append(node('p', reason));
+      for (const reason of pair.reasons) details.append(node('p', viewerReason(reason)));
       preview.append(details);
     }
     return preview;
@@ -333,7 +335,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     fields.append(node('small', 'Includes rare early wins. Ask about unknown estimates.'));
     select('Infinite combos', 'combos', [['allow', 'Allow'], ['avoid-easy', 'Avoid combo-focused decks'], ['avoid-all', 'Avoid all infinites']]);
     for (const [key, name] of Object.entries(types)) {
-      select(name, key, [['tolerate', 'Tolerate'], ['avoid', 'Avoid']], preferences.disruption);
+      select(name, key, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']], preferences.disruption);
     }
     return section;
   }
@@ -342,17 +344,22 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     screen('table', 'Compare planned decks');
     const { own, others, unknown } = snapshot, fit = evaluate([]);
     const missing = unknown + Number(!own);
-    const estimate = node('strong'), conflicts = node('p'), questions = node('p'), updates = [];
+    const estimate = node('strong'), conflicts = node('p'), questions = node('p'), highlights = node('p'), updates = [];
     conflicts.setAttribute('role', 'status');
     questions.setAttribute('role', 'status');
+    highlights.setAttribute('role', 'status');
     function update(result) {
       estimate.textContent = 'Table estimate · ' + result.label;
       // An empty viewer deck isolates preference conflicts from power gaps, even before sharing a plan.
-      const outside = [], warnings = [], incomplete = [];
+      const outside = [], warnings = [], incomplete = [], welcomed = [];
+      const enjoyed = Object.keys(types).filter(key => preferences.disruption[key] === 'enjoy');
       others.forEach((deck, i) => {
         const name = seat(i + 1) + ' · ' + deck.commander;
         if (!compareDecks({}, deck, preferences).eligible) outside.push(name);
+        const matches = enjoyed.filter(key => deck.disruption.includes(key)).map(key => types[key]);
+        if (matches.length) welcomed.push(name + ' (' + matches.join(', ') + ')');
         const topics = missingPreferenceDetails(deck, preferences);
+        if (enjoyed.length && !deck.disruption.length && !topics.includes('disruption categories')) topics.push('disruption categories');
         if (topics.length) incomplete.push(name + ' (' + topics.join(', ') + ')');
         const turn = deck.earliest || deck.pace;
         if (preferences.early === 'warn' && turn && turn < preferences.earliest) warnings.push(name + ' (turn ' + turn + ')');
@@ -362,12 +369,14 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
         warnings.length && 'Earlier threats · ' + warnings.join(', ')].filter(Boolean).join('. ');
       questions.hidden = !incomplete.length;
       questions.textContent = incomplete.length ? 'Ask about missing details · ' + incomplete.join('. ') : '';
+      highlights.hidden = !welcomed.length;
+      highlights.textContent = welcomed.length ? 'Categories you enjoy · ' + welcomed.join('. ') : '';
       for (const refresh of updates) refresh(result);
     }
     body.append(estimate,
       node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
       node('p', 'Plans not shared · ' + missing + (own ? '' : ' (including yours)')),
-      opponentPreferences(() => { update(evaluate([])); refreshChoices?.(); }), conflicts, questions);
+      opponentPreferences(() => { update(evaluate([])); refreshChoices?.(); }), conflicts, questions, highlights);
     update(fit);
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
     if (snapshot.ownMinimum) body.append(node('p', 'Only you · Your private list suggests bracket ' + snapshot.ownMinimum
@@ -399,7 +408,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
         title.textContent = first + ' and ' + second + ' · ' + comparison.label;
         reasons.replaceChildren();
         if (!details.open) return;
-        for (const reason of comparison.reasons) reasons.append(node('p', reason.replace('Your deck', first)
+        for (const reason of comparison.reasons) reasons.append(node('p', viewerReason(reason).replace('Your deck', first)
           .replace('Their deck', second).replace('you ', first + ' ').replace('them ', second + ' ')));
       }
       renderPair();

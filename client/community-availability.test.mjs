@@ -58,11 +58,11 @@ function storage() {
   return { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
     removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
 }
-function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal, scheduleHandle, publication = {}) {
+function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal, scheduleHandle, publication = {}, win = { localStorage }) {
   const state = { active: true, changes: [], writes: [], result: starting, reads: 0 };
   const listeners = {};
   const doc = {
-    defaultView: { localStorage },
+    defaultView: win,
     addEventListener(event, fn) { listeners[event] = fn; },
     removeEventListener(event) { delete listeners[event]; },
     createTextNode(text) { return this.createElement('text', text); },
@@ -302,6 +302,7 @@ test('invalid or inaccessible storage cannot insert arbitrary slots into a searc
     const view = mount(t, local);
     await view.ready;
     assert.deepEqual(view.current().availability, []);
+    assert.equal(view.current().scheduleUnavailable, true);
     assert.doesNotMatch(view.text(), /secret/);
     view.check('mon-morning', true);
     assert.deepEqual(view.current().availability, ['mon-morning']);
@@ -512,4 +513,52 @@ test('foreground checks do not reuse the answer from a pre-background read', asy
   pending.resolve({ ...active, mode: 'unavailable' });
   await read;
   assert.equal(resumed.mode, 'unavailable');
+});
+
+
+test('failed weekly changes cannot restore broader device or account times on return', async t => {
+  const local = storage(), sessionStorage = storage();
+  const win = { localStorage: local, sessionStorage };
+  const open = (browser, id = 'acct_a') => mount(t, local, id, normal, accountWeek(['sat-evening']), {}, browser);
+  const view = open(win);
+  await view.ready;
+  view.click('Use any time');
+  const set = local.setItem;
+  local.setItem = () => { throw Error('Full'); };
+  view.check('mon-morning', true);
+  assert.deepEqual(view.current().availability, ['mon-morning']);
+  assert.doesNotMatch(sessionStorage.dump(), /morning|evening/);
+  view.close();
+  const reload = open({ ...win });
+  await reload.ready;
+  assert.equal(reload.current().scheduleUnavailable, true);
+  assert.equal(reload.get('Save to account'), undefined);
+  assert.match(reload.text(), /paused/i);
+  const other = open(win, 'acct_b');
+  await other.ready;
+  assert.deepEqual(other.current().availability, ['sat-evening']);
+  local.setItem = set;
+  reload.check('mon-morning', true);
+  assert.equal(reload.current().scheduleUnavailable, undefined);
+  assert.equal(sessionStorage.dump(), '[]');
+  const recovered = open({ ...win });
+  await recovered.ready;
+  assert.deepEqual(recovered.current().availability, ['mon-morning']);
+});
+
+test('failed device schedule removal stays paused in memory until an explicit choice', async t => {
+  const local = storage(), win = { localStorage: local };
+  const open = () => mount(t, local, 'acct_a', normal, accountWeek(['sat-evening']), {}, win);
+  const first = open();
+  await first.ready;
+  first.click('Use any time');
+  local.removeItem = () => { throw Error('Unavailable'); };
+  first.click('Use account schedule');
+  first.close();
+  const second = open();
+  await second.ready;
+  assert.equal(second.current().scheduleUnavailable, true);
+  second.click('Use account schedule');
+  assert.deepEqual(second.current().availability, ['sat-evening']);
+  assert.equal(second.current().scheduleUnavailable, undefined);
 });

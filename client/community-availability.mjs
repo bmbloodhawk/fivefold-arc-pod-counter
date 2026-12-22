@@ -65,9 +65,27 @@ export function createCommunityAvailabilityRequest(options) {
 
 const account = value => typeof value === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(value);
 const key = accountId => 'fivefold-arc:nearby-week:v1:' + accountId;
+// A rejected change can leave an older, broader schedule in storage.
+// Remember only that a new choice is needed, never the unsaved times.
+const failedWeeks = new WeakMap();
+function persistWeek(win, id, next) {
+  let failed = false;
+  try {
+    if (next === null) win.localStorage.removeItem(id);
+    else win.localStorage.setItem(id, JSON.stringify(next));
+  } catch { failed = true; }
+  if (failed) {
+    if (!failedWeeks.has(win)) failedWeeks.set(win, new Set());
+    failedWeeks.get(win).add(id);
+  } else failedWeeks.get(win)?.delete(id);
+  try {
+    if (failed) win.sessionStorage.setItem(id + ':unsaved', '1');
+    else win.sessionStorage.removeItem(id + ':unsaved');
+  } catch { /* The document still remembers the failure. */ }
+  return !failed;
+}
 export function clearCommunityAvailability(accountId, win = window) {
-  if (!account(accountId)) return;
-  try { win.localStorage.removeItem(key(accountId)); } catch { /* Device storage unavailable. */ }
+  if (account(accountId)) persistWeek(win, key(accountId), null);
 }
 const slots = value => Array.isArray(value) && value.length <= availabilityIds.length
   && new Set(value).size === value.length && value.every(id => availabilityIds.includes(id));
@@ -81,7 +99,7 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   if (!account(accountId) || !isCurrent() || !handle.isCurrent()) throw fail('STALE');
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, busy = false, writing = false, pending = false, point, deadline, timer, availability = null, storageError = false;
-  let week, readingWeek = false, writingWeek = false, pendingWeek, listingOnly = false;
+  let needsChoice = false, week, readingWeek = false, writingWeek = false, pendingWeek, listingOnly = false;
   const active = () => !closed && isCurrent() && handle.isCurrent() && (!scheduleHandle || scheduleHandle.isCurrent());
   const autoWeek = () => scheduleHandle && availability === null && !listingOnly;
   const searchWeek = () => autoWeek() ? week ? week.slots : [] : availability;
@@ -100,7 +118,7 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     const expired = !point || deadline !== null && deadline <= Date.now();
     return {
       availability: searchWeek()?.slice() ?? null,
-      ...(autoWeek() && !week ? { scheduleUnavailable: true } : {}),
+      ...(needsChoice || autoWeek() && !week ? { scheduleUnavailable: true } : {}),
       ...(!expired && matchesListing() ? { deckWindow: structuredClone(point.deckWindow) } : {}),
       ...(!expired && point.deckWindow && !matchesListing() ? { listingMismatch: true } : {}),
       mode: expired ? 'unavailable' : point.mode === 'normal' ? null : point.mode,
@@ -143,13 +161,15 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     weekly, notice, clocks, ...(scheduleHandle ? [accountNotice, accountPanel] : []), node('h4', 'Temporary status'), status, controls);
   root.append(panel);
   try {
-    const saved = win.localStorage.getItem(key(accountId));
+    const id = key(accountId);
+    if (failedWeeks.get(win)?.has(id) || win.sessionStorage?.getItem(id + ':unsaved') != null) throw fail('INPUT');
+    const saved = win.localStorage.getItem(id);
     if (saved != null) {
       const value = JSON.parse(saved);
       if (!slots(value)) throw fail('INPUT');
       availability = value;
     }
-  } catch { availability = scheduleHandle ? null : []; storageError = true; }
+  } catch { availability = []; needsChoice = storageError = true; }
   function previewTimes() {
     preview.replaceChildren();
     if (!active() || doc.hidden || !clocks.open) return;
@@ -167,7 +187,7 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
         zone.value = '';
       }
       if (!zone.value) return;
-      if (autoWeek() && !week) {
+      if (needsChoice || autoWeek() && !week) {
         preview.append(node('p', 'Choose weekly times or refresh the account schedule first.'));
         return;
       }
@@ -191,6 +211,10 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   }
   function describeWeek() {
     previewTimes();
+    if (needsChoice) {
+      notice.textContent = 'Search paused. Could not confirm saved times on this device. Choose times again or use listing times.';
+      return;
+    }
     if (autoWeek() && !week) {
       notice.textContent = 'Suggestions are paused until a weekly schedule is available or you choose times here.';
       return;
@@ -212,11 +236,8 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     if (!active()) return close();
     listingOnly = useListing;
     availability = next;
-    try {
-      if (next === null) win.localStorage.removeItem(key(accountId));
-      else win.localStorage.setItem(key(accountId), JSON.stringify(next));
-      storageError = false;
-    } catch { storageError = true; }
+    needsChoice = false;
+    storageError = !persistWeek(win, key(accountId), next);
     describeWeek();
     if (scheduleHandle) weekControls();
     onChange(current());
@@ -251,14 +272,14 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     if (week) {
       const revision = week.revision;
       const hasCopy = week.slots !== null;
-      if (!message && (!hasCopy || !autoWeek())) accountNotice.textContent = hasCopy
+      if (!needsChoice && !message && (!hasCopy || !autoWeek())) accountNotice.textContent = hasCopy
         ? 'A private account copy is available. Saving replaces that copy.'
         : 'Save these search times privately to use them on other devices.';
       if (hasCopy && !autoWeek()) {
         accountPanel.append(node('p', 'Using your account schedule removes this device’s override.', 'nearby-help'));
         actions.append(button('Use account schedule', () => { saveWeek(null); if (active()) grid(); }));
       }
-      if (!hasCopy || !autoWeek()) actions.append(button('Save to account',
+      if (!needsChoice && (!hasCopy || !autoWeek())) actions.append(button('Save to account',
         () => syncWeek({ revision, slots: ordered(visibleSlots()) }), 'secondary-action'));
       if (hasCopy) actions.append(button('Clear account copy', () => {
         accountNotice.textContent = 'Clear your private account schedule? Devices without their own choices will use listing times. Device choices stay saved.';
