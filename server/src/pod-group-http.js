@@ -170,6 +170,8 @@ const feedEdit = { ...edit, serviceMethod: 'editFeed' };
 const feedRemove = { ...remove, serviceMethod: 'removeFeed' };
 const communityFeed = { ...open, serviceMethod: 'communityFeed', optional: ['targetAccountId', 'podId', 'limit', 'cursor'] };
 const discussionOpen = { ...feedOpen, serviceMethod: 'openDiscussions' };
+const discussionMeetup = { ...history, serviceMethod: 'liveEntry',
+  required: ['targetAccountId', 'planId', 'revision'], optional: [] };
 const discussionHistory = { ...feedPage, serviceMethod: 'discussions' };
 const report = { ...create, operation: 'report', serviceMethod: 'submitReport',
   required: ['targetAccountId', 'id', 'observedRevision', 'reason', 'requestId'], optional: ['parentId'] };
@@ -182,6 +184,7 @@ function matchDiscussions(parts) {
   if (parts.length === 1) {
     if (parts[0] === 'open') return discussionOpen;
     if (parts[0] === 'history') return discussionHistory;
+    if (parts[0] === 'meetup') return discussionMeetup;
     if (parts[0] === 'reports') return report;
   }
   if (parts[0] !== 'reports') return null;
@@ -246,6 +249,11 @@ function capture(route, { podId, id, parentId, feed, discussions, podToPod }, bo
   }
   const context = parentId ? { podId, parentId } : { podId };
   if (route.operation !== 'open' && !accountId(target)) throw new TypeError();
+  if (route === discussionMeetup) {
+    if (!friendlyPlanId(input.planId) || !friendlyPlanRevision(input.revision)) throw new TypeError();
+    return { target, input: { podId, id: input.planId, kind: 'meetup', surface: 'discussions' },
+      expectedEntry: { id: input.planId, revision: input.revision } };
+  }
   if (route === crossContact) {
     const change = Object.hasOwn(input, 'enabled');
     if (!friendlyPodId(input.sourcePodId) || input.sourcePodId === podId || !challengeMemberId(input.sourceMemberId)
@@ -408,6 +416,12 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
   if (!fields(result, ['targetAccountId', 'data']) || !accountId(result.targetAccountId)
     || route.operation !== 'open' && result.targetAccountId !== target || result.data?.podId !== podId) throw new TypeError();
   const { data } = result;
+  if (route === discussionMeetup) {
+    const { entry } = data;
+    if (!fields(data, ['podId', 'entry']) || !memberRow(podId, entry, false) || entry.kind !== 'meetup'
+      || entry.id !== expectedEntry.id || entry.revision !== expectedEntry.revision || entry.content.status !== 'scheduled') throw new TypeError();
+    return result;
+  }
   const represented = podToPod && [handoffMint, handoffReview, handoffApprove, handoffDestination, handoffSend, crossOpen].includes(route);
   if (represented) {
     const view = data.representation, sourceOnly = route === handoffMint;
@@ -662,6 +676,9 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
       value = await handler[route.serviceMethod](subject, captured.target, captured.input, {
         watchAccess, ...(monitored ? { captureSeat: proof => { seat = proof; } } : {}),
       });
+    } else if (route === discussionMeetup) {
+      value = await handler.liveEntry(subject, captured.target, captured.input,
+        { readOnly: true, expectedMeetupRevision: context.expectedEntry.revision });
     } else if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
       context.includeFollowing = true;
       value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });

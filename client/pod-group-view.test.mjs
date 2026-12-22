@@ -199,6 +199,94 @@ test('A last-seat conflict retires stale host choices and keeps unsaved settings
   view.close();
 });
 
+test('Community meetup checks seats directly, limits comparison to eligible players and rechecks on Back', async () => {
+  for (const role of ['host', 'confirmed', 'requested', 'none']) {
+    const row = viewEntry('a', 'Selected plan', { kind: 'meetup', isMine: role === 'host' });
+    const selectedCommunityMeetup = { podId: 'pod_view', planId: row.id, revision: row.revision };
+    const f = viewFixture([row]);
+    let checks = 0, writes = 0, child, hooks, unavailable;
+    const state = { isHost: row.isMine, status: 'open', planRevision: row.revision, capacity: 2, occupied: 1,
+      requests: [], configVersion: 1, termsRevision: 1, mySeat: { state: role, version: 1 } };
+    f.handle.subscribe = (_, value) => { hooks = value; return { close() {} }; };
+    f.handle.attendanceState = async id => { checks++; assert.equal(id, row.id); return { data: state }; };
+    f.handle.changeAttendance = async () => { writes++; };
+    const view = f.mount({ discussions: true, selectedCommunityMeetup, onUnavailable: reason => { unavailable = reason; },
+      openPlannedDecks(options) { child = options; return { close() {}, back() { child.onBack(); return true; } }; } });
+    await view.ready;
+    await settleView();
+    assert.equal(checks, 1);
+    assert.equal(child, undefined);
+    assert.match(f.root.textContent, /Selected plan/);
+    assert.ok(viewButton(f.root, 'Check seats'));
+    for (const action of ['Refresh', 'Cancel meetup', 'Edit', 'Load older']) assert.equal(viewButton(f.root, action), undefined);
+    hooks.onEntry(viewEntry('b', 'Another discussion'));
+    assert.doesNotMatch(f.root.textContent, /Another discussion/);
+    const compare = viewButton(f.root, 'Compare planned decks');
+    if (role === 'host' || role === 'confirmed') {
+      compare.click();
+      assert.equal(child.postId, row.id);
+      assert.equal(view.blocksBack(), true);
+      await settleView();
+      assert.equal(checks, 2);
+      assert.equal(child.isCurrent(), false);
+    } else {
+      assert.equal(compare, undefined);
+      if (role === 'none') assert.ok(viewButton(f.root, 'Request a seat'));
+    }
+    hooks.onEntry({ ...row, revision: 2 });
+    assert.equal(unavailable, 'MEETUP_UNAVAILABLE');
+    assert.equal(f.root.textContent, '');
+    assert.equal(writes, 0);
+    assert.deepEqual(f.calls.history, []);
+    view.close();
+  }
+});
+
+test('Community meetup rejects replaced, cancelled or unrelated rows and stale attendance', async () => {
+  const row = viewEntry('a', 'Selected plan', { kind: 'meetup' });
+  const selectedCommunityMeetup = { podId: 'pod_view', planId: row.id, revision: row.revision };
+  for (const entries of [[], [{ ...row, revision: 2 }], [{ ...row, content: { ...row.content, status: 'cancelled' } }],
+    [row, viewEntry('b', 'Other discussion')], [row]]) {
+    const f = viewFixture(entries);
+    let unavailable, checks = 0;
+    f.handle.attendanceState = async () => { checks++; return { data: { planRevision: 2 } }; };
+    f.handle.changeAttendance = async () => assert.fail();
+    const view = f.mount({ discussions: true, selectedCommunityMeetup, onUnavailable: reason => { unavailable = reason; } });
+    await view.ready;
+    await settleView();
+    assert.equal(checks, entries.length === 1 && entries[0] === row ? 1 : 0);
+    assert.equal(unavailable, 'MEETUP_UNAVAILABLE');
+    assert.equal(f.root.textContent, '');
+  }
+});
+
+test('Community meetup clears a denied seat refresh or a comparison whose live authorization ends', async () => {
+  const row = viewEntry('a', 'Limited access', { kind: 'meetup', isMine: false });
+  const selectedCommunityMeetup = { podId: 'pod_view', planId: row.id, revision: row.revision };
+  for (const denied of [true, false]) {
+    const f = viewFixture([row]);
+    let unavailable, hooks, closed = 0;
+    f.handle.subscribe = (_, value) => { hooks = value; return { close() {} }; };
+    f.handle.attendanceState = async () => {
+      if (denied) throw Object.assign(new Error(), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+      return { data: { status: 'open', planRevision: row.revision, capacity: 2, occupied: 1,
+        mySeat: { state: 'confirmed', version: 1 } } };
+    };
+    f.handle.changeAttendance = async () => assert.fail();
+    const view = f.mount({ discussions: true, selectedCommunityMeetup,
+      openPlannedDecks: () => ({ close() { closed++; } }), onUnavailable: reason => { unavailable = reason; } });
+    await view.ready;
+    await settleView();
+    if (!denied) {
+      viewButton(f.root, 'Compare planned decks').click();
+      hooks.onClosed();
+      assert.equal(closed, 1);
+    }
+    assert.equal(unavailable, 'MEETUP_UNAVAILABLE');
+    assert.equal(f.root.textContent, '');
+  }
+});
+
 test('a venue meetup opens and focuses only the exact scheduled meetup in the authorized first page', async () => {
   const row = viewEntry('a', 'Venue Commander', { kind: 'meetup', isMine: false });
   const reference = { podId: 'pod_view', planId: row.id, revision: row.revision };

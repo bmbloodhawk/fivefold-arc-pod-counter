@@ -644,18 +644,48 @@ function audienceFixture(t, create = createPodDiscussionsRequest) {
         } }), { headers: { 'content-type': 'text/event-stream' } });
       }
       pages.push(init);
+      if (f.meetup) {
+        f.readPath = url;
+        return Response.json({ targetAccountId: lease.targetAccountId, data: f.meetup },
+          { headers: { 'x-pod-audience': f.token } });
+      }
       const parentId = /\/posts\/([^/]+)\/comments/.exec(url)?.[1];
       const data = { podId: 'pod_live', entries: [], nextCursor: null, ...(parentId ? { parentId, parentRemoved: false } : {}) };
       return Response.json({ targetAccountId: lease.targetAccountId, data },
         { headers: f.token === null ? {} : { 'x-pod-audience': f.token } });
     } });
-  f.open = () => {
-    const handle = request.open('pod_live');
+  f.open = options => {
+    const handle = request.open('pod_live', options);
     t.after(() => handle.close());
     return handle;
   };
   return f;
 }
+
+test('Community meetup opens exactly one current scheduled plan with scoped live authorization', async t => {
+  const f = audienceFixture(t), podId = 'pod_live', planId = 'plan_' + 'e'.repeat(64);
+  const entry = { ...liveMessage, id: planId, kind: 'meetup', content: requestMeeting() };
+  const options = { planId, revision: 1 };
+  f.meetup = { podId, entry };
+  const handle = f.open(options);
+  assert.deepEqual((await handle.opened).data, { podId, entries: [entry], nextCursor: null });
+  assert.equal(f.readPath, '/api/competitions/pods/pod_live/discussions/meetup');
+  assert.deepEqual(JSON.parse(f.pages[0].body), { targetAccountId: 'acct_viewer', ...options });
+  assert.equal(f.pages[0].headers['x-pod-audience'], '1');
+  const subscription = handle.subscribe({}, f.hooks);
+  await settleStream();
+  assert.deepEqual(f.streams[0].body, { targetAccountId: 'acct_viewer', audience: [f.token] });
+  subscription.close();
+  for (const bad of [{ planId }, { ...options, revision: 0 }, { ...options, limit: 1 }, { ...options, planId: liveMessage.id }])
+    await assert.rejects(f.open(bad).opened);
+  assert.equal(f.pages.length, 1);
+  for (const data of [{ podId, entry, extra: true }, { podId: 'pod_other', entry }, { podId, entry: liveMessage },
+    { podId, entry: { ...entry, id: 'plan_' + 'a'.repeat(64) } }, { podId, entry: { ...entry, revision: 2 } },
+    { podId, entry: { ...entry, content: { ...entry.content, status: 'cancelled' } } }]) {
+    f.meetup = data;
+    await assert.rejects(f.open(options).opened);
+  }
+});
 
 test('Pod audience receipts follow pages, comments and live rows without stale hooks or subscription loops', async t => {
   const parentId = 'post_' + 'b'.repeat(64);

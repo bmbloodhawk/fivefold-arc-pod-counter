@@ -7,6 +7,7 @@ import { PodGroupStore } from '../src/pod-group-store.js';
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { PodGroupService } from '../src/pod-group-service.js';
 import { createCommunityPodCursor } from '../src/community-pod-cursor.js';
+import { createPodLiveAudience } from '../src/pod-live-audience.js';
 import { podGroupRoute } from '../src/pod-group-http.js';
 import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
 
@@ -1784,4 +1785,69 @@ test('Community Pod pages reject cross-Pod, unbound, malformed or non-progressin
     assert.equal(result.status, 503);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CURSOR|Private feed/);
   }
+});
+
+async function selectedMeetupFixture() {
+  const f = await fixture({ blocks: true, podOwnershipEnabled: true }), podId = f.pod.id;
+  const content = { title: 'Private meetup', startsAt: 100000, timeZone: 'UTC',
+    place: { kind: 'remote', label: 'Remote' }, status: 'scheduled' };
+  const { id } = (await f.service.create('alice', f.accounts.alice,
+    { podId, kind: 'meetup', createRequestId: 'selected_meetup1', content })).data.entry;
+  const receipts = [];
+  f.service.liveAudience = createPodLiveAudience(f.service.invitationBlocks, {
+    seal(...args) { receipts.push(args); return 'opaque'; },
+  });
+  const read = (name = 'bob', patch = {}, options = {}, audience = true) => {
+    const req = { method: 'POST', url: '/api/competitions/pods/' + podId + '/discussions/meetup',
+      headers: { 'content-type': 'application/json', ...(audience ? { 'x-pod-audience': '1' } : {}) } };
+    return podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true, service: f.service,
+      verifySubject: async () => name, admit: async ({ operation }) => operation === 'history',
+      readBody: async () => ({ targetAccountId: f.accounts[name], planId: id, revision: 1, ...patch }), ...options });
+  };
+  return { ...f, id, podId, receipts, read, content };
+}
+
+test('selected Community meetup requires the scheduled exact revision and only issues audience receipts on success', async () => {
+  const { accounts, id, podId, content, read, receipts, service, store } = await selectedMeetupFixture();
+  const before = structuredClone(store.values);
+  const result = await read();
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.deepEqual(result.data, { targetAccountId: accounts.bob, data: { podId, entry: result.data.data.entry } });
+  assert.equal(result.data.data.entry.id, id);
+  assert.deepEqual(result.data.data.entry.content, content);
+  assert.equal(result.headers['x-pod-audience'], 'opaque');
+  assert.deepEqual(receipts[0], [accounts.bob, podId, receipts[0][2], [accounts.alice]]);
+  assert.match(receipts[0][2], /^[a-f0-9]{64}$/);
+  assert.equal((await read('bob', {}, {}, false)).headers['x-pod-audience'], undefined);
+  assert.deepEqual(store.values, before);
+  await service.reviseOwnById('alice', accounts.alice, { podId, id, requestId: 'selected_edit_01',
+    expectedRevision: 1, content: { ...content, title: 'Changed' } });
+  assert.equal((await read('bob', { revision: 2 })).status, 200);
+  const count = receipts.length;
+  assert.equal((await read()).status, 404);
+  await service.cancelOwnById('alice', accounts.alice, { podId, id, requestId: 'selected_cancel_01', expectedRevision: 2 });
+  const cancelled = await read('bob', { revision: 3 });
+  assert.equal(cancelled.status, 404);
+  assert.equal(cancelled.headers['x-pod-audience'], undefined);
+  assert.equal(receipts.length, count);
+});
+
+test('selected Community meetup enforces Discussions gates, membership, blocks and old history boundaries', async () => {
+  const { read, service, podId, accounts, competitions, invite, receipts } = await selectedMeetupFixture();
+  for (const patch of [{ revision: 0 }, { revision: '1' }, { planId: 'invalid' }, { ownerId: accounts.alice }]) {
+    assert.equal((await read('bob', patch)).status, 400);
+  }
+  for (const gate of [{ enabled: false }, { feedEnabled: false }]) assert.equal((await read('bob', {}, gate)).status, 404);
+  assert.equal((await read('bob', {}, { admit: async () => false })).status, 429);
+  assert.equal((await read('bob', { targetAccountId: accounts.alice })).status, 409);
+  assert.equal((await read('bob', { planId: 'plan_' + '0'.repeat(64) })).status, 404);
+  assert.equal((await read('stranger')).status, 403);
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  await competitions.joinPod(accounts.stranger, invite.token, { displayName: 'New member' });
+  assert.equal((await read('stranger')).status, 404);
+  await service.invitationBlocks.block(accounts.alice, accounts.bob, 'Bob');
+  await service.invitationBlocks.block(accounts.carol, accounts.alice, 'Alice');
+  assert.equal((await read('bob')).status, 404);
+  assert.equal((await read('carol')).status, 404);
+  assert.equal(receipts.length, 0);
 });

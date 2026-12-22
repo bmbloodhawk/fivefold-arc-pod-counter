@@ -1,4 +1,4 @@
-import { validateCommunityPodPage } from './pod-group-request.mjs?v=36';
+import { validateCommunityPodPage } from './pod-group-request.mjs?v=37';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
@@ -7,7 +7,7 @@ import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTabl
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
 import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=3';
-import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=5';
+import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=6';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;
@@ -587,6 +587,7 @@ export function createCompetitionHub(adapter) {
         <button type="button" id="feedLatest" class="text-action" aria-pressed="${!recommended}">Latest</button>
         <button type="button" id="feedRecommended" class="text-action" aria-pressed="${recommended}">Recommended</button>
         </div>${recommended ? `<p class="competition-help">On this page, favorite ${withSocial ? 'friends and ' : ''}Pods get priority, then upcoming meetups within each group. Choices are saved on this device.</p>` : ''}`;
+      const checkSeats = entry => socialEnabled && entry.kind === 'meetup' && entry.content.status === 'scheduled';
       const cards = visible.map(({ podId, podName, entry, personal }, i) => {
         if (personal) return `<div id="personal${i}"></div>`;
         const meetup = entry.kind === 'meetup', value = entry.content;
@@ -596,7 +597,7 @@ export function createCompetitionHub(adapter) {
           <button type="button" class="text-action" id="favorite${i}" aria-pressed="${favorites.has(podId)}" aria-label="Favorite Pod ${escape(podName)}">${favorites.has(podId) ? '★ Favorite' : '☆ Favorite Pod'}</button>
           <p><strong>${escape(entry.author.label)}</strong> · ${escape(new Date(entry.createdAt).toLocaleDateString())}</p>
           <p>${escape(body.length > 320 ? body.slice(0, 320) + '…' : body)}</p>
-          ${button('thread' + i, meetup ? 'View meetup' : 'Open discussion')}</article>`;
+          ${button('thread' + i, checkSeats(entry) ? 'Check seats and decks' : meetup ? 'View meetup' : 'Open discussion')}</article>`;
       }).join('');
       const sourceName = sourcePodId && rows[0]?.podName;
       const sourceControl = sourcePodId
@@ -751,11 +752,21 @@ export function createCompetitionHub(adapter) {
           else favorites.add(podId);
         }, podId);
         bind('#source' + i, () => podScreen(podId));
-        bind('#thread' + i, async () => {
-          checkAccountAccess(lease);
-          const pod = await request(route('pod', podId));
-          checkAccountAccess(lease);
-          if (pod.id === podId && !document.hidden && dialog.open) conversationScreen(pod, undefined, undefined, entry.id);
+        content.querySelector('#thread' + i)?.addEventListener('click', event => {
+          if (!canRedraw()) return;
+          const source = checkSeats(entry) ? { selectedCommunityMeetup: { podId, planId: entry.id, revision: entry.revision } }
+            : { focusEntryId: entry.id };
+          // Reopen from the cursor, never from the old card body.
+          source.back = () => {
+            checkAccountAccess(lease);
+            return communityScreen(sourcePodId, expanded, filter, undefined, authorRef, boundaries);
+          };
+          void run(async () => {
+            const epoch = navigationEpoch;
+            const active = () => epoch === navigationEpoch && dialog.open && !document.hidden && adapter.isAccountAccessCurrent(lease);
+            const pod = await request(route('pod', podId), { isCurrent: active });
+            if (active() && pod.id === podId) conversationScreen(pod, undefined, undefined, source);
+          }, event.currentTarget);
         });
       });
       if (focus?.start) {
@@ -1206,13 +1217,15 @@ export function createCompetitionHub(adapter) {
     bind('#podActivity', () => activityScreen(pod));
     bind('#podHistory', () => historyScreen('pod', id)); bind('#podPending', () => pendingScreen('pod', id)); bind('#podManage', () => podMenu(pod));
   }
-  function conversationScreen(pod, selection, venueSource, focusEntryId) {
+  function conversationScreen(pod, selection, venueSource, feedSource) {
+    const { focusEntryId, selectedCommunityMeetup } = feedSource ?? {};
     const feedAvailable = podFeedEnabled && typeof adapter.mountPodFeed === 'function';
     const messagesAvailable = podConversationEnabled && typeof adapter.mountPodConversation === 'function';
     const discussionsAvailable = feedAvailable && messagesAvailable && typeof adapter.mountPodDiscussions === 'function';
     if (!feedAvailable && !messagesAvailable) return;
     const selected = discussionsAvailable ? 'discussions' : selection === 'messages' && messagesAvailable ? 'messages' : feedAvailable ? 'feed' : 'messages';
-    const returnToPod = focusEntryId ? communityScreen : venueSource ? () => venueSource.back() : async () => {
+    if (selectedCommunityMeetup && !discussionsAvailable) return message('Meetup details are unavailable.');
+    const returnToPod = feedSource ? feedSource.back : venueSource ? () => venueSource.back() : async () => {
       const navigation = navigationEpoch;
       await podScreen(pod.id);
       if (navigation === navigationEpoch && dialog.open && !document.hidden) content.querySelector('#podConversation')?.focus();
@@ -1258,7 +1271,9 @@ export function createCompetitionHub(adapter) {
       if (!retired && conversation === owner && isScreenCurrent()) {
         retireConversation();
         if (venueSource?.isCurrent()) { venueSource.back(storeReferenceUnavailable); return; }
-        if (isScreenCurrent() && conversation === null) message('Conversation is unavailable. Use Back to open it again.');
+        if (isScreenCurrent() && conversation === null) message(selectedCommunityMeetup
+          ? 'This meetup changed or is unavailable. Go back to refresh the feed.'
+          : 'Conversation is unavailable. Use Back to open it again.');
       }
     };
     // Install ownership before calling an adapter that may retire or navigate synchronously.
@@ -1275,6 +1290,7 @@ export function createCompetitionHub(adapter) {
       if (selected !== 'feed' && podChallengesEnabled) options.challengeContext = { viewerMemberId: pod.me, members: otherMembers };
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
+        if (selectedCommunityMeetup) options.selectedCommunityMeetup = selectedCommunityMeetup;
         options.plannedDecksEnabled = socialEnabled && !venueSource;
         if (podMentionsEnabled) options.mentionMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;

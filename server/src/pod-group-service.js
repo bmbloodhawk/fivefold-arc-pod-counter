@@ -843,7 +843,7 @@ export class PodGroupService {
       { parentId: value.parentId, liveBinding: JSON.stringify(value), discussions: value.surface === 'discussions',
         captureSeat, expectedSeat, readOnly, onMember: member => this.#watchSeat(watchAccess, target, value.podId, member) });
   }
-  async liveEntry(subject, target, input, { readOnly = false, verifyAccess, expectedSeat } = {}) {
+  async liveEntry(subject, target, input, { readOnly = false, verifyAccess, expectedSeat, expectedMeetupRevision } = {}) {
     const value = captureMemberLive(input, true);
     return this.#run(subject, target, value.podId, false, 'live-entry',
       async accountId => {
@@ -851,8 +851,15 @@ export class PodGroupService {
         if (verifyAccess && await verifyAccess() !== true) throw safeFailure({ code: 'COMPETITION_ACCESS' });
         return prepared;
       },
-      (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
-        ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) }),
+      (saved, accountId, admin) => {
+        // Reject stale selections before tracking the author as delivered.
+        if (expectedMeetupRevision !== undefined && (saved.kind !== 'meetup' || saved.removed
+          || saved.revision !== expectedMeetupRevision || saved.content?.status !== 'scheduled')) {
+          throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+        }
+        return { podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
+          ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) };
+      },
       { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly, expectedSeat, discussions: value.surface === 'discussions' });
   }
   async selectedReply(subject, target, input) {

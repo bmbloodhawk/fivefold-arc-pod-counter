@@ -25,9 +25,9 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=88';
+import { createCompetitionHub } from './competition-ui.js?v=89';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=35';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=25';
@@ -52,9 +52,9 @@ import { createVenueFavorites, forgetVenueFavorites } from './come-play-venue-fa
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=9';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=9';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=59';
-import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=36';
-import { mountPodGroupView } from './pod-group-view.mjs?v=64';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=60';
+import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=37';
+import { mountPodGroupView } from './pod-group-view.mjs?v=65';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=7';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
@@ -263,15 +263,16 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, plannedDecksEnabled, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup, focusEntryId }) => mountPodGroupView({
+  mountPodDiscussions: ({ root, podId, podName, plannedDecksEnabled, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup, selectedCommunityMeetup, focusEntryId }) => mountPodGroupView({
     root, handle: venueMeetup ? podDiscussionsRequests.fromVenueMeetup(venueMeetup.lease, venueMeetup.selection)
+      : selectedCommunityMeetup ? podDiscussionsRequests.open(podId, { planId: selectedCommunityMeetup.planId, revision: selectedCommunityMeetup.revision })
       : focusEntryId ? podDiscussionsRequests.open(podId, { limit: 20 }) : podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE, firstReadable: true }), onBack, onUnavailable, isForeground, showBack,
     openPlannedDecks: plannedDecksEnabled ? options => {
       const read = matchingDeckReader(currentPersonalAccess());
       return mountPlannedDecks({ ...options, podId, handle: createPlannedDecksRequest(privateChallengeOptions).open(),
         loadChoices: async watch => readPlannedDeckChoices({ ...await read(watch), watch }) });
     } : undefined,
-    challengeContext, attendanceMembers, mentionMembers, discussions: true, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
+    challengeContext, attendanceMembers, mentionMembers, discussions: true, selectedCommunityMeetup, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
       sourcePodId: podId,
       probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),

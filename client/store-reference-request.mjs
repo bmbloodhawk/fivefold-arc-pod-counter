@@ -1,4 +1,4 @@
-import { attachSelectedAudience } from './pod-group-request.mjs?v=36';
+import { attachSelectedAudience } from './pod-group-request.mjs?v=37';
 import { exactPublicObject as exact } from './public-card-request.mjs?v=3';
 
 export const storeReferenceRoute = '/api/community/store-references';

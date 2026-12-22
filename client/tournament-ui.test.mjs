@@ -2072,3 +2072,55 @@ test('Community selected Pod pages keep scope, cross an empty window and clear o
   assert.doesNotMatch(f.content.innerHTML, /Friday|Pod entry/);
   assert.equal(personal, 1);
 });
+
+test('Community checks the exact older meetup and returns to its filtered page after a change', async () => {
+  const targetAccountId = 'acct_alice', podId = 'pod_conversation', planId = 'plan_' + '3'.repeat(64);
+  const cursor = 'cp1.' + 'a'.repeat(731), pages = [];
+  let mounted, cancelled = false;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    mountPodFeed() {}, mountPodConversation() {},
+    mountPodDiscussions(options) { mounted = options; return { close() {} }; },
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { posts: [], hasMore: false }; } }),
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      if (url.endsWith('/pod/' + podId)) return ok(conversationPod());
+      assert.equal(url, '/api/community/feed');
+      const query = JSON.parse(options.body);
+      const row = { podId, podName: 'Friday Pod', entry: {
+        id: planId, kind: 'meetup', revision: cancelled ? 4 : 3, isMine: false, createdAt: 100, updatedAt: 200,
+        author: { label: 'Host' }, actions: { edit: false, cancel: false, remove: false },
+        content: { status: cancelled ? 'cancelled' : 'scheduled', title: 'Earlier meetup', startsAt: 1900000000000,
+          timeZone: 'UTC', place: { kind: 'remote', label: 'Online' } },
+      } };
+      if (!query.podId) return ok({ targetAccountId, data: { entries: [row], hasMore: false } });
+      pages.push(query.cursor);
+      return ok({ targetAccountId, data: { entries: query.cursor ? [row] : [],
+        hasMore: !query.cursor, nextCursor: query.cursor ? null : cursor } });
+    } });
+  await f.hub.init();
+  const find = id => f.content.querySelector('#' + id);
+  const click = async id => { find(id).click(); await f.settle(); };
+  f.elements.get('#communityButton').click(); await f.settle();
+  await click('filterEvents');
+  await click('feedFilter');
+  await click('filterPod0');
+  await click('feedMorePod');
+  assert.equal(find('thread0').textContent, 'Check seats and decks');
+  await click('thread0');
+  assert.deepEqual({ ...mounted.selectedCommunityMeetup }, { podId, planId, revision: 3 });
+  assert.equal(mounted.focusEntryId, undefined);
+  assert.equal(mounted.venueMeetup, undefined);
+  assert.equal(mounted.plannedDecksEnabled, true);
+  cancelled = true;
+  mounted.onUnavailable('MEETUP_UNAVAILABLE');
+  assert.match(f.elements.get('#competitionStatus').textContent, /meetup changed or is unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /Earlier meetup/);
+  f.elements.get('#competitionBack').click(); await f.settle();
+  assert.deepEqual(pages, [undefined, cursor, cursor]);
+  assert.match(f.content.innerHTML, /Cancelled · Earlier meetup/);
+  assert.equal(find('thread0').textContent, 'View meetup');
+});

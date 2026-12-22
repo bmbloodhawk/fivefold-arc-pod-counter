@@ -493,6 +493,11 @@ function friendlyReceipt(state, call, status, value) {
 }
 
 function captureDiscussions(podId, target, operation, identifier, input) {
+  if (operation === 'open' && fields(input, ['planId', 'revision'])) {
+    if (!podKey(podId) || !feedKey(input.planId, 'plan') || !revision(input.revision)) throw invalid();
+    return { family: 'discussions', operation, payload: input, path: '/api/competitions/pods/' + podId + '/discussions/meetup',
+      method: 'POST', body: JSON.stringify({ targetAccountId: target, ...input }) };
+  }
   if (operation.startsWith('podCross')) return captureCross(podId, target, operation.replace('podCross', 'cross'), identifier, input, true);
   if (Object.hasOwn(crossPaths, operation)) return captureCross(podId, target, operation, identifier, input);
   if (friendlyReads.has(operation) || friendlyWrites.has(operation)) return captureFriendly(podId, target, operation, identifier, input);
@@ -524,6 +529,14 @@ function captureDiscussions(podId, target, operation, identifier, input) {
   return { ...(feed ? captureFeed : capture)(podId, target, operation, identifier, body), family: feed ? 'feed' : 'group' };
 }
 function discussionReceipt(state, call, status, value) {
+  if (call.operation === 'open' && call.payload.planId) {
+    if (status !== 200 || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.target
+      || !fields(value.data, ['podId', 'entry']) || value.data.podId !== state.podId) throw invalid();
+    const entry = memberRow(value.data.entry);
+    if (entry.kind !== 'meetup' || entry.id !== call.payload.planId || entry.revision !== call.payload.revision
+      || entry.content.status !== 'scheduled') throw invalid();
+    return { targetAccountId: state.target, data: { podId: state.podId, entries: [entry], nextCursor: null } };
+  }
   const includeFollowing = call.operation === 'open' && call.firstReadable;
   if (status !== 200 || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== state.target
     || !fields(value.data, ['podId', 'entries', 'nextCursor'], includeFollowing ? ['following'] : []) || value.data.podId !== state.podId

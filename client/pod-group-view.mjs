@@ -68,12 +68,14 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
+  selectedCommunityMeetup,
   onAuthChange, isForeground = () => true, challengeContext, openPlannedDecks, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, focusEntryId, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
   let entries = [], recent = [], trail = [null], nextCursor = null, physicalPages = [], unsubscribe, observer, subscription, stopOlder;
-  let selectedEntryOnly = Boolean(selectedMeetup || selectedPost);
+  const exactPlan = selectedCommunityMeetup && { ...selectedCommunityMeetup };
+  let selectedEntryOnly = Boolean(selectedMeetup || selectedPost || exactPlan);
   let streamGeneration = 0, streamDisabled = false, noticeVersion = 0, uiEpoch = 0, physicalRead = null;
   let invitation = null, seating = null, friendlyView, friendlyTrigger, podChallengeTrigger;
   let reportForm;
@@ -150,7 +152,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     if (closed) return;
     const wasOwner = mounted.get(root) === owner && (paused?.panel ?? section).parentNode === root;
     close();
-    if (wasOwner && !mounted.has(root) && typeof onUnavailable === 'function') release(onUnavailable);
+    if (wasOwner && !mounted.has(root) && typeof onUnavailable === 'function')
+      release(exactPlan ? () => onUnavailable('MEETUP_UNAVAILABLE') : onUnavailable);
   }
   function live() {
     if (closed) return false;
@@ -215,6 +218,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const selected = selectedReplies;
     const streamMissed = () => {
       if (!current()) return;
+      if (exactPlan) return unavailable();
       missed();
       if (selected && selected === selectedReplies) selected.markMissed();
     };
@@ -222,6 +226,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const lease = handle.subscribe(selected ? { parentId: selected.parentId } : {}, {
         onEntry(row) {
           if (!current() || removedIds.has(row.id)) return;
+          if (exactPlan) {
+            if (row.id === exactPlan.planId && (row.removed || row.revision !== exactPlan.revision || row.content?.status !== 'scheduled')) unavailable();
+            return;
+          }
           if (updatesRootId && row.kind !== 'comment' && row.id !== updatesRootId) return;
           if (row.kind === 'comment' && (!discussions || selectedReplies !== selected || selected?.parentId !== row.parentId)) return;
           // Replies have their own read queue. A delayed timeline page must
@@ -251,7 +259,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   // preserves selection and pending input without writing private drafts to storage.
   function pauseDraft(restored) {
     if (closed || !discussions || !doc.hidden || planChild || friendlyView?.active() || invitation || seating || reportForm
-      || selectedReply || selectedInvitation || selectedMeetup || selectedPost || updatesRootId) return false;
+      || selectedReply || selectedInvitation || selectedMeetup || selectedPost || updatesRootId || exactPlan) return false;
     if (paused) { paused.check = null; return true; }
     if (!hasDrafts() || !handle.isCurrent()) return false;
     const panel = node('div'), notice = node('p', 'Checking Pod access…');
@@ -722,6 +730,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       const focused = output.contains(doc.activeElement);
       output.replaceChildren();
       if (data.planRevision !== row.revision) {
+        if (exactPlan) return unavailable();
         output.append(node('p', 'Refresh Discussions to see the current time and place.'));
       } else if (data.status === 'closed') {
         output.append(node('p', 'Attendance is closed for this meetup.'));
@@ -738,7 +747,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
             const scroller = root.closest?.('.competition-content') ?? root;
             const child = { kind: 'planned-decks', row, trigger, scrollTop: scroller.scrollTop };
             planChild = child;
-            stopStream();
+            if (!exactPlan) stopStream();
             section.hidden = true;
             try {
               child.view = openPlannedDecks({ root, postId: row.id, isCurrent: () => planChild === child && live(),
@@ -746,7 +755,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
                 onUnavailable: () => { if (planChild === child) returnFromPlanChild('Deck comparison is unavailable.'); } });
             } catch {
               section.hidden = false; planChild = undefined;
-              if (live()) startStream();
+              if (live() && !exactPlan) startStream();
               status.textContent = 'Deck comparison is unavailable.';
             }
           });
@@ -831,8 +840,9 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       try {
         const { data } = await handle.attendanceState(row.id);
         if (here()) { notice.textContent = ''; show(data, draft); }
-      } catch {
+      } catch (error) {
         if (here()) {
+          if (exactPlan && error?.code === 'GROUP_CONTENT_UNAVAILABLE') return unavailable();
           selected.retryDraft = draft;
           notice.textContent = 'Could not check seats. Try again.';
         }
@@ -906,6 +916,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const focus = child.trigger?.isConnected && !child.trigger.hidden ? child.trigger : replacement;
     focus?.focus({ preventScroll: true });
     if (message) status.textContent = message;
+    if (exactPlan) {
+      if (live() && list.contains(child.trigger)) openSeating(child.row, child.trigger);
+      return;
+    }
     if (live()) { startStream(); queuePrivatePreflights(visibleRows()); drainPreflights(); offerComePlay(visibleRows()); }
   }
   function openPrivateChallenge(record) {
@@ -1132,7 +1146,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         });
         el.dataset.entryId = row.id; actions.append(el); rowControls.push(el); return el;
       }
-      if (!row.removed && challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
+      if (!exactPlan && !row.removed && challengeContext && row.kind === 'meetup' && row.content.status === 'scheduled') {
         addAction(row.isMine ? 'Invite a player' : 'Private invitation', trigger => openInvitation(row, trigger));
       }
       if (!row.removed && row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && friendlyView) {
@@ -1141,10 +1155,15 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       if (!row.removed && discussions && !selectedReply && !selectedInvitation && row.kind === 'meetup' && row.content.status === 'scheduled'
         && typeof handle.attendanceState === 'function' && typeof handle.changeAttendance === 'function') {
-        addAction(row.isMine ? 'Manage seats' : 'Planned-game seats', trigger => openSeating(row, trigger));
+        addAction(row.isMine ? 'Manage seats' : 'Planned-game seats', trigger => openSeating(row, trigger)).dataset.seatPlan = row.id;
       }
-      if (!row.removed && row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
+      if (!exactPlan && !row.removed && row.isMine && row.actions.edit) addAction('Edit', () => beginEdit(row));
       if (!row.removed && canReport && Object.hasOwn(podReportKinds, row.kind)) addAction('Report', trigger => openReport(row, trigger));
+      if (exactPlan) {
+        item.append(actions);
+        articles.set(row.id, { row, item, controls: [...actions.children] });
+        return item;
+      }
       if (row.isMine && row.kind === 'meetup' && row.content.status === 'scheduled' && row.actions.cancel) addAction('Cancel meetup', () => run({ operation: 'cancel',
         send: () => handle.cancel(row.id, { requestId: createId(), expectedRevision: row.revision }) }));
       if (!row.removed && row.actions.remove) addAction('Remove', () => run({ operation: 'remove', send: () => handle.remove(row.id) }));
@@ -1183,6 +1202,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     }
     const shown = new Set(rows.map(row => row.id));
     for (const id of articles.keys()) if (!shown.has(id)) { articles.delete(id); replies.get(id)?.close(); replies.delete(id); order.delete(id); }
+    if (exactPlan) return;
     observePlans(rows);
     checkPlanCapabilities(rows);
     queuePreflights(rows);
@@ -1444,6 +1464,12 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     try {
       const page = await handle.opened;
       if (!live()) return;
+      if (exactPlan) {
+        const [row] = page.data.entries;
+        if (!discussions || page.data.podId !== exactPlan.podId || page.data.entries.length !== 1
+          || page.data.nextCursor !== null || page.data.following || row.removed || row.kind !== 'meetup'
+          || row.id !== exactPlan.planId || row.revision !== exactPlan.revision || row.content.status !== 'scheduled') return unavailable();
+      }
       if (selectedMeetup && (page.data.podId !== selectedMeetup.podId || !page.data.entries.some(row =>
         !row.removed && row.kind === 'meetup' && row.content.status === 'scheduled'
         && row.id === selectedMeetup.planId && row.revision === selectedMeetup.revision))) {
@@ -1477,8 +1503,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       if (selectedInvitation) {
         subscription = handle.subscribe?.({}, { onEntry() {}, onMissed() {}, onClosed: unavailable });
       } else startStream();
-    } catch { if (selectedInvitation || selectedMeetup || selectedPost) unavailable(); else readError(); }
+    } catch { if (selectedInvitation || selectedMeetup || selectedPost || exactPlan) unavailable(); else readError(); }
     finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
+    if (exactPlan && live() && ready) {
+      const trigger = rowControls.find(el => el.dataset.seatPlan === exactPlan.planId);
+      if (!trigger) return unavailable();
+      openSeating(entries[0], trigger);
+    }
     if (selectedInvitation && live() && ready) rowControls.find(el => el.dataset.entryId === selectedInvitation.planId)?.click();
   }
   owner = { close };
@@ -1486,7 +1517,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   mounted.set(root, owner); previous?.close();
   if (mounted.get(root) === owner) {
     root.append(section);
-    if (discussions && Array.isArray(friendlyChallengeMembers) && handle.friendly && !selectedReply && !selectedInvitation) {
+    if (!exactPlan && discussions && Array.isArray(friendlyChallengeMembers) && handle.friendly && !selectedReply && !selectedInvitation) {
       friendlyView = createPodFriendlyChallengesView({ root, discussions: section, api: handle.friendly, members: friendlyChallengeMembers, live, createId,
         playerToPod: playerToPodContext && handle.playerToPod ? { ...playerToPodContext, api: handle.playerToPod } : undefined,
         podToPod: podToPodContext && handle.podToPod ? { ...podToPodContext, api: handle.podToPod } : undefined });
@@ -1628,7 +1659,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   }
   if (showBack) listPanel.append(button('Back', () => { if (!deckNotePosting()) { close(); onBack?.(); } }));
   const heading = showBack ? node('h2', discussions ? 'Discussions' : 'Conversation') : node('h3', discussions ? 'Discussions' : 'Messages');
-  if (discussions) {
+  if (exactPlan) {
+    listPanel.append(status, retry, list);
+    section.append(listPanel);
+  } else if (discussions) {
     postHeader = node('header', undefined, 'pod-post-compose-header');
     postBack = button('Back', () => leavePostComposer());
     postBack.className = 'pod-post-compose-back'; messageComposer.submit.className = 'primary-action';
