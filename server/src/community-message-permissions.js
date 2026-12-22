@@ -179,7 +179,7 @@ export class MessagePermissions {
     scope.watchAccess?.(this.store, [key]);
     return ['explicit-permission', row.revision, row.proof];
   }
-  incomingCount(scope) { return this.#list(scope, this.discovery.manifest.accounts, undefined, true); }
+  incomingCount(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, true); }
   list(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, false); }
   async #list(scope, peers, visible, incomingOnly) {
     let count = 0;
@@ -193,7 +193,7 @@ export class MessagePermissions {
       if (incomingOnly && (row?.action !== 'invite' || row.actor !== b)) continue;
       const proof = await this.#current(scope, peer, row);
       if (!proof) continue;
-      if (incomingOnly) { count++; continue; }
+      if (incomingOnly) { visible?.push(peer); count++; continue; }
       proof.observe();
       visible?.push(peer);
       permissions.push({ friendId: friendId(viewer, peer), revision: row.revision,

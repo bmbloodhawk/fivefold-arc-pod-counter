@@ -1264,6 +1264,37 @@ async function pendingCountsFixture(t) {
   return { app, ids, store, kinds, summary, competitions, pod, postId, blocks: new MeetupInvitationBlocks(store) };
 }
 
+test('mounted pending counts recheck only positive contributors and skip zero categories', async t => {
+  const { store, summary, kinds, app } = await pendingCountsFixture(t);
+  const read = store.read.bind(store), paths = [];
+  store.read = key => { paths.push(key); return read(key); };
+  const pairs = ['/friend-pairs-v1/', '/pod-message-requests-v1/', '/message-permissions-v1/'];
+  for (const viewer of ['bob', 'alice']) {
+    for (const requested of [...kinds.map(kind => [kind]), kinds]) {
+      paths.length = 0;
+      const { counts } = await summary(viewer, requested);
+      const positive = viewer === 'bob';
+      const expected = requested.map(kind => [kind, positive ? 1 : 0]);
+      assert.deepEqual(counts, Object.fromEntries(expected));
+      const pairReads = pairs.map(folder => paths.filter(key => key.includes(folder)).length);
+      assert.deepEqual(pairReads, kinds.map(kind => !requested.includes(kind) ? 0 : positive ? 2 : Number(kind === 'friends')));
+      assert.ok(paths.length <= (positive ? 84 : 12));
+    }
+  }
+  // A positive category can also contain outgoing records. Only the
+  // incoming contributor should have its pair read twice.
+  await app.mutate('dave', 'publish', { createRequestId: 'other_public', text: 'Second post', audience: 'public' });
+  const feed = await app.snapshot('bob', 'read');
+  const { authorRef, postId } = feed.posts.find(post => !post.mine);
+  await feed.cancel();
+  await app.mutate('bob', 'message-permission', { action: 'invite', friendId: authorRef, postId, requestId: 'other_invite' });
+  paths.length = 0;
+  assert.deepEqual(await summary('bob', ['permissions']), { counts: { permissions: 1 } });
+  const reads = paths.filter(key => key.includes('/message-permissions-v1/'));
+  assert.equal(reads.length, 3);
+  assert.equal(new Set(reads).size, 2);
+});
+
 test('mounted pending counts return only selected incoming totals without subscriptions, transcript reads or writes', async t => {
   const { store, summary, app, kinds } = await pendingCountsFixture(t);
   const before = structuredClone(store.values), read = store.read.bind(store), paths = [];
@@ -1320,6 +1351,39 @@ test('mounted pending counts guard earlier categories until final account confir
   assert.doesNotMatch(await response.text(), /counts|acct_|Dave/);
   await app.mutate('bob', 'receive', { receive: 'off', revision: 0 });
   assert.deepEqual(await summary(), { counts: { friends: 0, requests: 0, permissions: 0 } });
+});
+
+test('mounted pending counts reject a remote withdrawal or block while later categories are read', async t => {
+  const { createCommunitySocial } = await import('../src/community-social-http.js');
+  const { createNearbyDiscovery } = await import('../src/community-nearby-service.js');
+  const { ids, app, store, competitions, postId } = await pendingCountsFixture(t);
+  // Separate process-local guards, same persisted values. Remote writes cannot
+  // retire the observer's pending checks through the in-memory hooks.
+  const writer = new MemoryAccountHistoryStore();
+  writer.values = store.values;
+  const accountHistory = new AccountHistory({ store: writer });
+  const accounts = ['alice', 'bob', 'carol', 'dave'].map(providerSubject => ({ providerSubject, accountId: ids[providerSubject] }));
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { areas: [areaId], accounts } });
+  const remote = createCommunitySocial(discovery, Date.now, competitions);
+  const read = store.read.bind(store);
+  async function race(kind, next, path, change) {
+    let changed = false;
+    store.read = async key => {
+      if (!changed && key.includes(path)) {
+        changed = true;
+        await change();
+      }
+      return read(key);
+    };
+    const response = await app.request('bob', social + 'pending', { kinds: [kind, next] });
+    store.read = read;
+    assert.equal(changed, true);
+    assert.equal(response.status, 409);
+    assert.doesNotMatch(await response.text(), /counts|acct_|Dave/);
+  }
+  await race('friends', 'requests', '/pod-message-requests-v1/', () => discovery.blocks.block(ids.alice, ids.bob, 'Bob'));
+  await race('permissions', 'requests', '/pod-message-requests-v1/', () => remote.posts.remove('bob', ids.bob, { postId }));
+  await race('requests', 'friends', '/friend-pairs-v1/', () => discovery.blocks.block(ids.bob, ids.dave, 'Dave'));
 });
 
 test('mounted pending counts require the social pilot, current target and exact requested categories', async t => {

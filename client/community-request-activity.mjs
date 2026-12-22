@@ -1,3 +1,5 @@
+// Throttle only opt-in automatic visits in this document. Never cache counts.
+const lastChecks = new WeakMap();
 const labels = { friends: 'Friend requests', requests: 'Pod message requests', permissions: 'Chat invitations' };
 const kinds = Object.keys(labels);
 const validAccount = id => typeof id === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(id);
@@ -32,8 +34,10 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
   const start = input(hours, 'Start', 'time'), end = input(hours, 'End', 'time');
   const check = node('button', 'Check activity', 'secondary-action');
   check.type = 'button';
-  panel.append(node('summary', 'Request activity'), settings);
-  settings.append(node('p', 'Choose pending counts to check on this device. Unchecked categories stay muted here. Requests still arrive.', 'competition-help'),
+  const title = node('summary', 'Request activity');
+  const auto = input(options, 'Check when I open Community', 'checkbox');
+  panel.append(title, settings);
+  settings.append(node('p', 'Choose pending counts to check on this device. Unchecked categories stay muted here. Requests still arrive. Automatic checks run at most once a minute in this tab, only when you open Community.', 'competition-help'),
     options, hours, notice, check, status, results);
   root.append(panel);
 
@@ -67,6 +71,7 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
   }
   function clear() {
     clearTimeout(timer);
+    title.textContent = 'Request activity';
     expires = 0;
     results.replaceChildren();
     status.textContent = '';
@@ -91,6 +96,7 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     const valid = Array.isArray(saved?.kinds) && saved.kinds.every(kind => kinds.includes(kind))
       && (saved.hours === null || validHours(saved.hours));
     choices.forEach((el, i) => { el.checked = valid && saved.kinds.includes(kinds[i]); });
+    auto.checked = valid && saved.auto === true;
     useHours.checked = valid && !!saved.hours;
     hours.hidden = !useHours.checked;
     start.value = useHours.checked ? saved.hours.start : '22:00';
@@ -103,13 +109,13 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     clear();
     if (!visible()) return;
     hours.hidden = !useHours.checked;
-    const value = { kinds: selected(), hours: schedule() };
+    const value = { kinds: selected(), hours: schedule(), ...(auto.checked ? { auto: true } : {}) };
     if (value.hours && !validHours(value.hours)) {
       notice.textContent = 'Choose different start and end times in device time.';
       return;
     }
     try {
-      if (!value.kinds.length && !value.hours) win.localStorage.removeItem(key);
+      if (!value.kinds.length && !value.hours && !value.auto) win.localStorage.removeItem(key);
       else win.localStorage.setItem(key, JSON.stringify(value));
       notice.textContent = '';
     } catch { notice.textContent = 'Could not save these choices. They apply only while this screen is open.'; }
@@ -121,9 +127,16 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     if (quiet(hours, Date.now())) return 'Counts are paused during quiet hours on this device.';
     return '';
   }
-  const fresh = () => visible() && Date.now() < expires && !paused();
-  async function read() {
-    if (!visible() || attempt) return;
+  const fresh = automatic => current() && !doc.hidden && (panel.open || automatic && auto.checked)
+    && Date.now() < expires && !paused();
+  async function read(automatic = false) {
+    if (attempt || !current() || doc.hidden) return;
+    if (automatic) {
+      if (!auto.checked || !selected().length || paused()) return;
+      const last = lastChecks.get(doc);
+      if (last?.key === key && Date.now() - last.at < 60000) return;
+      lastChecks.set(doc, { key, at: Date.now() });
+    } else if (!visible()) return;
     clear();
     const requested = selected();
     status.textContent = paused() || (!requested.length ? 'Choose at least one category to check.' : '');
@@ -141,8 +154,10 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
       attempt = { controller, handle };
       const { counts } = await handle.pending({ kinds: requested }, controller.signal);
       if (attempt?.controller !== controller) return;
-      if (!fresh() || !handle.isCurrent()) return clear();
+      if (!fresh(automatic) || !handle.isCurrent()) return clear();
       if (!requested.every(kind => Number.isSafeInteger(counts[kind]) && counts[kind] >= 0 && counts[kind] <= 49)) throw Error();
+      const total = requested.reduce((n, kind) => n + counts[kind], 0);
+      if (automatic && total) title.textContent = 'Request activity · ' + total + ' pending';
       status.textContent = 'Pending now. Counts clear within 30 seconds.';
       for (const kind of requested) {
         const open = node('button', labels[kind] + ' · ' + counts[kind], 'secondary-action');
@@ -164,11 +179,11 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
       if (attempt?.controller === controller) { release(); check.disabled = false; }
     }
   }
-  check.addEventListener('click', read);
+  check.addEventListener('click', () => read());
   panel.addEventListener('toggle', () => { if (!panel.open) clear(); });
   doc.addEventListener('visibilitychange', clear);
   win.addEventListener('pagehide', clear);
   win.addEventListener('storage', storage);
   restore();
-  return { clear, close };
+  return { clear, close, checkOnOpen: () => read(true) };
 }

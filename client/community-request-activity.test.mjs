@@ -191,3 +191,72 @@ test('settings are isolated per account and clearing preferences removes counts 
   assert.equal(f.data.size, 1);
   assert.equal(forgetRequestActivity(f.win, 'bad'), false);
 });
+
+test('automatic visits are optional, scoped, throttled and never store the displayed count', async t => {
+  const f = fixture(t);
+  f.toggle(true);
+  f.set('Friend requests', true);
+  f.toggle(false);
+  await f.checkOnOpen();
+  assert.equal(f.state.calls.length, 0);
+  f.toggle(true);
+  f.set('Chat invitations', true);
+  f.set('Check when I open Community', true);
+  f.close();
+  const other = f.mount('acct_other');
+  await other.checkOnOpen();
+  assert.equal(f.state.calls.length, 0);
+  other.close();
+  const visit = f.mount();
+  await visit.checkOnOpen();
+  assert.deepEqual(f.state.calls[0].input.kinds, ['friends', 'permissions']);
+  assert.ok(visit.find('Request activity · 6 pending'));
+  assert.deepEqual(JSON.parse([...f.data.values()][0]), { kinds: ['friends', 'permissions'], hours: null, auto: true });
+  visit.toggle(true);
+  visit.find('Friend requests · 3').fire();
+  assert.deepEqual(f.state.opened, ['friends']);
+  assert.ok(visit.find('Request activity'));
+  visit.close();
+  const next = f.mount();
+  await next.checkOnOpen();
+  assert.equal(f.state.calls.length, 1);
+  t.mock.timers.tick(60000);
+  assert.equal(f.state.calls.length, 1);
+  await next.checkOnOpen();
+  assert.ok(next.find('Request activity · 6 pending'));
+  t.mock.timers.tick(30000);
+  assert.doesNotMatch(next.text(), /pending$|· 6/);
+  assert.equal(f.state.calls.length, 2);
+});
+
+test('automatic checks stay silent across quiet hours, play, recovery, late responses and revoked preferences', async t => {
+  const f = fixture(t, new Date(2026, 7, 1, 23));
+  f.toggle(true);
+  for (const label of ['Friend requests', 'Check when I open Community', 'Quiet hours']) f.set(label, true);
+  f.close();
+  const visit = f.mount();
+  await visit.checkOnOpen();
+  f.state.allowed = false;
+  t.mock.timers.tick(10 * 3600000);
+  await visit.checkOnOpen();
+  f.state.allowed = true;
+  f.doc.hidden = true;
+  await visit.checkOnOpen();
+  f.doc.hidden = false;
+  assert.equal(f.state.calls.length, 0);
+  for (const stop of [() => { f.state.allowed = false; }, () => visit.clear(), () => {
+    forgetRequestActivity(f.win, 'acct_test');
+    f.win.fire('storage', { key: null });
+  }]) {
+    f.state.allowed = true;
+    f.state.gate = Promise.withResolvers();
+    const held = visit.checkOnOpen();
+    stop();
+    f.state.gate.resolve({ counts: { friends: 2 } });
+    await held;
+    assert.doesNotMatch(visit.text(), /· 2/);
+    t.mock.timers.tick(61000);
+  }
+  await visit.checkOnOpen();
+  assert.equal(f.state.calls.length, 3);
+});

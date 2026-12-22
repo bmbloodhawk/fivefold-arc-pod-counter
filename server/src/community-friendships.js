@@ -97,12 +97,12 @@ export function createCommunityFriendships(discovery) {
   }
   // The pending summary shares its caller's guards across all requested
   // categories. No match or display alias is needed to count an offer.
-  async function incomingCount({ viewer, track }) {
+  async function incomingCount({ viewer, track }, peers, visible) {
     let count = 0;
-    for (const row of await repository.rows(viewer, track)) {
+    for (const row of await repository.rows(viewer, track, undefined, peers)) {
       if (row.state !== 'pending' || row.to !== viewer || !enrolled(viewer, row.from)) continue;
       watch(viewer, row.from, track);
-      if (await allowed(viewer, row.from, row)) count++;
+      if (await allowed(viewer, row.from, row)) { visible?.push(row.from); count++; }
     }
     return count;
   }

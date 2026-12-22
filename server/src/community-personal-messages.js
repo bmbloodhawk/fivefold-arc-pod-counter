@@ -126,8 +126,17 @@ export class CommunityPersonalMessages {
     // Keep every temporary guard alive through the same final account check.
     // Pending counts are current decisions, with no read or seen state.
     return this.#run(subject, target, undefined, async scope => {
-      const counts = {};
-      for (const kind of kinds) counts[kind] = await groups[kind].incomingCount(scope);
+      const counts = {}, contributing = [];
+      for (const kind of kinds) {
+        const peers = [];
+        counts[kind] = await groups[kind].incomingCount(scope, undefined, peers);
+        if (counts[kind]) contributing.push({ kind, peers });
+      }
+      // Local guards cannot observe another worker's withdrawal. Replay
+      // only originally counted pairs so new arrivals cannot mask a loss.
+      for (const { kind, peers } of contributing) {
+        if (await groups[kind].incomingCount(scope, peers) !== counts[kind]) throw conflict();
+      }
       return { counts };
     });
   }

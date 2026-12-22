@@ -415,9 +415,9 @@ export function createCompetitionHub(adapter) {
             if (current()) void run(() => socialScreen('messages', peer, () => socialScreen('friends')));
           }) });
   }
-  async function communityScreen(sourcePodId, expanded = false, initialFilter = 'All', initialFocus, authorRef, boundaries = []) {
+  async function communityScreen(sourcePodId, expanded = false, initialFilter = 'All', initialFocus, authorRef, boundaries = [], fromHome = false) {
     const lease = accountAccess(), navigation = navigationEpoch;
-    if (lease?.status === 'guest') return signInThen(communityScreen);
+    if (lease?.status === 'guest') return signInThen(fromHome ? communityFromHome : communityScreen);
     checkAccountAccess(lease);
     if (socialPilot) {
       await checkSocialAccess();
@@ -849,6 +849,7 @@ export function createCompetitionHub(adapter) {
       } else if (focus) content.querySelector('#' + (focus.id ?? 'favorite' + visible.findIndex(row => row.podId === focus.podId)))?.focus();
     }
     render(withSocial || podPage ? initialFilter : 'All', withSocial || podPage ? initialFocus : undefined);
+    if (fromHome) void activity?.checkOnOpen?.();
     if (!authorRef && withSocial && adapter.openPersonalModeration && adapter.checkPersonalReviewer) {
       void adapter.checkPersonalReviewer().then(allowed => {
         if (!allowed || conversation?.watch !== watch || controller.signal.aborted || navigationEpoch !== navigation
@@ -2324,7 +2325,8 @@ export function createCompetitionHub(adapter) {
   });
   window.addEventListener('pagehide', () => { retireReportScreen(); retireConversation(); stopInviteScanner(); stopView(); viewer = null; });
   const communityButton = document.querySelector('#communityButton');
-  communityButton?.addEventListener('click', () => void run(communityScreen));
+  const communityFromHome = () => communityScreen(undefined, false, 'All', undefined, undefined, [], true);
+  communityButton?.addEventListener('click', () => void run(communityFromHome));
   document.querySelector('#myPodsButton').addEventListener('click', () => void run(() => home('pod')));
   document.querySelector('#tournamentsButton').addEventListener('click', () => void run(() => home('tournament')));
   contextButton.addEventListener('click', () => { adapter.closeTableMenu(); void run(tableScreen); });

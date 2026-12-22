@@ -72,7 +72,7 @@ export class PodMessageRequests {
     if (confirmed?.revision !== row.revision) throw conflict();
     return { displayName: current.displayName, consent: ['pod', row.token, row.revision] };
   }
-  incomingCount(scope) { return this.#list(scope, this.discovery.manifest.accounts, undefined, true); }
+  incomingCount(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, true); }
   list(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, false); }
   async #list(scope, peers, visible, incomingOnly) {
     let count = 0;
@@ -87,7 +87,7 @@ export class PodMessageRequests {
       if (incomingOnly && (row.state !== 'pending' || row.from === owner)) continue;
       const member = await this.#current(scope, peer, row);
       if (!member) continue;
-      if (incomingOnly) { count++; continue; }
+      if (incomingOnly) { visible?.push(peer); count++; continue; }
       member.observe();
       visible?.push(peer);
       requests.push({ friendId: friendId(viewer, peer), displayName: member.displayName, podName: member.podName,
