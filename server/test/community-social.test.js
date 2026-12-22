@@ -100,7 +100,7 @@ async function fixture(t, extras = []) {
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -903,4 +903,167 @@ test('mounted public chat invitations require consent, revoke live sending and r
   assert.equal(retained.canSend, false);
   assert.equal(retained.messages[0].text, send.text);
   await retained.cancel();
+});
+
+async function personalMentionFixture(t) {
+  const f = await fixture(t, ['carol']), app = await f.open();
+  const friendId = await app.connect();
+  const { post } = await app.mutate('alice', 'publish', { ...draft, audience: 'public' });
+  const source = { postId: post.postId, authorRef: post.authorRef };
+  const sender = { postId: post.postId, authorRef: friendId };
+  const reply = { ...sender, action: 'reply', mentionAuthor: true, text: 'Private mention fixture', requestId: 'mention_reply' };
+  const settings = (enabled, revision) => app.mutate('alice', 'set-mentions', { enabled, revision });
+  async function read(subject = 'alice') {
+    const { cancel, retired, ...data } = await app.snapshot(subject, 'mentions');
+    return { data, cancel, retired };
+  }
+  return { ...f, app, source, sender, friendId, reply, settings, read };
+}
+
+test('mounted personal mentions default off, bind the owner session and never deliver skipped requests later', async t => {
+  const { app, ids, open, source, reply, settings, read } = await personalMentionFixture(t);
+  const stream = { accept: 'text/event-stream' };
+  assert.equal((await app.request('alice', social + 'mentions', {})).status, 400);
+  assert.equal((await app.request('bob', social + 'mentions', {}, 'POST', { ...stream, 'x-account-target': ids.alice })).status, 409);
+  assert.equal((await app.request('alice', social + 'mentions', { accountId: ids.bob }, 'POST', stream)).status, 400);
+  const initial = await read();
+  assert.deepEqual(initial.data, { enabled: false, revision: 0, mentions: [] });
+  assert.deepEqual(await app.mutate('bob', 'discuss', reply), { saved: true });
+  assert.deepEqual(await settings(true, 0), { saved: true });
+  await initial.retired();
+  assert.equal((await app.request('alice', social + 'set-mentions', { enabled: false, revision: 0 })).status, 409);
+  assert.deepEqual(await app.mutate('bob', 'discuss', reply), { saved: true });
+  const publicRows = await app.snapshot('carol', 'read');
+  const stranger = publicRows.posts.find(row => row.postId === source.postId);
+  await publicRows.cancel();
+  assert.deepEqual(await app.mutate('carol', 'discuss', { ...reply, authorRef: stranger.authorRef }), { saved: true });
+  assert.deepEqual(await app.mutate('alice', 'discuss', { ...reply, ...source }), { saved: true });
+  const thread = await app.snapshot('alice', 'thread', source);
+  assert.equal(thread.replies.length, 3);
+  assert.doesNotMatch(JSON.stringify(thread), /mentionAuthor|mentionRevision|mentionSettings/);
+  await thread.cancel();
+  const after = await read();
+  assert.deepEqual(after.data, { enabled: true, revision: 1, mentions: [] });
+  await after.cancel();
+  const off = await open(false);
+  const receipt = await off.json('alice', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  assert.deepEqual(captureAccountExportManifest(receipt, ids.alice).export.preferences.personalMentionSettings,
+    { enabled: true, revision: 1 });
+});
+
+test('mounted personal mentions contain only newest-first root-owner pointers and retire on reply or source removal', async t => {
+  const { app, source, sender, reply, settings, read } = await personalMentionFixture(t);
+  await settings(true, 0);
+  for (const actor of ['bob', 'carol']) await app.mutate(actor, 'set-mentions', { enabled: true, revision: 0 });
+  assert.deepEqual(await app.mutate('bob', 'discuss', reply), { saved: true });
+  await app.mutate('bob', 'discuss', reply);
+  const regular = { ...sender, action: 'reply', text: 'Ordinary reply', requestId: 'plain_reply' };
+  await app.mutate('bob', 'discuss', regular);
+  await app.mutate('bob', 'discuss', { ...reply, text: 'Second mention fixture', requestId: 'second_mention' });
+  const thread = await app.snapshot('alice', 'thread', source);
+  assert.equal(thread.replies.length, 3);
+  const expected = thread.replies.filter(row => row.text !== regular.text).reverse().map(({ replyId, author, createdAt }) =>
+    ({ ...source, replyId, author, createdAt }));
+  assert.doesNotMatch(JSON.stringify(thread), /mentionAuthor|mentionRevision|mentionSettings/);
+  await thread.cancel();
+  for (const patch of [{ mentionAuthor: false }, { parentId: expected[0].replyId }, { accountId: 'acct_alice' }]) {
+    assert.equal((await app.request('bob', social + 'discuss', { ...reply, requestId: 'bad_mention', ...patch })).status, 400);
+  }
+  for (const actor of ['bob', 'carol']) {
+    const other = await read(actor);
+    assert.deepEqual(other.data, { enabled: true, revision: 1, mentions: [] });
+    await other.cancel();
+  }
+  const received = await read();
+  assert.deepEqual(received.data, { enabled: true, revision: 1, mentions: expected });
+  await app.mutate('bob', 'discuss', { ...sender, action: 'remove', replyId: expected[0].replyId, requestId: 'remove_mention' });
+  await received.retired();
+  const remaining = await read();
+  assert.deepEqual(remaining.data.mentions, [expected[1]]);
+  await app.mutate('alice', 'remove', { postId: source.postId });
+  await remaining.retired();
+  const removed = await read();
+  assert.deepEqual(removed.data.mentions, []);
+  await removed.cancel();
+});
+
+test('mounted personal mentions retire on loss of friendship even when the public thread remains available', async t => {
+  const { app, friendId, source, reply, settings, read } = await personalMentionFixture(t);
+  await settings(true, 0);
+  await app.mutate('bob', 'discuss', reply);
+  const live = await read();
+  assert.equal(live.data.mentions.length, 1);
+  const list = await app.snapshot('bob', 'list');
+  await app.mutate('bob', 'change', { action: 'unfriend', friendId, revision: list.friendships[0].revision, requestId: 'unfriend_mentions' });
+  await Promise.all([live.retired(), list.retired()]);
+  const after = await read();
+  assert.deepEqual(after.data.mentions, []);
+  await after.cancel();
+  const publicThread = await app.snapshot('alice', 'thread', source);
+  assert.equal(publicThread.replies.length, 1);
+  await publicThread.cancel();
+});
+
+test('mounted personal mentions clear on mute and a later opt-in cannot restore old references', async t => {
+  const { app, reply, settings, read } = await personalMentionFixture(t);
+  await settings(true, 0);
+  await app.mutate('bob', 'discuss', reply);
+  const current = await read();
+  assert.equal(current.data.mentions.length, 1);
+  await settings(false, 1);
+  await current.retired();
+  const muted = await read();
+  assert.deepEqual(muted.data, { enabled: false, revision: 2, mentions: [] });
+  await settings(true, 2);
+  await muted.retired();
+  await app.mutate('bob', 'discuss', reply);
+  const reopened = await read();
+  assert.deepEqual(reopened.data, { enabled: true, revision: 3, mentions: [] });
+  await reopened.cancel();
+});
+
+test('mounted personal mentions reject a pending snapshot when a mute races the settings read', async t => {
+  const { app, store, reply, settings } = await personalMentionFixture(t);
+  await settings(true, 0);
+  await app.mutate('bob', 'discuss', reply);
+  const read = store.read.bind(store);
+  let muted = false;
+  store.read = async key => {
+    const row = await read(key);
+    if (!muted && key.startsWith('account-history/personal-mentions-v1/') && row?.enabled) {
+      muted = true;
+      await settings(false, 1);
+    }
+    return row;
+  };
+  const pending = await app.request('alice', social + 'mentions', {}, 'POST', { accept: 'text/event-stream' });
+  assert.equal(muted, true);
+  assert.ok([403, 409].includes(pending.status), 'pending snapshot returned ' + pending.status);
+  assert.doesNotMatch(await pending.text(), /personal_post_|replyId|mention fixture/);
+});
+
+test('mounted personal mentions return only the newest 50 references across posts', async t => {
+  const { app, friendId, settings, open, read } = await personalMentionFixture(t);
+  await settings(true, 0);
+  const expected = [];
+  let sender;
+  for (let i = 0; i < 13; i++) {
+    // Use fresh local server windows to stay below the per-minute write budget.
+    if (i % 4 === 0) sender = await open();
+    const { post: { postId, authorRef } } = await app.mutate('alice', 'publish', { ...draft, createRequestId: 'mention_page_' + i });
+    for (let j = 0; j < 4; j++) {
+      await sender.mutate('bob', 'discuss', { postId, authorRef: friendId, action: 'reply', mentionAuthor: true,
+        text: 'Friends-only reply', requestId: 'mention_item_' + i + '_' + j });
+    }
+    const thread = await app.snapshot('alice', 'thread', { postId, authorRef });
+    expected.push(...thread.replies.map(({ replyId, author, createdAt }) => ({ postId, authorRef, replyId, author, createdAt })));
+    await thread.cancel();
+  }
+  assert.equal(expected.length, 52);
+  expected.sort((a, b) => b.createdAt - a.createdAt || a.replyId.localeCompare(b.replyId));
+  const latest = await read();
+  assert.deepEqual(latest.data.mentions, expected.slice(0, 50));
+  await latest.cancel();
 });

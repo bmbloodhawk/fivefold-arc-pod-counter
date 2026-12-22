@@ -79,7 +79,9 @@ function discussionChange(body) {
   const keys = ['postId', 'authorRef', 'action', 'requestId'];
   if (body.action === 'reply') {
     const child = Object.hasOwn(body, 'parentId');
-    return exact(body, [...keys, 'text', ...(child ? ['parentId'] : [])]) && text(body.text)
+    const mention = Object.hasOwn(body, 'mentionAuthor');
+    return (!mention || !child && body.mentionAuthor === true)
+      && exact(body, [...keys, 'text', ...(child ? ['parentId'] : []), ...(mention ? ['mentionAuthor'] : [])]) && text(body.text)
       && body.text === body.text.trim() && (!child || reference(body.parentId));
   }
   if (body.action === 'react') return exact(body, [...keys, 'reaction']) && reactionType(body.reaction);
@@ -125,6 +127,25 @@ export function createCommunitySocialRequest(options) {
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
+      mentions(body, watch) {
+        if (!exact(body, []) || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
+        return call('mentions', {}, data => {
+          if (!exact(data, ['enabled', 'revision', 'mentions']) || typeof data.enabled !== 'boolean'
+            || !Number.isSafeInteger(data.revision) || data.revision < 0 || !Array.isArray(data.mentions)
+            || data.mentions.length > (data.enabled ? 50 : 0)
+            || !data.mentions.every(row => exact(row, ['postId', 'authorRef', 'replyId', 'author', 'createdAt'])
+              && personalSource(row) && reference(row.replyId) && matches(row.author, /^Player [a-f0-9]{8}$/)
+              && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000)
+            || new Set(data.mentions.map(row => row.replyId)).size !== data.mentions.length) throw failure('UNAVAILABLE');
+        }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
+      setMentions(body) {
+        if (!exact(body, ['enabled', 'revision']) || typeof body.enabled !== 'boolean'
+          || !Number.isSafeInteger(body.revision) || body.revision < 0) throw failure('INPUT');
+        return call('set-mentions', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
       thread(body, watch) {
         if (!exact(body, ['postId', 'authorRef']) || !personalSource(body)
           || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');

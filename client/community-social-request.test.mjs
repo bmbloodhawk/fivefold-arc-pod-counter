@@ -23,7 +23,7 @@ function fixture(t) {
       if (!replies[action]) throw new Error('Lost acknowledgement');
       if (replies[action] instanceof Response) return replies[action];
       const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
-      if (['read', 'list', 'following', 'thread', 'deck-versions'].includes(action) && !replies.jsonOnly) {
+      if (['read', 'list', 'following', 'mentions', 'thread', 'deck-versions'].includes(action) && !replies.jsonOnly) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(c) {
           streams.push(c);
@@ -328,4 +328,24 @@ test('attribution is limited to feed rows and never carries nested content or pr
   }
   replies.read = { posts: [{ ...row, sharedPostId: source.postId }] };
   await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});
+
+test('mentions accept only guarded links, explicit top-level requests and exact preference changes', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const link = { postId, authorRef: ref, replyId: ref, author: 'Player deadbeef', createdAt: 1 };
+  replies.mentions = { enabled: true, revision: 1, mentions: [link] };
+  assert.deepEqual(await handle.mentions({}, watch), replies.mentions);
+  assert.throws(() => handle.mentions({}), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  for (const invalid of [{ mentions: [link, link] }, { enabled: false }, { mentions: [{ ...link, text: 'copy' }] }]) {
+    replies.mentions = { enabled: true, revision: 1, mentions: [link], ...invalid };
+    await assert.rejects(handle.mentions({}, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.discuss = replies['set-mentions'] = { saved: true };
+  assert.deepEqual(await handle.setMentions({ enabled: true, revision: 0 }), { saved: true });
+  assert.throws(() => handle.setMentions({ enabled: true, revision: 0, accountId: 'acct_other' }));
+  const body = { action: 'reply', postId, authorRef: ref, text: 'Great!', requestId: 'reply_one', mentionAuthor: true };
+  assert.deepEqual(await handle.discuss(body), { saved: true });
+  for (const patch of [{ parentId: ref }, { mentionAuthor: false }, { mentionAuthor: ref }]) {
+    assert.throws(() => handle.discuss({ ...body, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
 });

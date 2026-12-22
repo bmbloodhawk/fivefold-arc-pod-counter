@@ -1,9 +1,9 @@
 const audiences = { public: 'Public', friends: 'Friends', 'only-me': 'Only me' };
 
-export function mountPersonalDiscussion({ root, handle, source, openReport, isCurrent = () => true, onBack, onUnavailable }) {
+export function mountPersonalDiscussion({ root, handle, source, focusReplyId, openReport, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument;
   const target = { postId: source.postId, authorRef: source.authorRef };
-  let closed = false, writing = false, confirmingBlock = false, report, watch, pending, draft = '', parentId;
+  let closed = false, writing = false, confirmingBlock = false, report, watch, pending, draft = '', parentId, mentionAuthor = false;
   const current = () => !closed && isCurrent() && handle.isCurrent();
   function node(tag, text, className) {
     const el = doc.createElement(tag);
@@ -40,7 +40,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
     confirmingBlock = false;
     body.replaceChildren();
   }
-  function resetDraft() { draft = ''; parentId = undefined; }
+  function resetDraft() { draft = ''; parentId = undefined; mentionAuthor = false; }
   function close() {
     if (closed) return;
     closed = true;
@@ -236,6 +236,8 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
       const form = node('form', '', 'social-compose');
       const label = node('label', parent ? 'Reply to ' + parent.author : 'Reply to the post');
       const count = node('small');
+      const canMention = !parent && !post.mine && ['public', 'friends'].includes(post.audience);
+      if (!canMention || !draft.trim()) mentionAuthor = false;
       const submit = node('button', 'Post reply', 'primary-action');
       submit.type = 'submit';
       field.value = draft;
@@ -249,21 +251,38 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
       form.addEventListener('submit', event => {
         event.preventDefault();
         if (!current() || !root.contains(form) || submit.disabled) return;
-        write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId } : {}) });
+        write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId }
+          : canMention && mentionAuthor ? { mentionAuthor: true } : {}) });
       });
       label.append(field);
       const discard = button('Discard reply', () => { resetDraft(); compose(); field.focus(); }, 'text-action');
-      form.append(label, node('small', 'Visible to the same audience as the post · ' + audiences[post.audience]),
-        count, actions(submit, discard));
+      form.append(label, node('small', 'Visible to the same audience as the post · ' + audiences[post.audience]), count);
+      if (canMention) {
+        const option = node('label', '', 'nearby-check'), toggle = node('input');
+        toggle.type = 'checkbox'; toggle.checked = mentionAuthor; toggle.autocomplete = 'off';
+        toggle.addEventListener('change', () => {
+          if (current() && root.contains(form)) mentionAuthor = toggle.checked;
+        });
+        option.append(toggle, node('span', 'Mention the post author'));
+        form.append(option, node('small', 'The author may see a private link to this reply if you’re friends and they’ve enabled mentions.'));
+      }
+      form.append(actions(submit, discard));
       editor.replaceChildren(form);
       update();
     }
     body.append(editor, node('h4', replies.length === 1 ? '1 reply' : replies.length + ' replies'));
     compose();
-    let thread;
+    let thread, selectedReply;
     for (const reply of replies) {
       const parent = parents.get(reply.parentId);
+      const selected = focusReplyId && reply.replyId === focusReplyId;
       const card = article(reply, parent ? 'Reply to ' + parent.author : 'Reply');
+      if (selected) {
+        selectedReply = card;
+        card.tabIndex = -1;
+        card.setAttribute('aria-current', 'true');
+        card.append(node('mark', 'Selected reply'));
+      }
       if (parent) thread.append(card);
       else {
         thread = node('section', '', 'social-friend');
@@ -294,6 +313,11 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
       card.append(bar);
     }
     body.append(button('Refresh discussion', () => load(), 'text-action'));
+    if (focusReplyId) {
+      focusReplyId = undefined;
+      if (selectedReply) selectedReply.focus();
+      else status.textContent = 'The selected reply is no longer available.';
+    }
   }
   return { ready: load(), close, back, canClose };
 }

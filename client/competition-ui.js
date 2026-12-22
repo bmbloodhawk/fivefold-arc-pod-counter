@@ -261,9 +261,9 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
-  function socialScreen(mode, source, previous = communityScreen, podContacts) {
+  function socialScreen(mode, source, previous = communityScreen, podContacts, focusReplyId) {
     if (!socialEnabled) return;
-    const label = { lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
+    const label = { mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -302,7 +302,14 @@ export function createCompetitionHub(adapter) {
     }
     const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } };
-    mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, openReport: adapter.openPersonalModeration })
+    if (mode === 'mentions') {
+      mounted = adapter.mountPersonalMentions({ ...options, onOpen: ({ postId, authorRef, replyId }) => {
+        if (current() && owner.canClose()) void run(() => socialScreen('thread', { postId, authorRef },
+          () => socialScreen('mentions'), undefined, replyId));
+      } });
+      return;
+    }
+    mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, focusReplyId, openReport: adapter.openPersonalModeration })
       : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed,
           shareSource: mode === 'compose' ? source : undefined,
           onMessage: adapter.openPersonalMessages && (peer => {
@@ -324,6 +331,7 @@ export function createCompetitionHub(adapter) {
       ${button('feedPods', 'Pods')}
       ${withSocial ? button('feedFriends', 'Friends') + button('feedFollowing', 'Manage follows') : ''}
       ${withSocial && adapter.openPersonalMessages ? button('feedMessages', 'Messages') : ''}
+      ${withSocial && adapter.mountPersonalMentions && adapter.mountPersonalDiscussion ? button('feedMentions', 'Mentions') : ''}
       ${communityUpdatesEnabled ? button('feedInbox', withSocial ? 'Updates' : 'Inbox') : ''}
       ${available('comePlayBrowseButton') ? button('feedGames', 'Open games') : ''}
       ${available('privateChallengesButton') ? button('feedChallenges', 'Challenges') : ''}
@@ -353,6 +361,7 @@ export function createCompetitionHub(adapter) {
       bind('#feedRefresh', () => communityScreen(sourcePodId));
       bind('#feedPlayers', () => nearbyScreen(communityScreen));
       bind('#feedPods', () => home('pod', communityScreen));
+      bind('#feedMentions', () => socialScreen('mentions'));
       bind('#feedMessages', () => socialScreen('messages'));
       bind('#feedInbox', () => updatesScreen(communityScreen));
       bind('#feedGames', () => document.querySelector('#comePlayBrowseButton').click());

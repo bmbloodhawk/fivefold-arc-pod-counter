@@ -8,7 +8,7 @@ const post = { ...source, text: 'Friday games?', author: 'Player abc12345', audi
 const parent = { text: 'Bring decks', replyId: 'c'.repeat(64), author: 'Player deadbeef', mine: false, createdAt: 51 };
 const child = { text: '<img>fine', replyId: 'd'.repeat(64), parentId: parent.replyId, author: 'You', mine: true, createdAt: 52 };
 
-function fixture(openReport) {
+function fixture(openReport, focusReplyId) {
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_test' } }, createElement(tag) {
     const events = {};
     return { tag, ownerDocument: doc, children: [], textContent: '',
@@ -35,7 +35,7 @@ function fixture(openReport) {
     async discuss(body) { assert.equal(state.watches.at(-1).signal.aborted, true); state.writes.push(body); },
     async retry() { state.pending = false; state.retries++; },
   };
-  const view = mountPersonalDiscussion({ root, source, handle, openReport, onBack: () => state.back++, onUnavailable: () => state.unavailable++ });
+  const view = mountPersonalDiscussion({ root, source, handle, openReport, focusReplyId, onBack: () => state.back++, onUnavailable: () => state.unavailable++ });
   function type(text) { const field = root.get('textarea'); field.value = text; field.oninput(); }
   const send = () => root.get('form').fire('submit');
   return { view, root, handle, state, type, send };
@@ -255,5 +255,54 @@ test('more reactions switch one choice, show grouped counts and preserve an unse
   assert.deepEqual(state.writes, ['mana', 'combo', 'gg', 'like', null].map(reaction => ({
     ...source, requestId: 'request_test', ...(reaction ? { action: 'react', reaction } : { action: 'unlike' }),
   })));
+  view.close();
+});
+
+test('mentions require a deliberate top-level reply to another player and reset after posting', async () => {
+  const { view, root, state, type, send } = fixture();
+  await view.ready;
+  const toggle = root.get('input');
+  assert.equal(toggle.checked, false);
+  assert.match(root.text(), /same audience.*friends.*enabled mentions/);
+  type('Hello');
+  toggle.checked = true; toggle.fire('change');
+  send(); await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', text: 'Hello', mentionAuthor: true, requestId: 'request_test' }]);
+  assert.equal(root.get('input').checked, false);
+  toggle.fire('change');
+  type('Again');
+  send(); await settle();
+  assert.equal(Object.hasOwn(state.writes[1], 'mentionAuthor'), false);
+  root.get('input').checked = true; root.get('input').fire('change');
+  root.button('Reply').fire();
+  assert.equal(root.get('input'), undefined);
+  type('Nested');
+  send(); await settle();
+  assert.equal(state.writes[2].parentId, parent.replyId);
+  assert.equal(Object.hasOwn(state.writes[2], 'mentionAuthor'), false);
+  view.close();
+});
+
+test('own posts cannot mention themselves and selected current reply receives focus without changing the thread source', async () => {
+  const { view, root, state, type, send } = fixture(undefined, parent.replyId);
+  state.snapshot.post = { ...post, mine: true, author: 'You' };
+  await view.ready;
+  assert.equal(root.get('input'), undefined);
+  const focus = root.ownerDocument.focus;
+  assert.equal(focus['aria-current'], 'true');
+  assert.match(focus.text(), /Bring decks.*Selected reply/);
+  assert.equal(focus.tabIndex, -1);
+  type('Own response'); send(); await settle();
+  assert.equal(Object.hasOwn(state.writes[0], 'mentionAuthor'), false);
+  assert.equal(root.get('mark'), undefined);
+  view.close();
+});
+
+test('a stale mention target never selects a different reply', async () => {
+  const { view, root } = fixture(undefined, 'f'.repeat(64));
+  await view.ready;
+  assert.match(root.text(), /selected reply is no longer available/);
+  assert.equal(root.get('mark'), undefined);
+  assert.equal(root.ownerDocument.focus, undefined);
   view.close();
 });

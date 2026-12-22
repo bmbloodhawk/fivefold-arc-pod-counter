@@ -1,4 +1,5 @@
 import { hidden, moderateItem, moderationFields } from './community-personal-moderation.js';
+import { PersonalMentionStore } from './community-personal-mentions.js';
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
@@ -19,6 +20,10 @@ const validText = text => typeof text === 'string' && text.length > 0 && text.le
   && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
 const ref = (viewer, actor) => viewer === actor ? personalPostAuthor(actor) : friendId(viewer, actor);
 const author = (viewer, actor) => viewer === actor ? 'You' : 'Player ' + ref(viewer, actor).slice(0, 8);
+const mentionProof = (owner, actor, id, proof, friendship, revision) =>
+  digest(['personal-mention-v1', owner, actor, id, proof, friendship, revision]);
+const contributionProof = (actor, owner, postId, mode, epochs, revision) =>
+  digest([actor, owner, postId, mode, epochs, revision]);
 const ordered = (a, b) => a.createdAt - b.createdAt || (a.replyId < b.replyId ? -1 : a.replyId > b.replyId ? 1 : 0);
 const items = value => Object.entries(value ?? {});
 const map = value => value && exact(value, Object.keys(value));
@@ -44,6 +49,10 @@ function capture(input, write) {
     if (action === 'reply') {
       fields.push('text');
       if (!validText(input.text)) throw invalid();
+      if (Object.hasOwn(input, 'mentionAuthor')) {
+        if (input.mentionAuthor !== true || Object.hasOwn(input, 'parentId')) throw invalid();
+        fields.push('mentionAuthor');
+      }
       if (Object.hasOwn(input, 'parentId')) {
         if (!hex(input.parentId)) throw invalid();
         fields.push('parentId');
@@ -69,7 +78,8 @@ function decode(raw, actor) {
       || entry.reaction && (!entry.liked || !themes.includes(entry.reaction))
       || !map(entry.replies ?? {}) || items(entry.replies).length > 512 || visibleReplies(raw, entry).length > 4) throw failure();
     for (const [id, row] of items(entry.replies)) {
-      if (!hex(id) || !exact(row, ['text', 'createdAt', ...(row?.parentId ? ['parentId', 'parentProof'] : [])])
+      if (!hex(id) || !exact(row, ['text', 'createdAt', ...(row?.parentId ? ['parentId', 'parentProof'] : []),
+        ...(row?.mention ? ['mention'] : [])]) || row.mention && (row.parentId || !hex(row.mention))
         || !validText(row.text) || !Number.isSafeInteger(row.createdAt) || row.createdAt < 0 || row.createdAt > 8640000000000000
         || row.parentId && (!hex(row.parentId) || !hex(row.parentProof))) throw failure();
     }
@@ -90,6 +100,7 @@ export class CommunityPersonalDiscussion {
     this.store = store;
     this.discovery = discovery;
     this.pairs = new CommunityFriendshipStore(store);
+    this.mentionSettings = new PersonalMentionStore(store);
     this.now = now;
   }
   async #read(actor) {
@@ -124,6 +135,10 @@ export class CommunityPersonalDiscussion {
     try {
       return await authority.run(subject, target, {}, async viewer => {
         if (!this.discovery.allowsPair(subject, viewer)) throw conflict();
+        if (input === null) {
+          watch([viewer]);
+          return operation({ viewer, watch, track, watchAccess });
+        }
         const owner = [...manifest.accounts].find(actor => ref(viewer, actor) === input.authorRef);
         if (!owner) throw conflict();
         const { postId } = input;
@@ -141,21 +156,21 @@ export class CommunityPersonalDiscussion {
     const epochs = await Promise.all([blocks.matchingVersion(a, b), blocks.matchingVersion(b, a)]);
     return epochs.includes(null) ? null : epochs;
   }
+  async #friendRevision(actor, owner, { track, watchAccess } = {}) {
+    const pair = await this.pairs.read(actor, owner, track, watchAccess);
+    if (pair?.state !== 'friends' || !await this.pairs.current(pair) || !await this.pairs.retained(actor, owner)) return null;
+    return pair.revision;
+  }
   async #proof(actor, mode, scope) {
-    const { owner, postId, watch, track, watchAccess } = scope;
+    const { owner, postId, watch } = scope;
     watch([actor]);
     if (actor !== scope.viewer && await this.discovery.history.isAccountAvailable(actor) !== true) return null;
     if (actor === owner) return digest([actor, postId, mode]);
     if (mode === 'only-me') return null;
     const epochs = await this.#edge(actor, owner, scope);
     if (!epochs) return null;
-    let revision = 0;
-    if (mode === 'friends') {
-      const pair = await this.pairs.read(actor, owner, track, watchAccess);
-      if (pair?.state !== 'friends' || !await this.pairs.current(pair) || !await this.pairs.retained(actor, owner)) return null;
-      revision = pair.revision;
-    }
-    return digest([actor, owner, postId, mode, epochs, revision]);
+    const revision = mode === 'friends' ? await this.#friendRevision(actor, owner, scope) : 0;
+    return revision === null ? null : contributionProof(actor, owner, postId, mode, epochs, revision);
   }
   async #source(scope) {
     const { viewer, owner, postId } = scope;
@@ -239,6 +254,76 @@ export class CommunityPersonalDiscussion {
     return { accountId, data: { blocked: true } };
   }
 
+  async ['set-mentions'](subject, target, body) {
+    const input = structuredClone(body);
+    return this.#run(subject, target, null, undefined, ({ viewer }) =>
+      this.mentionSettings.set(viewer, input, () => this.discovery.authority.confirm(subject, viewer)));
+  }
+
+  async #mentionConsent({ viewer, owner }) {
+    if (viewer === owner) return null;
+    // A mention is optional. A private opt-out or an unavailable preference
+    // never changes the sender's ordinary reply or its acknowledgement.
+    try {
+      const friendship = await this.#friendRevision(viewer, owner);
+      if (!friendship) return null;
+      const settings = await this.mentionSettings.read(owner);
+      return settings.enabled ? { friendship, revision: settings.revision } : null;
+    } catch { return null; }
+  }
+
+  async mentions(subject, target, body, watchAccess) {
+    if (!exact(body, [])) throw invalid();
+    return this.#run(subject, target, null, watchAccess, async scope => {
+      const { viewer, track, watch } = scope;
+      const settings = await this.mentionSettings.read(viewer, watch);
+      if (!settings.enabled) return { ...settings, mentions: [] };
+      const eligible = [], roots = new Map(), authorRef = personalPostAuthor(viewer);
+      const indexed = await this.pairs.indexedPeers(viewer, track);
+      // One discussion read per indexed actor, one root collection for the
+      // recipient. Never call thread() per post or copy text into a notice.
+      for (const actor of this.discovery.manifest.accounts) {
+        if (actor === viewer || !indexed(actor)) continue;
+        track(watchPendingRead(this.store, [actor, path(actor)]));
+        const row = await this.#read(actor);
+        const candidates = [];
+        for (const [postId, entry] of items(row?.threads)) {
+          for (const [replyId, reply] of visibleReplies(row, entry)) {
+            if (reply.mention) candidates.push({ postId, replyId, reply, proof: entry.proof });
+          }
+        }
+        if (!candidates.length) continue;
+        const keys = new Set();
+        const remember = (_, values) => { for (const key of values) keys.add(key); };
+        const friendship = await this.#friendRevision(actor, viewer, { track, watchAccess: remember });
+        if (!friendship || await this.discovery.history.isAccountAvailable(actor) !== true) continue;
+        const epochs = await this.#edge(actor, viewer, { watch: values => {
+          track(watchPendingRead(this.store, values));
+          remember(this.store, values);
+        } });
+        if (!epochs) continue;
+        for (const { postId, replyId, reply, proof } of candidates) {
+          if (reply.mention !== mentionProof(viewer, actor, replyId, proof, friendship, settings.revision)) continue;
+          eligible.push({ actor, postId, replyId, createdAt: reply.createdAt, proof, epochs, friendship, keys });
+        }
+      }
+      // Arm every source guard before caching the recipient's first post.
+      // Otherwise a second root could be withdrawn between cache hits.
+      if (eligible.length) track(watchPendingRead(this.store, eligible.flatMap(item => [item.postId, item.replyId])));
+      eligible.sort((a, b) => b.createdAt - a.createdAt || a.replyId.localeCompare(b.replyId));
+      const visible = [];
+      for (const { actor, postId, replyId, createdAt, proof, epochs, friendship, keys } of eligible) {
+        const post = await personalPostSource(this.store, viewer, postId, roots);
+        if (!post || post.audience === 'only-me' || proof !== contributionProof(actor, viewer, postId,
+          post.audience, epochs, post.audience === 'friends' ? friendship : 0)) continue;
+        watchAccess?.(this.store, [...keys, postId, replyId]);
+        visible.push({ postId, authorRef, replyId, author: author(viewer, actor), createdAt });
+        if (visible.length === 50) break;
+      }
+      return { ...settings, mentions: visible };
+    });
+  }
+
   async thread(subject, target, body, watchAccess) {
     const input = capture(body, false);
     return this.#run(subject, target, input, watchAccess, async (scope, source) => {
@@ -306,6 +391,7 @@ export class CommunityPersonalDiscussion {
       const { viewer, postId } = scope;
       const { action, parentId, requestId, replyId, text } = input;
       const parent = parentId && await this.#parent(scope, source, parentId);
+      const consent = input.mentionAuthor && await this.#mentionConsent(scope);
       const reclaim = action === 'reply' && await this.#withdrawnChild(scope, source);
       const confirm = async () => {
         await this.discovery.authority.confirm(subject, viewer);
@@ -342,7 +428,8 @@ export class CommunityPersonalDiscussion {
           if (reclaim && visibleReplies(row, previous).length >= 4) delete replies[reclaim];
           if (visibleReplies(row, { replies }).length >= 4) throw limit();
           const id = digest(['personal-reply-v1', viewer, postId, request]);
-          replies[id] = { text, createdAt, ...(parent ? { parentId, parentProof: parent.proof } : {}) };
+          const mention = consent && mentionProof(scope.owner, viewer, id, source.proof, consent.friendship, consent.revision);
+          replies[id] = { text, createdAt, ...(parent ? { parentId, parentProof: parent.proof } : {}), ...(mention ? { mention } : {}) };
         } else if (action === 'remove') {
           if (!replies[replyId]) throw conflict();
           delete replies[replyId];

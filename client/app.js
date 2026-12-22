@@ -1,8 +1,9 @@
+import { mountPersonalMentions } from './community-personal-mentions.mjs?v=1';
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=2';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=5';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
-import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=4';
+import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=5';
 import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=3';
 import { clearDeckSelection, readDeckChoices } from './deck-selection.mjs?v=7';
 import { mountDeckTable } from './deck-table-view.mjs?v=6';
@@ -22,13 +23,13 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=72';
+import { createCompetitionHub } from './competition-ui.js?v=73';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=22';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=11';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=12';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=7';
 import { mountNearbyView } from './nearby-view.mjs?v=42';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';
@@ -171,7 +172,7 @@ const competitionHub = createCompetitionHub({
   mountDeckTable: options => mountDeckTable({ ...options,
     openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
       handle: createPlannedDecksRequest(privateChallengeOptions).open() }) }),
-  mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
+  mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion, mountPersonalMentions,
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), false)(),
   openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
     handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
