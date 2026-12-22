@@ -1,3 +1,4 @@
+import { referencePairs, appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
 import { landDraws } from './deck-land-draws.mjs?v=1';
 import { deckNameKey as key, roleRules } from './deck-match-rules.mjs?v=1';
 // Wizards Commander Brackets beta, 2026-12-14. Recheck when the guidance changes.
@@ -178,10 +179,11 @@ function openingHand(library, lands) {
 
 const basics = /^(?:(?:snow-covered )?(?:plains|island|swamp|mountain|forest)|wastes)$/;
 
-export function inspectDeckList(text, index) {
+export function inspectDeckList(text, index, catalog) {
   if (typeof text !== 'string' || text.length > limit || /[\0\uFFFD]/.test(text)) {
     throw new Error('Use a plain text deck list up to 64 KB.');
   }
+  const recognized = catalog ? new Set() : null;
   const names = new Set(), commandZone = new Set(), nonlands = new Set();
   let matched = 0, lands = 0, mana = 0;
   let inCommandZone = false, commanders = 0, ambiguous = false;
@@ -212,6 +214,7 @@ export function inspectDeckList(text, index) {
     if ((quantity > 1 || names.has(front)) && !basics.test(front)) ambiguous = true;
     names.add(front);
     if (!index || !Object.hasOwn(index, id)) continue;
+    recognized?.add(front);
     const [value, flags] = index[id];
     matched += quantity;
     if (value === -1) {
@@ -248,7 +251,8 @@ export function inspectDeckList(text, index) {
   });
   const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
   const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
-  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+  const references = referencePairs(catalog, recognized);
+  return { count, skipped, hits, matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
     ...(pairDraws.length && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))))
       ? { pairLandDraws: pairLandDraws(opening, requirements) } : {}),
     ...(tutorDraws ? { tutorDraws } : {}),
@@ -300,7 +304,7 @@ export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {
       const index = await import('./deck-match-index.mjs?v=1').catch(() => null);
       if (current !== version) return;
       result.replaceChildren();
-      const { count, skipped, hits, matched, lands, average, signals, opening } = inspectDeckList(paste.value, index?.cards);
+      const { count, skipped, hits, matched, lands, average, signals, opening, references } = inspectDeckList(paste.value, index?.cards, index?.spellbook);
       result.append(node('p', 'Estimated cards from the list • ' + count + (skipped ? ' · Lines skipped • ' + skipped : '')));
       if (index) {
         const { cards, fast, minimum } = signals;
@@ -332,7 +336,8 @@ export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {
         row.append(node('strong', label), node('br'), node('span', names.slice(0, 8).join(', ') + (names.length > 8 ? ' and ' + (names.length - 8) + ' more' : '')));
         result.append(row);
       }
-      if (!hits.length) result.append(node('p', 'No role or combo hints found. You can still play with an unrated deck.'));
+      appendReferencePairs(result, node, references);
+      if (!hits.length && !references?.total) result.append(node('p', 'No role or combo hints found. You can still play with an unrated deck.'));
       result.append(node('p', 'Statistics cover matched cards only. Role hints use common nonland wording on the first face and a few named examples. They may overlap, miss cards or be wrong. This cannot establish a bracket, game speed, consistency or whether a combo works in your deck.'));
     } catch (error) {
       result.textContent = error.message;

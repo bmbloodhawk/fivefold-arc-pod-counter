@@ -1,8 +1,9 @@
+import { appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=9';
+import { inspectDeckList } from './deck-match.mjs?v=10';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -50,7 +51,7 @@ export function createPrivateDeckListsRequest(options) {
 async function inspect(text) {
   const canonical = normalizePrivateDeckList(text);
   const index = await import('./deck-match-index.mjs?v=1').catch(() => null);
-  const report = inspectDeckList(canonical, index?.cards);
+  const report = inspectDeckList(canonical, index?.cards, index?.spellbook);
   if (report.skipped || index && !report.matched) throw new Error('No reliable card matches. Check names and list format.');
   return { canonical, report, date: index?.date };
 }
@@ -243,12 +244,14 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         table, node('small', 'Illustration using front-face lands only. Ignores mana colors, tapped lands, acceleration and extra draws. It does not rate power or predict wins.'));
       result.append(odds);
     }
+    appendReferencePairs(result, node, report.references);
     if (report.pairDraws?.length) {
       const odds = node('details');
       const byTurn = chances => node('p', chances.map(({ turn, probability }) =>
         'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / '));
       odds.append(node('summary', 'How often could I draw the combo pieces?'),
         node('p', 'Natural draws assume seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
+      if (report.references) odds.append(node('p', 'These draw chances cover only the built-in pairs listed below. Other reference matches are excluded.'));
       if (report.anyPairDraws?.length) {
         odds.append(node('strong', 'At least one recognized pair'), byTurn(report.anyPairDraws),
           node('p', 'Exact chance of drawing all remaining pieces for at least one pair. Shared cards count once. Percentages are rounded.'));
