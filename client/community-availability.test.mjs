@@ -562,3 +562,40 @@ test('failed device schedule removal stays paused in memory until an explicit ch
   assert.deepEqual(second.current().availability, ['sat-evening']);
   assert.equal(second.current().scheduleUnavailable, undefined);
 });
+
+
+test('device week follows the latest same-account tab change and rejects stale grid edits', async t => {
+  const local = storage(), account = accountWeek(['mon-morning']);
+  const listeners = new Map();
+  const win = { localStorage: local, addEventListener: (k, fn) => listeners.set(k, fn),
+    removeEventListener: (k, fn) => { if (listeners.get(k) === fn) listeners.delete(k); } };
+  const view = mount(t, local, 'acct_a', normal, account, {}, win);
+  await view.ready;
+  const key = 'fivefold-arc:nearby-week:v1:acct_a';
+  const notify = listeners.get('storage');
+  const stale = view.slot('mon-morning');
+  local.setItem(key, '["sat-evening"]');
+  notify({ key: key + 'other' });
+  assert.equal(view.state.changes.length, 0);
+  notify({ key, newValue: '["tue-morning"]' });
+  assert.deepEqual(view.current().availability, ['sat-evening']);
+  stale.checked = false;
+  stale.change();
+  assert.equal(local.getItem(key), '["sat-evening"]');
+  assert.equal(view.state.changes.length, 1);
+  assert.equal(account.state.reads, 1);
+  local.setItem(key, 'invalid');
+  notify({ key });
+  assert.equal(view.current().scheduleUnavailable, true);
+  assert.equal(view.get('Save to account'), undefined);
+  account.state.row = { revision: 2, slots: ['tue-evening'] };
+  local.removeItem(key);
+  notify({ key: null });
+  assert.equal(view.current().scheduleUnavailable, true);
+  await view.ready;
+  assert.deepEqual(view.current().availability, ['tue-evening']);
+  assert.equal(account.state.reads, 2);
+  assert.equal(account.state.writes.length, 0);
+  view.close();
+  assert.equal(listeners.size, 0);
+});

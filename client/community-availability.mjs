@@ -160,16 +160,35 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     node('p', 'Search uses local times in the area you’re browsing. You can compare them with your device time below.', 'nearby-help'),
     weekly, notice, clocks, ...(scheduleHandle ? [accountNotice, accountPanel] : []), node('h4', 'Temporary status'), status, controls);
   root.append(panel);
-  try {
-    const id = key(accountId);
-    if (failedWeeks.get(win)?.has(id) || win.sessionStorage?.getItem(id + ':unsaved') != null) throw fail('INPUT');
-    const saved = win.localStorage.getItem(id);
-    if (saved != null) {
-      const value = JSON.parse(saved);
-      if (!slots(value)) throw fail('INPUT');
-      availability = value;
+  function readDeviceWeek() {
+    availability = null;
+    listingOnly = needsChoice = storageError = false;
+    try {
+      const id = key(accountId);
+      if (failedWeeks.get(win)?.has(id) || win.sessionStorage?.getItem(id + ':unsaved') != null) throw fail('INPUT');
+      const saved = win.localStorage.getItem(id);
+      if (saved != null) {
+        const value = JSON.parse(saved);
+        if (!slots(value)) throw fail('INPUT');
+        availability = value;
+      }
+    } catch { availability = []; needsChoice = storageError = true; }
+  }
+  readDeviceWeek();
+  function deviceWeekChanged(event) {
+    if (!active() || event.key !== null && event.key !== key(accountId)) return;
+    // Multiple changes may already be queued. Read the last saved choice
+    // instead of replaying an older event value into the search.
+    const before = current();
+    readDeviceWeek();
+    if (autoWeek() && !pendingWeek) {
+      week = undefined;
+      if (!doc.hidden) void syncWeek();
     }
-  } catch { availability = []; needsChoice = storageError = true; }
+    grid();
+    if (scheduleHandle) weekControls();
+    if (JSON.stringify(before) !== JSON.stringify(current())) onChange(current());
+  }
   function previewTimes() {
     preview.replaceChildren();
     if (!active() || doc.hidden || !clocks.open) return;
@@ -454,12 +473,14 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     closed = true;
     clearTimeout(timer);
     doc.removeEventListener('visibilitychange', foreground);
+    win.removeEventListener?.('storage', deviceWeekChanged);
     scheduleHandle?.close();
     handle.close();
     panel.remove();
   }
   grid();
   doc.addEventListener('visibilitychange', foreground);
+  win.addEventListener?.('storage', deviceWeekChanged);
   sync(null, true);
   if (scheduleHandle) syncWeek(null, true);
   // Nearby consults this again before every browse, including a tab resume.
