@@ -484,3 +484,42 @@ test('pending activity cancellation retires its dedicated handle before sending 
   assert.equal(handle.isCurrent(), false);
   assert.equal(calls.length, 0);
 });
+
+test('own Pod contributions use scoped pages, allow empty continuations and reject unreviewed fields', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const id = 'comment_' + ref, parentId = 'post_' + 'b'.repeat(64);
+  const target = { podId: 'pod_here', kind: 'comment', id, parentId, revision: 3 };
+  const row = { ...target, createdAt: 0, truncated: true, text: '🎴'.repeat(240) };
+  const read = (cursor = null) => handle.contributions({ cursor });
+  const set = entries => { replies['my-contributions'] = { entries, nextCursor: null }; };
+  replies['my-contributions'] = { entries: [], nextCursor: 'oe1.page_two' };
+  assert.deepEqual(await read(), replies['my-contributions']);
+  await assert.rejects(read('oe1.page_two'), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  set([row]);
+  assert.deepEqual((await read('oe1.page_two')).entries, [row]);
+  assert.equal(calls.at(-1).options.body, JSON.stringify({ cursor: 'oe1.page_two' }));
+  for (const fields of [{ text: row.text + 'x' }, { parentId: id }, { kind: 'post' }, { kind: 'meetup' },
+    { revision: 0 }, { ownerId: 'acct_hidden' }, { state: 'staged' }, { parentText: 'private' }, { podName: 'closed' }]) {
+    set([{ ...row, ...fields }]);
+    await assert.rejects(read(), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  set([row, row]);
+  await assert.rejects(read(), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  assert.throws(() => read('plain'), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  for (const bad of [row, { ...target, parentId: undefined }, { ...target, revision: 129 }, { ...target, id: parentId }]) {
+    assert.throws(() => handle.withdrawContribution(bad), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  replies['withdraw-contribution'] = { removed: true };
+  assert.deepEqual(await handle.withdrawContribution(target), { removed: true });
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), target);
+  assert.equal(calls.filter(c => c.url.endsWith('/withdraw-contribution')).length, 1);
+});
+
+test('own Pod contributions treat a malformed removal receipt as uncertain without replaying the write', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const target = { podId: 'pod_here', kind: 'message', id: 'message_' + ref, revision: 1 };
+  replies['withdraw-contribution'] = { removed: true, private: 'unexpected' };
+  await assert.rejects(handle.withdrawContribution(target), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  assert.equal(handle.hasUncertain(), true);
+  assert.equal(calls.length, 1);
+});

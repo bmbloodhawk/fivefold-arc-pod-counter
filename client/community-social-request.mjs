@@ -115,6 +115,20 @@ function change(body) {
     && positive(body.revision) && ['accept', 'decline', 'cancel', 'unfriend'].includes(body.action);
 }
 
+const ownedCursor = value => value === null || matches(value, /^oe1\.[A-Za-z0-9_-]{1,1020}$/);
+function podContribution(row, preview) {
+  const comment = row?.kind === 'comment';
+  if (!exact(row, ['kind', 'id', 'podId', 'revision', ...(comment ? ['parentId'] : []),
+    ...(preview ? ['createdAt', 'text', 'truncated'] : [])])) return false;
+  if (!['post', 'comment', 'message'].includes(row.kind) || !matches(row.id, /^(post|comment|message)_[a-f0-9]{64}$/)
+    || !row.id.startsWith(row.kind + '_') || !matches(row.podId, /^pod_[A-Za-z0-9_-]{1,100}$/)
+    || !positive(row.revision) || row.revision > 128
+    || comment && !matches(row.parentId, /^(post|message|plan)_[a-f0-9]{64}$/)) return false;
+  return !preview || Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000
+    && typeof row.truncated === 'boolean' && typeof row.text === 'string' && row.text.length > 0
+    && Array.from(row.text).length <= 240 && !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(row.text);
+}
+
 export function createCommunitySocialRequest(options) {
   const transport = createPublicCardRequest(options, { route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
     otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT', 'GROUP_CONTENT_LIMIT'], resolveRetryConflict: true });
@@ -168,6 +182,21 @@ export function createCommunitySocialRequest(options) {
               throw failure('UNAVAILABLE');
           });
         } finally { signal.removeEventListener('abort', handle.close); }
+      },
+      contributions(body) {
+        if (!exact(body, ['cursor']) || !ownedCursor(body.cursor)) throw failure('INPUT');
+        const { cursor } = body;
+        return call('my-contributions', { cursor }, data => {
+          if (!exact(data, ['entries', 'nextCursor']) || !ownedCursor(data.nextCursor) || cursor && cursor === data.nextCursor
+            || !Array.isArray(data.entries) || data.entries.length > 6 || !data.entries.every(row => podContribution(row, true))
+            || new Set(data.entries.map(row => row.id)).size !== data.entries.length) throw failure('UNAVAILABLE');
+        });
+      },
+      withdrawContribution(body) {
+        if (!podContribution(body, false)) throw failure('INPUT');
+        return call('withdraw-contribution', body, data => {
+          if (!exact(data, ['removed']) || data.removed !== true) throw failure('UNAVAILABLE');
+        }, true);
       },
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),

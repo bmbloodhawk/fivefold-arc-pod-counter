@@ -1,3 +1,4 @@
+import { CommunityPodContributions } from './community-pod-contributions.js';
 import { CommunityWeeklySchedule } from './community-weekly-schedule.js';
 import { digest } from './competition-values.js';
 import { PersonalMentionStore } from './community-personal-mentions.js';
@@ -118,8 +119,9 @@ export function createCommunitySocial(discovery, now, competitions = null, podCo
   const weekly = new CommunityWeeklySchedule(discovery.history.store, discovery);
   const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
   const deckShares = new CommunityDeckShares(discovery.history.store, discovery, deckLists);
+  const contributions = podConversation?.registry ? new CommunityPodContributions(discovery, podConversation) : null;
   const plannedDecks = new CommunityPlannedDecks(discovery, podConversation);
-  return { discovery, friends, follows, saves, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, weekly, deckLists, deckShares };
+  return { discovery, friends, follows, saves, contributions, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, weekly, deckLists, deckShares };
 }
 
 export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess, onRecheck }) {
@@ -127,6 +129,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
   const messages = ['pending', 'message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
+  const contributions = service?.contributions && ['my-contributions', 'withdraw-contribution'].includes(operation);
   const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
@@ -135,7 +138,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
   const stream = isCommunitySocialStream(req.url);
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || contributions || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -143,10 +146,12 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   try {
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
-    if (!admit({ subject, operation: capability || stream || ['pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
+    if (!admit({ subject, operation: operation === 'withdraw-contribution' ? 'remove'
+      : capability || stream || ['my-contributions', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const body = await readBody(operation === 'set-deck-list' ? 35 * 1024 : 4096);
-    const handler = planned ? service.plannedDecks
+    const handler = contributions ? service.contributions
+      : planned ? service.plannedDecks
       : messageReports ? service.messageReports
       : deckShares ? service.deckShares
       : deckLists ? service.deckLists

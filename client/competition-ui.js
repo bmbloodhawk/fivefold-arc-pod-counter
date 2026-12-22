@@ -293,7 +293,7 @@ export function createCompetitionHub(adapter) {
   }
   function socialScreen(mode, source, previous = communityScreen, podContacts, focusReplyId) {
     if (!socialEnabled) return;
-    const label = { mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
+    const label = { contributions: 'My Pod contributions', mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -334,6 +334,10 @@ export function createCompetitionHub(adapter) {
     const socialLease = accountAccess();
     const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } };
+    if (mode === 'contributions') {
+      mounted = adapter.mountContributions(options);
+      return;
+    }
     if (mode === 'mentions') {
       mounted = adapter.mountPersonalMentions({ ...options, onOpen: ({ postId, authorRef, replyId }) => {
         if (current() && owner.canClose()) void run(() => socialScreen('thread', { postId, authorRef },
@@ -703,6 +707,7 @@ export function createCompetitionHub(adapter) {
     ownedPodNamesLease = signedIn ? lease : null; ownedPodNames = new Map(mine.pods.map(pod => [pod.id, pod.name]));
     const entries = kind === 'pod' ? mine.pods : [...mine.tournaments,
       ...Object.values(guests).filter(row => !mine.tournaments.some(event => event.id === row.id))];
+    const contributions = kind === 'pod' && signedIn && socialEnabled && adapter.mountContributions && (podConversationEnabled || podFeedEnabled);
     draw(kind === 'pod' ? 'My Pods' : 'Tournaments', `
       <p>${kind === 'pod' ? 'Your recurring groups. Each Pod has its own rating.' : 'Standalone events. Results never change Pod ratings.'}</p>
       <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}${kind === 'pod' && signedIn && storeAccountCurrent(lease) ? button('hubVenueEventLinks', 'Venue event links') : ''}</div>
@@ -710,7 +715,9 @@ export function createCompetitionHub(adapter) {
       <div class="competition-list">${entries.map(row => {
         const notice = kind === 'pod' && visibilityNotice(row);
         return `<button class="competition-row" data-open="${escape(row.id)}" type="button"><strong>${escape(row.name)}${notice ? `<small class="pod-visibility-change">${notice.title}</small>` : ''}</strong><span>${escape(row.status || 'Guest access on this phone')} <b aria-hidden="true">›</b></span></button>`;
-      }).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>`, previous);
+      }).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>
+      ${contributions ? button('hubContributions', 'My Pod contributions') : ''}`, previous);
+    if (contributions) bind('#hubContributions', () => socialScreen('contributions', undefined, () => home('pod', previous)));
     bind('#hubCreate', () => createForm(kind)); bind('#hubJoin', () => inviteForm(kind)); bind('#hubAccount', () => signInThen(() => home(kind)));
     bind('#hubUpdates', () => updatesScreen());
     bind('#hubVenueEventLinks', () => venueLinksScreen(lease));
@@ -1287,7 +1294,9 @@ export function createCompetitionHub(adapter) {
     bind('#podLeave', () => {
       if (ownerRules && pod.ownerId === pod.me && !successor) { message('Appoint another admin before leaving, or delete the Pod if it is no longer needed.'); return; }
       const transfer = ownerRules && pod.ownerId === pod.me ? `Ownership will pass to ${successor.name}, the current admin appointed earliest. ` : '';
-      return confirmScreen('Leave this Pod?', transfer + 'You lose access to the member list and history. Your results and rating are kept; an invite lets you resume later.', async () => {
+      return confirmScreen('Leave this Pod?', transfer + 'You lose access to the member list and history. Your results and rating stay with you. Your posts, messages and replies stay in the Pod.'
+        + (socialEnabled && adapter.mountContributions && (podConversationEnabled || podFeedEnabled)
+          ? ' To remove your own items after leaving, open My Pods and choose My Pod contributions.' : ''), async () => {
         await request(route('pod', pod.id, 'members'), { body: { action: 'leave' } }); context = null; await home('pod');
       }, () => podMenu(pod));
     });
