@@ -21,27 +21,41 @@ const Repository = createBoundedPublicReportRepository({
   fail: nearbyPodReportFailure,
   sourceBinding: {
     tag: sourceTag,
-    capture(binding, author) {
+    capture(binding, author, state) {
       const post = Object.hasOwn(binding ?? {}, 'postRef');
       const direct = post && Object.hasOwn(binding, 'postId');
-      if (!exactPodListingShape(binding, [...bindingFields, ...(post ? ['postRef'] : []), ...(direct ? ['postId'] : [])])
+      const single = direct && Object.hasOwn(binding, 'hideTarget');
+      if (!exactPodListingShape(binding, [...bindingFields, ...(post ? ['postRef'] : []), ...(direct ? ['postId'] : []),
+        ...(single ? ['hideTarget'] : [])])
+        || single && (binding.hideTarget !== 'post' || !['hiding', 'hidden', 'erasing'].includes(state))
         || post && !validPostRef(binding.postRef)
         || direct && (typeof binding.postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(binding.postId))
         || !podListingId(binding.podId)) throw nearbyPodReportFailure('STORAGE');
       const ownerBinding = capturePodPublisherBinding(binding.ownerBinding);
       if (author !== ownerBinding.accountId) throw nearbyPodReportFailure('STORAGE');
       return { podId: binding.podId, ownerBinding, ...(post ? { postRef: binding.postRef } : {}),
-        ...(direct ? { postId: binding.postId } : {}) };
+        ...(direct ? { postId: binding.postId } : {}), ...(single ? { hideTarget: 'post' } : {}) };
     },
   },
 });
 
 export class NearbyPodReports extends Repository {
-  constructor(store) {
+  constructor(store, registry) {
     const listings = new PodPublicListings({ store });
-    super(store, (point, reportId) => listings.settleModeration(point.sourceBinding.podId, point.sourceBinding.ownerBinding,
-      point.listingId, reportId, point.pendingHide ? point.publicationRevision : undefined),
-      async (point, id) => (await listings.read(point.sourceBinding.podId))?.moderationReceipt === id,
+    // Erasing a post report fences only its post. A committed moderation
+    // marker remains in force without retaining a copy of the report.
+    super(store, async (point, reportId) => {
+      const { podId, ownerBinding, hideTarget, postId, postRef } = point.sourceBinding;
+      if (hideTarget !== 'post') return listings.settleModeration(podId, ownerBinding,
+        point.listingId, reportId, point.pendingHide ? point.publicationRevision : undefined);
+      if (!point.pendingHide) return;
+      const target = { postId, postRef, reportId };
+      try { await registry.fencePublicPodText(podId, point.authorId, target); }
+      catch (cause) {
+        if (cause?.code !== 'GROUP_CONTENT_CONFLICT' || !await registry.publicPodTextHidden(podId, point.authorId, target)) throw cause;
+      }
+    },
+      async (point, id) => point.sourceBinding.hideTarget !== 'post' && (await listings.read(point.sourceBinding.podId))?.moderationReceipt === id,
       async point => {
         const { podId } = point.sourceBinding, base = scopePath('pod', podId).slice(0, -5);
         const [id, kind, deleted] = await Promise.all([

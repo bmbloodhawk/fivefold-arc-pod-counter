@@ -205,7 +205,7 @@ for (const mode of ['ignoreStream', 'immediateClose']) test('reviewers suppress 
 });
 
 test('ordinary Nearby listing reviews keep JSON and their original hide action', async () => {
-  const root = reportRoot(), { handle, replies, streams } = reportFixture();
+  const root = reportRoot(), { handle, replies, streams, calls } = reportFixture();
   const { postRef, ...listingReport } = report;
   replies.detail = { report: listingReport };
   replies.context = { card: context.card, publicationRevision: 1 };
@@ -213,6 +213,121 @@ test('ordinary Nearby listing reviews keep JSON and their original hide action',
   await view.ready;
   assert.equal(streams.length, 0);
   assert.match(root.text(), /Listing introduction/);
-  assert.ok(root.button('Hide listing'));
+  assert.equal(root.button('Hide post'), undefined);
+  assert.match(root.text(), /Serious or repeated violations/);
+  root.querySelector('details').button('Hide entire listing').fire('click');
+  assert.match(root.text(), /all its public posts/);
+  root.button('Confirm hide entire listing').fire('click');
+  await settled();
+  assert.equal(calls.at(-1).body.action, 'hide');
   view.close();
+});
+
+async function postReview(detail = { ...report, canHidePost: true }) {
+  const root = reportRoot(), f = reportFixture();
+  f.replies.detail = { report: detail };
+  const view = mountIntroductionReport({ root, handle: f.handle, nearbyPod: true, reference: { reportId } });
+  await view.ready;
+  return { ...f, root, view };
+}
+
+test('post-only moderation confirms the scope and retires the original controls across cancellation and fresh decisions', async () => {
+  const { root, view, calls } = await postReview();
+  const hide = root.button('Hide post'), decline = root.button('Decline report');
+  assert.match(root.querySelector('article').className, /nearby-report-post/);
+  assert.equal(root.button('Refresh report').className, 'text-action');
+  assert.equal(hide.className, 'primary-action');
+  assert.equal(decline.className, 'secondary-action');
+  assert.equal(root.querySelector('details').button('Hide entire listing').className, 'secondary-action');
+  assert.match(root.querySelector('summary').textContent, /Serious or repeated violations/);
+  hide.fire('click');
+  assert.match(root.text(), /permanently hides this post from Nearby/);
+  assert.equal(root.button('Confirm hide entire listing'), undefined);
+  const old = root.button('Confirm hide post');
+  root.button('Cancel').fire('click');
+  root.button('Hide post').fire('click');
+  old.fire('click');
+  decline.fire('click');
+  await settled();
+  assert.equal(calls.length, 2);
+  root.button('Confirm hide post').fire('click');
+  await settled();
+  assert.deepEqual(calls.at(-1).body, { reportId, requestId: 'fixture_request', action: 'hide-post' });
+  assert.match(root.text(), /Post hidden from Nearby/);
+  assert.doesNotMatch(root.text(), /Listing hidden|This exact post/);
+  view.close();
+});
+
+test('a post report can be declined directly or cleared during confirmation without leaving a usable hide control', async () => {
+  const f = await postReview();
+  f.root.button('Hide post').fire('click');
+  const old = f.root.button('Confirm hide post');
+  f.streams[0].controller.close();
+  await settled();
+  assert.doesNotMatch(f.root.text(), /Hide post|Confirm hide|This exact post|entire listing/);
+  old.fire('click');
+  f.replies.decide = { report: { reportId, state: 'declined' } };
+  f.root.button('Decline report').fire('click');
+  await settled();
+  assert.deepEqual(f.calls.filter(c => c.operation === 'decide').map(c => c.body.action), ['decline']);
+  assert.match(f.root.text(), /Report declined/);
+  f.view.close();
+});
+
+test('post-only hide recovery preserves the target across a missing acknowledgement and retry', async () => {
+  const { canHide, ...base } = report;
+  const f = await postReview({ ...base, hideTarget: 'post', canFinishHide: true });
+  f.replies.decide = {};
+  f.root.button('Finish hiding post').fire('click');
+  await settled();
+  assert.ok(f.root.button('Retry same action'));
+  f.replies.decide = { report: { reportId, state: 'hidden' } };
+  f.root.button('Retry same action').fire('click');
+  await settled();
+  assert.deepEqual(f.calls[1].body, { reportId, action: 'finish-hide' });
+  assert.deepEqual(f.calls[1].body, f.calls[2].body);
+  assert.match(f.root.text(), /Post hidden from Nearby/);
+  assert.equal(f.streams.length, 0);
+  f.view.close();
+  const done = await postReview({ ...base, hideTarget: 'post', state: 'hidden' });
+  assert.match(done.root.text(), /Post hidden from Nearby/);
+  assert.equal(done.root.button('Hide post'), undefined);
+  done.view.close();
+});
+
+test('a post hide error prompts a refresh without keeping the old text or widening the action', async () => {
+  const f = await postReview();
+  f.replies.decide = null;
+  f.root.button('Hide post').fire('click');
+  f.root.button('Confirm hide post').fire('click');
+  await settled();
+  assert.match(f.root.text(), /Refresh the report/);
+  assert.doesNotMatch(f.root.text(), /Private error|This exact post|Hide entire listing/);
+  assert.ok(f.root.button('Refresh report'));
+  f.view.close();
+});
+
+test('post moderation flags cannot authorize unexpected sources or conflicting states', async () => {
+  const { handle, replies } = reportFixture();
+  const { canHide, ...base } = report;
+  const { postRef, ...listingReport } = report;
+  for (const point of [{ ...base, canHidePost: true }, { ...report, canHidePost: false }, { ...listingReport, canHidePost: true },
+    { ...report, hideTarget: 'post' }, { ...base, hideTarget: 'listing', state: 'hidden' }, { ...base, hideTarget: 'post', state: 'declined' }]) {
+    replies.detail = { report: point };
+    await assert.rejects(handle.detail(reportId), { code: 'NEARBY_POD_REPORT_UNAVAILABLE' });
+  }
+  handle.close();
+});
+
+test('an outdated pending post hide permits decline only and cannot show a replacement post', async () => {
+  const { canHide, ...base } = report;
+  const f = await postReview({ ...base, hideTarget: 'post' });
+  assert.equal(f.streams.length, 0);
+  assert.match(f.root.text(), /changed before it could be hidden/);
+  assert.doesNotMatch(f.root.text(), /This exact post|Hide post|Hide entire listing|Finish hiding/);
+  f.replies.decide = { report: { reportId, state: 'declined' } };
+  f.root.button('Decline report').fire('click');
+  await settled();
+  assert.match(f.root.text(), /Report declined/);
+  f.view.close();
 });

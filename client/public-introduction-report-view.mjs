@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=16';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=17';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE',
@@ -15,9 +15,18 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       : ['introduction', 'introductionId', 'introduction-reports', '#introduction-report=', 'INTRODUCTION_REPORT_UNKNOWN'];
   const unavailable = 'This ' + kind + ' report is unavailable.';
   const stateMessage = { hidden: kind[0].toUpperCase() + kind.slice(1) + ' hidden.', declined: 'Report declined.' };
+  const postHidden = 'Post hidden from Nearby. The Pod listing and other posts are unchanged.';
   const doc = root.ownerDocument, win = doc.defaultView;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
-  const button = (label, action) => { const el = node('button', label); el.type = 'button'; el.addEventListener('click', action); return el; };
+  // Old buttons can still have a queued click after a refresh or retirement.
+  let generation = 0;
+  const button = (label, action, style) => {
+    const el = node('button', label), created = generation;
+    el.type = 'button';
+    if (style) el.className = style;
+    el.addEventListener('click', () => { if (created === generation && current()) action(); });
+    return el;
+  };
   const focus = el => { if (!doc.hidden) el?.focus({ preventScroll: true }); };
   const panel = node('section'), status = node('p'), body = node('div');
   panel.className = 'nearby-view';
@@ -94,13 +103,20 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
     return form;
   }
   function decision(action) {
-    if (action === 'hide-listing' && (!publication || !confirming || !report?.canHide)) return;
+    if (action === 'hide-post' && (!publication || confirming !== action || !report?.canHidePost)) return;
+    if (action === 'hide-listing' && (!publication || confirming !== action || !report?.canHide)) return;
     void write('decide', Object.freeze({ reportId: reference.reportId, action,
       ...(action === 'finish-hide' ? {} : { requestId: win.crypto.randomUUID() }) }));
   }
+  function confirmHide(action) {
+    confirming = action;
+    render(); focus(body.querySelector('button'));
+  }
   function render() {
+    generation++;
     body.replaceChildren();
     const actions = node('div'); actions.className = 'nearby-actions';
+    let escalation;
     if (writing) return;
     if (pending) {
       actions.append(button('Retry same action', () => void write(pending.operation, pending.input, true)),
@@ -131,10 +147,11 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       if (post) body.append(node('h4', 'Reported public Pod post'));
       body.append(node('p', 'Reason'), node('p', introductionReportReasons[report.reason]));
       if (report.canFinishHide && !loading) {
-        actions.append(button(post ? 'Finish hiding entire listing' : 'Finish hide', () => decision('finish-hide')));
+        const finish = report.hideTarget === 'post' ? 'Finish hiding post' : nearbyPod ? 'Finish hiding entire listing' : 'Finish hide';
+        actions.append(button(finish, () => decision('finish-hide')));
       } else if (!report.hidePending && !stateMessage[report.state] && !loading) {
         if (publication) {
-          const card = node('article'); card.className = 'nearby-card';
+          const card = node('article'); card.className = post ? 'nearby-card nearby-report-post' : 'nearby-card';
           if (post) {
             const text = node('p', publication.text);
             text.className = 'pod-group-text';
@@ -154,22 +171,38 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
           body.append(card);
         } else body.append(node('p', post ? 'The reported post is unavailable.' : 'The reported ' + kind + ' is unavailable.'));
         if (confirming) {
-          body.append(node('p', post ? 'This hides the entire Pod listing and all its public posts from Nearby. Pod membership and private discussions stay unchanged.'
+          const onlyPost = confirming === 'hide-post';
+          body.append(node('p', onlyPost
+            ? 'This permanently hides this post from Nearby. Pod members keep the original discussion. The listing and other posts stay visible.'
+            : nearbyPod ? 'This hides the entire Pod listing and all its public posts from Nearby. Pod membership and private discussions stay unchanged.'
             : nearby ? 'Hiding removes this listing from Nearby.' : comePlay
             ? 'Hiding closes this public announcement.' : 'Hiding ends the reported publication and its current Follow links.'));
-          const cancel = button('Cancel', back);
-          actions.append(cancel, button(post ? 'Confirm hide entire listing' : 'Confirm hide', () => decision(post ? 'hide-listing' : 'hide')));
+          const label = onlyPost ? 'Confirm hide post' : nearbyPod ? 'Confirm hide entire listing' : 'Confirm hide';
+          actions.append(button('Cancel', back), button(label, () => decision(confirming)));
+        } else if (nearbyPod) {
+          if (post && publication && report.canHidePost) {
+            actions.append(button('Hide post', () => confirmHide('hide-post'), 'primary-action'));
+          }
+          actions.append(button('Decline report', () => decision('decline'), 'secondary-action'));
+          if (publication && report.canHide) {
+            const more = node('details');
+            more.append(node('summary', 'Serious or repeated violations'),
+              node('p', 'Use this only when the entire Pod listing needs to come down.'),
+              button('Hide entire listing', () => confirmHide(post ? 'hide-listing' : 'hide'), 'secondary-action'));
+            escalation = more;
+          }
         } else {
-          if (publication && (!nearby || report.canHide)) actions.append(button(post ? 'Hide entire listing' : 'Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
+          if (publication && (!nearby || report.canHide)) actions.append(button('Hide ' + kind, () => confirmHide('hide')));
           actions.append(button('Decline report', () => decision('decline')));
         }
       }
     }
     if (!pending) {
       if (source) actions.append(button(postSource ? 'Back to public posts' : nearby ? 'Back to Nearby' : 'Back to ' + kind, back));
-      else if (available && !loading && !confirming && !receipt) actions.append(button('Refresh report', () => void load()));
+      else if (available && !loading && !confirming && !receipt) actions.append(button('Refresh report', () => void load(), nearbyPod ? 'text-action' : undefined));
     }
     if (actions.childElementCount) body.append(actions);
+    if (escalation) body.append(escalation);
   }
   async function load() {
     if (!current() || !available || loading || writing || pending) return;
@@ -179,10 +212,14 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       const data = await handle.detail(reference.reportId);
       if (!current()) return;
       report = data.report;
-      status.textContent = report.hidePending ? 'A previous hide is pending. Refresh when the listing is available.'
+      const onlyPost = report.hideTarget === 'post';
+      const stalePost = onlyPost && report.state === 'open' && !report.hidePending && !report.canFinishHide;
+      status.textContent = stalePost ? 'The post changed before it could be hidden. You can decline this report.'
+        : onlyPost ? report.hidePending || report.canFinishHide ? 'Hiding this post is pending.' : postHidden
+        : report.hidePending ? 'A previous hide is pending. Refresh when the listing is available.'
         : report.canFinishHide ? 'A previous hide is pending.' : stateMessage[report.state] ?? 'Checking the reported ' + kind + '…';
       render();
-      if (report.state !== 'open' || report.canFinishHide || report.hidePending) return;
+      if (stalePost || report.state !== 'open' || report.canFinishHide || report.hidePending) return;
       if (nearby || comePlay) {
         const watch = nearbyPod && report.postRef ? watchContext() : undefined;
         const context = await handle.context(nearby ? report.reportId : report.comePlayId, watch);
@@ -205,13 +242,14 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       if (!publication) stopContext();
       reader?.close(); reader = undefined; loading = false;
       if (current()) {
-        if (report?.state === 'open' && !report.canFinishHide && !report.hidePending) status.textContent = '';
+        if (report?.state === 'open' && !report.hideTarget && !report.canFinishHide && !report.hidePending) status.textContent = '';
         render();
       }
     }
   }
   async function write(operation, input, retry = false) {
     if (!current() || writing || loading || pending && !retry) return;
+    const onlyPost = retry ? pending.onlyPost : input.action === 'hide-post' || input.action === 'finish-hide' && report?.hideTarget === 'post';
     stopContext(); publication = undefined;
     writing = true; confirming = false;
     status.textContent = operation === 'submit' ? 'Submitting report…' : 'Saving decision…';
@@ -220,14 +258,16 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       const data = await (retry ? handle.retry() : handle[operation](input));
       if (!current()) return;
       pending = null; receipt = data.report; report = publication = undefined;
-      status.textContent = source ? 'Report submitted.' : stateMessage[receipt.state];
+      status.textContent = source ? 'Report submitted.' : onlyPost ? postHidden : stateMessage[receipt.state];
     } catch (error) {
       if (!attached()) return;
       if (retired(error)) { close(); onUnavailable?.(); return; }
-      pending = error.code === unknown ? { operation, input } : null;
+      pending = error.code === unknown ? { operation, input, onlyPost } : null;
       report = publication = undefined;
       if (source && !pending) available = false;
-      status.textContent = error.message || unavailable;
+      status.textContent = onlyPost && !pending
+        ? 'Could not confirm the post was hidden. Refresh the report to check its current status.'
+        : error.message || unavailable;
     } finally { writing = false; if (current()) { render(); focus(status); } }
   }
   const ready = (async () => {

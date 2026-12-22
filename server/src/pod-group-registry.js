@@ -155,6 +155,15 @@ function contactAccountRecord(raw, key) {
   return raw;
 }
 function pod(pod) { if (!podId(pod)) throw invalid(); return pod; }
+const publicTextGuard = id => 'nearby-public-text/' + id;
+function publicHideTarget(podId, owner, target) {
+  if (!ownerId(owner) || !exact(target, ['postId', 'postRef', 'reportId'])) throw invalid();
+  const { postId, postRef, reportId } = target;
+  if (typeof postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(postId)
+    || typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef)
+    || typeof reportId !== 'string' || !/^nearby_pod_report_[a-f0-9]{64}$/.test(reportId)) throw invalid();
+  return { postId, postRef, receipt: hash(['nearby-public-hide-v1', pod(podId), owner, postId, postRef, reportId]) };
+}
 const refKey = value => `ref_${hash(value)}`;
 const authorKey = value => typeof value === 'string' && /^author_[a-f0-9]{64}$/.test(value);
 const contactKind = value => value.direction === 'pod-to-pod' ? podToPodContactKind : playerToPodContactKind;
@@ -1307,8 +1316,10 @@ export class PodGroupRegistry {
           .slice(0, postRef === undefined ? 3 : 1).map(row => row.entry.id);
       }
       if (ids.length) {
-        guards.push(watchPendingRead(this.store, ids));
+        const publicKeys = ids.map(publicTextGuard);
+        guards.push(watchPendingRead(this.store, [...ids, ...publicKeys]));
         watchAccess?.(this.store, ids);
+        watchAccess?.(this.store, publicKeys);
       }
       const texts = [];
       for (const id of ids) {
@@ -1327,6 +1338,41 @@ export class PodGroupRegistry {
     } finally {
       if (!transferred && guards.map(finish => finish()).some(Boolean)) throw unavailableContent();
     }
+  }
+
+  async publicPodTextHidden(podId, owner, target) {
+    const { postId, receipt } = publicHideTarget(podId, owner, target);
+    return this.#point.publicPodTextHidden(podId, postId, receipt);
+  }
+
+  async publicPodTextRetired(podId, owner, target, currentAudience) {
+    const { postId, receipt } = publicHideTarget(podId, owner, target);
+    return this.#point.publicPodTextRetired(podId, postId, receipt, currentAudience);
+  }
+
+  async fencePublicPodText(podId, owner, target) {
+    const { postId, receipt } = publicHideTarget(podId, owner, target);
+    return this.#point.fencePublicPodText(podId, postId, receipt);
+  }
+
+  async hidePublicPodText(podId, owner, publicAudience, target, confirm) {
+    const { postId, postRef, receipt } = publicHideTarget(podId, owner, target);
+    const audience = capturePublicAudience(publicAudience);
+    if (typeof confirm !== 'function') throw invalid();
+    if (await this.#point.publicPodTextHidden(podId, postId, receipt)) return true;
+    const [source] = await this.publicPodTexts(podId, owner, audience, undefined, undefined, { postId, postRef });
+    if (!source) throw unavailableContent();
+    let finish;
+    try {
+      return await this.#point.hidePublicPodText(podId, postId, audience, receipt, async () => {
+        // A retried CAS must let its own authorization read the current
+        // public source. Retire only Nearby readers, never Pod discussions.
+        finish?.();
+        finish = undefined;
+        if (await confirm() === false) return false;
+        finish = beginReadInvalidation(this.store, publicTextGuard(postId));
+      });
+    } finally { finish?.(); }
   }
 
   async stage(input, content, attendanceHost, selectedMention, rootVersion, publicAudience) {
@@ -2865,7 +2911,7 @@ export class PodGroupRegistry {
               return erased;
             }
             if (value.kind === podListingKind) {
-              if (!await new NearbyPodReports(this.store).eraseListingTenure(value)) return { erased: false };
+              if (!await new NearbyPodReports(this.store, this).eraseListingTenure(value)) return { erased: false };
               return this.#podListings.erase(value);
             }
             if (value.kind === podToPlayerContactKind) return this.#accountContact.eraseConsent(value);

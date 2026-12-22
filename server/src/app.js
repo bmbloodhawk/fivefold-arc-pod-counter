@@ -2458,7 +2458,7 @@ export function createRealtimeServer(options = {}) {
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const privateFollows = createPrivateFollowService({ ...publicOptions, manifest: publicAccounts ?? options.privateFollowTestManifest, podPrivacyReady,
     accountHistory, registry, publicIntroductions, nearbyPodDiscovery });
-  const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store) : null;
+  const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store, registry) : null;
   const nearbyPodReports = createNearbyPodReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPodReportTestManifest,
     accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now,
     resolvePost: options.podConversationEnabled === true && options.podFeedEnabled === true ? resolveNearbyPodPost : undefined });

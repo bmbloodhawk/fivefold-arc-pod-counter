@@ -111,18 +111,23 @@ function createReportRequest(options, kind) {
           const hide = nearby && Object.hasOwn(data?.report ?? {}, 'canHide');
           const pending = nearby && Object.hasOwn(data?.report ?? {}, 'hidePending');
           const post = nearbyPod && Object.hasOwn(data?.report ?? {}, 'postRef');
+          const hidePost = post && Object.hasOwn(data.report, 'canHidePost');
+          const postTarget = post && Object.hasOwn(data.report, 'hideTarget');
           const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state', ...(post ? ['postRef'] : []),
+            ...(hidePost ? ['canHidePost'] : []), ...(postTarget ? ['hideTarget'] : []),
             ...(recovery ? ['canFinishHide'] : []), ...(hide ? ['canHide'] : []), ...(pending ? ['hidePending'] : [])], id);
           if (!sourceId(report[sourceField]) || post && !postRef(report.postRef) || !revision(report.publicationRevision) || !reason(report.reason)
             || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)
             || recovery && (report.canFinishHide !== true || report.state === 'declined')
             || hide && (recovery || report.canHide !== true || report.state !== 'open')
+            || hidePost && (!hide || report.canHidePost !== true)
+            || postTarget && (report.hideTarget !== 'post' || hide || report.state === 'declined')
             || pending && (recovery || hide || report.hidePending !== true || report.state !== 'open')) throw fail('UNAVAILABLE');
         });
       },
       decide(body) {
         const finishing = body?.action === 'finish-hide';
-        const decisions = nearbyPod ? ['hide', 'decline', 'hide-listing'] : ['hide', 'decline'];
+        const decisions = nearbyPod ? ['hide', 'decline', 'hide-post', 'hide-listing'] : ['hide', 'decline'];
         if (!exact(body, ['reportId', 'action', ...(finishing ? [] : ['requestId'])]) || !reportId(body.reportId)
           || !finishing && (!decisions.includes(body.action) || !requestId(body.requestId))) throw fail('INPUT');
         return call('decide', body, data => {

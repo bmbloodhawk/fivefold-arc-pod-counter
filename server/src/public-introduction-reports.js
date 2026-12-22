@@ -50,7 +50,7 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
       : ['state', ...actorFields, 'reason', 'submittedAt', 'requestKey', ...(decided ? ['decisionKey'] : [])];
     if (!exact(raw, expected)) throw corrupt();
     if (sourceBinding) {
-      try { raw = { ...raw, sourceBinding: sourceBinding.capture(raw.sourceBinding, raw.authorId) }; }
+      try { raw = { ...raw, sourceBinding: sourceBinding.capture(raw.sourceBinding, raw.authorId, raw.state) }; }
       catch { throw corrupt(); }
     }
     const validActors = point => introductionAccount(point.reporterId) && introductionAccount(point.authorId)
@@ -271,8 +271,16 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
         throw error;
       }
     }
-    async transition(id, previous, state, decisionKey, beforeWrite) {
+    async transition(id, previous, state, decisionKey, beforeWrite, hideTarget) {
       const next = { ...previous, state, decisionKey };
+      if (hideTarget !== undefined) {
+        if (state !== 'hiding' || previous.state !== 'open' || !sourceBinding) throw invalid();
+        next.sourceBinding = { ...previous.sourceBinding, hideTarget };
+        decodePoint(next, id);
+      } else if (state === 'declined' && previous.sourceBinding?.hideTarget === 'post') {
+        next.sourceBinding = { ...previous.sourceBinding };
+        delete next.sourceBinding.hideTarget;
+      }
       const saved = await this.store.update(reportPath(id), raw => {
         const current = decodePoint(raw, id);
         if (!active(current)) throw unavailable();

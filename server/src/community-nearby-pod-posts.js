@@ -26,7 +26,7 @@ function watch(discovery, viewer, id, point, track, watchAccess, listingWrite = 
 // The caller authorizes the reporter or reviewer. Re-resolve the exact post
 // against current owner, listing and audience before returning any text.
 export async function resolveNearbyPodPost(discovery, podId, point, postRef, track, watchAccess,
-  { listingWrite = false, viewer, postId, onResolved } = {}) {
+  { listingWrite = false, viewer, postId, onResolved, onAudience } = {}) {
   if (typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef) || !point?.ownerBinding || !point.browseAreaId
     || !discovery.manifest.pods.has(podId) || !discovery.manifest.areas.has(point.browseAreaId)) return null;
   const owner = point.ownerBinding.accountId;
@@ -48,6 +48,7 @@ export async function resolveNearbyPodPost(discovery, podId, point, postRef, tra
     const final = await discovery.ownerWitness(owner, podId);
     if (final.publicFromVersion !== current.publicFromVersion || !isDeepStrictEqual(final.binding, point.ownerBinding)
       || await discovery.history.isAccountAvailable(owner) !== true) return null;
+    onAudience?.(audience(point, final.publicFromVersion));
     result = { text: row.text, createdAt: row.createdAt, postRef };
   } catch (error) {
     if (![403, 404, 409].includes(error?.status)) throw error;

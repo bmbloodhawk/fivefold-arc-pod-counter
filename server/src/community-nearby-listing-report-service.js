@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { watchPendingRead } from './pending-read.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { podVisibility } from './competitions.js';
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PodPublicListings, podListingKind } from './community-nearby-pod-listings.js';
 import { captureNearbyTarget, requestConflict } from './community-nearby-request-values.js';
@@ -32,7 +33,7 @@ function captureSubmission(input, kind, fail) {
 }
 
 function captureReview(input, deciding, { validId, fail, postReports }) {
-  const actions = postReports ? ['decline', 'hide', 'hide-listing'] : ['decline', 'hide'];
+  const actions = postReports ? ['decline', 'hide', 'hide-listing', 'hide-post'] : ['decline', 'hide'];
   const finishing = deciding && input?.action === 'finish-hide';
   if (!exact(input, ['reportId', ...(finishing ? ['action'] : deciding ? ['action', 'requestId'] : [])]) || !validId(input.reportId)
     || deciding && !finishing && (!actions.includes(input.action) || !validRequest(input.requestId))) throw fail('INPUT', 400);
@@ -153,7 +154,7 @@ class NearbyListingReportService {
 
   // Keep the exact canonical post under observation until the last visibility
   // and reviewer checks. The listing CAS guards its own revision during Hide.
-  async #withPost(viewer, point, source, { grant, reportId, listingWrite = false, watchAccess } = {}) {
+  async #withPost(viewer, point, source, { grant, reportId, listingWrite = false, watchAccess, onAudience } = {}) {
     const postRef = point.sourceBinding?.postRef;
     if (!postRef) {
       await this.#visible(viewer, point, source);
@@ -167,7 +168,7 @@ class NearbyListingReportService {
       guards.push(watchPendingRead(this.history.store, [viewer, point.reporterId]));
       watchAccess?.(this.history.store, [viewer, point.reporterId]);
       post = await this.podSource.resolvePost(this.discovery, point.sourceBinding.podId, source, postRef,
-        finish => guards.push(finish), watchAccess, { listingWrite, viewer, postId: point.sourceBinding.postId });
+        finish => guards.push(finish), watchAccess, { listingWrite, viewer, postId: point.sourceBinding.postId, onAudience });
       if (post?.postRef !== postRef) throw this.#missing();
       if (reportId) await this.#participants(reportId, point, true, true);
       if (grant !== undefined) await this.#grant(viewer, grant);
@@ -247,7 +248,9 @@ class NearbyListingReportService {
     const { reportId } = captureReview(value, false, this.type);
     return this.#run(subject, target, async account => {
       const grant = await this.#grant(account), point = await this.#point(reportId);
-      const source = await this.#source(point), marked = source.moderationReceipt === reportId;
+      const source = await this.#source(point), single = point.sourceBinding?.hideTarget === 'post';
+      const marked = single ? point.state === 'hiding' && await this.#postMarked(point, reportId)
+        : source.moderationReceipt === reportId;
       const unapplied = point.state === 'hiding' && !marked && this.#applies(point, source);
       const canSettle = marked && (point.state === 'hiding' || point.state === 'hidden');
       const state = point.state === 'hiding' ? marked ? 'hidden' : 'open' : point.state;
@@ -255,6 +258,7 @@ class NearbyListingReportService {
       const report = { reportId, listingId: point.listingId, publicationRevision: point.publicationRevision,
         reason: point.reason, submittedAt: point.submittedAt, state,
         ...(point.sourceBinding?.postRef ? { postRef: point.sourceBinding.postRef } : {}),
+        ...(single ? { hideTarget: 'post' } : {}),
         ...(canHide ? { canHide: true } : {}) };
       return { data: { report }, release: async () => {
         let canFinishHide = canSettle;
@@ -263,6 +267,7 @@ class NearbyListingReportService {
             if (report.postRef) {
               await this.#withPost(account, point, source, { reportId, grant });
               if (unapplied) report.canFinishHide = true;
+              else if (point.sourceBinding.postId) report.canHidePost = true;
               return;
             }
             await this.#visible(account, point, source);
@@ -272,9 +277,9 @@ class NearbyListingReportService {
             delete report.canHide;
           }
         }
-        await this.#review(reportId, point, account, grant, unapplied || canSettle || canHide ? source : undefined);
         if (canFinishHide) report.canFinishHide = true;
-        else if (unapplied) report.hidePending = true;
+        else if (unapplied && (!single || !await this.#postRetired(point, reportId, source))) report.hidePending = true;
+        await this.#review(reportId, point, account, grant, unapplied || canSettle || canHide ? source : undefined);
       } };
     });
   }
@@ -299,6 +304,70 @@ class NearbyListingReportService {
     });
   }
 
+  #postMarked(point, reportId) {
+    const { podId, postId, postRef } = point.sourceBinding;
+    return this.podSource.registry.publicPodTextHidden(podId, point.authorId, { postId, postRef, reportId });
+  }
+
+  // A block or a temporarily unreadable source cannot cancel an in-flight
+  // decision. Only a permanently retired audience or post may be declined.
+  async #postRetired(point, reportId, source) {
+    if (!this.#applies(point, source)) return true;
+    const { podId, postId, postRef } = point.sourceBinding;
+    const scope = await this.podSource.competitions.observeScope('pod', podId);
+    if (podVisibility(scope) !== 'public') return true;
+    return this.podSource.registry.publicPodTextRetired(podId, point.authorId, { postId, postRef, reportId },
+      { publicFromVersion: scope.publicFromVersion, listingLifetime: source.publicationLifetime ?? source.revision });
+  }
+
+  async #declineRetiredPost(point, reportId, account, grant, key) {
+    if (point.state !== 'hiding') throw this.#conflict();
+    const { podId, postId, postRef } = point.sourceBinding;
+    const source = await this.#source(point);
+    if (!await this.#postRetired(point, reportId, source)) throw this.#conflict();
+    const confirm = async () => {
+      if (await this.#postMarked(point, reportId)) throw this.#conflict();
+      await this.#review(reportId, point, account, grant, source);
+    };
+    await confirm();
+    // Force a delayed conditional hide to retry against the retired source.
+    try { await this.podSource.registry.fencePublicPodText(podId, point.authorId, { postId, postRef, reportId }); }
+    catch (cause) {
+      if (cause?.code === 'GROUP_CONTENT_CONFLICT') throw this.#conflict();
+      throw cause;
+    }
+    return this.reports.transition(reportId, point, 'declined', key, confirm);
+  }
+
+  async #hidePost(point, reportId, account, grant, key) {
+    const { podId, postId, postRef } = point.sourceBinding;
+    if (!postId || !this.podSource.resolvePost || point.state !== 'open' && point.decisionKey !== key) throw this.#conflict();
+    if (point.state === 'hidden') return point;
+    if (point.state === 'open' || !await this.#postMarked(point, reportId)) {
+      const source = await this.#source(point);
+      if (!this.#applies(point, source) || source.moderationReceipt) throw this.#conflict();
+      let audience;
+      const confirm = () => this.#withPost(account, point, source, { grant, reportId, onAudience: value => { audience = value; } });
+      // Persist the target before the post write. Finish can never reinterpret
+      // this reservation as a listing hide, even after a lost acknowledgement.
+      if (point.state === 'open') point = await this.reports.transition(reportId, point, 'hiding', key, confirm, 'post');
+      if (!audience) await confirm();
+      try {
+        await this.podSource.registry.hidePublicPodText(podId, point.authorId, audience, { postId, postRef, reportId }, confirm);
+      } catch (cause) {
+        if (cause?.code?.startsWith(this.type.prefix)) throw cause;
+        if (['GROUP_CONTENT_CONFLICT', 'GROUP_CONTENT_UNAVAILABLE'].includes(cause?.code)) throw this.#conflict();
+        throw this.type.fail('SAVE_UNKNOWN');
+      }
+    }
+    const finish = async () => {
+      await this.#participants(reportId, point);
+      if (!await this.#postMarked(point, reportId)) throw this.#conflict();
+      await this.#grant(account, grant);
+    };
+    return this.reports.transition(reportId, point, 'hidden', point.decisionKey, finish);
+  }
+
   decide(subject, target, value) {
     const { reportId, action, requestId } = captureReview(value, true, this.type);
     return this.#run(subject, target, async account => {
@@ -308,6 +377,15 @@ class NearbyListingReportService {
       if ((action === 'hide' && point.sourceBinding?.postRef) || (action === 'hide-listing' && !point.sourceBinding?.postRef)) throw this.#conflict();
       if (finishing && !['hiding', 'hidden'].includes(point.state)) throw this.#conflict();
       const key = finishing ? point.decisionKey : reportDecisionKey(account, action, requestId);
+      const single = point.sourceBinding?.hideTarget === 'post';
+      if (single || action === 'hide-post') {
+        if (single && action === 'decline') point = await this.#declineRetiredPost(point, reportId, account, grant, key);
+        else {
+          if ((!single && point.state !== 'open') || (!finishing && action !== 'hide-post')) throw this.#conflict();
+          point = await this.#hidePost(point, reportId, account, grant, key);
+        }
+        return { data: { report: { reportId, state: point.state } }, release: () => this.#review(reportId, point, account, grant) };
+      }
       const source = await this.#source(point);
       const exactPublication = this.#applies(point, source), marked = source.moderationReceipt === reportId;
       const confirm = () => this.#review(reportId, point, account, grant, source);

@@ -71,14 +71,23 @@ export function capturePublicAudience(value) {
   return { publicFromVersion: value.publicFromVersion, listingLifetime: value.listingLifetime };
 }
 const sameAudience = (a, b) => a?.publicFromVersion === b?.publicFromVersion && a?.listingLifetime === b?.listingLifetime;
+function checkHideTarget(podId, id, receipt) {
+  if (captureGroupId({ podId, id }).kind !== 'post' || typeof receipt !== 'string' || !/^[a-f0-9]{64}$/.test(receipt)) throw invalid();
+}
 function placement(value, expectedId) {
   const post = expectedId.startsWith('post_');
   const versioned = Object.hasOwn(value ?? {}, 'rootVersion');
   const shared = Object.hasOwn(value ?? {}, 'publicAudience');
+  const hidden = Object.hasOwn(value ?? {}, 'publicHideReceipt');
+  const fenced = Object.hasOwn(value ?? {}, 'publicHideFence');
+  if (fenced && (!shared || !value.published || !validRootVersion(value.publicHideFence))) throw corrupt();
+  if (hidden && (!shared || !value.published || typeof value.publicHideReceipt !== 'string'
+    || !/^[a-f0-9]{64}$/.test(value.publicHideReceipt))) throw corrupt();
   if (shared && (!post || !versioned || !validPublicAudience(value.publicAudience)
     || value.publicAudience.publicFromVersion > value.rootVersion)) throw corrupt();
   if (versioned && (!validRootVersion(value.rootVersion) || expectedId.startsWith('comment_') || !value.key)) throw corrupt();
-  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : []), ...(versioned ? ['rootVersion'] : []), ...(shared ? ['publicAudience'] : [])])
+  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : []), ...(versioned ? ['rootVersion'] : []), ...(shared ? ['publicAudience'] : []),
+    ...(hidden ? ['publicHideReceipt'] : []), ...(fenced ? ['publicHideFence'] : [])])
     || value.schemaVersion !== (post ? 2 : 1) || !['open', 'erased'].includes(value.state)) throw corrupt();
   if (post && (typeof value.published !== 'boolean' || value.admission !== false && !value.published || value.admission !== false
     && (!exact(value.admission, ['id', 'key']) || !/^comment_[a-f0-9]{64}$/.test(value.admission.id)
@@ -88,6 +97,8 @@ function placement(value, expectedId) {
   } else if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
   return { schemaVersion: post ? 2 : 1, state: value.state, key: value.key, ...(versioned ? { rootVersion: value.rootVersion } : {}),
     ...(shared ? { publicAudience: capturePublicAudience(value.publicAudience) } : {}),
+    ...(hidden ? { publicHideReceipt: value.publicHideReceipt } : {}),
+    ...(fenced ? { publicHideFence: value.publicHideFence } : {}),
     ...(post ? { published: value.published, admission: value.admission && { ...value.admission } } : {}) };
 }
 function admission(value, parentId, parentKey, id, key) {
@@ -558,6 +569,62 @@ export class PodGroupStore {
   }
   static readMemberFeedPage(point, podId, input) {
     return point.#feedCandidates(podId, null, input, true);
+  }
+  async publicPodTextHidden(podId, id, receipt) {
+    checkHideTarget(podId, id, receipt);
+    const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
+    return raw !== null && placement(raw, id).publicHideReceipt === receipt;
+  }
+  async publicPodTextRetired(podId, id, receipt, currentAudience) {
+    checkHideTarget(podId, id, receipt);
+    const audience = capturePublicAudience(currentAudience);
+    const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
+    if (raw === null) return true;
+    const found = placement(raw, id);
+    if (found.publicHideReceipt) return found.publicHideReceipt !== receipt;
+    if (found.state === 'erased' || !sameAudience(found.publicAudience, audience)) return true;
+    // Do not interpret temporary loss of access or an incomplete write
+    // as retirement. Only a tombstone or later revision is conclusive.
+    const body = await io(() => this.store.read(bodyPath(podId, found.key)));
+    const saved = record(body, podId, found.key);
+    return saved.state === 'erased' || saved.revision > 1;
+  }
+  // Change the locator version before declining a stale reservation. Any
+  // pending conditional write must then recheck the report and its source.
+  async fencePublicPodText(podId, id, receipt) {
+    checkHideTarget(podId, id, receipt);
+    await this.#change(postLocatorPath(podId, id), raw => {
+      if (raw === null) return raw;
+      const found = placement(raw, id);
+      if (found.publicHideReceipt === receipt) throw conflict();
+      if (found.publicHideReceipt || found.state === 'erased' || !found.publicAudience || !found.published) return raw;
+      return { ...found, publicHideFence: (found.publicHideFence ?? 0) + 1 };
+    }, raw => raw === null ? null : placement(raw, id));
+    return true;
+  }
+  async hidePublicPodText(podId, id, audience, receipt, confirm) {
+    checkHideTarget(podId, id, receipt);
+    audience = capturePublicAudience(audience);
+    if (typeof confirm !== 'function') throw invalid();
+    // Keep the opaque receipt on erasure for lost-ack recovery. Never copy
+    // the report ID, moderator, or a second copy of the text into this row.
+    let rejected;
+    try {
+      await this.#change(postLocatorPath(podId, id), raw => {
+        if (!raw) throw unavailable();
+        const found = placement(raw, id);
+        if (!sameAudience(found.publicAudience, audience)) throw unavailable();
+        if (found.publicHideReceipt === receipt) return raw;
+        if (found.state !== 'open' || !found.published || found.publicHideReceipt) throw unavailable();
+        return { ...found, publicHideReceipt: receipt };
+      }, raw => placement(raw, id), async () => {
+        try { if (await confirm() === false) throw unavailable(); }
+        catch (error) { rejected = error; throw error; }
+      });
+      return true;
+    } catch (error) {
+      throw rejected ?? error;
+    }
   }
   async publicPostCandidates(podId, publicAudience) {
     return this.#feedCandidates(podId, null, { limit: 8 }, false, capturePublicAudience(publicAudience));
@@ -1135,7 +1202,7 @@ export class PodGroupStore {
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
     const found = placement(raw, value.id);
-    if (audience && !sameAudience(found.publicAudience, audience)) return null;
+    if (audience && (found.publicHideReceipt || !sameAudience(found.publicAudience, audience))) return null;
     if (discussionKey && found.key && found.key !== discussionKey) throw corrupt();
     if (value.kind === 'post' && !found.published) return null;
     if (found.state === 'erased') return discussionKey ? { removed: true } : null;
@@ -1153,7 +1220,7 @@ export class PodGroupStore {
     if (discussionKey && (after.key !== discussionKey || !after.published)) throw corrupt();
     if (after.state === 'erased') return discussionKey ? { removed: true } : null;
     if (after.key !== found.key) throw corrupt();
-    if (audience && (!sameAudience(after.publicAudience, audience) || saved?.revision !== 1 || saved.story || saved.mention)) return null;
+    if (audience && (after.publicHideReceipt || !sameAudience(after.publicAudience, audience) || saved?.revision !== 1 || saved.story || saved.mention)) return null;
     if (saved?.state !== 'published') return null;
     return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key },
       ...(includeAttendanceHost && saved.attendanceHost ? { attendanceHost: saved.attendanceHost } : {}),

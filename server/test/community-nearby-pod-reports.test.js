@@ -394,7 +394,9 @@ test('post reports are source-specific, require fresh reviewer access and explic
   assert.equal(result(await file(first.postRef)).report.reportId, reportId);
   const other = result(await file(second.postRef)).report.reportId;
   assert.notEqual(other, reportId);
-  assert.notEqual(result(await submit(app, target, 'report_listing_1')).report.reportId, reportId);
+  const listingReport = result(await submit(app, target, 'report_listing_1')).report.reportId;
+  assert.notEqual(listingReport, reportId);
+  result(await decide(app, listingReport, 'hide-post'), 409);
   const stored = f.db.read(reportPath(reportId));
   assert.equal(stored.sourceBinding.postRef, first.postRef);
   assert.match(stored.sourceBinding.postId, /^post_[a-f0-9]{64}$/);
@@ -453,4 +455,115 @@ test('Reviewer post snapshot closes on a Pod visibility change without revealing
   await f.competitions.podMemberAction(f.accounts.author, f.source.id, { action: 'visibility', visibility: 'hidden' });
   assert.equal((await reader.read()).value, 'data: {"type":"closed"}\n\n');
   assert.equal((await reader.read()).done, true);
+});
+
+test('single post hide recovers a lost acknowledgement without withdrawing the listing or another post', async t => {
+  const { f, app, posts, file, target } = await publishedPostFixture(t);
+  const [first, second] = posts;
+  const { reportId } = result(await file(first.postRef)).report;
+  const duplicate = result(await app.call(reports + '/submit', 'successor', {
+    ...target, postRef: first.postRef, requestId: 'duplicate_report_1', reason: 'spam',
+  })).report.reportId;
+  const original = f.db.read(podListingPath(f.source.id));
+  const read = async () => result(await app.call(pods + '/posts', 'reporter', { ...target, kind: 'pod' },
+    { headers: { 'x-nearby-post-reports': '1' } })).posts;
+  assert.equal(result(await detail(app, reportId)).report.canHidePost, true);
+  const hide = f.registry.hidePublicPodText.bind(f.registry);
+  f.registry.hidePublicPodText = async (...args) => {
+    await hide(...args);
+    throw new Error('Simulated lost acknowledgement');
+  };
+  result(await decide(app, reportId, 'hide-post'), 503);
+  assert.deepEqual(await read(), [second]);
+  const pending = result(await detail(app, reportId)).report;
+  assert.equal(pending.hideTarget, 'post');
+  assert.equal(pending.state, 'hidden');
+  assert.equal(pending.canFinishHide, true);
+  result(await decide(app, reportId, 'hide-listing'), 409);
+  result(await context(app, duplicate), 404);
+  result(await decide(app, duplicate, 'hide-listing'), 404);
+  assert.equal(result(await detail(app, duplicate)).report.canHide, undefined);
+  assert.equal(result(await decide(app, reportId, 'finish-hide')).report.state, 'hidden');
+  assert.equal(result(await decide(app, reportId, 'hide-post')).report.state, 'hidden');
+  assert.deepEqual(f.db.read(podListingPath(f.source.id)), original);
+  const { postId } = f.db.read(reportPath(reportId)).sourceBinding;
+  assert.equal((await f.registry.resolvePublished(f.source.id, postId)).entry.content.text, first.text);
+  await f.deletePod();
+  assert.deepEqual(f.db.read(reportPath(reportId)), { state: 'closed' });
+});
+
+test('pending single post hide rechecks the reviewer grant, then finish-hide only hides that post', async t => {
+  const { f, app, posts, file, target } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  const hide = f.registry.hidePublicPodText.bind(f.registry);
+  f.registry.hidePublicPodText = async (...args) => {
+    await f.store.update(grantPath(f.accounts.reviewer), () => ({ ...activeGrant, active: false, revision: 2 }));
+    return hide(...args);
+  };
+  result(await decide(app, reportId, 'hide-post'), 403);
+  f.registry.hidePublicPodText = hide;
+  await f.store.update(grantPath(f.accounts.reviewer), () => ({ ...activeGrant, revision: 3 }));
+  const pending = result(await detail(app, reportId)).report;
+  assert.equal(pending.state, 'open'); assert.equal(pending.hideTarget, 'post'); assert.equal(pending.canFinishHide, true);
+  result(await decide(app, reportId, 'hide-listing'), 409);
+  assert.equal(result(await decide(app, reportId, 'finish-hide')).report.state, 'hidden');
+  assert.equal((await browse(app)).length, 1);
+  const current = result(await app.call(pods + '/posts', 'reporter', { ...target, kind: 'pod' })).posts;
+  assert.deepEqual(current, [{ text: posts[1].text, createdAt: posts[1].createdAt }]);
+});
+
+test('stale single post hides can be declined after another hide or a listing revision, without touching the listing', async t => {
+  const { f, app, posts, file, target } = await publishedPostFixture(t);
+  const first = result(await file(posts[0].postRef)).report.reportId;
+  const second = result(await file(posts[1].postRef)).report.reportId;
+  const other = result(await app.call(reports + '/submit', 'successor', {
+    ...target, postRef: posts[0].postRef, requestId: 'other_post_report', reason: 'spam',
+  })).report.reportId;
+  const hide = f.registry.hidePublicPodText.bind(f.registry);
+  f.registry.hidePublicPodText = async () => { throw new Error('Simulated interruption before write'); };
+  for (const id of [first, second]) result(await decide(app, id, 'hide-post'), 503);
+  f.registry.hidePublicPodText = hide;
+  result(await decide(app, first, 'decline'), 409);
+  assert.equal(result(await decide(app, other, 'hide-post')).report.state, 'hidden');
+  for (const id of [first, second]) {
+    if (id === second) await publish(app, f, 1, { introduction: 'Updated introduction' });
+    const original = f.db.read(podListingPath(f.source.id));
+    const pending = result(await detail(app, id)).report;
+    assert.equal(pending.hideTarget, 'post');
+    assert.equal(pending.canFinishHide, undefined);
+    assert.equal(pending.hidePending, undefined);
+    assert.equal(result(await decide(app, id, 'decline')).report.state, 'declined');
+    assert.equal(result(await detail(app, id)).report.hideTarget, undefined);
+    result(await decide(app, id, 'finish-hide'), 409);
+    assert.deepEqual(f.db.read(podListingPath(f.source.id)), original);
+  }
+});
+
+test('erasing a reporter during a pending single post hide fences the post without changing the listing', async t => {
+  const { f, app, posts, file, target } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  const original = f.db.read(podListingPath(f.source.id));
+  f.registry.hidePublicPodText = async () => { throw new Error('Interrupted after reservation'); };
+  result(await decide(app, reportId, 'hide-post'), 503);
+  let fences = 0;
+  const fence = f.registry.fencePublicPodText.bind(f.registry);
+  f.registry.fencePublicPodText = async (...args) => { fences++; return fence(...args); };
+  await erase(app, 'reporter', f.accounts.reporter);
+  assert.ok(fences > 0);
+  assert.deepEqual(f.db.read(reportPath(reportId)), { state: 'closed' });
+  assert.deepEqual(f.db.read(podListingPath(f.source.id)), original);
+  assert.equal(result(await app.call(pods + '/posts', 'successor', { ...target, kind: 'pod' })).posts.length, 2);
+});
+
+test('Pod removal closes an interrupted post hide without requiring the original reviewer', async t => {
+  const { f, app, posts, file } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  f.registry.hidePublicPodText = async () => { throw new Error('Interrupted before post write'); };
+  result(await decide(app, reportId, 'hide-post'), 503);
+  const pending = f.db.read(reportPath(reportId));
+  assert.equal(pending.state, 'hiding');
+  assert.equal(pending.sourceBinding.hideTarget, 'post');
+  await f.store.update(grantPath(f.accounts.reviewer), () => null);
+  assert.deepEqual(await f.deletePod(), { deleted: true });
+  assert.deepEqual(f.db.read(reportPath(reportId)), { state: 'closed' });
 });

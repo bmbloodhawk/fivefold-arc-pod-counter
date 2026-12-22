@@ -446,3 +446,84 @@ test('a verified report locator survives page churn and still requires current s
   assert.equal(finish(), true);
   assert.deepEqual(await read({ postRef, postId }), []);
 });
+
+test('Nearby hide retires only public readers and recovers a lost receipt without touching the discussion', async () => {
+  const { watchPendingRead } = await import('../src/pending-read.js');
+  const store = new PublicTextStore(), registry = await make(store);
+  const audience = { publicFromVersion: 2, listingLifetime: 7 };
+  const item = scope('hide_nearby_1', { kind: 'post' }), { podId, ownerId } = item;
+  const { id: postId } = await registry.stage(item, { text: 'Public gathering' }, undefined, undefined, 3, audience);
+  await registry.publish(item, 1);
+  const member = () => registry.resolvePublished(podId, postId);
+  const original = await member();
+  const read = (options, track, watch) => registry.publicPodTexts(podId, ownerId, audience, track, watch, { references: true, ...options });
+  const [row] = await read();
+  const target = { postId, postRef: row.postRef, reportId: 'nearby_pod_report_' + 'a'.repeat(64) };
+  const other = { ...target, reportId: 'nearby_pod_report_' + 'b'.repeat(64) };
+  const marked = (ticket = target) => registry.publicPodTextHidden(podId, ownerId, ticket);
+  const retired = (ticket = target, window = audience) => registry.publicPodTextRetired(podId, ownerId, ticket, window);
+  const fence = ticket => registry.fencePublicPodText(podId, ownerId, ticket);
+  const hide = (confirm, ticket = target) => registry.hidePublicPodText(podId, ownerId, audience, ticket, confirm);
+  const confirm = async () => assert.deepEqual(await read(target), [row]);
+  const update = store.update.bind(store);
+  let lost = true, race = false;
+  store.update = async (path, change, options) => {
+    if (!options?.beforeWrite) return update(path, change);
+    assert.ok(path.endsWith('/locators/' + postId + '.json'));
+    const current = await store.read(path);
+    const next = change(current);
+    if (next === current) return current;
+    await options.beforeWrite();
+    if (race) {
+      race = false;
+      await fence(target);
+      assert.notDeepEqual(await store.read(path), current);
+      return store.update(path, change, options);
+    }
+    await assert.rejects(read(target), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+    assert.deepEqual(await member(), original);
+    store.values.set(path, next);
+    if (lost) { lost = false; throw new Error('lost acknowledgement'); }
+    return next;
+  };
+  assert.equal(await marked(), false);
+  assert.equal(await retired(), false);
+  assert.equal(await retired(target, { ...audience, listingLifetime: 8 }), true);
+  await assert.rejects(hide(confirm, { ...target, postRef: 'a'.repeat(64) }), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+  await assert.rejects(hide(() => false), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+  await assert.rejects(hide(() => { throw new Error('grant expired'); }), /grant expired/);
+  race = true;
+  let attempts = 0;
+  await assert.rejects(hide(async () => {
+    await confirm();
+    return ++attempts === 1;
+  }), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+  assert.equal(attempts, 2);
+  assert.equal(await marked(), false);
+  assert.deepEqual(await read(), [row]);
+  const guards = [], watchers = [];
+  const privateGuard = watchPendingRead(store, [postId]);
+  await read({}, end => guards.push(end), (source, keys) => watchers.push(watchPendingRead(source, keys)));
+  await read(target, end => guards.push(end));
+  await assert.rejects(hide(confirm), { code: 'GROUP_CONTENT_STORAGE' });
+  assert.deepEqual(guards.map(end => end()), [true, true]);
+  assert.ok(watchers.map(end => end()).includes(true));
+  assert.equal(privateGuard(), false);
+  assert.deepEqual(await member(), original);
+  assert.deepEqual(await read(), []);
+  assert.deepEqual(await read(target), []);
+  assert.equal(await marked(), true);
+  assert.equal(await marked(other), false);
+  assert.equal(await retired(other), true);
+  assert.equal(await retired(), false);
+  await assert.rejects(fence(target), { code: 'GROUP_CONTENT_CONFLICT' });
+  assert.equal(await fence(other), true);
+  assert.equal(await registry.publicPodTextHidden(podId, 'acct_B', target), false);
+  assert.equal(await hide(() => assert.fail()), true);
+  await assert.rejects(hide(confirm, other), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+  assert.ok(!JSON.stringify([...store.values]).includes(target.reportId));
+  await registry.removePublished(item, original.placement);
+  assert.equal(await member(), null);
+  assert.equal(await marked(), true);
+  assert.deepEqual(await read(), []);
+});
