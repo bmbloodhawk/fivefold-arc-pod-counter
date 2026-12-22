@@ -915,7 +915,7 @@ export class PodGroupService {
     }, () => ({ podId, ...source.data }), { observe: this.#storyObserver(podId), liveBinding: JSON.stringify(value) });
   }
 
-  async #create(subject, target, input, feed) {
+  async #create(subject, target, input, feed, publicPost) {
     fields(input, ['podId', 'kind', 'createRequestId', 'content'], feed ? ['parentId', 'story', 'mentionMemberId'] : []);
     if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(input.kind)) throw invalid();
     if (feed && Object.hasOwn(input, 'parentId') !== (input.kind === 'comment')) throw invalid();
@@ -933,6 +933,9 @@ export class PodGroupService {
     return this.#run(subject, target, podId, false, 'create', async (accountId, initial, confirmSeat) => {
       const scope = { ...captured.scope, ownerId: accountId };
       const rootVersion = kind === 'comment' ? undefined : initial.scope.version;
+      if (publicPost && (initial.scope.visibility !== 'public' || initial.scope.publicFromVersion !== publicPost.audience.publicFromVersion)) {
+        throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
+      }
       if (kind === 'comment') {
         await this.#requireRoot(initial.member, podId, parentId);
         await this.#assertReplyAllowed(accountId, podId, parentId);
@@ -941,7 +944,7 @@ export class PodGroupService {
       const organizer = kind === 'meetup' ? (await confirmSeat()).member : undefined;
       const staged = story ? await this.registry.stageStory(scope, captured.content, story, selected => sources[resolver](subject, accountId, selected), rootVersion)
         : await this.registry.stage(scope, captured.content, organizer ? { id: organizer.id, epoch: organizer.membershipRevision ?? 0 } : undefined,
-          memberKey ? { memberKey, prepare: () => this.mentionDelivery.prepare(podId, accountId, mentionMemberId) } : undefined, rootVersion);
+          memberKey ? { memberKey, prepare: () => this.mentionDelivery.prepare(podId, accountId, mentionMemberId) } : undefined, rootVersion, publicPost?.audience);
       // An exact create retry may point at a root reserved before this seat joined.
       if (kind !== 'comment') await this.#requireRoot(initial.member, podId, staged.id);
       let published;
@@ -952,6 +955,7 @@ export class PodGroupService {
       } else {
         if (kind === 'comment') await this.#assertReplyAllowed(accountId, podId, parentId);
         await confirmSeat();
+        if (publicPost) await publicPost.confirm();
         if (kind === 'meetup' && this.meetupAnnouncementDelivery) {
           published = await this.registry.publish(scope, staged.revision, undefined, true);
           void this.meetupAnnouncementDelivery.deliver(podId, published.id).catch(() => {});
@@ -961,7 +965,14 @@ export class PodGroupService {
       return this.registry.prepareMemberMutation(accountId, 'create', scope, published);
     }, (saved, accountId, admin) => ({ podId, ...(kind === 'comment' ? { parentId } : {}), entry: row(saved, accountId, admin) }), observeOwner ? { observe: observeOwner } : {});
   }
-  async create(subject, target, input) { return this.#create(subject, target, input, false); }
+  async create(subject, target, input, publicPost) {
+    if (publicPost === undefined) return this.#create(subject, target, input, false);
+    // Only the Nearby publisher supplies these controls, never a request body.
+    fields(input, ['podId', 'kind', 'createRequestId', 'content']);
+    fields(input.content, ['text']);
+    if (input.kind !== 'post' || typeof publicPost?.confirm !== 'function') throw invalid();
+    return this.#create(subject, target, input, true, publicPost);
+  }
   async createFeed(subject, target, input) { return this.#create(subject, target, input, true); }
 
   async #reviseById(subject, target, input, cancel, feed = false) {

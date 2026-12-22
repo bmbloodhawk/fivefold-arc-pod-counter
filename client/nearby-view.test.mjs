@@ -751,3 +751,45 @@ test('blocking a Nearby request clears private content without reopening the blo
   assert.equal(reads, 1);
   view.close();
 });
+
+test('a public Pod post requires preview and separate consent, and retries the same change', async t => {
+  const root = listingRoot(t, true), calls = [];
+  const profile = { revision: 3, discoverable: true, acceptChallenges: true, areaId: 'fixture-salem',
+    displayName: 'Friday Spells', introduction: 'Weekly games', deckExpectations: [], availability: [] };
+  const handle = { opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+    podCapability: async () => ({ enabled: true }), ownPod: async () => ({ profile }),
+    createPublicPodPost: async value => { calls.push(value); throw Object.assign(new Error(), { code: 'NEARBY_UNKNOWN' }); },
+    retry: async () => { calls.push('retry'); return { published: true }; } };
+  const button = label => root.querySelectorAll('button').find(el => el.textContent === label);
+  const options = { root, handle, podId: 'pod_friday' };
+  const privateView = mountNearbyPublication(options);
+  await privateView.ready;
+  assert.equal(button('New public post'), undefined);
+  privateView.close();
+  const view = mountNearbyPublication({ ...options, publicFromVersion: 9 });
+  t.after(() => view.close());
+  await view.ready;
+  button('New public post').click();
+  const text = root.querySelector('textarea');
+  assert.equal(text.value, '');
+  text.value = 'Bring a precon!';
+  text.dispatchEvent({ type: 'input' });
+  assert.equal(view.canClose(), false);
+  button('Preview public post').click();
+  assert.deepEqual(calls, []);
+  button('Edit post').click();
+  assert.equal(root.querySelector('textarea').value, 'Bring a precon!');
+  button('Preview public post').click();
+  button('Publish public post').click();
+  await new Promise(setImmediate);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, 'Bring a precon!');
+  assert.equal(calls[0].publicationRevision, 3);
+  assert.equal(calls[0].publicFromVersion, 9);
+  assert.equal(button('Retry same change').hidden, false);
+  button('Retry same change').click();
+  await new Promise(setImmediate);
+  assert.equal(calls[1], 'retry');
+  assert.equal(view.canClose(), true);
+  assert.ok(button('New public post'));
+});

@@ -1,3 +1,4 @@
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validMatching } from './nearby-matching.mjs?v=1';
 import { availabilityIds } from './nearby-preferences.mjs?v=1';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
@@ -120,14 +121,23 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       const token = await getAccountToken(state.lease); check(state);
       if (typeof token !== 'string' || !token.trim()) { retire(state); throw failure('NEARBY_AUTH'); }
       sent = true;
-      const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
-        headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
+      const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: call.watch ? AbortSignal.any([state.controller.signal, call.watch.signal]) : state.controller.signal,
+        headers: { ...(call.watch ? { accept: 'text/event-stream' } : {}), authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
             ? { 'x-nearby-matching': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
-      check(state); const raw = await response.text(); check(state); if (raw.length > 1024 * 1024) fail();
-      const result = JSON.parse(raw);
+      check(state);
+      let result;
+      if (call.watch && response.ok) {
+        if (response.headers.get('content-type') !== 'text/event-stream') fail();
+        result = await readPrivateSnapshot(response, call.watch);
+      } else {
+        const raw = await response.text();
+        if (raw.length > 1024 * 1024) fail();
+        result = JSON.parse(raw);
+      }
+      check(state);
       if (!response.ok) {
         const code = exact(result, ['error']) && exact(result.error, ['code', 'message']) && known.get(response.status)?.has(result.error.code) ? result.error.code : null;
         definitive = !!code && response.status >= 400 && response.status < 500;
@@ -224,6 +234,25 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       saveProfile: input => saveProfile(input), savePodProfile: (podId, input) => saveProfile(input, podId),
       podFollowCapability: () => call('/api/community/follows/pod-capability', undefined, { capability: true }),
       podFollow,
+      publicPodPosts(target, watch) {
+        if (!exact(target, ['kind', 'areaId', 'listingId', 'publicationRevision']) || target.kind !== 'pod'
+          || !area(target.areaId) || !listing(target.listingId) || !integer(target.publicationRevision) || target.publicationRevision < 1)
+          throw failure('NEARBY_INPUT');
+        return call('/api/community/nearby/pods/posts', target, { watch, validate(data) {
+          if (!exact(data, ['posts']) || !Array.isArray(data.posts) || data.posts.length > 3
+            || data.posts.some(row => !exact(row, ['text', 'createdAt']) || !text(row.text, 500)
+              || !integer(row.createdAt) || row.createdAt > 8_640_000_000_000_000)) fail();
+        } });
+      },
+      createPublicPodPost(input) {
+        if (!exact(input, ['podId', 'publicationRevision', 'publicFromVersion', 'createRequestId', 'text'])
+          || !pod(input.podId) || !integer(input.publicationRevision) || input.publicationRevision < 1
+          || !integer(input.publicFromVersion) || input.publicFromVersion < 1 || !text(input.text, 500)
+          || typeof input.createRequestId !== 'string' || !/^[a-f0-9-]{36}$/.test(input.createRequestId)) throw failure('NEARBY_INPUT');
+        return call('/api/community/nearby/pods/post', input, { mutation: true, validate(data) {
+          if (!exact(data, ['published']) || data.published !== true) fail();
+        } });
+      },
       podCapability: () => call('/api/community/nearby/pods/capability', undefined, { capability: true }),
       ownPod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/community/nearby/pods/own', { podId }, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }); },
       interest: input => call('/api/community/nearby/interest', input, {

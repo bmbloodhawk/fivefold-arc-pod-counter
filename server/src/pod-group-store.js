@@ -64,11 +64,21 @@ export function captureRootVersion(kind, version) {
   if (kind === 'comment' || !validRootVersion(version)) throw invalid();
   return { rootVersion: version };
 }
+const validPublicAudience = value => exact(value, ['publicFromVersion', 'listingLifetime'])
+  && validRootVersion(value.publicFromVersion) && validRootVersion(value.listingLifetime);
+export function capturePublicAudience(value) {
+  if (!validPublicAudience(value)) throw invalid();
+  return { publicFromVersion: value.publicFromVersion, listingLifetime: value.listingLifetime };
+}
+const sameAudience = (a, b) => a?.publicFromVersion === b?.publicFromVersion && a?.listingLifetime === b?.listingLifetime;
 function placement(value, expectedId) {
   const post = expectedId.startsWith('post_');
   const versioned = Object.hasOwn(value ?? {}, 'rootVersion');
+  const shared = Object.hasOwn(value ?? {}, 'publicAudience');
+  if (shared && (!post || !versioned || !validPublicAudience(value.publicAudience)
+    || value.publicAudience.publicFromVersion > value.rootVersion)) throw corrupt();
   if (versioned && (!validRootVersion(value.rootVersion) || expectedId.startsWith('comment_') || !value.key)) throw corrupt();
-  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : []), ...(versioned ? ['rootVersion'] : [])])
+  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : []), ...(versioned ? ['rootVersion'] : []), ...(shared ? ['publicAudience'] : [])])
     || value.schemaVersion !== (post ? 2 : 1) || !['open', 'erased'].includes(value.state)) throw corrupt();
   if (post && (typeof value.published !== 'boolean' || value.admission !== false && !value.published || value.admission !== false
     && (!exact(value.admission, ['id', 'key']) || !/^comment_[a-f0-9]{64}$/.test(value.admission.id)
@@ -77,6 +87,7 @@ function placement(value, expectedId) {
     if (post && (value.published || value.admission !== false)) throw corrupt();
   } else if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
   return { schemaVersion: post ? 2 : 1, state: value.state, key: value.key, ...(versioned ? { rootVersion: value.rootVersion } : {}),
+    ...(shared ? { publicAudience: capturePublicAudience(value.publicAudience) } : {}),
     ...(post ? { published: value.published, admission: value.admission && { ...value.admission } } : {}) };
 }
 function admission(value, parentId, parentKey, id, key) {
@@ -548,7 +559,10 @@ export class PodGroupStore {
   static readMemberFeedPage(point, podId, input) {
     return point.#feedCandidates(podId, null, input, true);
   }
-  async #feedCandidates(podId, parentId, input, memberFeed = false) {
+  async publicPostCandidates(podId, publicAudience) {
+    return this.#feedCandidates(podId, null, { limit: 8 }, false, capturePublicAudience(publicAudience));
+  }
+  async #feedCandidates(podId, parentId, input, memberFeed = false, audience) {
     const options = feedPage(podId, parentId, input);
     if (parentId && !await this.observePost(podId, parentId)) throw unavailable();
     const page = await io(() => this.store.page(`${indexRoot(podId, parentId)}.json`, options));
@@ -566,6 +580,12 @@ export class PodGroupStore {
         || !exact(item.value, ['schemaVersion', 'id']) || item.value.schemaVersion !== 1 || item.value.id !== ordered.id
         || previous !== null && (options.direction === 'asc' ? item.key <= previous : item.key >= previous)) throw corrupt();
       previous = item.key;
+      if (audience) {
+        const found = await this.#resolvePublished(podId, ordered.id, undefined, { audience });
+        if (found && found.placement.key !== item.key) throw corrupt();
+        if (found) candidates.push(found);
+        continue;
+      }
       const status = parentId ? null : await observe(ordered.id, item.key);
       if (!parentId && !status) continue;
       if (status?.removed) { candidates.push({ id: ordered.id, kind: 'post', removed: true }); continue; }
@@ -655,9 +675,14 @@ export class PodGroupStore {
     const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
     return raw === null ? null : placement(raw, id).rootVersion ?? null;
   }
-  async stage(input, body, attendanceHost, selectedMention, rootVersion) {
+  async stage(input, body, attendanceHost, selectedMention, rootVersion, publicAudience) {
     const { scope, content: savedContent } = captureGroupStage(input, body), id = idFor(scope), createdAt = this.now();
     const evidence = captureRootVersion(scope.kind, rootVersion);
+    if (publicAudience !== undefined) {
+      const audience = capturePublicAudience(publicAudience);
+      if (scope.kind !== 'post' || selectedMention !== undefined || !rootVersion || audience.publicFromVersion > rootVersion) throw invalid();
+      evidence.publicAudience = audience;
+    }
     if (attendanceHost !== undefined) {
       if (scope.kind !== 'meetup') throw invalid();
       attendanceHost = attendance.captureHost(attendanceHost);
@@ -670,6 +695,7 @@ export class PodGroupStore {
         ...(scope.kind === 'post' ? { published: false, admission: false } : {}) };
     }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
+    if (!sameAudience(reserved.publicAudience, evidence.publicAudience)) throw conflict();
     const firstTime = parsedKey(reserved.key).createdAt;
     const path = bodyPath(scope.podId, reserved.key);
     const matching = current => {
@@ -714,6 +740,7 @@ export class PodGroupStore {
     const evidence = captureRootVersion(scope.kind, rootVersion);
     const reserved = await this.#change(locatorPath(scope), current => current ?? { ...evidence, schemaVersion: 2, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`, published: false, admission: false }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
+    if (reserved.publicAudience) throw conflict();
     const matches = raw => {
       const existing = record(raw, scope.podId, reserved.key);
       if (existing.state === 'erased') throw erased();
@@ -875,7 +902,9 @@ export class PodGroupStore {
       const seating = attendance.revise(saved.attendance, saved.content, savedContent);
       return sealed({ ...saved, ...(seating ? { attendance: seating } : {}), content: savedContent, revision: saved.revision + 1, lastRequestId: requestId,
         requests: { ...saved.requests, [`r_${requestId}`]: true }, updatedAt: Math.max(saved.updatedAt, updatedAt) }, scope.podId);
-    }, value => record(value, scope.podId, found.key));
+    }, value => record(value, scope.podId, found.key)).finally(() => {
+      if (found.publicAudience) invalidatePendingRead(this.store, idFor(scope));
+    });
     const saved = record(raw, scope.podId, found.key);
     if (saved.state === 'erased' || saved.lastRequestId !== requestId || saved.revision !== expectedRevision + 1 || !sameContent(saved.content, savedContent)) throw corrupt();
     await this.#stillOpen(scope, found.key); return view(saved);
@@ -1100,11 +1129,12 @@ export class PodGroupStore {
   async resolvePublished(podId, id, parentId, includeAttendanceHost = false) {
     return this.#resolvePublished(podId, id, parentId, { includeAttendanceHost });
   }
-  async #resolvePublished(podId, id, parentId, { includeAttendanceHost = false, includeMention = false, discussionKey } = {}) {
+  async #resolvePublished(podId, id, parentId, { includeAttendanceHost = false, includeMention = false, discussionKey, audience } = {}) {
     const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;
     const raw = await io(() => this.store.read(path));
     if (raw === null) return null;
     const found = placement(raw, value.id);
+    if (audience && !sameAudience(found.publicAudience, audience)) return null;
     if (discussionKey && found.key && found.key !== discussionKey) throw corrupt();
     if (value.kind === 'post' && !found.published) return null;
     if (found.state === 'erased') return discussionKey ? { removed: true } : null;
@@ -1122,6 +1152,7 @@ export class PodGroupStore {
     if (discussionKey && (after.key !== discussionKey || !after.published)) throw corrupt();
     if (after.state === 'erased') return discussionKey ? { removed: true } : null;
     if (after.key !== found.key) throw corrupt();
+    if (audience && (!sameAudience(after.publicAudience, audience) || saved?.revision !== 1 || saved.story || saved.mention)) return null;
     if (saved?.state !== 'published') return null;
     return { scope: resolved, entry: view(saved), placement: { id: value.id, key: found.key },
       ...(includeAttendanceHost && saved.attendanceHost ? { attendanceHost: saved.attendanceHost } : {}),

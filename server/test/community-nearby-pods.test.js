@@ -655,3 +655,102 @@ test('a Pod follow cannot transfer to a successor or revive after moderation', {
   await f.save(desired, current.revision + 1, 'successor');
   assert.deepEqual(await f.saved(), []);
 });
+
+test('Hidden Pod retires public links and follows until explicit fresh publication, without revoking invitations', { timeout: 120000 }, async t => {
+  const f = await podFollowFixture(t), podId = f.pod.id;
+  const set = visibility => f.competitions.podMemberAction(f.accounts.owner, podId, { action: 'visibility', visibility });
+  const read = () => f.service.get('owner', f.accounts.owner, { podId });
+  const stale = () => f.save({ ...desired, displayName: 'Stale editor' }, f.target.publicationRevision);
+  const invite = await f.competitions.invite(f.accounts.owner, 'pod', podId);
+  await f.send('pod-follow', f.follow);
+  assert.equal((await f.saved()).length, 1);
+  const original = await f.service.resolveForRequest(f.accounts.viewer, f.target);
+  await set('hidden');
+  assert.deepEqual((await f.browse()).data.pods, []);
+  assert.deepEqual(await f.saved(), []);
+  assert.equal((await f.api('pod-state', { target: f.target })).status, 404);
+  assert.equal((await f.api('pod-follow', f.follow)).status, 404);
+  await assert.rejects(f.service.resolveForRequest(f.accounts.viewer, f.target), { status: 409 });
+  await assert.rejects(f.service.confirmForRequest(f.accounts.viewer, original), { status: 409 });
+  await assert.rejects(read(), { status: 403 });
+  await assert.rejects(stale(), { status: 403 });
+  const joined = await f.competitions.joinPod(f.accounts.other, invite.token, { displayName: 'Invited member' });
+  assert.equal(joined.id, podId);
+  for (const visibility of ['private', 'public']) {
+    await set(visibility);
+    assert.deepEqual((await f.browse()).data.pods, []);
+    assert.deepEqual(await f.saved(), []);
+    await assert.rejects(stale(), { status: 409 });
+  }
+  const editor = (await read()).data.profile;
+  assert.equal(editor.discoverable, false);
+  assert.equal(editor.displayName, '');
+  const saved = (await f.save(desired, editor.revision)).data.profile;
+  assert.equal(saved.revision, editor.revision + 1);
+  assert.deepEqual((await f.save(desired, editor.revision)).data.profile, saved);
+  assert.equal((await f.browse()).data.pods[0].publicationRevision, saved.revision);
+  assert.deepEqual(await f.saved(), [], 'private follow consent belongs to the previous publication');
+  assert.equal((await f.api('pod-state', { target: f.target })).status, 404);
+  assert.equal((await f.allExport(f.accounts.owner)).filter(entry => entry.kind === 'pod-public-listing').length, 1);
+});
+
+test('Hidden Pod invalidates in-flight browse and saved follow checks, including legacy Pod settings', { timeout: 90000 }, async t => {
+  const f = await podFollowFixture(t), podId = f.pod.id;
+  await f.store.update(scopePath('pod', podId), raw => {
+    const { visibility, ...legacy } = raw;
+    return legacy;
+  });
+  assert.equal((await f.browse()).data.pods.length, 1);
+  await f.send('pod-follow', f.follow);
+  const { createPrivateFollowService } = await import('../src/private-follow-service.js');
+  const follows = createPrivateFollowService({ appEnv: 'test', manifest: { accounts: f.manifest.accounts }, podPrivacyReady: true,
+    accountHistory: f.history, registry: f.registry, publicIntroductions: { allowsPair: () => true }, nearbyPodDiscovery: f.service });
+  const entered = deferred(), reading = deferred(), release = deferred();
+  t.after(() => release.release());
+  const original = f.service.followedPod.bind(f.service);
+  let reads = 0;
+  f.service.followedPod = async (...args) => {
+    const candidate = await original(...args);
+    if (++reads === 2) { entered.release(); await release.promise; }
+    return candidate;
+  };
+  const pending = follows.saved('viewer', f.accounts.viewer, { limit: 12, cursor: null }, true);
+  await entered.promise;
+  const read = f.service.listings.read.bind(f.service.listings);
+  f.service.listings.read = async id => {
+    const point = await read(id);
+    reading.release(); await release.promise; return point;
+  };
+  const browse = f.browse();
+  await reading.promise;
+  try { await f.competitions.podMemberAction(f.accounts.owner, podId, { action: 'visibility', visibility: 'hidden' }); }
+  finally { release.release(); }
+  assert.deepEqual((await pending).data.cards, []);
+  assert.deepEqual((await browse).data.pods, []);
+});
+
+test('Hidden Pod rejects a pending publisher save after a rapid privacy change', { timeout: 60000 }, async t => {
+  const f = await fixture(t), podId = f.pod.id;
+  const entered = deferred(), release = deferred();
+  t.after(() => release.release());
+  const initial = (await f.save()).data.profile;
+  const prepare = f.service.listings.prepare.bind(f.service.listings);
+  f.service.listings.prepare = async (...args) => {
+    const value = await prepare(...args);
+    entered.release(); await release.promise; return value;
+  };
+  const pending = assert.rejects(f.save({ ...desired, displayName: 'Delayed update' }, initial.revision), { status: 409 });
+  await entered.promise;
+  try {
+    for (const visibility of ['hidden', 'public']) {
+      await f.competitions.podMemberAction(f.accounts.owner, podId, { action: 'visibility', visibility });
+    }
+  } finally { release.release(); }
+  await pending;
+  assert.deepEqual((await f.browse()).data.pods, []);
+  const owner = await f.service.ownerWitness(f.accounts.owner, podId);
+  assert.ok(owner.publicFromVersion > owner.binding.hiddenSinceVersion);
+  const editor = (await f.service.get('owner', f.accounts.owner, { podId })).data;
+  assert.deepEqual(Object.keys(editor), ['profile']);
+  assert.equal(editor.profile.discoverable, false);
+});

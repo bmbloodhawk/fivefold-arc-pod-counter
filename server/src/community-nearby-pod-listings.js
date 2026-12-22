@@ -19,12 +19,16 @@ const defaults = { discoverable: false, acceptChallenges: false, areaId: null, d
 const desiredOf = point => Object.fromEntries(fields.map(key => [key, structuredClone(point[key])]));
 const revision = value => Number.isSafeInteger(value) && value >= 0;
 export function capturePodPublisherBinding(value) {
-  if (!exactPodListingShape(value, ['accountId', 'memberId', 'identityId', 'membershipEpoch', 'adminOrder', 'adminSince', ...(Object.hasOwn(value ?? {}, 'restrictionGeneration') ? ['restrictionGeneration'] : [])])
+  const hidden = Object.hasOwn(value ?? {}, 'hiddenSinceVersion');
+  if (!exactPodListingShape(value, ['accountId', 'memberId', 'identityId', 'membershipEpoch', 'adminOrder', 'adminSince',
+    ...(Object.hasOwn(value ?? {}, 'restrictionGeneration') ? ['restrictionGeneration'] : []), ...(hidden ? ['hiddenSinceVersion'] : [])])
+    || hidden && (!revision(value.hiddenSinceVersion) || value.hiddenSinceVersion < 1)
     || !nearbyAccountId(value.accountId) || typeof value.memberId !== 'string' || !/^member_[A-Za-z0-9_-]{1,93}$/.test(value.memberId)
     || typeof value.identityId !== 'string' || !/^identity_[A-Za-z0-9_-]{1,100}$/.test(value.identityId)
     || !revision(value.membershipEpoch) || !revision(value.adminOrder) || !revision(value.adminSince)
     || value.restrictionGeneration != null && (typeof value.restrictionGeneration !== 'string' || !/^[a-f0-9]{32}$/.test(value.restrictionGeneration))) throw bad();
-  return { ...Object.fromEntries(['accountId', 'memberId', 'identityId', 'membershipEpoch', 'adminOrder', 'adminSince'].map(key => [key, value[key]])), restrictionGeneration: value.restrictionGeneration ?? null };
+  return { ...Object.fromEntries(['accountId', 'memberId', 'identityId', 'membershipEpoch', 'adminOrder', 'adminSince'].map(key => [key, value[key]])), restrictionGeneration: value.restrictionGeneration ?? null,
+    ...(hidden ? { hiddenSinceVersion: value.hiddenSinceVersion } : {}) };
 }
 export function capturePodListingReference(input) {
   if (!exactPodListingShape(input, ['kind', 'podId', 'ownerId', 'ownerBinding']) || input.kind !== podListingKind
@@ -58,9 +62,18 @@ export function decodePodListing(raw) {
       ...(raw.moderationReceipt ? { moderationReceipt: raw.moderationReceipt } : {}) };
   } catch { throw bad(); }
 }
+// First edit after a hide starts above the last listing revision. A form
+// loaded before the hide cannot silently republish after visibility changes.
+// Only the owner sees this pending revision. The CAS still uses the stored one.
+function editorRevision(point, binding) {
+  const stored = point?.revision ?? 0, hidden = binding.hiddenSinceVersion;
+  if (!hidden || hidden === point?.ownerBinding?.hiddenSinceVersion) return stored;
+  if (!revision(stored + hidden)) throw bad();
+  return stored + hidden;
+}
 export function ownedPodListing(point, binding) {
   const same = point?.state === 'active' && isDeepStrictEqual(point.ownerBinding, binding);
-  return { revision: point?.revision ?? 0, listingId: point?.listingId ?? null, ...desiredOf(same ? point : defaults) };
+  return { revision: editorRevision(point, binding), listingId: point?.listingId ?? null, ...desiredOf(same ? point : defaults) };
 }
 export function captureOwnedPodListing(entry) {
   if (!exactPodListingShape(entry, ['kind', 'podId', 'revision', 'listingId', ...fields]) || entry.kind !== podListingKind
@@ -83,12 +96,12 @@ export class PodPublicListings {
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]]))), ownerBinding = capturePodPublisherBinding(binding);
     const current = await this.read(id);
     if (current?.state === 'closed') throw podListingFailure('NEARBY_CONFLICT', 409);
-    const baseRevision = current?.revision ?? 0;
+    const baseRevision = current?.revision ?? 0, expected = editorRevision(current, ownerBinding);
     const same = current && isDeepStrictEqual(current.ownerBinding, ownerBinding) && isDeepStrictEqual(desiredOf(current), desired);
-    if (baseRevision !== input.expectedRevision && !(same && baseRevision === input.expectedRevision + 1)) throw podListingFailure('NEARBY_CONFLICT', 409);
+    if (expected !== input.expectedRevision && !(same && expected === input.expectedRevision + 1)) throw podListingFailure('NEARBY_CONFLICT', 409);
     if (same) return { baseRevision, next: current };
-    if (baseRevision === Number.MAX_SAFE_INTEGER) throw bad();
-    const next = { schemaVersion: 1, state: 'active', revision: baseRevision + 1, listingId: current?.listingId ?? 'nl_' + this.createId(),
+    if (expected === Number.MAX_SAFE_INTEGER) throw bad();
+    const next = { schemaVersion: 1, state: 'active', revision: expected + 1, listingId: current?.listingId ?? 'nl_' + this.createId(),
       ...desired, ownerBinding, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null };
     // Existing records start at their stored revision. A hidden card or a new
     // owner starts a fresh lifetime, even if the opaque listing ID is reused.

@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { invalidatePendingRead, watchPendingRead } from './pending-read.js';
+import { beginReadInvalidation, invalidatePendingRead, watchPendingRead } from './pending-read.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
 import { cleanText, competitionError, competitionId as requiredId, digest, podRepresentationRevision } from './competition-values.js';
 import { CompetitionDirectoryView } from './competition-directory-view.js';
@@ -39,6 +39,21 @@ const active = member => member?.status === 'active';
 // invite can exceed this value, so earlier writers also enforce the ban.
 const banCutoff = Number.MAX_SAFE_INTEGER;
 const banned = member => member?.status === 'removed' && member.removedVersion === banCutoff;
+const podVisibilities = ['private', 'hidden', 'public'];
+const visibilityUnavailable = () => competitionError('Pod visibility settings are unavailable.', 503, 'POD_VISIBILITY_UNAVAILABLE');
+
+// Absence on a legacy scope is private. A public scope must prove when its
+// current opening began. A hidden interval permanently retires older listings.
+export function podVisibility(scope) {
+  const { visibility = 'private', publicFromVersion, hiddenSinceVersion, version } = scope;
+  const validBoundary = value => Number.isSafeInteger(value) && value > 0 && Number.isSafeInteger(version) && value <= version;
+  if (!podVisibilities.includes(visibility)
+    || (visibility === 'public' ? !validBoundary(publicFromVersion) : publicFromVersion !== undefined)
+    || visibility === 'hidden' && hiddenSinceVersion === undefined
+    || hiddenSinceVersion !== undefined && (!validBoundary(hiddenSinceVersion) || scope.visibility === undefined
+      || visibility === 'public' && hiddenSinceVersion >= publicFromVersion)) throw visibilityUnavailable();
+  return visibility;
+}
 function podHistoryPolicy(scope) {
   if (scope.historyPolicy === undefined || scope.historyPolicy === 'full') return 'full';
   if (scope.historyPolicy === 'since-joining') return scope.historyPolicy;
@@ -293,6 +308,8 @@ export class Competitions {
     return {
       id: scope.id, kind: 'pod', name: scope.name, createdAt: scope.createdAt, version: scope.version,
       me: me.id, role: me.role, ...moderation(me), members,
+      visibility: podVisibility(scope),
+      ...(ownership?.ownerId === me.id && scope.visibility === 'public' ? { publicFromVersion: scope.publicFromVersion } : {}),
       historyPolicy: podHistoryPolicy(scope), historyRestricted: me.historyFromVersion !== undefined,
       ...(ownership ? { ownerId:ownership.ownerId, nextOwnerId:ownership.nextOwnerId,
         ownershipNeedsReview:ownership.needsReview, canManageAdmins:ownership.ownerId===me.id, canDelete:ownership.ownerId===me.id } : {}),
@@ -346,7 +363,7 @@ export class Competitions {
       if (current && receipt && current.creationId === receipt.creationId) return current;
       if (current) throw competitionError('Please try creating that Pod again.', 409);
       return {
-        schemaVersion: 1, id, kind: 'pod', name: title, representationRevision: 0, createdAt: receipt?.createdAt ?? this.now(), version: 1,
+        schemaVersion: 1, id, kind: 'pod', name: title, visibility: 'private', representationRevision: 0, createdAt: receipt?.createdAt ?? this.now(), version: 1,
         ...(receipt ? { creationId: receipt.creationId } : {}),
         ...(this.podOwnershipEnabled ? { ownerId:memberId } : {}),
         members: { [memberId]: { id: memberId, identityId, kind: 'member', role: 'admin', status: 'active', joinedAt: receipt?.createdAt ?? this.now(),
@@ -360,7 +377,7 @@ export class Competitions {
     const identityId = await this.identity(accountId);
     // The directory read can outlast the viewer’s role or membership. Pin the
     // identity before reading the scope, when we do not yet know its member ID.
-    const finish = watchPendingRead(this.store, [accountId, id, id + '/' + identityId]);
+    const finish = watchPendingRead(this.store, [accountId, id, id + '/' + identityId, id + '/visibility']);
     try {
       const scope = await this.readScope('pod', id); const directory = await this.directory(scope, accountId);
       if (!directory.identities[identityId]) throw competitionError('Account data was removed.', 403);
@@ -545,10 +562,10 @@ export class Competitions {
     await this.setAlias(identityId, id, member.id, name);
     return this.getPod(accountId, id);
   }
-  async podMemberAction(accountId, id, { action, targetId, enabled, name, historyPolicy } = {}) {
+  async podMemberAction(accountId, id, { action, targetId, enabled, name, historyPolicy, visibility } = {}) {
     const identityId = await this.identity(accountId);
     const directory = await this.scopeDirectory('pod', id, accountId);
-    let revoked;
+    let revoked, finishVisibility;
     await this.changeScope('pod', id, scope => {
       this.assertDirectory(scope, directory);
       const me = this.member(scope, identityId);
@@ -573,6 +590,19 @@ export class Competitions {
         delete me.moderator; me.role = 'admin'; this.audit(scope, 'admin_takeover', me.id); return;
       }
       this.member(scope, identityId, { admin: true });
+      if (action === 'visibility') {
+        if (!ownership) throw competitionError('Only the Pod owner can do that.', 403, 'POD_OWNER_REQUIRED');
+        requirePodOwner(ownership, me.id);
+        if (!podVisibilities.includes(visibility)) throw competitionError('Choose a valid Pod visibility.');
+        if (podVisibility(scope) === visibility) return ownershipChanged ? undefined : false;
+        if (!Number.isSafeInteger(scope.version) || scope.version < 1 || scope.version === Number.MAX_SAFE_INTEGER) throw visibilityUnavailable();
+        finishVisibility ??= beginReadInvalidation(this.store, id + '/visibility');
+        scope.visibility = visibility;
+        if (visibility === 'public') scope.publicFromVersion = scope.version + 1;
+        else delete scope.publicFromVersion;
+        if (visibility === 'hidden') scope.hiddenSinceVersion = scope.version + 1;
+        this.audit(scope, 'visibility_' + visibility, me.id); return;
+      }
       if (action === 'history') {
         if (!ownership) throw competitionError('Only the Pod owner can do that.', 403, 'POD_OWNER_REQUIRED');
         requirePodOwner(ownership, me.id);
@@ -635,6 +665,7 @@ export class Competitions {
         target.role = enabled ? 'admin' : 'member'; this.audit(scope, enabled ? 'admin_appointed' : 'admin_removed', me.id, target.id);
       } else throw competitionError('Choose a valid member action.');
     }, { actorIdentityId: identityId }).finally(() => {
+      finishVisibility?.();
       if (revoked) {
         invalidatePendingRead(this.store, id + '/' + revoked.id);
         invalidatePendingRead(this.store, id + '/' + revoked.identityId);

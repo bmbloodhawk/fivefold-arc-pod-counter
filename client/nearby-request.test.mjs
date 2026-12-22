@@ -245,3 +245,22 @@ test('a Pod follow sends only the selected public target and retries the same pr
   assert.equal(f.calls.at(-1).path, '/api/community/follows/pod-follow');
   assert.equal(JSON.parse(first).target.listingId, 'nl_Pod');
 });
+
+test('Nearby Pod post reads accept only public text and time, and creation pins audience and request', async () => {
+  const f = fixture(), handle = f.requests.open();
+  await handle.opened;
+  const target = { kind: 'pod', areaId: 'fixture-salem', listingId: 'nl_fixture', publicationRevision: 4 };
+  const data = { posts: [{ text: 'Friendly games', createdAt: 1000 }] };
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  assert.deepEqual(await handle.publicPodPosts(target), data);
+  assert.equal(f.calls.at(-1).path, '/api/community/nearby/pods/posts');
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), target);
+  data.posts[0].memberId = 'member_alice';
+  await assert.rejects(handle.publicPodPosts(target), { code: 'NEARBY_UNAVAILABLE' });
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { published: true } }));
+  const input = { podId: 'pod_friday', publicationRevision: 4, publicFromVersion: 8, createRequestId: crypto.randomUUID(), text: 'Friendly games' };
+  assert.throws(() => handle.createPublicPodPost({ ...input, author: 'wrong' }), { code: 'NEARBY_INPUT' });
+  assert.deepEqual(await handle.createPublicPodPost(input), { published: true });
+  assert.equal(f.calls.at(-1).path, '/api/community/nearby/pods/post');
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), input);
+});

@@ -1,3 +1,4 @@
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -146,7 +147,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
+    readPrivateSnapshot, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
@@ -1354,7 +1355,7 @@ test('Pod menu reserves role assignment for the owner and membership controls fo
   const members = ['owner', 'admin', 'moderator', 'member'].map(id => ({
     id, name: id, status: 'active', role: ['owner', 'admin'].includes(id) ? 'admin' : 'member', moderator: id === 'moderator'
   }));
-  function render(me, historyPolicy = 'full') {
+  function render(me, settings = false, historyPolicy = 'full') {
     let html = '';
     const viewer = members.find(row => row.id === me);
     const content = { querySelectorAll: () => [], querySelector: () => ({
@@ -1363,15 +1364,26 @@ test('Pod menu reserves role assignment for the owner and membership controls fo
     const context = createContext({ adapter: {}, content, escape, button, bind() {}, podReportsEnabled: true, podFeedEnabled: true,
       podDeletionEnabled: true, draw(_title, fragment) { html = fragment; } });
     runInContext(extract('  function podMenu(', '  function stopReportReview('), context);
-    context.podMenu({ me, historyPolicy, ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
+    const open = settings ? context.podSettings : context.podMenu;
+    open({ me, historyPolicy, visibility: 'private', ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
       role: viewer.role, moderator: viewer.moderator, audit: [], members: [...members,
         { id: 'former', name: 'former', status: 'removed', banned: true }] });
     return html;
   }
   const owner = render('owner'), admin = render('admin'), moderator = render('moderator'), member = render('member');
-  assert.match(owner, /podHistoryPolicy.*Full history/);
-  assert.match(render('owner', 'since-joining'), /podHistoryPolicy.*Since joining/);
-  for (const html of [admin, moderator, member, render('owner', null)]) assert.doesNotMatch(html, /podHistoryPolicy/);
+  for (const html of [owner, admin]) {
+    assert.match(html, /podSettings/);
+    assert.doesNotMatch(html, /podHistoryPolicy|podVisibility|podRename|podDelete/);
+  }
+  for (const html of [moderator, member]) assert.doesNotMatch(html, /podSettings/);
+  const settings = render('owner', true);
+  assert.match(settings, /podHistoryPolicy.*Full history/);
+  assert.match(settings, /podVisibility.*Private/);
+  assert.match(settings, /podDelete/);
+  assert.match(render('owner', true, 'since-joining'), /podHistoryPolicy.*Since joining/);
+  assert.doesNotMatch(render('owner', true, null), /podHistoryPolicy/);
+  assert.match(render('admin', true), /podRename/);
+  for (const role of ['admin', 'moderator', 'member']) assert.doesNotMatch(render(role, true), /podHistoryPolicy|podVisibility|podDelete/);
   assert.match(owner, /data-moderator="moderator" data-enabled="false"/);
   assert.match(owner, /data-moderator="member" data-enabled="true"/);
   assert.match(owner, /data-ban="admin"/);

@@ -281,3 +281,105 @@ test('final member checks receive the original root ID for empty live threads an
     assert.deepEqual(seen, [id]);
   }
 });
+
+class PublicTextStore extends MemoryStore {
+  async page(path, options) {
+    if (!path.endsWith('/posts.json')) return super.page(path, options);
+    assert.deepEqual(options, { cursor: null, direction: 'desc', limit: 8 });
+    const prefix = path.slice(0, -5) + '/';
+    const items = [...this.values].filter(([key, value]) => key.startsWith(prefix) && value)
+      .map(([key, value]) => ({ key: key.slice(prefix.length, -5), value }))
+      .sort((a, b) => a.key > b.key ? -1 : 1);
+    return { items: items.slice(0, 8), nextCursor: items.length > 8 ? items[7].key : null };
+  }
+}
+
+test('public text requires first reservation consent, exact publication lifetime, current owner and unchanged root', async () => {
+  const store = new PublicTextStore(), registry = await make(store);
+  const audience = { publicFromVersion: 5, listingLifetime: 7 };
+  const post = scope('public_post_1', { kind: 'post' }), content = { text: 'Open invitation' };
+  const stage = (s, a) => registry.stage(s, content, undefined, undefined, 9, a);
+  const read = (a = audience, owner = post.ownerId, track) => registry.publicPodTexts(post.podId, owner, a, track);
+  const privatePost = scope('private_post', { kind: 'post' });
+  await stage(privatePost);
+  await registry.publish(privatePost, 1);
+  await assert.rejects(stage(privatePost, audience), { code: 'GROUP_CONTENT_CONFLICT' });
+  await assert.rejects(stage(post, { ...audience, publicFromVersion: 10 }));
+  await assert.rejects(stage(post, { ...audience, listingLifetime: 0 }));
+  await assert.rejects(stage(scope('not_public_message'), audience));
+  await assert.rejects(registry.stage(post, content, undefined, { prepare() {} }, 8, audience));
+  const entry = await stage(post, audience);
+  assert.deepEqual(await read(), []);
+  await assert.rejects(stage(post), { code: 'GROUP_CONTENT_CONFLICT' });
+  await assert.rejects(stage(post, { ...audience, listingLifetime: 8 }), { code: 'GROUP_CONTENT_CONFLICT' });
+  await registry.publish(post, 1);
+  assert.deepEqual(await read(), [{ text: content.text, createdAt: 1000 }]);
+  assert.deepEqual(await read(audience, 'acct_B'), []);
+  assert.deepEqual(await read({ ...audience, publicFromVersion: 6 }), []);
+  assert.deepEqual(await read({ ...audience, listingLifetime: 8 }), []);
+  const guards = [];
+  await read(audience, post.ownerId, finish => guards.push(finish));
+  const found = await registry.resolvePublished(post.podId, entry.id);
+  await registry.revise(post, { requestId: 'legacy_edit_01', expectedRevision: 1, content: { text: 'Only members' } }, found.placement);
+  assert.deepEqual(guards.map(finish => finish()), [true]);
+  assert.deepEqual(await read(), []);
+});
+
+test('public text reads bound the source page and drop deleted posts without including replies', async () => {
+  const store = new PublicTextStore(), registry = await make(store);
+  const audience = { publicFromVersion: 1, listingLifetime: 1 };
+  const watched = [];
+  const read = track => registry.publicPodTexts('pod_group', 'acct_A', audience, track, (source, keys) => {
+    assert.equal(source, store);
+    watched.push(keys);
+  });
+  let latest;
+  for (let index = 0; index < 10; index++) {
+    const post = scope('post_public_' + index, { kind: 'post' });
+    const entry = await registry.stage(post, { text: 'post' + index }, undefined, undefined, 3, audience);
+    await registry.publish(post, 1);
+    if (!latest || latest.id < entry.id) latest = { post, id: entry.id, text: entry.content.text };
+  }
+  const reply = scope('reply_private', { kind: 'comment', parentId: latest.id });
+  await registry.stage(reply, { text: 'Private reply' });
+  await registry.publish(reply, 1);
+  let release;
+  const rows = await read(finish => { release = finish; });
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0].text, latest.text);
+  assert.equal(watched[0][0], 'pod_group');
+  assert.match(watched[0][1], /^author_/);
+  assert.equal(watched[1].length, 3);
+  assert.equal(watched[1][0], latest.id);
+  assert.ok(rows.every(row => /^post\d$/.test(row.text)));
+  const found = await registry.resolvePublished('pod_group', latest.id);
+  await registry.removePublished(latest.post, found.placement);
+  assert.equal(release(), true);
+  assert.ok((await read()).every(row => row.text !== latest.text));
+});
+
+test('an interrupted public reservation cannot accept private bytes, and editing during a final read retires the result', async () => {
+  const store = new PublicTextStore(), registry = await make(store);
+  const audience = { publicFromVersion: 2, listingLifetime: 3 };
+  const post = scope('public_interrupted', { kind: 'post' });
+  const update = store.update.bind(store);
+  store.update = async (path, change) => {
+    if (path.includes('/bodies/')) throw new Error('interrupted');
+    return update(path, change);
+  };
+  const stage = () => registry.stage(post, { text: 'Confirmed public' }, undefined, undefined, 2, audience);
+  await assert.rejects(stage());
+  store.update = update;
+  await assert.rejects(registry.stage(post, { text: 'Private retry' }, undefined, undefined, 2), { code: 'GROUP_CONTENT_CONFLICT' });
+  await assert.rejects(registry.stageStory(post, { text: 'Private story' }, { gameId: 'game_owned', fields: ['durationMs'] },
+    () => assert.fail(), 2), { code: 'GROUP_CONTENT_CONFLICT' });
+  await stage();
+  await registry.publish(post, 1);
+  const resolve = registry.resolvePublished.bind(registry);
+  registry.resolvePublished = async (...args) => {
+    const result = await resolve(...args);
+    await registry.revise(post, { requestId: 'during_final_read', expectedRevision: 1, content: { text: 'Private edit' } }, result.placement);
+    return result;
+  };
+  await assert.rejects(registry.publicPodTexts(post.podId, post.ownerId, audience), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+});

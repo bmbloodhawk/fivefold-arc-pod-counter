@@ -1,7 +1,7 @@
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { deckFit } from './deck-fit.mjs?v=1';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=8';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=9';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -298,6 +298,36 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
               }
               actions.append(block);
             } else actions.append(challenge);
+          }
+          if (type === 'pod' && typeof handle.publicPodPosts === 'function') {
+            actions.append(button('Public posts', () => {
+              if (!current(view) || locked()) return;
+              const target = { kind: 'pod', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
+              const back = () => void showList(false);
+              const page = draw(row.displayName, back), controller = new AbortController();
+              release = () => controller.abort();
+              const posts = node('section');
+              content.append(posts, button('Back to Pods', back, 'secondary-action'));
+              const watch = { signal: controller.signal, retire() {
+                if (screen !== page || controller.signal.aborted) return;
+                controller.abort(); posts.replaceChildren();
+                const heading = content.querySelector('h3');
+                if (heading) heading.textContent = 'Public posts';
+                status.textContent = 'Posts closed. Return to Pods to check again.';
+              } };
+              void run({ send: () => handle.publicPodPosts(target, watch).catch(error => { controller.abort(); throw error; }), done: data => {
+                if (controller.signal.aborted) { status.textContent = 'Posts closed. Return to Pods to check again.'; return; }
+                posts.append(node('p', 'Recent public posts'));
+                for (const post of data.posts) {
+                  const card = node('article', undefined, 'nearby-card');
+                  const copy = node('p', post.text);
+                  copy.style.whiteSpace = 'pre-wrap';
+                  card.append(node('small', new Date(post.createdAt).toLocaleDateString()), copy);
+                  posts.append(card);
+                }
+                if (!data.posts.length) posts.append(node('p', 'No recent public posts.'));
+              } });
+            }, 'secondary-action'));
           }
           if (type === 'pod' && typeof handle.podFollow === 'function') {
             const follow = button('Follow Pod', () => {

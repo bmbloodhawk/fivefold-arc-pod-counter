@@ -30,6 +30,9 @@
 .come-play-view .select-field input[readonly] { width: 100%; min-width: 0; }
 .come-play-view button { width: 100%; }
 .nearby-publication button + button { margin-inline-start: 6px; }
+.nearby-publication button:is(.primary-action, .secondary-action, .text-action) { display: block; width: 100%; margin-inline: 0; }
+.nearby-publication button[hidden] { display: none; }
+.nearby-card p { overflow-wrap: anywhere; }
 .competition-dialog[open] { display: flex; flex-direction: column; }
 .competition-header { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center; padding: max(12px, env(safe-area-inset-top)) 12px 8px; border-bottom: 1px solid color-mix(in srgb, var(--muted) 30%, transparent); }
 .competition-header h2 { margin: 0; font-size: 1.25rem; line-height: 1.3; overflow-wrap: anywhere; }

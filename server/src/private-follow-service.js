@@ -150,10 +150,14 @@ class PrivateFollowService {
       checks.push(async () => {
         await this.registry.assertPrivateFollowOwner(owner);
         await this.#assertFollower(owner);
+        // A fast Pod check can finish before a slower sibling. Keep the
+        // visibility guard until every candidate has finished.
+        const guards = candidates.map(({ point }) => point.podId && this.pods.watchVisibility(point.podId));
         const completed = await Promise.allSettled(candidates.map(async captured => await this.registry.privateFollowRetained(captured.point)
           && isDeepStrictEqual(await this.#current(captured.point), captured.publication) ? captured.card : null));
+        const hidden = guards.map(finish => finish && finish());
         const failed = completed.find(item => item.status === 'rejected'); if (failed) throw failed.reason;
-        result.cards = completed.map(item => item.value).filter(Boolean);
+        result.cards = completed.filter((item, i) => item.value && !hidden[i]).map(item => item.value);
       });
       return result;
     });

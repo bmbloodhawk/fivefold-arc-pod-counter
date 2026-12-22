@@ -48,6 +48,7 @@ import { meetupInvitationBlocksRoute } from './meetup-invitation-blocks-http.js'
 import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
+import { createNearbyPodPosts } from './community-nearby-pod-posts.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
@@ -2600,6 +2601,8 @@ export function createRealtimeServer(options = {}) {
   const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
   const friendlyLive = createFriendlyChallengeLive({ service: friendlyChallenges, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation });
+  const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
+    ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation, enabled: surface => surface === 'discussions' ? feedEnabled && conversationEnabled
       : surface === 'feed' ? feedEnabled : conversationEnabled });
@@ -2821,8 +2824,15 @@ export function createRealtimeServer(options = {}) {
         }
       }
       if (url.pathname.startsWith('/api/community/nearby/pods') || req.url.startsWith('/api/community/nearby/pods')) {
-        const nearby = await nearbyPodRoute({ req, url, service: nearbyPodDiscovery, verifySubject: verifyPodSubject,
-          readBody: limit => readJson(req, limit), admit: admitNearby });
+        const handlePods = watchAccess => nearbyPodRoute({ req, url, service: nearbyPodDiscovery, posts: nearbyPodPosts,
+          watchAccess, verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitNearby });
+        if (nearbyPodPosts && req.method === 'POST' && req.url === '/api/community/nearby/pods/posts'
+          && req.headers.accept === 'text/event-stream') {
+          const result = await podLive.openFeed(req, res, handlePods);
+          if (result !== true) json(res, result.status, result.data, result.headers);
+          return;
+        }
+        const nearby = await handlePods();
         if (nearby) {
           if (useTownLocation && nearby.data?.syntheticOnly === true) nearby.data = { enabled: true, syntheticOnly: false };
           return json(res, nearby.status, nearby.data, nearby.headers);

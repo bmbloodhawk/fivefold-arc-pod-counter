@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
+import { podVisibility } from './competitions.js';
 import { digest } from './competition-values.js';
 import { podOwnership, requirePodOwner } from './pod-ownership.js';
 import { challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
@@ -52,20 +53,25 @@ class NearbyPodDiscovery {
       return operation(account);
     });
   }
+  runForPosts(subject, target, operation) { return this.#run(subject, target, operation); }
   async ownerWitness(account, id) {
     const { identity, directory } = await nearbyPodIdentity(this.competitions, account), key = digest(account);
     if (directory.closed[key] || directory.deletedScopes[id] || directory.accounts[key] !== identity || directory.identities[identity]?.accountKey !== key) throw failure('NEARBY_FORBIDDEN', 403);
     const source = await this.competitions.observeScope('pod', id), policy = podOwnership(source, directory);
     const member = Object.values(source.members).find(row => row.identityId === identity && row.status === 'active' && row.kind === 'member');
     requirePodOwner(policy, member?.id);
+    const visibility = podVisibility(source);
+    if (visibility === 'hidden') throw failure('NEARBY_FORBIDDEN', 403);
     if (member?.scopedChallenge != null && (!shape(member.scopedChallenge, ['generation', 'restricted'])
       || typeof member.scopedChallenge.restricted !== 'boolean')) throw failure();
     if (!member || member.scopedChallengeErased || challengeRestricted(member)) throw failure('NEARBY_FORBIDDEN', 403);
     const tenure = policy.tenures.get(member.id);
     const binding = capturePodPublisherBinding({ accountId: account, memberId: member.id, identityId: identity,
       membershipEpoch: challengeMembershipEpoch(member), adminOrder: tenure?.order, adminSince: tenure?.since,
-      restrictionGeneration: challengeGeneration(member) });
-    return { binding, podId: id, version: source.version };
+      restrictionGeneration: challengeGeneration(member),
+      ...(source.hiddenSinceVersion ? { hiddenSinceVersion: source.hiddenSinceVersion } : {}) });
+    return { binding, podId: id, version: source.version,
+      ...(visibility === 'public' ? { publicFromVersion: source.publicFromVersion } : {}) };
   }
   async ownerBinding(account, id) { return (await this.ownerWitness(account, id)).binding; }
   #pod(input, fields) {
@@ -99,7 +105,17 @@ class NearbyPodDiscovery {
       return { profile: await this.registry.savePublicPodListing(value, attempt, confirm) };
     });
   }
-  async #candidate(viewer, { id, point }) {
+  watchVisibility(id) {
+    return watchPendingRead(this.competitions.store, [id + '/visibility']);
+  }
+  async #candidate(viewer, row) {
+    const finish = this.watchVisibility(row.id);
+    let result, changed;
+    try { result = await this.#readCandidate(viewer, row); }
+    finally { changed = finish(); }
+    return changed ? null : result;
+  }
+  async #readCandidate(viewer, { id, point }) {
     const account = point.ownerBinding.accountId;
     if (!this.manifest.pods.has(id) || !this.manifest.accounts.has(account) || viewer === account || await this.history.isAccountAvailable(account) !== true) return null;
     const value = { kind: podListingKind, podId: id, ownerId: account, ownerBinding: point.ownerBinding };
@@ -149,11 +165,11 @@ class NearbyPodDiscovery {
         const { accountId: owner, memberId } = point.ownerBinding;
         const publication = watchPublication(this.registry.store, podListingPath(id), point.revision, this.blocks, viewer, owner);
         const registry = this.registry.watchPublicPodListing(id, owner);
-        const membership = watchPendingRead(this.competitions.store, [owner, id + '/' + memberId]);
+        const membership = watchPendingRead(this.competitions.store, [owner, id + '/' + memberId, id + '/visibility']);
         track(point, () => [publication(), registry(), membership()].some(Boolean));
       }
       for (let offset = 0; offset < rows.length; offset += 8) {
-        const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
+        const completed = await Promise.allSettled(rows.slice(offset, offset + 8).map(row => this.#readCandidate(viewer, row)));
         if (completed.some(result => result.status === 'rejected')) throw failure();
         for (const result of completed) if (result.value) eligible.push(result.value);
       }

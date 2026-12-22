@@ -8,12 +8,12 @@ const clean = value => value.normalize('NFC').trim();
 let fieldSequence = 0;
 
 // One editor owns one observed profile revision and one frozen uncertain PUT.
-export function mountNearbyPublication({ root, handle, podId, isCurrent = () => true, onBack, onSaved, onUnavailable }) {
+export function mountNearbyPublication({ root, handle, podId, publicFromVersion, isCurrent = () => true, onBack, onSaved, onUnavailable }) {
   const doc = root.ownerDocument, win = doc.defaultView, panel = doc.createElement('section');
   panel.className = 'nearby-view nearby-publication'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, locationEpoch = 0, locationPending = false, locationReady = false, preview = false, allowLeave = false;
   let nativeLocation = false, areas = nearbyFixtureAreas, fictional = true, manual = Boolean(podId);
-  let conflict = false, visibilityToggle;
+  let conflict = false, visibilityToggle, postDraft = null;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const button = (text, action) => { const el = node('button', text); el.type = 'button'; el.addEventListener('click', action); return el; };
   const attached = () => !closed && isCurrent();
@@ -23,10 +23,10 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     if (['NEARBY_AUTH', 'NEARBY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return true; }
     return false;
   };
-  const changed = () => !!base && JSON.stringify(desired(base)) !== JSON.stringify(draft);
+  const changed = () => Boolean(postDraft?.text) || !!base && JSON.stringify(desired(base)) !== JSON.stringify(draft);
   const message = node('p'); message.setAttribute('role', 'status'); message.tabIndex = -1;
   function showError(text) { message.textContent = text; if (!doc.hidden) message.focus(); }
-  const body = node('div'), retry = button('Retry same change', () => void save(uncertain, true)); retry.hidden = true;
+  const body = node('div'), retry = button('Retry same change', () => postDraft ? void publishPost(true) : void save(uncertain, true)); retry.hidden = true;
   const leave = button('Discard draft and return', () => {
     locationEpoch++; allowLeave = true;
     if (uncertain) { handle.close(); onUnavailable?.(); } else onBack?.();
@@ -87,6 +87,55 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       message.focus();
     } finally { busy = false; if (current()) controls(); }
   }
+  async function publishPost(retrying = false) {
+    if (!current() || busy || !postDraft?.preview || !!uncertain !== retrying) return;
+    busy = true; controls(); message.textContent = 'Publishing…';
+    try {
+      if (retrying) await handle.retry();
+      else await handle.createPublicPodPost({ podId, publicationRevision: base.revision, publicFromVersion,
+        createRequestId: postDraft.id, text: postDraft.text });
+      if (!current()) return;
+      postDraft = null; uncertain = null; render();
+      message.textContent = 'Published to this Pod and its Nearby listing.';
+    } catch (error) {
+      if (retired(error)) return;
+      if (error.code === 'NEARBY_UNKNOWN') uncertain = postDraft;
+      showError(uncertain ? 'Publication is unconfirmed. Retry the same change before posting again.' : 'Could not publish. Reopen Pod settings to check visibility and the listing.');
+    } finally { busy = false; if (current()) controls(); }
+  }
+  function composePost() {
+    if (!current() || busy || uncertain) return;
+    if (!postDraft && changed()) { showError('Save or discard your listing edits before writing a public post.'); return; }
+    postDraft ??= { text: '', preview: false };
+    body.replaceChildren(); message.textContent = ''; leave.hidden = true;
+    heading(postDraft.preview ? 'Preview public post' : 'New public post');
+    body.append(node('h4', base.displayName), node('p', 'Nearby players will see this text under the Pod name. Members will also see it in Discussions under your name. Leave out private details.'));
+    if (postDraft.preview) {
+      const card = node('article'), copy = node('p', postDraft.text);
+      card.className = 'nearby-card'; copy.style.whiteSpace = 'pre-wrap'; card.append(copy);
+      const publish = button('Publish public post', () => void publishPost());
+      publish.className = 'primary-action';
+      const edit = button('Edit post', () => { postDraft.preview = false; composePost(); });
+      edit.className = 'secondary-action';
+      body.append(card, node('p', 'Editing this post later removes it from Nearby. Replies stay in the Pod.'), publish, edit);
+    } else {
+      const label = node('label', 'Post text · 500 characters maximum'), input = node('textarea');
+      label.className = 'select-field'; input.rows = 5; input.maxLength = 500; input.value = postDraft.text;
+      input.addEventListener('input', () => { if (postDraft && !busy && !uncertain) postDraft.text = input.value; });
+      label.append(input);
+      const previewPost = button('Preview public post', () => {
+        if (!postDraft || busy || uncertain || !current()) return;
+        const text = clean(input.value);
+        if (!text || text.length > 500 || /[\p{Cf}\p{Cc}]/u.test(text.replaceAll('\n', ''))) { showError('Enter plain text up to 500 characters.'); return; }
+        postDraft = { text, preview: true, id: globalThis.crypto.randomUUID() }; composePost();
+      });
+      previewPost.className = 'primary-action';
+      body.append(label, previewPost);
+    }
+    const discard = button('Discard post', () => { if (!busy && !uncertain) { postDraft = null; render(); } });
+    discard.className = 'text-action'; body.append(discard);
+    controls();
+  }
   function render() {
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
@@ -132,6 +181,13 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
         : base.acceptChallenges || base.matching ? 'Your listing was visible in Nearby at the last check.'
         : 'Your listing was hidden at the last check because receiving challenges was off.';
       body.append(node('p', visibility));
+      if (podId && Number.isSafeInteger(publicFromVersion) && publicFromVersion > 0 && typeof handle.createPublicPodPost === 'function') {
+        if (base.discoverable && base.acceptChallenges) {
+          const create = button('New public post', composePost);
+          create.className = 'secondary-action'; body.append(create);
+        }
+        else body.append(node('p', 'Public posts require a visible Nearby listing. Posting is optional.'));
+      }
     }
     const form = node('form'); form.setAttribute('aria-label', 'Public listing settings'); body.append(form);
     if (!manual) form.append(node('p', fictional ? 'Turning on discoverability uses one device location reading in this local preview. Only its fictional coarse area ID is sent.'
@@ -224,11 +280,12 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
     controls();
   }
   function canClose() {
+    if (postDraft && busy) return false;
     if (allowLeave || !changed() && !busy && !uncertain) return true;
-    message.textContent = uncertain ? 'This change may have worked. Retry the same change, or discard this device’s draft and leave.' : 'Your listing draft is still here. Return to editing, or discard it.';
+    message.textContent = uncertain ? 'This change may have worked. Retry the same change, or discard this device’s draft and leave.' : postDraft ? 'Your public post draft is still here. Return to editing, or discard it.' : 'Your listing draft is still here. Return to editing, or discard it.';
     leave.hidden = false; leave.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; locationEpoch++; uncertain = null; draft = null; base = null; panel.remove(); }
+  function close() { if (closed) return; closed = true; locationEpoch++; uncertain = null; postDraft = null; draft = null; base = null; panel.remove(); }
   const ready = (async () => {
     try {
       const playerCapability = await handle.opened;
@@ -242,5 +299,5 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       await reload();
     } catch (error) { if (!retired(error)) { message.textContent = error.message; onUnavailable?.(); } }
   })();
-  return { ready, close, canClose, back() { if (preview && !busy && !uncertain) { preview = false; render(); } else if (canClose()) onBack?.(); return true; }, isDirty: changed };
+  return { ready, close, canClose, back() { if (postDraft?.preview && !busy && !uncertain) { postDraft.preview = false; composePost(); } else if (preview && !busy && !uncertain) { preview = false; render(); } else if (canClose()) onBack?.(); return true; }, isDirty: changed };
 }

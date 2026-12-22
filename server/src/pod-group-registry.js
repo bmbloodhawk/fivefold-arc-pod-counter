@@ -17,7 +17,7 @@ import {
 } from './pod-friendly-challenge-values.js';
 import { captureOwnedChallengePolicy, challengeGrant, challengeMemberId, challengePolicyKind, challengeRevision, eraseChallengePolicy, ownedChallengePolicy,
   challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
-import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureRootVersion, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
+import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureRootVersion, capturePublicAudience, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 import { podToPlayerChallengeKind, challengeLifecyclePod } from './pod-to-player-challenge-values.js';
 import { podToPlayerHandoffKind, capturePodToPlayerHandoff, capturePodToPlayerHandoffAttempt, podToPlayerContactKind,
@@ -1281,9 +1281,48 @@ export class PodGroupRegistry {
   async discussionRootVersion(podId, id) {
     return this.#point.discussionRootVersion(podId, id);
   }
-  async stage(input, content, attendanceHost, selectedMention, rootVersion) {
+  // Nearby checks the listing and current owner outside this boundary. Keep
+  // invalidation guards active through those final authorization checks.
+  async publicPodTexts(podId, owner, publicAudience, track, watchAccess) {
+    const key = pod(podId), audience = capturePublicAudience(publicAudience);
+    if (!ownerId(owner) || track !== undefined && typeof track !== 'function') throw invalid();
+    const guards = [this.watchPublicPodListing(key, owner)];
+    let transferred = false;
+    try {
+      watchAccess?.(this.store, [key, author(owner)]);
+      await this.#available(key);
+      await this.#available(author(owner));
+      const { candidates } = await this.#point.publicPostCandidates(key, audience);
+      const chosen = candidates.filter(row => row.scope.ownerId === owner).slice(0, 3);
+      if (chosen.length) {
+        const ids = chosen.map(row => row.entry.id);
+        guards.push(watchPendingRead(this.store, ids));
+        watchAccess?.(this.store, ids);
+      }
+      const texts = [];
+      for (const { entry } of chosen) {
+        const current = await this.resolvePublished(key, entry.id);
+        if (current?.entry.revision === 1 && current.scope.ownerId === owner && current.entry.content.text === entry.content.text) {
+          texts.push({ text: entry.content.text, createdAt: entry.createdAt });
+        }
+      }
+      if (track) {
+        track(() => guards.splice(0).map(finish => finish()).some(Boolean));
+        transferred = true;
+      }
+      return texts;
+    } finally {
+      if (!transferred && guards.map(finish => finish()).some(Boolean)) throw unavailableContent();
+    }
+  }
+
+  async stage(input, content, attendanceHost, selectedMention, rootVersion, publicAudience) {
     const { scope: value, content: body } = captureGroupStage(input, content);
     captureRootVersion(value.kind, rootVersion);
+    if (publicAudience !== undefined) {
+      publicAudience = capturePublicAudience(publicAudience);
+      if (value.kind !== 'post' || selectedMention !== undefined || !rootVersion || publicAudience.publicFromVersion > rootVersion) throw invalid();
+    }
     if (value.kind === 'comment') {
       await this.#available(author(value.ownerId)); await this.#available(value.podId);
       const observed = await this.#point.assertCommentStage(value, async () => {
@@ -1294,7 +1333,7 @@ export class PodGroupRegistry {
     // #withBoth checks both registrations immediately after enrollment and
     // again after staging, including on failure.
     await this.#enrollRoots(value);
-    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention, rootVersion));
+    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention, rootVersion, publicAudience));
   }
   async stageStory(input, content, selection, resolve, rootVersion) {
     const { scope: value, content: body } = captureGroupStage(input, content), selected = captureStoryIntent(selection);
