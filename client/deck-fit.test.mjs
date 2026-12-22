@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deckFit } from './deck-fit.mjs';
+import { deckFit, compareDecks, rankDeckPairs, tableFit } from './deck-fit.mjs';
 
 const mine = { bracket: 3, pace: 8, consistency: 'medium' };
 test('similar complete pilot estimates fit within one turn', () => {
@@ -28,4 +28,79 @@ test('no comparable timing or bracket stays unrated even when consistency matche
     assert.equal(deckFit(mine, other).label, 'Unrated');
   }
   assert.equal(deckFit({ bracket: 3 }, { pace: 8 }).label, 'Unrated');
+});
+
+
+test('early lines warn without changing usual pace or power, and either player can decline', () => {
+  const explosive = { ...mine, earliest: 3, pace: 9, consistency: 'low' };
+  const regular = { ...mine, earliest: 5, pace: 7, consistency: 'medium' };
+  const warning = compareDecks(mine, explosive);
+  assert.equal(warning.eligible, true);
+  assert.equal(warning.label, 'Talk first');
+  assert.match(warning.reasons.join(' '), /them turn 9.*turn 3/);
+  assert.equal(compareDecks(mine, explosive, { early: 'avoid' }).eligible, false);
+  assert.equal(compareDecks(explosive, mine, {}, { early: 'avoid' }).eligible, false);
+  assert.equal(compareDecks(mine, explosive, { early: 'avoid', earliest: 3 }).eligible, true);
+  assert.deepEqual(rankDeckPairs([mine], [explosive, regular]).map(pair => pair.theirs), [1, 0]);
+  assert.equal(compareDecks(mine, regular, { early: 'avoid', earliest: 6 }).eligible, false);
+});
+
+test('the search never widens on its own, and widening does not override the other player', () => {
+  const left = { ...mine, power: 51 }, right = { ...mine, power: 76 };
+  const wide = { range: 'wide' };
+  assert.deepEqual(rankDeckPairs([left], [right]), []);
+  assert.deepEqual(rankDeckPairs([left], [right], wide, { range: 'close' }), []);
+  const [pair] = rankDeckPairs([left], [right], wide);
+  assert.equal(pair.label, 'Likely power gap');
+  assert.doesNotMatch(JSON.stringify(pair), /51|76/);
+  assert.equal(compareDecks(left, right, wide, wide).eligible, true);
+  for (const other of [{ ...mine, pace: 5 }, { ...mine, bracket: 5 }]) {
+    assert.equal(compareDecks(mine, other).eligible, false);
+    assert.equal(compareDecks(mine, other, wide).eligible, true);
+  }
+  assert.equal(compareDecks(mine, left).label, 'Talk first');
+});
+
+test('disruption, infinite preferences and skill stay separate from deck power', () => {
+  const chaos = { ...mine, disruption: ['chaos'] }, stax = { ...mine, disruption: ['stax', 'resource-denial'] };
+  const prefs = { disruption: { chaos: 'enjoy', stax: 'avoid', 'resource-denial': 'tolerate' } };
+  assert.equal(compareDecks(mine, stax).label, 'Good fit');
+  assert.equal(compareDecks(mine, stax, prefs).eligible, false);
+  assert.deepEqual(rankDeckPairs([mine], [{ ...mine, disruption: [] }, chaos, stax], prefs).map(row => row.theirs), [1, 0]);
+  const incidental = { ...mine, combo: 'incidental' }, supported = { ...mine, combo: 'supported' };
+  assert.equal(compareDecks(mine, supported, { combos: 'allow' }).eligible, true);
+  assert.equal(compareDecks(mine, supported, { combos: 'avoid-easy' }).eligible, false);
+  assert.equal(compareDecks(mine, incidental, { combos: 'avoid-easy' }).eligible, true);
+  assert.equal(compareDecks(incidental, mine, {}, { combos: 'avoid-all' }).eligible, false);
+  assert.match(compareDecks(mine, { ...mine, combo: 'unknown' }).reasons.join(' '), /incomplete combo/);
+  const novice = { ...mine, skill: 1 }, expert = { ...mine, skill: 5 };
+  assert.equal(compareDecks(novice, expert).eligible, true);
+  assert.equal(compareDecks(novice, expert, { similarSkill: true }).eligible, false);
+  assert.equal(compareDecks(novice, mine, { similarSkill: true }).eligible, true);
+});
+
+test('only eligible input pairs are ranked, no private fields escape and no list can be explicit', () => {
+  const deck = { ...mine, list: ['Hidden combo'], deckId: 'private', actualResults: [1, 1, 1] };
+  assert.deepEqual(rankDeckPairs([], [deck]), []);
+  assert.deepEqual(rankDeckPairs([deck], []), []);
+  const pairs = rankDeckPairs([{ ...mine, consistency: 'low' }, deck], [{}, deck, { ...mine, pace: 3 }]);
+  assert.deepEqual(pairs.map(({ mine, theirs }) => [mine, theirs]), [[1, 1], [0, 1], [0, 0], [1, 0]]);
+  assert.equal(pairs.at(-1).label, 'Unrated');
+  assert.doesNotMatch(JSON.stringify(pairs), /private|Hidden combo|actualResults/);
+});
+
+test('all planned seats count and alternatives are independent, optional and never silently applied', () => {
+  const slow = { ...mine, pace: 10 }, quick = { ...mine, pace: 7 };
+  const seats = [{ deck: slow, alternatives: [{}, quick] }, { deck: quick, alternatives: [slow] },
+    { deck: mine, alternatives: [quick] }, { deck: {} }];
+  const original = structuredClone(seats);
+  const result = tableFit(seats);
+  assert.equal(result.pairs.length, 6);
+  assert.equal(result.label, 'Likely power gap');
+  assert.deepEqual(result.pairs.filter(pair => !pair.eligible).map(({ a, b }) => [a, b]), [[0, 1]]);
+  assert.equal(result.pairs.filter(pair => pair.label === 'Unrated').length, 3);
+  assert.deepEqual(result.suggestions.map(row => [row.seat, row.alternative]), [[0, 1], [1, 0]]);
+  assert.deepEqual(seats, original);
+  assert.equal(tableFit([{ deck: mine }, { deck: {} }]).label, 'Unrated');
+  assert.equal(tableFit([{ deck: mine }, { deck: mine }]).label, 'Good fit');
 });

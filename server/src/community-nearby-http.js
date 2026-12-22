@@ -22,6 +22,8 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   // accepts direct challenges. Never return a mutual-only card to those builds.
   const matching = req.headers['x-nearby-matching'] === '1';
   if (!matching && (interest || req.headers['x-nearby-matching'] !== undefined)) return error(400, 'NEARBY_INPUT');
+  const deckDetails = req.headers['x-community-deck-details'] === '1';
+  if (req.headers['x-community-deck-details'] !== undefined && (!matching || !deckDetails)) return error(400, 'NEARBY_INPUT');
   const friendships = req.headers['x-community-friendships'];
   if (browse && friendships !== undefined && (!matching || friendships !== '1')) return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
@@ -35,9 +37,9 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (!service.allowsSubject(subject)) return error(403, 'NEARBY_FORBIDDEN');
     if (!admit({ subject, operation: save || interest ? 'saveNearbyProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT', 'Too many requests. Try again later.');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
-    const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192), matching)
+    const result = get ? await service.get(subject, target, deckDetails) : save ? await service.save(subject, target, await readBody(8192), matching, deckDetails)
       : interest ? await service.interest(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined);
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined, deckDetails);
     // A legacy editor could show a matching-only listing as hidden.
     if (get && !matching && result.data.profile.matching) return error(409, 'NEARBY_CONFLICT');
     const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;

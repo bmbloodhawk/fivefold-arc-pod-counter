@@ -3,7 +3,10 @@ import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, app
 
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const desired = profile => ({ ...Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])])),
-  ...(profile.matching ? { matching: { ...profile.matching } } : {}) });
+  ...(profile.matching ? { matching: structuredClone(profile.matching) } : {}) });
+const comboLabels = { unknown: 'Unknown', none: 'None', incidental: 'Incidental', supported: 'Built to find it' };
+const disruptionLabels = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-denial': 'Resource denial' };
+const turns = Array.from({ length: 21 }, (_, i) => i);
 const clean = value => value.normalize('NFC').trim();
 let fieldSequence = 0;
 
@@ -167,12 +170,23 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       if (draft.matching) {
         const { bracket, pace, consistency } = draft.matching;
         body.append(node('p', 'Public matching preferences: bracket ' + (bracket || 'unknown') + ', win threat ' + (pace ? 'turn ' + pace : 'unknown') + ', consistency ' + consistency + '.'));
+        if (draft.matching.disruption) {
+          const { earliest, combo, disruption } = draft.matching;
+          body.append(node('p', 'Earliest win threat: ' + (earliest ? 'turn ' + earliest : 'unknown')
+            + '. Infinite combo: ' + comboLabels[combo] + '. Disruption: '
+            + (disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified') + '.'));
+        }
         if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
       }
       if (base.matching && changed()) body.append(node('p', 'Changing your listing clears existing interests and matches. Sent requests remain separate.'));
       if (confirmed && draft.discoverable && !draft.acceptChallenges && !draft.matching) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
-      if (confirmed) body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)));
+      if (confirmed) {
+        const publish = button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => {
+          if (current() && body.contains(publish)) void save(change);
+        });
+        body.append(publish);
+      }
       body.append(button('Back to edit', () => { preview = false; render(); })); controls(); return;
     }
     body.append(node('p', (fictional ? 'Fictional playtest. ' : '') + 'Published fields include your public name, short introduction, playing area, deck preferences and usual times. Receiving challenges is a separate choice.'));
@@ -243,22 +257,62 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         preferences.replaceChildren();
         if (!draft.matching) return;
         preferences.append(node('p', 'Optional public deck estimates. Leave any unknown.'));
-        function select(key, label, values) {
+        function select(key, label, values, parent = preferences, labels) {
           const wrapper = node('label', label), field = node('select');
           wrapper.className = 'select-field';
           for (const value of values) {
-            const option = node('option', String(value || 'Unknown'));
+            const option = node('option', labels?.[value] ?? String(value || 'Unknown'));
             option.value = String(value); field.append(option);
           }
           field.value = String(draft.matching[key]);
-          field.addEventListener('change', () => { draft.matching[key] = key === 'consistency' ? field.value : Number(field.value); });
-          wrapper.append(field); preferences.append(wrapper);
+          field.addEventListener('change', () => {
+            if (body.contains(field)) draft.matching[key] = ['consistency', 'combo'].includes(key) ? field.value : Number(field.value);
+          });
+          wrapper.append(field); parent.append(wrapper);
         }
         select('bracket', 'Commander bracket', [0, 1, 2, 3, 4, 5]);
-        select('pace', 'Usual turn to threaten a win', Array.from({ length: 21 }, (_, i) => i));
+        select('pace', 'Usual turn to threaten a win', turns);
         select('consistency', 'How consistently the deck does this', ['unknown', 'low', 'medium', 'high']);
+        const label = node('label'), share = node('input'), details = node('div');
+        label.className = 'nearby-check';
+        share.type = 'checkbox'; share.checked = !!draft.matching.disruption;
+        label.append(share, doc.createTextNode('Share extra deck details on my listing'));
+        preferences.append(label, details);
+        function editDetails() {
+          details.replaceChildren();
+          if (!share.checked) return;
+          details.append(node('p', 'Anyone who sees your listing can see these estimates. Your decklist stays private.'));
+          select('earliest', 'Earliest possible win threat, even if rare', turns, details);
+          select('combo', 'Infinite combo plan', Object.keys(comboLabels), details, comboLabels);
+          const group = node('fieldset');
+          group.append(node('legend', 'Disruption this deck uses'), node('p', 'Leave unchecked to skip.'));
+          for (const [tag, title] of Object.entries(disruptionLabels)) {
+            const option = node('label'), input = node('input');
+            option.className = 'nearby-check';
+            input.type = 'checkbox'; input.checked = draft.matching.disruption.includes(tag);
+            input.addEventListener('change', () => {
+              if (!body.contains(input)) return;
+              draft.matching.disruption = Object.keys(disruptionLabels).filter(key =>
+                key === tag ? input.checked : draft.matching.disruption.includes(key));
+            });
+            option.append(input, doc.createTextNode(title)); group.append(option);
+          }
+          details.append(group);
+        }
+        share.addEventListener('change', () => {
+          if (!body.contains(share)) return;
+          if (share.checked) Object.assign(draft.matching, { earliest: 0, combo: 'unknown', disruption: [] });
+          else {
+            delete draft.matching.earliest;
+            delete draft.matching.combo;
+            delete draft.matching.disruption;
+          }
+          editDetails();
+        });
+        editDetails();
       }
       toggle.addEventListener('change', () => {
+        if (!body.contains(toggle)) return;
         if (toggle.checked) draft.matching = { bracket: 0, pace: 0, consistency: 'unknown' };
         else delete draft.matching;
         editMatching();
@@ -273,6 +327,10 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       draft.displayName = clean(draft.displayName); draft.introduction = clean(draft.introduction);
       if (draft.discoverable && (!draft.displayName || !areas.some(area => area.id === draft.areaId) || !manual && !locationReady)) { showError(!draft.displayName ? 'Enter a public name before Preview.' : 'Choose a playing area before Preview.'); return; }
       if (/[\p{Cc}\p{Cf}]/u.test(draft.displayName + draft.introduction)) { showError('Use plain text without hidden formatting in public fields.'); return; }
+      if (draft.matching?.pace && draft.matching.earliest > draft.matching.pace) {
+        showError('The earliest win threat cannot be later than the usual turn. Check both turns or choose Unknown.');
+        return;
+      }
       preview = true; locationEpoch++; locationPending = false; render();
     });
     const submit = node('button', 'Preview listing'); submit.type = 'submit'; form.append(submit);

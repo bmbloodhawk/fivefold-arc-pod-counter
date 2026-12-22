@@ -33,11 +33,21 @@ export function nearbyProfilePath(accountId) {
   if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');
   return 'account-history/nearby-profiles-v1/' + accountId + '.json';
 }
-function matchingFields(input) {
+export function matchingProjection(matching, deckDetails) {
+  const { bracket, pace, consistency } = matching;
+  if (!deckDetails || !Object.hasOwn(matching, 'earliest')) return { bracket, pace, consistency };
+  const { earliest, combo, disruption } = matching;
+  return { bracket, pace, consistency, earliest, combo, disruption: [...disruption] };
+}
+function matchingFields(input, deckDetails = true, stored = false) {
   if (!Object.hasOwn(input, 'matching')) return {};
-  const { matching } = input;
-  if (!validMatching(matching)) throw failure('NEARBY_INPUT', 400);
-  return { matching: { ...matching } };
+  let { matching } = input;
+  // RTDB omits empty arrays. Only restore one on stored rows which carry
+  // both of the other extension fields. Wire inputs require the full trio.
+  if (stored && matching && Object.hasOwn(matching, 'earliest') && Object.hasOwn(matching, 'combo')
+    && !Object.hasOwn(matching, 'disruption')) matching = { ...matching, disruption: [] };
+  if (!validMatching(matching, deckDetails)) throw failure('NEARBY_INPUT', 400);
+  return { matching: matchingProjection(matching, deckDetails) };
 }
 const browseArea = profile => profile.discoverable && (profile.acceptChallenges || profile.matching) ? profile.areaId : null;
 const validVersion = n => Number.isSafeInteger(n) && n >= 0;
@@ -60,7 +70,7 @@ export function decodeNearbyProfile(raw, includeChoices = false) {
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw failure('NEARBY_STORAGE');
     // RTDB removes explicit null fields and empty arrays; absence has these exact meanings.
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
-    Object.assign(desired, matchingFields(raw));
+    Object.assign(desired, matchingFields(raw, true, true));
     const browseAreaId = browseArea(desired);
     const choices = privateChoices(raw);
     if ((raw.browseAreaId ?? null) !== browseAreaId) throw failure('NEARBY_STORAGE');
@@ -124,11 +134,11 @@ export class NearbyProfiles {
       throw failure('NEARBY_SAVE_UNKNOWN');
     }
   }
-  async save(accountId, input, matching = true) {
+  async save(accountId, input, matching = true, deckDetails = false) {
     if (!shape(input, ['expectedRevision', 'matching', ...fields], ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
     const expectedRevision = input.expectedRevision, desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]])));
     if (!matching && Object.hasOwn(input, 'matching')) throw failure('NEARBY_INPUT', 400);
-    Object.assign(desired, matchingFields(input));
+    Object.assign(desired, matchingFields(input, deckDetails));
     const listingId = 'nl_' + this.createId();
     if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
     let expected;
@@ -137,7 +147,9 @@ export class NearbyProfiles {
         const current = decodeNearbyProfile(raw);
         if (current?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
         // A stale tab cannot disable matching or discard existing choices.
-        if (!matching && current?.matching) throw failure('NEARBY_CONFLICT', 409);
+        if (!matching && current?.matching || !deckDetails && current?.matching?.earliest !== undefined) {
+          throw failure('NEARBY_CONFLICT', 409);
+        }
         const revision = current?.revision ?? 0, same = current && isDeepStrictEqual(desiredOf(current), desired);
         if (same && (revision === expectedRevision || revision === expectedRevision + 1)) { expected = current; return raw; }
         if (revision !== expectedRevision || revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);

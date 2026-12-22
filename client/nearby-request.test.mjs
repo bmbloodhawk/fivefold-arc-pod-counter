@@ -275,3 +275,40 @@ test('Nearby Pod post reads accept only public text and time, and creation pins 
   assert.equal(f.calls.at(-1).path, '/api/community/nearby/pods/post');
   assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), input);
 });
+
+test('optional matching details require the exact public fields and are negotiated only for player profiles and browsing', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const legacy = { bracket: 3, pace: 8, consistency: 'medium' };
+  const matching = { ...legacy, earliest: 3, combo: 'incidental', disruption: ['stax', 'control'] };
+  const profile = owned({ ...desired(), matching });
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  const negotiated = () => {
+    const headers = f.calls.at(-1).init.headers;
+    assert.equal(headers['x-nearby-matching'], '1');
+    assert.equal(headers['x-community-deck-details'], '1');
+  };
+  reply({ profile });
+  assert.deepEqual(await handle.profile(), { profile });
+  negotiated();
+  await handle.saveProfile({ ...desired(), matching: { earliest: 3, ...matching } });
+  negotiated();
+  const players = [{ listingId: 'nl_peer', publicationRevision: 1, displayName: 'Robin', introduction: '', direct: false, matching, reasons: [] }];
+  const prefs = { deckExpectations: [], availability: [] };
+  reply({ players });
+  assert.deepEqual(await handle.browse('player', target.areaId, prefs), { players });
+  negotiated();
+  reply({ pods: players });
+  await assert.rejects(handle.browse('pod', target.areaId, prefs), { code: 'NEARBY_UNAVAILABLE' });
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-details'], undefined);
+  const invalid = [{ ...legacy, earliest: 3 }, ...[{ earliest: 9 }, { earliest: 2.5 }, { earliest: -1 }, { pace: 0, earliest: 21 },
+    { combo: 'primary' }, { disruption: ['control', 'control'] }, { disruption: ['other'] }, { disruption: 'high' },
+    { power: 73 }, { skill: 'low' }, { deckId: 'private' }].map(fields => ({ ...matching, ...fields }))];
+  for (const value of invalid) {
+    reply({ profile: { ...profile, matching: value } });
+    await assert.rejects(handle.profile(), { code: 'NEARBY_UNAVAILABLE' });
+    await assert.rejects(handle.saveProfile({ ...desired(), matching: value }), { code: 'NEARBY_INPUT' });
+  }
+  reply({ profile });
+  await assert.rejects(handle.saveProfile({ ...desired(), matching: legacy }), { code: 'NEARBY_UNKNOWN' });
+  handle.close();
+});

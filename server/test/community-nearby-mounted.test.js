@@ -335,3 +335,58 @@ test('legacy Nearby profile writes cannot opt in, overwrite or falsely hide an a
   const closed = ok(await app.call(path, { method: 'PUT', headers, body: { ...profile, discoverable: false, expectedRevision: 1 } })).data;
   assert.deepEqual(ok(await app.call(path)).data, closed);
 });
+
+test('optional deck details require negotiation and survive legacy reads and producer-off export', async t => {
+  const f = await fixture(t), app = await f.open();
+  const legacy = { 'x-nearby-matching': '1' }, details = { ...legacy, 'x-community-deck-details': '1' };
+  const standard = { bracket: 3, pace: 8, consistency: 'medium' };
+  const extended = { ...standard, earliest: 4, combo: 'incidental', disruption: ['resource-denial', 'control'] };
+  const save = (matching, expectedRevision, headers = details) => app.call(prefix + '/profile', {
+    method: 'PUT', subject: 'player', headers, body: { ...profile, expectedRevision, matching },
+  });
+  const own = headers => app.call(prefix + '/profile', { subject: 'player', headers });
+  const browse = headers => app.call(prefix + '/browse', { method: 'POST', headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } });
+  assert.equal((await save(extended, 0, legacy)).status, 400);
+  assert.equal((await browse({ ...legacy, 'x-community-deck-details': 'true' })).status, 400);
+  assert.equal((await own({ 'x-community-deck-details': '1' })).status, 400);
+  const saved = ok(await save(extended, 0)).data.profile;
+  assert.deepEqual(saved.matching, extended);
+  assert.deepEqual(ok(await own(details)).data.profile, saved);
+  assert.deepEqual(ok(await own(legacy)).data.profile.matching, standard);
+  assert.deepEqual(ok(await browse(details)).data.players[0].matching, extended);
+  assert.deepEqual(ok(await browse(legacy)).data.players[0].matching, standard);
+  assert.equal(ok(await browse({})).data.players[0].matching, undefined);
+  assert.equal((await save(standard, 1, legacy)).status, 409);
+  const off = await f.open({ nearbyTestManifest: undefined });
+  const exported = ok(await off.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  assert.deepEqual(captureAccountExportManifest(exported, f.accounts.player).export.preferences.nearby.matching, extended);
+  const omitted = ok(await save(standard, 1)).data.profile;
+  assert.deepEqual(omitted.matching, standard);
+  assert.equal(omitted.revision, 2);
+  assert.equal((await save(extended, 1)).status, 409);
+  assert.deepEqual(ok(await save(standard, 2, legacy)).data.profile, omitted);
+});
+
+test('deck detail inputs reject raw decks, scores, incomplete or contradictory values and decode absent stored empty arrays', async t => {
+  const f = await fixture(t), app = await f.open();
+  const headers = { 'x-nearby-matching': '1', 'x-community-deck-details': '1' };
+  const matching = { bracket: 3, pace: 7, consistency: 'unknown', earliest: 0, combo: 'unknown', disruption: [] };
+  const path = prefix + '/profile';
+  const save = values => app.call(path, { headers, method: 'PUT', body: { ...profile, expectedRevision: 0, matching: values } });
+  for (const fields of [{ disruption: undefined }, { disruption: ['stax', 'stax'] }, { combo: 'primary' },
+    { disruption: ['custom'] }, { earliest: 8 }, { earliest: -1 }, { earliest: 0.5 }, { combo: undefined },
+    { list: ['card'] }, { power: 7 }, { skill: 99 }, { deckId: 'private' }]) {
+    assert.equal((await save({ ...matching, ...fields })).status, 400);
+  }
+  assert.deepEqual(ok(await save(matching)).data.profile.matching, matching);
+  await f.store.update(nearbyProfilePath(f.accounts.viewer), value => {
+    const raw = structuredClone(value);
+    delete raw.matching.disruption;
+    return raw;
+  });
+  assert.deepEqual(ok(await app.call(path, { headers })).data.profile.matching, matching);
+  assert.equal(ok(await save(matching)).data.profile.revision, 1);
+});

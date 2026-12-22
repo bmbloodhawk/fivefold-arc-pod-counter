@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
-import { NearbyProfiles, decodeNearbyProfile, nearbyProfilePath, watchChoice } from './community-nearby-profiles.js';
+import { NearbyProfiles, decodeNearbyProfile, matchingProjection, nearbyProfilePath, watchChoice } from './community-nearby-profiles.js';
 import { currentListings, watchPublication } from './pending-publication.js';
 import { nearbyAccountId, nearbyAreaId, nearbyCollectionPath } from './database-nearby-query.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
@@ -47,12 +47,18 @@ class NearbyDiscovery {
       return operation(accountId);
     });
   }
-  get(subject, target) { return this.#run(subject, target, async accountId => ({ profile: await this.profiles.get(accountId) })); }
-  async save(subject, target, input, matching = true) {
+  get(subject, target, deckDetails = false) {
+    return this.#run(subject, target, async accountId => {
+      const profile = await this.profiles.get(accountId);
+      if (profile.matching) profile.matching = matchingProjection(profile.matching, deckDetails);
+      return { profile };
+    });
+  }
+  async save(subject, target, input, matching = true, deckDetails = false) {
     let fixed;
     try { fixed = structuredClone(input); } catch { throw failure('NEARBY_INPUT', 400); }
     if (fixed?.areaId !== null && !this.manifest.areas.has(fixed?.areaId)) throw failure('NEARBY_INPUT', 400);
-    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed, matching) }));
+    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed, matching, deckDetails) }));
   }
   async #area(areaId) {
     if (this.cohortOnly) {
@@ -190,11 +196,11 @@ class NearbyDiscovery {
       return { saved: true };
     });
   }
-  async #browseCandidate(viewer, candidate, own, friends) {
+  async #browseCandidate(viewer, candidate, own, friends, deckDetails) {
     const row = await this.#candidate(viewer, candidate);
     if (!row?.point.matching) return row;
     const other = row.point;
-    row.contact = { matching: other.matching, direct: other.acceptChallenges };
+    row.contact = { matching: matchingProjection(other.matching, deckDetails), direct: other.acceptChallenges };
     if (!own?.matching || own.browseAreaId !== other.browseAreaId) return row;
     const { blockVersion: version, peerVersion } = row;
     const sent = own.interests.some(item => item.listingId === other.listingId && item.revision === other.revision
@@ -212,7 +218,7 @@ class NearbyDiscovery {
     row.contact.choice = { revision: own.revision, choiceVersion: choiceToken(viewer, row.accountId, version, peerVersion, own.choiceVersion), state };
     return row;
   }
-  async browse(subject, target, input, limit, matching = true, friends) {
+  async browse(subject, target, input, limit, matching = true, friends, deckDetails = false) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
@@ -241,7 +247,7 @@ class NearbyDiscovery {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
           const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row =>
-            matching ? this.#browseCandidate(viewer, row, own, friends) : this.#candidate(viewer, row)));
+            matching ? this.#browseCandidate(viewer, row, own, friends, deckDetails) : this.#candidate(viewer, row)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }

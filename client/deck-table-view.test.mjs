@@ -1,0 +1,114 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mountDeckTable } from './deck-table-view.mjs';
+
+function mount() {
+  const doc = { createElement(tag) {
+    return { tag, ownerDocument: doc, children: [], textContent: '',
+      append(...nodes) { for (const child of nodes) { child.parent = this; this.children.push(child); } },
+      remove() { this.parent.children = this.parent.children.filter(node => node !== this); },
+      replaceChildren(...nodes) { this.children = []; this.textContent = ''; this.append(...nodes); },
+      setAttribute(name, value) { this[name] = value; },
+      addEventListener(name, fn) { this[name] = fn; }, focus() { doc.focus = this; } };
+  } };
+  const root = doc.createElement('section');
+  let exits = 0;
+  const tool = mountDeckTable({ root, onBack: () => { exits++; } });
+  const all = (node = root) => [node, ...node.children.flatMap(all)];
+  const get = (tag, text, index = 0) => {
+    const result = all().filter(node => node.tag === tag && node.textContent === text)[index];
+    assert.ok(result, 'Missing ' + tag + ' ' + text);
+    return result;
+  };
+  const click = text => get('button', text).click();
+  function select(label, value, index = 0) {
+    const field = get('label', label, index).children[0];
+    assert.ok(field.children.some(option => option.value === String(value)), 'Missing option ' + value);
+    field.value = String(value);
+    field.change();
+  }
+  function deck(pace, index = 0) {
+    select('Declared bracket', 3, index);
+    select('Usual win threat', pace, index);
+    select('Consistency', 'medium', index);
+  }
+  const text = () => all().map(el => el.textContent).join(' ');
+  return { tool, click, select, deck, get, text, all, doc, exits: () => exits };
+}
+
+test('four unknown seats compare every pair, and back clears a local session without closing the parent twice', () => {
+  const view = mount();
+  view.get('button', 'Seat 4');
+  view.click('Compare all seats');
+  view.get('h3', 'Table fit · Unrated');
+  assert.equal(view.all().filter(node => node.tag === 'summary').length, 6);
+  assert.match(view.text(), /No shared bracket/);
+  assert.equal(view.tool.back(), true);
+  assert.equal(view.exits(), 0);
+  view.click('Back to Community');
+  assert.equal(view.exits(), 1);
+  assert.equal(view.tool.back(), false);
+  assert.equal(view.all().length, 1);
+  view.tool.close();
+  assert.equal(view.exits(), 1);
+});
+
+test('a backup can improve a seat without changing the original, and reducing the table excludes hidden seats', () => {
+  const view = mount();
+  view.select('Players', 3);
+  view.click('Seat 1');
+  view.deck(7);
+  view.click('Next seat');
+  view.deck(8);
+  view.click('Next seat');
+  view.deck(11);
+  view.click('Add a backup');
+  view.deck(8, 1);
+  view.click('Compare all seats');
+  assert.match(view.text(), /Seat 3 could try the backup/);
+  assert.match(view.text(), /Table after that swap · Good fit/);
+  assert.match(view.text(), /Seat 1 turn 7, Seat 3 turn 11/);
+  assert.doesNotMatch(view.text(), /you turn|them turn/);
+  view.click('Review seats');
+  view.click('Seat 3');
+  assert.equal(view.get('label', 'Usual win threat').children[0].value, '11');
+  view.click('Remove backup');
+  view.click('Compare all seats');
+  assert.doesNotMatch(view.text(), /Optional swaps/);
+  view.click('Review seats');
+  view.select('Players', 2);
+  view.click('Compare all seats');
+  view.get('h3', 'Table fit · Good fit');
+  assert.doesNotMatch(view.text(), /Seat 3/);
+});
+
+test('optional limits distinguish warnings from exclusions, with no private power numbers on the results page', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(8);
+  const power = view.get('label', 'Optional power estimate (1–100)').children[0];
+  power.value = '101'; power.input();
+  assert.match(view.text(), /won’t count/);
+  power.value = '52'; power.input();
+  view.click('Next seat');
+  view.deck(8);
+  view.select('Earliest possible win threat', 3);
+  const stax = view.get('span', 'Stax').parent.children[0];
+  stax.checked = true;
+  stax.change();
+  assert.ok(view.all().every(node => !node.name && (node.tag !== 'button' || node.type === 'button')));
+  view.click('Compare all seats');
+  assert.match(view.text(), /Seat 2 could threaten a win on turn 3/);
+  assert.equal(view.get('summary', 'Seat 1 and Seat 2 · Talk first').parent.open, true);
+  assert.doesNotMatch(view.text(), /Outside preferences|52/);
+  view.click('Review seats');
+  view.click('Seat 1');
+  view.select('Earlier threats', 'avoid');
+  view.select('Stax', 'avoid');
+  view.click('Done');
+  view.click('Compare all seats');
+  assert.match(view.text(), /Outside preferences/);
+  assert.match(view.text(), /Seat 2 uses stax, which is on the avoid list/);
+  assert.match(view.text(), /earlier than allowed/);
+});

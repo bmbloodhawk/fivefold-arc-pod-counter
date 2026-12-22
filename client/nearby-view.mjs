@@ -1,7 +1,7 @@
 import { mountDeckMatch } from './deck-match.mjs?v=3';
-import { deckFit } from './deck-fit.mjs?v=1';
+import { compareDecks } from './deck-fit.mjs?v=2';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=9';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -19,6 +19,7 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const passed = new Set();
+  const deckRules = { range: 'close', early: 'warn', combos: 'allow', disruption: {} };
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -156,16 +157,45 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
     more.hidden = true;
     let deck, minimum = 0;
     const fitViews = [];
+    const excluded = node('p', '', 'nearby-help');
+    excluded.setAttribute('aria-live', 'polite');
+    function preference(label, target, key, choices) {
+      const field = node('label', label, 'select-field'), select = node('select');
+      select.setAttribute('aria-label', label);
+      for (const [value, text] of choices) {
+        const option = node('option', text);
+        option.value = value;
+        select.append(option);
+      }
+      select.value = target[key] ?? choices[0][0];
+      select.addEventListener('change', () => {
+        if (!current(view) || locked()) return;
+        target[key] = select.value;
+        rankCards();
+      });
+      field.append(select);
+      disclosure.append(field);
+    }
     // Preserve Nearby's time and deck preference order within each group.
     // Reorder loaded cards locally so a private list never becomes a search query.
     function rankCards() {
       const visible = fitViews.filter(item => item.card.parentNode === list);
+      excluded.textContent = '';
       if (!visible.length) return;
       for (const item of visible) item.rank = item.update();
+      const hidden = visible.filter(item => item.card.hidden).length;
+      if (hidden) excluded.textContent = hidden + ' outside your deck preferences. Adjust Match preferences to include more players.';
       visible.sort((a, b) => a.rank - b.rank);
       list.replaceChildren(...visible.map(item => item.card));
     }
     if (kind === 'player' && handle.interest) {
+      disclosure.append(node('p', 'Private for this visit. Missing details stay visible. Existing matches and pending interests stay accessible.', 'nearby-help'));
+      preference('Deck range', deckRules, 'range', [['close', 'Close fits first'], ['wide', 'Include likely power gaps']]);
+      preference('Before turn four', deckRules, 'early', [['warn', 'Warn me'], ['avoid', 'Avoid']]);
+      preference('Infinite combos', deckRules, 'combos', [['allow', 'Allow'], ['avoid-easy', 'Avoid combo-focused decks'], ['avoid-all', 'Avoid all infinites']]);
+      for (const [key, label] of [['chaos', 'Chaos'], ['control', 'Control'], ['stax', 'Stax'], ['resource-denial', 'Resource denial']]) {
+        preference(label, deckRules.disruption, key, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']]);
+      }
       const local = node('div'); disclosure.append(local);
       deck = mountDeckMatch({ doc, root: local, onMinimum(value) {
         minimum = value;
@@ -180,7 +210,7 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
       passed.clear(); undo.hidden = true; void load();
     });
     undo.hidden = kind !== 'player' || !passed.size;
-    content.append(disclosure, undo, list, more);
+    content.append(disclosure, undo, excluded, list, more);
     let refreshOnReturn = !!doc.hidden;
     view.resumeBrowse = () => {
       if (!refreshOnReturn || !current(view) || doc.hidden || childView) return;
@@ -228,8 +258,13 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
           if (type === 'player' && !row.matching) fitViews.push({ card, update: () => 2 });
           if (row.matching) {
             const summary = node('strong'), warning = node('p', '', 'nearby-help');
-            const fit = deckFit(profile.matching, row.matching);
+            const details = node('div');
             function updateFit() {
+              const fit = compareDecks(profile.matching, row.matching, deckRules);
+              const existing = matched || row.choice?.state === 'interested';
+              card.hidden = Boolean(handle.interest && !existing && !fit.eligible);
+              details.replaceChildren(...fit.reasons.map(reason => node('p', reason, 'nearby-help')));
+              if (!fit.eligible && existing) details.append(node('p', 'Outside your current deck preferences.', 'nearby-help'));
               const lower = row.matching.bracket && row.matching.bracket < minimum;
               const conflict = profile.matching?.bracket && profile.matching.bracket < minimum;
               const caution = lower || conflict;
@@ -241,8 +276,7 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
               return matched ? 0 : label === 'Good fit' ? 1 : label === 'Likely power gap' ? 3 : 2;
             }
             fitViews.push({ card, update: updateFit });
-            card.append(summary, warning);
-            for (const reason of fit.reasons) card.append(node('p', reason, 'nearby-help'));
+            card.append(summary, warning, details);
             if (!row.direct && !matched) card.append(node('p', 'Accepts requests from mutual matches only.'));
           }
           const actions = node('div', undefined, 'nearby-actions');
@@ -385,7 +419,7 @@ export function mountNearbyView({ root, handle, openSocial, createPlanReader, mo
           if (actions.children.length) card.append(actions);
           list.append(card);
         }
-        if (type === 'player' && profile.matching) rankCards();
+        if (type === 'player' && (profile.matching || handle.interest)) rankCards();
         else for (const item of fitViews) item.update();
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
         if (returning && restoreBlock) {

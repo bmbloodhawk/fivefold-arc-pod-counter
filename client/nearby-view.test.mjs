@@ -834,3 +834,84 @@ test('Public Pod reports select the exact post and close on withdrawal', async (
   assert.equal(selected, null);
   view.close();
 });
+
+test('extra deck estimates need separate consent, coherent turns and a current preview, and can be removed independently', async () => {
+  const root = createRoot(), saved = [];
+  const matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
+    displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [], matching };
+  const view = mountNearbyPublication({ root, handle: {
+    opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+    profile: async () => ({ profile }),
+    saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: saved.length + 1, matching: body.matching } }; },
+  } });
+  await view.ready;
+  const checkbox = text => root.querySelectorAll('label').find(el => el.children.some(child => child.textContent === text))?.children[0];
+  const details = () => checkbox('Share extra deck details on my listing');
+  const check = (input, value) => { input.checked = value; input.change(); };
+  const button = text => root.querySelectorAll('button').find(el => el.textContent === text);
+  const paragraphs = () => root.querySelectorAll('p').map(el => el.textContent).join(' ');
+  const preview = () => root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  assert.equal(details().checked, false);
+  assert.equal(checkbox('Chaos'), undefined);
+  check(details(), true);
+  const [, , , earliest, combo] = root.querySelectorAll('select');
+  assert.equal(earliest.value, '0');
+  assert.equal(combo.value, 'unknown');
+  earliest.value = '9'; earliest.change();
+  preview();
+  assert.match(paragraphs(), /cannot be later/);
+  assert.equal(button('Publish listing'), undefined);
+  earliest.value = '3'; earliest.change();
+  combo.value = 'supported'; combo.change();
+  check(checkbox('Control'), true); check(checkbox('Resource denial'), true);
+  preview();
+  assert.match(paragraphs(), /turn 3.*Built to find it.*Control, Resource denial/);
+  assert.deepEqual(saved, []);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { ...matching, earliest: 3, combo: 'supported', disruption: ['control', 'resource-denial'] });
+  assert.equal(details().checked, true);
+  preview();
+  const stale = button('Publish listing');
+  button('Back to edit').click();
+  check(details(), false);
+  stale.click();
+  assert.equal(saved.length, 1);
+  preview();
+  assert.doesNotMatch(paragraphs(), /Earliest win threat|Infinite combo|Resource denial/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1].matching, matching);
+  assert.equal(details().checked, false);
+  view.close();
+});
+
+test('private deck preferences hide known conflicts without losing matches or disclosing choices', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = [{ pace: 5 }, { earliest: 3 }, { disruption: ['stax'] }, { combo: 'supported' }, { pace: 4 }, {}]
+    .map((extra, i) => ({ matching: { ...matching, ...extra }, reasons: [], introduction: '', displayName: 'Player ' + i,
+      listingId: 'nl_' + i, choice: { state: i === 4 ? 'matched' : 'available' } }));
+  let reads = 0;
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { reads++; return { players }; }
+  } });
+  await view.ready;
+  const visible = () => root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId).sort();
+  const select = (name, value) => {
+    const el = root.querySelectorAll('select').find(node => node.getAttribute('aria-label') === name);
+    el.value = value;
+    el.dispatchEvent({ type: 'change' });
+  };
+  assert.deepEqual(visible(), ['nl_1', 'nl_2', 'nl_3', 'nl_4', 'nl_5']);
+  select('Before turn four', 'avoid');
+  select('Stax', 'avoid');
+  select('Infinite combos', 'avoid-easy');
+  assert.deepEqual(visible(), ['nl_4', 'nl_5']);
+  select('Deck range', 'wide');
+  assert.deepEqual(visible(), ['nl_0', 'nl_4', 'nl_5']);
+  assert.equal(reads, 1);
+  view.close();
+});

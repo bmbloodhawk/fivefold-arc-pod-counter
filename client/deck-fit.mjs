@@ -1,30 +1,162 @@
-// Both pilots supply these estimates. Card lists and private deck data do not enter this comparison.
-export function deckFit(mine, theirs) {
-  let gap = false, discuss = false, comparable = 0;
+const known = (value, max) => Number.isInteger(value) && value >= 1 && value <= max;
+const levels = ['low', 'medium', 'high'];
+const categories = ['chaos', 'control', 'stax', 'resource-denial'];
+const gaps = ['Good fit', 'Talk first', 'Unrated', 'Likely power gap'];
+const byRank = (a, b) => {
+  for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return a.rank[i] - b.rank[i];
+  return 0;
+};
+
+// Local comparison of pilot estimates only. The cutoffs order suggestions,
+// not win probabilities. No list, line, private score or identifier is copied.
+function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
+  let gap = false, discuss = false, excluded = false, comparable = 0;
+  let distance = 0, welcomed = 0;
   const reasons = [];
+  function caution(text, avoid = false) {
+    discuss = true;
+    excluded ||= avoid;
+    reasons.push(text);
+  }
   function compare(field, max, title, unit = '') {
     const values = [mine?.[field], theirs?.[field]];
-    if (!values.every(value => Number.isInteger(value) && value >= 1 && value <= max)) return;
+    if (!values.every(value => known(value, max))) return;
     comparable++;
     const difference = Math.abs(values[0] - values[1]);
     gap ||= difference >= (field === 'bracket' ? 2 : 3);
     discuss ||= difference >= (field === 'bracket' ? 1 : 2);
+    distance += difference * (field === 'bracket' ? 2 : 1);
     reasons.push(title + ' • you ' + unit + values[0] + ', them ' + unit + values[1]);
   }
   compare('bracket', 5, 'Declared bracket');
   compare('pace', 20, 'Estimated win threat', 'turn ');
-  const levels = ['low', 'medium', 'high'];
   const a = mine?.consistency, b = theirs?.consistency;
-  const known = levels.includes(a) && levels.includes(b);
-  if (known) {
+  const consistent = levels.includes(a) && levels.includes(b);
+  if (consistent) {
     discuss ||= a !== b;
+    distance += Math.abs(levels.indexOf(a) - levels.indexOf(b));
     reasons.push('Self-reported consistency • you ' + a + ', them ' + b);
   }
-  if (!comparable) {
-    reasons.push('No shared bracket or win timing estimates. Ask how each deck usually wins.');
-    return { label: 'Unrated', reasons };
+  // A rare fast line is a warning, never a replacement for typical timing.
+  function check(deck, rules, name) {
+    const earliest = known(deck?.earliest, 20) ? deck.earliest : null;
+    const threshold = known(rules.earliest, 20) ? rules.earliest : 4;
+    const turn = known(deck?.pace, 20) ? Math.min(earliest ?? deck.pace, deck.pace) : earliest;
+    if (turn && turn < threshold) {
+      const avoid = rules.early === 'avoid';
+      caution(name + ' could threaten a win on turn ' + turn + (avoid ? ', earlier than allowed.' : '. Check before playing.'), avoid);
+    } else if (earliest) reasons.push(name + ' could threaten a win as early as turn ' + earliest + '.');
+    if (!earliest && (rules.early === 'avoid' || rules.earliest !== undefined || deck?.earliest !== undefined)) {
+      caution(name + ' has no reliable earliest threat estimate.');
+    }
+
+    const tags = deck?.disruption;
+    for (const type of categories) {
+      const choice = rules.disruption?.[type];
+      if (!Array.isArray(tags) || !tags.includes(type)) continue;
+      const label = type.replace('-', ' ');
+      if (choice === 'avoid') caution(name + ' uses ' + label + ', which is on the avoid list.', true);
+      else {
+        reasons.push(name + ' uses ' + label + '.');
+        if (choice === 'enjoy') welcomed++;
+      }
+    }
+    if (!Array.isArray(tags) && categories.some(type => rules.disruption?.[type] === 'avoid')) {
+      caution(name + ' has no disruption details. Check the avoid list together.');
+    }
+    const combo = deck?.combo;
+    if (combo === 'supported' || combo === 'incidental') {
+      const avoid = rules.combos === 'avoid-all' || rules.combos === 'avoid-easy' && combo === 'supported';
+      const line = combo === 'supported' ? ' is built around an infinite combo' : ' has an incidental infinite combo';
+      if (avoid) caution(name + line + ' outside the selected preferences.', true);
+      else reasons.push(name + line + '.');
+    } else if (combo !== 'none' && (combo !== undefined || ['avoid-all', 'avoid-easy'].includes(rules.combos))) {
+      caution(name + ' has incomplete combo information. Ask about infinite combos.');
+    }
   }
-  if (comparable < 2 || !known) reasons.push('Some pilot estimates are missing. Check expectations before playing.');
-  const label = gap ? 'Likely power gap' : discuss || comparable < 2 || !known ? 'Talk first' : 'Good fit';
+  const power = known(mine?.power, 100) && known(theirs?.power, 100);
+  if (power) {
+    const difference = Math.abs(mine.power - theirs.power);
+    gap ||= difference >= 20;
+    discuss ||= difference >= 10;
+    distance += Math.floor(difference / 5);
+    reasons.push(difference >= 20 ? 'Estimated power differs substantially.' :
+      difference >= 10 ? 'Discuss the difference in estimated power.' : 'Estimated power is similar.');
+  } else if (mine?.power !== undefined || theirs?.power !== undefined) caution('Power estimates are incomplete.');
+
+  if (!legacy) {
+    check(theirs, prefs, 'Their deck');
+    check(mine, theirPrefs ?? {}, 'Your deck');
+    if (prefs.similarSkill === true || theirPrefs?.similarSkill === true) {
+      if (!known(mine?.skill, 5) || !known(theirs?.skill, 5)) caution('Player skill is unknown. New players remain eligible.');
+      else if (Math.abs(mine.skill - theirs.skill) > 1) caution('Player skill is outside the requested range.', true);
+    }
+  }
+  if (!comparable && !power) reasons.push('No shared bracket or win timing estimates. Ask how each deck usually wins.');
+  else if (comparable < 2 || !consistent) caution('Some pilot estimates are missing. Check expectations before playing.');
+  const label = gap ? 'Likely power gap' : !comparable && !power ? 'Unrated' : discuss ? 'Talk first' : 'Good fit';
+  const widened = prefs.range === 'wide' && (theirPrefs === undefined || theirPrefs.range === 'wide');
+  const eligible = !excluded && (!gap || widened);
+  return { fit: { label, reasons, eligible }, rank: [Number(!eligible), gaps.indexOf(label), 2 - comparable, distance, -welcomed] };
+}
+
+// Keep the original three-field Nearby projection and wording intact.
+export function deckFit(mine, theirs, prefs) {
+  const legacy = prefs === undefined && [mine, theirs].every(deck =>
+    deck?.earliest === undefined && deck?.combo === undefined && deck?.disruption === undefined);
+  const { label, reasons } = assess(mine, theirs, prefs, undefined, legacy).fit;
   return { label, reasons };
+}
+
+export function compareDecks(mine, theirs, prefs, theirPrefs) {
+  return assess(mine, theirs, prefs, theirPrefs).fit;
+}
+
+// Call once per player using only their consented, currently selected decks.
+// [] means none eligible. [{}] explicitly represents a player without a list.
+export function rankDeckPairs(myDecks, theirDecks, prefs, theirPrefs) {
+  const pairs = [];
+  myDecks.forEach((left, mine) => theirDecks.forEach((right, theirs) => {
+    const { fit, rank } = assess(left, right, prefs, theirPrefs);
+    if (fit.eligible) pairs.push({ mine, theirs, label: fit.label, reasons: fit.reasons, rank });
+  }));
+  return pairs.sort(byRank).map(({ rank, ...pair }) => pair);
+}
+
+function evaluate(seats) {
+  const pairs = [];
+  seats.forEach((left, a) => {
+    for (let b = a + 1; b < seats.length; b++) {
+      const right = seats[b];
+      const { fit } = assess(left.deck, right.deck, left.preferences, right.preferences ?? {});
+      pairs.push({ a, b, ...fit });
+    }
+  });
+  // A single incompatible seat cannot disappear into a table average.
+  const count = label => pairs.filter(pair => pair.label === label).length;
+  const blocked = pairs.filter(pair => !pair.eligible).length;
+  const rank = [blocked, count('Likely power gap'), count('Unrated'), count('Talk first')];
+  const label = !pairs.length ? 'Unrated' : rank[1] ? 'Likely power gap' : blocked ? 'Talk first'
+    : rank[2] ? 'Unrated' : rank[3] ? 'Talk first' : 'Good fit';
+  return { rank, pairs, label, eligible: !blocked };
+}
+
+export function tableFit(seats) {
+  const current = evaluate(seats);
+  const suggestions = [];
+  seats.forEach((row, seat) => {
+    let best = current, choice;
+    row.alternatives?.forEach((deck, alternative) => {
+      const next = evaluate(seats.map((entry, i) => i === seat ? { ...entry, deck } : entry));
+      // Never cure a mismatch by substituting an unrated deck or creating
+      // a new conflict with a previously compatible seat.
+      if (next.pairs.some((pair, i) => !pair.eligible && current.pairs[i].eligible
+        || pair.label === 'Unrated' && current.pairs[i].label !== 'Unrated')) return;
+      if (byRank(next, best) >= 0) return;
+      best = next;
+      choice = { seat, alternative, label: next.label };
+    });
+    if (choice) suggestions.push(choice);
+  });
+  return { label: current.label, eligible: current.eligible, pairs: current.pairs, suggestions };
 }

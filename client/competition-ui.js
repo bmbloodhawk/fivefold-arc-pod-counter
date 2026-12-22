@@ -263,7 +263,7 @@ export function createCompetitionHub(adapter) {
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
   function socialScreen(mode) {
     if (!socialEnabled) return;
-    const label = mode === 'following' ? 'Following' : mode === 'friends' ? 'Friends' : 'New post';
+    const label = mode === 'table' ? 'Compare decks' : mode === 'following' ? 'Following' : mode === 'friends' ? 'Friends' : 'New post';
     draw(label, '<div id="socialSurface"></div>', communityScreen);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -275,7 +275,7 @@ export function createCompetitionHub(adapter) {
       handleBack: () => current() && mounted?.back() === true };
     conversation = owner;
     const returnToFeed = () => { if (current()) void run(communityScreen); };
-    mounted = adapter.mountCommunitySocial({ root, mode, handle: adapter.openCommunitySocial(),
+    mounted = mode === 'table' ? adapter.mountDeckTable({ root, onBack: returnToFeed }) : adapter.mountCommunitySocial({ root, mode, handle: adapter.openCommunitySocial(),
       isCurrent: current, onBack: returnToFeed, onChange: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } });
   }
@@ -288,6 +288,7 @@ export function createCompetitionHub(adapter) {
     let social, changingPost = false, retiredDuringChange = false;
     const nav = `<nav class="community-tabs" aria-label="Community">
       ${button('feedRefresh', 'Feed', true)}
+      ${withSocial && adapter.mountDeckTable ? button('feedTable', 'Compare decks') : ''}
       ${available('nearbyButton') ? button('feedPlayers', 'Find players') : ''}
       ${button('feedPods', 'Pods')}
       ${withSocial ? button('feedFriends', 'Friends') + button('feedFollowing', 'Manage follows') : ''}
@@ -311,6 +312,7 @@ export function createCompetitionHub(adapter) {
     const shell = html => {
       redrawing = true;
       try { draw('Community', nav + html); } finally { redrawing = false; }
+      bind('#feedTable', () => socialScreen('table'));
       bind('#feedCompose', () => socialScreen('compose'));
       bind('#feedFollowing', () => socialScreen('following'));
       bind('#feedFriends', () => socialScreen('friends'));
