@@ -4,7 +4,8 @@ import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-histor
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { communitySocialRoute, createCommunitySocial } from '../src/community-social-http.js';
 
-const eligible = { messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
+const eligible = { inbox: 'messages', 'message-requests': 'messages', 'message-permissions': 'messages',
+  messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
   'planned-decks': 'plannedDecks', 'deck-list': 'deckLists', 'message-review': 'messageReports',
   thread: 'discussion', mentions: 'discussion', review: 'moderation', read: 'posts' };
 function route(operation, body, service, account = 'acct_reader') {
@@ -65,7 +66,7 @@ test('only selected successful streams register rechecks, preserving lookup and 
 test('writes, excluded streams, failed reads and missing watchers cannot install a callback', async () => {
   for (const [operation, key] of Object.entries({ send: 'messages', receive: 'messages', 'message-reviewed': 'messageReports',
     'set-deck-list': 'deckLists', 'planned-deck': 'plannedDecks', 'share-deck': 'deckShares', decide: 'moderation',
-    discuss: 'discussion', 'set-mentions': 'discussion', inbox: 'messages', 'deck-versions': 'deckLists',
+    discuss: 'discussion', 'set-mentions': 'discussion', 'deck-versions': 'deckLists',
     list: 'friends', following: 'follows' })) {
     const f = route(operation, {}, { discovery: cohort(), [key]: {
       async [operation]() { return { accountId: 'acct_reader', data: {} }; },
@@ -334,4 +335,27 @@ test('a mention page without links never polls for new replies', async () => {
     assert.equal((await f.open()).status, 200);
     assert.equal(f.state.checks.length, 0);
   }
+});
+
+test('empty consent pages skip polling while a settings-only inbox rechecks the receive policy', async () => {
+  for (const [operation, field] of [['message-requests', 'requests'], ['message-permissions', 'permissions']]) {
+    const f = route(operation, {}, { discovery: cohort(), messages: {
+      async [operation]() { return { accountId: 'acct_reader', data: { [field]: [] } }; },
+    } });
+    assert.equal((await f.open()).status, 200);
+    assert.equal(f.state.checks.length, 0);
+  }
+  let receive = 'matches';
+  const f = route('inbox', { settingsOnly: true }, { discovery: cohort(), messages: {
+    async inbox(subject, target, body, watch, options) {
+      assert.deepEqual(body, { settingsOnly: true });
+      if (options.captureContributors) options.captureContributors([]);
+      else assert.deepEqual(options.contributors, []);
+      return { accountId: target, data: { conversations: [], receive, revision: 1 } };
+    },
+  } });
+  assert.equal((await f.open()).status, 200);
+  assert.equal(await f.state.checks[0](), true);
+  receive = 'off';
+  assert.equal(await f.state.checks[0](), false);
 });

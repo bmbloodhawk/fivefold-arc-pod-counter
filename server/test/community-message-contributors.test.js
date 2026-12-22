@@ -1,0 +1,136 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { createCommunitySocial } from '../src/community-social-http.js';
+
+async function fixture() {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const paths = [], read = store.read.bind(store);
+  store.read = path => { paths.push(path); return read(path); };
+  const ids = {};
+  for (const name of ['owner', 'first', 'later']) ids[name] = await accountHistory.ensureAccount(name);
+  const manifest = { areas: ['fixture-salem'], accounts: Object.entries(ids).map(([providerSubject, accountId]) => ({ providerSubject, accountId })) };
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest });
+  const competitions = new Competitions({ store });
+  let time = 100;
+  const { messages, friends, posts } = createCommunitySocial(discovery, () => ++time, competitions);
+  const ref = (a, b) => friends.friendId(ids[a], ids[b]);
+  const call = async (name, operation, body, watch, options) => (await messages[operation](name, ids[name], body, watch, options)).data;
+  async function capture(operation, input = {}) {
+    let peers, observers = 0;
+    const watch = () => { observers++; };
+    const data = await call('owner', operation, input, watch, { captureContributors: value => { peers = value; } });
+    assert.ok(observers > 0);
+    assert.ok(Object.isFrozen(peers));
+    async function recheck() {
+      paths.length = 0;
+      const result = await call('owner', operation, input, () => assert.fail('unexpected live watcher'), { contributors: peers });
+      return { result, reads: paths.slice() };
+    }
+    return { data, peers, recheck };
+  }
+  const { postId } = (await posts.publish('owner', ids.owner, { createRequestId: 'test_post', text: 'Hello', audience: 'public' })).data.post;
+  const invite = name => call(name, 'message-permission', { friendId: ref(name, 'owner'), postId, action: 'invite', requestId: 'invite_' + name });
+  const accept = name => call('owner', 'message-permission', { friendId: ref('owner', name), revision: 1, action: 'accept', requestId: 'accept_' + name });
+  async function send(name) {
+    const { friendId, sendToken } = await call(name, 'messages', { friendId: ref(name, 'owner') });
+    await call(name, 'send', { friendId, sendToken, requestId: 'message_' + name, text: 'Private' });
+  }
+  return { ids, competitions, capture, call, invite, accept, send, ref, paths };
+}
+
+// Compare the actual keys as well as counts. A new active peer must not add
+// pair, authority, membership, post or transcript lookups to an old stream.
+async function verifyBound(t, f, operation, field, addPeer) {
+  const snapshot = await f.capture(operation);
+  assert.deepEqual(snapshot.peers, [f.ids.first]);
+  assert.equal(snapshot.data[field].length, 1);
+  const first = await snapshot.recheck();
+  assert.deepEqual(first.result, snapshot.data);
+  await addPeer();
+  const next = await snapshot.recheck();
+  assert.deepEqual(next, first);
+  f.paths.length = 0;
+  const full = await f.call('owner', operation, {});
+  assert.equal(full[field].length, 2);
+  assert.ok(f.paths.length > first.reads.length);
+  t.diagnostic(operation + ' reads, one visible peer vs two on fresh open: ' + first.reads.length + ' / ' + f.paths.length);
+  return snapshot;
+}
+
+test('message permissions recheck the captured proof, excluding subsequent invitations', async t => {
+  const f = await fixture();
+  await f.invite('first');
+  const snapshot = await verifyBound(t, f, 'message-permissions', 'permissions', () => f.invite('later'));
+  await f.accept('first');
+  const accepted = await snapshot.recheck();
+  assert.equal(accepted.result.permissions[0].status, 'accepted');
+  t.diagnostic('Accepted permission reads: ' + accepted.reads.length);
+  await f.call('first', 'receive', { receive: 'off', revision: 0 });
+  assert.deepEqual((await snapshot.recheck()).result.permissions, []);
+  assert.deepEqual((await f.capture('message-permissions')).peers, [f.ids.later]);
+});
+
+test('Pod requests recheck the exact membership and remove the old alias after departure', async t => {
+  const f = await fixture(), { ids, competitions } = f;
+  const pod = await competitions.createPod(ids.owner, { name: 'Friday', displayName: 'Owner' });
+  async function join(name) {
+    const invite = await competitions.invite(ids.owner, 'pod', pod.id);
+    return competitions.joinPod(ids[name], invite.token, { displayName: name });
+  }
+  const first = await join('first'), later = await join('later');
+  const request = memberId => f.call('owner', 'message-request', {
+    action: 'request', podId: pod.id, memberId, version: later.version, requestId: 'request_' + memberId });
+  await request(first.me);
+  const snapshot = await verifyBound(t, f, 'message-requests', 'requests', () => request(later.me));
+  await competitions.podMemberAction(ids.first, pod.id, { action: 'leave' });
+  assert.deepEqual((await snapshot.recheck()).result.requests, []);
+  assert.deepEqual((await f.capture('message-requests')).peers, [ids.later]);
+});
+
+test('inbox rechecks only conversations with history and keeps current receive settings', async t => {
+  const f = await fixture();
+  await f.invite('first'); await f.accept('first'); await f.send('first');
+  const snapshot = await verifyBound(t, f, 'inbox', 'conversations', async () => {
+    await f.invite('later'); await f.accept('later'); await f.send('later');
+  });
+  await f.call('owner', 'receive', { receive: 'friends', revision: 0 });
+  const { result } = await snapshot.recheck();
+  assert.deepEqual(result, { ...snapshot.data, receive: 'friends', revision: 1 });
+});
+
+test('settings-only and empty inbox scopes keep the viewer revision without looking up a single peer', async t => {
+  const f = await fixture();
+  const empty = await f.capture('inbox');
+  assert.deepEqual(empty.peers, []);
+  const baseline = await empty.recheck();
+  await f.invite('first'); await f.accept('first'); await f.send('first');
+  f.paths.length = 0;
+  const settings = await f.capture('inbox', { settingsOnly: true });
+  assert.deepEqual(settings.peers, []);
+  assert.deepEqual(settings.data, baseline.result);
+  assert.deepEqual(f.paths, baseline.reads);
+  assert.deepEqual(await settings.recheck(), baseline);
+  t.diagnostic('Settings-only inbox reads: ' + baseline.reads.length);
+  await f.call('owner', 'receive', { receive: 'off', revision: 0 });
+  for (const snapshot of [empty, settings]) {
+    const { result, reads } = await snapshot.recheck();
+    assert.deepEqual(result, { receive: 'off', revision: 1, conversations: [] });
+    assert.deepEqual(reads, baseline.reads);
+  }
+  for (const bad of [{ settingsOnly: false }, { settingsOnly: 1 }, { settingsOnly: true, peers: [] }]) {
+    await assert.rejects(f.call('owner', 'inbox', bad), { status: 400 });
+  }
+});
+
+test('peer scope is server-only and rejects invalid, repeated or retired peers', async () => {
+  const f = await fixture();
+  for (const operation of ['inbox', 'message-requests', 'message-permissions']) {
+    await assert.rejects(f.call('owner', operation, { contributors: [] }), { status: 400 });
+    for (const contributors of [[f.ids.owner], ['acct_outside'], [f.ids.first, f.ids.first], null]) {
+      await assert.rejects(f.call('owner', operation, {}, undefined, { contributors }), { status: 409 });
+    }
+  }
+});

@@ -90,9 +90,26 @@ export class CommunityPersonalMessages {
       related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match || pod || permission)) };
   }
 
-  async ['message-permissions'](subject, target, body, watchAccess) {
+  // Recheck only peers represented in the original snapshot. These IDs are
+  // server-side scope, never request data. Keep temporary guards in #run
+  // without attaching more live subscriptions to the existing stream.
+  async #list(subject, target, watchAccess, { captureContributors, contributors } = {}, operation) {
+    const accounts = this.discovery.manifest.accounts;
+    if (contributors !== undefined && (!Array.isArray(contributors) || contributors.length >= accounts.size
+      || new Set(contributors).size !== contributors.length)) throw conflict();
+    const peers = contributors === undefined ? accounts : [...contributors];
+    return this.#run(subject, target, contributors === undefined ? watchAccess : undefined, async scope => {
+      if (contributors !== undefined && peers.some(peer => peer === scope.viewer || !accounts.has(peer))) throw conflict();
+      const visible = captureContributors ? [] : undefined;
+      const data = await operation(scope, peers, visible);
+      captureContributors?.(Object.freeze(visible));
+      return data;
+    });
+  }
+
+  async ['message-permissions'](subject, target, body, watchAccess, options) {
     if (!exact(body, [])) throw invalid();
-    return this.#run(subject, target, watchAccess, scope => this.permissions.list(scope));
+    return this.#list(subject, target, watchAccess, options, (scope, peers, visible) => this.permissions.list(scope, peers, visible));
   }
 
   async ['message-permission'](subject, target, body) {
@@ -103,9 +120,9 @@ export class CommunityPersonalMessages {
     });
   }
 
-  async ['message-requests'](subject, target, body, watchAccess) {
+  async ['message-requests'](subject, target, body, watchAccess, options) {
     if (!exact(body, [])) throw invalid();
-    return this.#run(subject, target, watchAccess, scope => this.requests.list(scope));
+    return this.#list(subject, target, watchAccess, options, (scope, peers, visible) => this.requests.list(scope, peers, visible));
   }
 
   async ['message-request'](subject, target, body) {
@@ -120,18 +137,20 @@ export class CommunityPersonalMessages {
     return { accountId, data: { saved: true } };
   }
 
-  async inbox(subject, target, body, watchAccess) {
-    if (!exact(body, [])) throw invalid();
-    return this.#run(subject, target, watchAccess, async scope => {
+  async inbox(subject, target, body, watchAccess, options) {
+    const settingsOnly = exact(body, ['settingsOnly']) && body.settingsOnly === true;
+    if (!settingsOnly && !exact(body, [])) throw invalid();
+    return this.#list(subject, target, watchAccess, options, async (scope, peers, visible) => {
       const { viewer, watch } = scope;
       const index = await this.repository.read(viewer, watch);
       const conversations = [];
-      for (const peer of this.discovery.manifest.accounts) {
+      for (const peer of settingsOnly ? [] : peers) {
         if (peer === viewer || !index?.peers?.[actorKey(peer)]) continue;
         const history = await this.repository.history(viewer, peer, watch);
         if (!history.length) continue;
         if (!await this.repository.retained(viewer, peer)) throw conflict();
         const { friendId, displayName } = await this.#access(scope, peer);
+        visible?.push(peer);
         conversations.push({ friendId, displayName, updatedAt: history.at(-1).createdAt });
       }
       conversations.sort((a, b) => b.updatedAt - a.updatedAt || a.friendId.localeCompare(b.friendId));

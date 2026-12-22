@@ -22,7 +22,8 @@ function fixture(t) {
       if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
       const operation = url.split('/').at(-1);
       calls.push({ operation, body: JSON.parse(options.body), signal: options.signal });
-      const result = replies[operation];
+      const result = operation === 'inbox' && calls.at(-1).body.settingsOnly
+        ? replies.settings ?? { ...replies.inbox, conversations: [] } : replies[operation];
       if (!result) throw new Error('Lost acknowledgement');
       if (result instanceof Response) return result;
       const payload = { targetAccountId: lease.targetAccountId, data: result };
@@ -442,6 +443,7 @@ const contact = { friendId, displayName, podName: 'Local games', revision: 1, st
 
 test('Pod contact request requires an active selection, sends only the versioned reference, returns to Pod via inbox', async t => {
   const { root, calls, replies, state, view } = await screen(t, undefined, undefined, podContacts);
+  assert.deepEqual(calls.filter(c => c.operation === 'inbox').map(c => c.body), [{ settingsOnly: true }]);
   const send = root.button('Send message request');
   assert.ok(send.disabled);
   assert.ok(!root.find('textarea'));
@@ -588,6 +590,7 @@ test('message permissions pin post and player, require active streams, and rejec
 
 test('public post invitation sends nothing automatically, accepts no free text, retries the frozen reference and blocks repeat invites', async t => {
   const { root, replies, calls, view } = await screen(t, post);
+  assert.deepEqual(calls.filter(c => c.operation === 'inbox').map(c => c.body), [{ settingsOnly: true }]);
   assert.ok(!root.find('textarea'));
   assert.match(root.text(), /Player aaaaaaaa/);
   assert.doesNotMatch(root.text(), /Kim|Friday|personal_post_/);
@@ -647,4 +650,13 @@ test('message permission confirmations retire on access loss and restrictive set
   assert.doesNotMatch(root.text(), /aaaaaaaa/);
   stale.fire();
   assert.ok(!calls.some(c => c.operation === 'message-permission'));
+});
+
+test('receive settings reject conversation metadata and leave the full inbox separate', async t => {
+  const { handle, watch, calls, replies } = fixture(t);
+  replies.settings = replies.inbox;
+  await assert.rejects(handle.receiveSettings(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  assert.deepEqual(calls[0].body, { settingsOnly: true });
+  assert.deepEqual(await handle.inbox(watch), replies.inbox);
+  assert.deepEqual(calls[1].body, {});
 });

@@ -72,18 +72,19 @@ export class PodMessageRequests {
     if (confirmed?.revision !== row.revision) throw conflict();
     return { displayName: current.displayName, consent: ['pod', row.token, row.revision] };
   }
-  async list(scope) {
+  async list(scope, peers = this.discovery.manifest.accounts, visible) {
     const { viewer, watch } = scope, owner = actorKey(viewer);
     watch([requestListKey(owner)]);
     const index = await this.repository.read(viewer);
     const requests = [];
-    for (const peer of this.discovery.manifest.accounts) {
+    for (const peer of peers) {
       if (peer === viewer || !index?.peers?.[actorKey(peer)]) continue;
       const row = await this.repository.request(owner, actorKey(peer));
       if (!['pending', 'accepted'].includes(row?.state)) continue;
       const member = await this.#current(scope, peer, row);
       if (!member) continue;
       member.observe();
+      visible?.push(peer);
       requests.push({ friendId: friendId(viewer, peer), displayName: member.displayName, podName: member.podName,
         status: status(row, owner), revision: row.revision });
     }

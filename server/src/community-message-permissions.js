@@ -177,17 +177,18 @@ export class MessagePermissions {
     scope.watchAccess?.(this.store, [key]);
     return ['explicit-permission', row.revision, row.proof];
   }
-  async list(scope) {
+  async list(scope, peers = this.discovery.manifest.accounts, visible) {
     const { viewer, watch } = scope, a = actorKey(viewer);
     const index = await this.records.index(viewer, watch);
     const permissions = [];
-    for (const peer of this.discovery.manifest.accounts) {
+    for (const peer of peers) {
       const b = actorKey(peer);
       if (peer === viewer || !index?.peers?.[b]) continue;
       const row = await this.records.read(a, b);
       const proof = await this.#current(scope, peer, row);
       if (!proof) continue;
       proof.observe();
+      visible?.push(peer);
       permissions.push({ friendId: friendId(viewer, peer), revision: row.revision,
         status: row.action === 'accept' ? 'accepted' : row.actor === a ? 'outgoing' : 'incoming' });
     }

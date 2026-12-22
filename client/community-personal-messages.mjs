@@ -117,6 +117,8 @@ export function createPersonalMessagesRequest(options) {
     }, true);
     return { ...handle,
       inbox: watch => snapshot('inbox', {}, watch, inboxValid),
+      receiveSettings: watch => snapshot('inbox', { settingsOnly: true }, watch,
+        data => inboxValid(data) && data.conversations.length === 0),
       messages(body, watch) {
         if (!sourceValid(body)) throw failure('INPUT');
         const { friendId } = body;
@@ -321,10 +323,10 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       else if (page === 'permissions' || page === 'invite') {
         result = await handle.messagePermissions(options);
         if (page === 'invite' && watch === controller && current()) {
-          const { receive } = await handle.inbox(options);
+          const { receive } = await handle.receiveSettings(options);
           result = { ...result, receive };
         }
-      } else result = await handle.inbox(options);
+      } else result = page === 'picker' ? await handle.receiveSettings(options) : await handle.inbox(options);
       if (watch !== controller) return;
       if (!current()) return unavailable();
       status.textContent = notice;

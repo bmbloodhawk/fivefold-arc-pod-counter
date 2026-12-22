@@ -11,7 +11,7 @@ import { friendId } from '../src/community-friendship-store.js';
 const interval = 75, social = '/api/community/social/', nearby = '/api/community/nearby/';
 const areaId = 'fixture-salem', preferences = { availability: [], deckExpectations: [] };
 
-async function fixture(t) {
+async function fixture(t, { matched = true } = {}) {
   // Only storage is shared. Local watchers and invalidation keys are isolated
   // by store object, just as they are on distinct application instances.
   const shared = new Map();
@@ -89,7 +89,7 @@ async function fixture(t) {
     ...preferences, areaId, displayName: name, introduction: '', acceptChallenges: true,
     discoverable: true, expectedRevision: 0, matching: { bracket: 3, pace: 7, consistency: 'medium' },
   }, 'PUT', headers);
-  for (const name of Object.keys(ids)) {
+  if (matched) for (const name of Object.keys(ids)) {
     const { data } = await writer.json(name, nearby + 'browse', { areaId, preferences }, 'POST', headers);
     const [{ listingId, publicationRevision, choice: { revision, choiceVersion } }] = data.players;
     await writer.json(name, nearby + 'interest', { revision, choiceVersion, interested: true,
@@ -276,4 +276,60 @@ test('cross-instance personal mentions lose links on remote opt-out without disc
   const after = await observer.snapshot('alice', 'mentions', {});
   assert.deepEqual(after.data.mentions, []);
   await after.cancel();
+});
+
+test('cross-instance Pod message requests close when the recipient leaves the shared Pod', async t => {
+  const { writer, observer } = await fixture(t, { matched: false });
+  const { competitions, ids } = writer;
+  const pod = await competitions.createPod(ids.alice, { name: 'Invitation table', displayName: 'Organizer' });
+  const invite = await competitions.invite(ids.alice, 'pod', pod.id);
+  const joined = await competitions.joinPod(ids.bob, invite.token, { displayName: 'Member' });
+  await writer.json('alice', social + 'message-request', { action: 'request', podId: pod.id, memberId: joined.me,
+    version: joined.version, requestId: 'request_member' });
+  const stream = await observer.snapshot('bob', 'message-requests', {});
+  assert.deepEqual(stream.data.requests.map(row => [row.status, row.podName, row.displayName]),
+    [['incoming', 'Invitation table', 'Organizer']]);
+  await unchangedRecheck(observer, 'competitions/pods/' + pod.id + '.json');
+  await competitions.podMemberAction(ids.bob, pod.id, { action: 'leave' });
+  await stream.expectClosed();
+  const current = await observer.snapshot('bob', 'message-requests', {});
+  assert.deepEqual(current.data.requests, []);
+  await current.cancel();
+});
+
+test('cross-instance public message permissions close on withdrawal of the pending invitation source', async t => {
+  const { writer, observer, bob } = await fixture(t, { matched: false });
+  const { postId } = (await writer.json('alice', social + 'publish', {
+    audience: 'public', text: 'Public invitation source', createRequestId: 'invitation_source',
+  })).data.post;
+  await writer.json('bob', social + 'message-permission', { ...bob, action: 'invite', postId, requestId: 'ask_author' });
+  const stream = await observer.snapshot('alice', 'message-permissions', {});
+  assert.deepEqual(stream.data.permissions.map(row => row.status), ['incoming']);
+  assert.doesNotMatch(JSON.stringify(stream.data), /Public invitation source|personal_post_|acct_/);
+  await unchangedRecheck(observer, '/personal-posts-v1/');
+  await writer.json('alice', social + 'remove', { postId });
+  await stream.expectClosed();
+  const current = await observer.snapshot('alice', 'message-permissions', {});
+  assert.deepEqual(current.data.permissions, []);
+  await current.cancel();
+});
+
+test('cross-instance inbox closes on a receive preference change and preserves participant history', async t => {
+  const { writer, observer, alice, bob } = await fixture(t);
+  const thread = await writer.snapshot('alice', 'messages', alice);
+  const { sendToken } = thread.data;
+  await thread.cancel();
+  await writer.json('alice', social + 'send', { ...alice, sendToken, requestId: 'before_change', text: 'Retained conversation' });
+  const stream = await observer.snapshot('bob', 'inbox', {});
+  assert.equal(stream.data.receive, 'matches');
+  assert.deepEqual(stream.data.conversations.map(row => row.friendId), [bob.friendId]);
+  assert.doesNotMatch(JSON.stringify(stream.data), /Retained conversation/);
+  await unchangedRecheck(observer, '/message-contacts-v1/');
+  await writer.json('bob', social + 'receive', { receive: 'off', revision: stream.data.revision });
+  await stream.expectClosed();
+  const current = await observer.snapshot('bob', 'inbox', {});
+  assert.equal(current.data.receive, 'off');
+  assert.equal(current.data.revision, stream.data.revision + 1);
+  assert.deepEqual(current.data.conversations.map(row => row.friendId), [bob.friendId]);
+  await current.cancel();
 });
