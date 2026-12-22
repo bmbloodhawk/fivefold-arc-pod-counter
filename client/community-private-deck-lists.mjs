@@ -1,0 +1,329 @@
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
+import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
+import { inspectDeckList } from './deck-match.mjs?v=3';
+
+const messages = {
+  AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
+  BUSY: 'Finish the current action first.', INPUT: 'Check the list format and try again.',
+  CONFLICT: 'The list changed or reached a limit. Check the saved version before trying again.',
+  UNKNOWN: 'The change may have been saved. Retry the same action to check.',
+  UNAVAILABLE: 'The private list could not be opened.',
+};
+const failure = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
+const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.test(value);
+const version = value => Number.isSafeInteger(value) && value >= 0;
+
+export function createPrivateDeckListsRequest(options) {
+  const transport = createPublicCardRequest(options, { route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
+    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
+  return { close: transport.close, open() {
+    const { call, ...handle } = transport.open();
+    return { ...handle,
+      read(body, watch) {
+        if (!exact(body, ['deckId']) || !id(body.deckId) || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
+        const { deckId } = body;
+        return call('deck-list', body, data => {
+          if (!exact(data, ['deckId', 'revision', 'text']) || data.deckId !== deckId || !version(data.revision)
+            || data.text !== null && (!data.revision || normalizePrivateDeckList(data.text) !== data.text)) throw failure('UNAVAILABLE');
+        }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
+      set(body) {
+        const save = body?.action === 'save';
+        if (!exact(body, ['deckId', 'revision', 'action', ...(save ? ['text'] : [])]) || !id(body.deckId)
+          || !version(body.revision) || !save && body.action !== 'clear') throw failure('INPUT');
+        const { deckId, revision, action } = body;
+        const input = { deckId, revision, action };
+        if (save) {
+          try { input.text = normalizePrivateDeckList(body.text); } catch { throw failure('INPUT'); }
+        }
+        return call('set-deck-list', input, data => {
+          if (!exact(data, ['deckId', 'revision']) || data.deckId !== deckId || !version(data.revision)
+            || ![revision, revision + 1].includes(data.revision) || save && !data.revision) throw failure('UNAVAILABLE');
+        }, true);
+      },
+    };
+  } };
+}
+
+async function inspect(text) {
+  const canonical = normalizePrivateDeckList(text);
+  const index = await import('./deck-match-index.mjs?v=1').catch(() => null);
+  const report = inspectDeckList(canonical, index?.cards);
+  if (report.skipped || index && !report.matched) throw new Error('No reliable card matches. Check names and list format.');
+  return { canonical, report, date: index?.date };
+}
+
+export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, onBack, onUnavailable, decks }) {
+  const doc = root.ownerDocument, choices = new Map();
+  for (const { deckId, name, commanderName, archived } of decks) {
+    if (!archived && id(deckId)) choices.set(deckId, [name, commanderName].filter(value =>
+      typeof value === 'string' && value.trim()).join(' / ') || 'Unnamed deck');
+  }
+  const panel = node('section', '', 'community-social'), body = node('div', '', 'community-social');
+  const status = node('p', '', 'social-status');
+  status.setAttribute('role', 'status');
+  panel.append(status, body);
+  root.append(panel);
+  let closed = false, pending = false, writing = false, selected, draft, watch, timer, generation = 0, cancel;
+  const current = () => !closed && isCurrent() && handle.isCurrent();
+  function node(tag, text, style) {
+    const el = doc.createElement(tag);
+    if (text) el.textContent = text;
+    if (style) el.className = style;
+    return el;
+  }
+  function button(text, action, style = 'secondary-action') {
+    const el = node('button', text, style);
+    el.type = 'button';
+    el.addEventListener('click', () => {
+      if (current() && !writing && !el.disabled && root.contains(el)) action();
+    });
+    return el;
+  }
+  function actions(...elements) {
+    const row = node('div', '', 'social-actions');
+    row.append(...elements);
+    return row;
+  }
+  function reset() {
+    clearTimeout(timer);
+    generation++;
+    const old = watch;
+    cancel = watch = undefined;
+    old?.abort();
+    body.replaceChildren();
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    reset();
+    draft = selected = undefined;
+    choices.clear();
+    handle.close();
+    panel.remove();
+  }
+  function unavailable() {
+    if (closed) return;
+    close();
+    if (isCurrent()) onUnavailable?.();
+  }
+  function canClose() {
+    if (writing) status.textContent = 'Wait for the change to finish.';
+    else if (pending) status.textContent = messages.UNKNOWN;
+    else if (draft) status.textContent = 'Save or discard your edits before leaving.';
+    else return true;
+    status.tabIndex = -1;
+    status.focus();
+    return false;
+  }
+  function back() {
+    if (!current()) unavailable();
+    else if (cancel) cancel();
+    else if (canClose()) {
+      if (selected) picker();
+      else onBack?.();
+    }
+    return true;
+  }
+  function picker() {
+    reset();
+    selected = undefined;
+    status.textContent = '';
+    body.append(node('p', 'Only you can read these lists. Checking cards runs on this device. Save list stores the text in your account. Nothing is posted or shared.'));
+    if (!choices.size) {
+      body.append(node('p', 'Add an active deck in My Decks first.'));
+      return;
+    }
+    const label = node('label', 'My Decks', 'select-field'), select = node('select');
+    select.autocomplete = 'off';
+    for (const [deckId, name] of choices) {
+      const option = node('option', name);
+      option.value = deckId;
+      select.append(option);
+    }
+    select.value = choices.keys().next().value;
+    label.append(select);
+    body.append(label, button('Open list', () => {
+      if (!choices.has(select.value)) return;
+      selected = select.value;
+      void load();
+    }, 'primary-action'));
+  }
+  function discard() {
+    return button('Discard edits', () => { draft = undefined; void load(); }, 'text-action');
+  }
+  function disconnected(message) {
+    reset();
+    status.textContent = message;
+    body.append(button('Check saved version', () => load()));
+    if (draft) body.append(discard());
+  }
+  async function load(notice = '') {
+    reset();
+    status.textContent = 'Checking saved list…';
+    const controller = new AbortController();
+    watch = controller;
+    function retire() {
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      disconnected('The list changed or disconnected. Check the saved version to continue.');
+    }
+    try {
+      const saved = await handle.read({ deckId: selected }, { signal: controller.signal, retire });
+      if (controller !== watch) return;
+      if (!current()) return unavailable();
+      status.textContent = notice;
+      if (draft && draft.revision !== saved.revision && draft.text !== saved.text) {
+        body.append(node('h4', choices.get(selected)), node('p', 'Another version was saved. Compare before replacing it.'),
+          node('strong', 'Saved version'), node('p', saved.text || 'Empty list', 'pod-group-text'),
+          node('strong', 'Your unsaved edits'), node('p', draft.text || 'Empty draft', 'pod-group-text'),
+          actions(button('Edit my draft', () => editor(saved)), discard()));
+      } else editor(saved);
+    } catch (error) {
+      if (controller !== watch) return;
+      if (!current()) return unavailable();
+      disconnected(error.message || messages.UNAVAILABLE);
+    }
+  }
+  async function write(input) {
+    if (!current() || writing || pending && input) return;
+    writing = true;
+    reset();
+    status.textContent = 'Saving…';
+    try {
+      if (pending) await handle.retry();
+      else await handle.set(input);
+    } catch (error) {
+      writing = false;
+      if (!current()) return unavailable();
+      pending = handle.hasUncertain();
+      if (!pending) return disconnected(error.message || messages.UNAVAILABLE);
+      status.textContent = messages.UNKNOWN;
+      body.append(actions(button('Retry same action', () => write()), button('Leave without checking', () => {
+        close();
+        onBack?.();
+      }, 'text-action')));
+      return;
+    }
+    writing = pending = false;
+    draft = undefined;
+    if (!current()) return unavailable();
+    await load('Change saved.');
+  }
+  function showReport(result, { report, date }) {
+    const { matched, lands, count, average, hits, signals, opening } = report;
+    result.replaceChildren(node('strong', count + (count === 1 ? ' card' : ' cards')));
+    if (matched === undefined) result.append(node('p', 'Local card index unavailable. Only formatting and basic hints were checked.'));
+    else {
+      result.append(node('p', 'Matched ' + matched + ' of ' + count + ' · MTGJSON ' + date),
+        node('p', lands + ' front-face lands' + (average === null ? '' : ' · Average nonland mana value ' + average)));
+      if (matched < count) result.append(node('p', 'Some names were not recognized. Stats cover matched cards only.'));
+      if (signals.cards.length) result.append(node('p', 'Game Changer hints · ' + signals.cards.join(', ')));
+      if (opening) {
+        const odds = opening.probabilities.slice(2, 5).reduce((a, b) => a + b, 0);
+        result.append(node('p', 'Opening seven · ' + (100 * odds).toFixed(1) +
+          '% chance of 2–4 front-face lands before mulligans. Assumes a random shuffle.'));
+      }
+    }
+    if (hits.length) {
+      const details = node('details');
+      details.append(node('summary', 'Card roles and possible combos'));
+      for (const [label, names] of hits) details.append(node('p', label + ' · ' + names.join(', ')));
+      result.append(details);
+    }
+    result.append(node('small', 'Hints may miss cards or combos. They do not establish legality, bracket, power or win speed.'));
+  }
+  function editor({ deckId, text, revision }) {
+    const field = node('textarea'), label = node('label', 'Private list', 'select-field');
+    field.rows = 8; field.autocomplete = 'off'; field.spellcheck = false;
+    field.placeholder = '1 Sol Ring\n36 Forest';
+    field.value = draft?.text ?? text ?? '';
+    label.append(field);
+    const files = node('input'), fileLabel = node('label', 'Load plain text file', 'select-field');
+    files.type = 'file'; files.accept = '.txt,.dec,text/plain'; fileLabel.append(files);
+    const info = node('p'), result = node('div', '', 'community-social'), controls = actions();
+    info.setAttribute('role', 'status');
+    const save = button('Save list', () => write({ deckId, revision, action: 'save', text: checked }), 'primary-action');
+    const undo = discard();
+    let checked;
+    function buttons() {
+      cancel = undefined;
+      controls.replaceChildren(save, undo);
+      if (text !== null) controls.append(button('Clear saved list', () => {
+        cancel = buttons;
+        const keep = button('Cancel', buttons);
+        controls.replaceChildren(node('p', 'Clear the saved card list and any edits? The deck stays in My Decks.'),
+          keep, button('Confirm clear', () => write({ deckId, revision, action: 'clear' })));
+        keep.focus();
+      }, 'text-action'));
+    }
+    function updateDraft() {
+      draft = field.value === (text ?? '') ? undefined : { revision, text: field.value };
+      undo.hidden = !draft;
+    }
+    function start() {
+      clearTimeout(timer);
+      if (cancel) buttons();
+      save.disabled = true;
+      checked = undefined;
+      return ++generation;
+    }
+    function show(analysis) {
+      checked = analysis.canonical;
+      save.disabled = checked === text;
+      info.textContent = save.disabled ? 'Matches the saved version.' : 'Ready to save privately.';
+      showReport(result, analysis);
+    }
+    function analyze(warning = '') {
+      if (!current() || !body.contains(field)) return;
+      const ticket = start();
+      updateDraft();
+      result.replaceChildren();
+      info.textContent = warning || (field.value.trim() ? 'Checking cards…' : 'Enter one quantity and card name per line.');
+      if (field.value.trim()) timer = setTimeout(async () => {
+        try {
+          const analysis = await inspect(field.value);
+          if (current() && ticket === generation) {
+            show(analysis);
+            if (warning) info.textContent = warning;
+          }
+        } catch (error) {
+          if (current() && ticket === generation) info.textContent = warning || error.message;
+        }
+      }, 250);
+    }
+    field.addEventListener('input', () => analyze());
+    files.addEventListener('change', async () => {
+      if (!current() || !body.contains(files)) return;
+      const file = files.files?.[0];
+      if (!file) return;
+      files.value = '';
+      const ticket = start();
+      info.textContent = 'Checking file…';
+      try {
+        if (!/\.(txt|dec)$/i.test(file.name) || file.size > privateDeckListBytes) throw new Error();
+        const analysis = await inspect(await file.text());
+        if (!current() || ticket !== generation) return;
+        field.value = analysis.canonical;
+        updateDraft();
+        show(analysis);
+      } catch {
+        if (!current() || ticket !== generation) return;
+        analyze('File not loaded. Use plain text up to 16 KB with one quantity and card name per line. Your list is unchanged.');
+      }
+    });
+    body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision),
+      node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. Links are unsupported.'),
+      label, fileLabel, info, controls, result);
+    buttons();
+    analyze();
+  }
+  const ready = (async () => {
+    try {
+      if (!await handle.opened || !current()) return unavailable();
+      picker();
+    } catch { unavailable(); }
+  })();
+  return { ready, close, canClose, back };
+}

@@ -23,7 +23,7 @@ function fixture(t) {
       if (!replies[action]) throw new Error('Lost acknowledgement');
       if (replies[action] instanceof Response) return replies[action];
       const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
-      if (['read', 'list', 'following', 'thread'].includes(action) && !replies.jsonOnly) {
+      if (['read', 'list', 'following', 'thread', 'deck-versions'].includes(action) && !replies.jsonOnly) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(c) {
           streams.push(c);
@@ -259,4 +259,15 @@ test('a full block list is a definitive refusal with the correct settings path',
     code: 'COMMUNITY_SOCIAL_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i,
   });
   assert.equal(handle.hasUncertain(), false);
+});
+
+test('list version checks return no names, list contents, or ratings beyond a bracket warning', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const data = { versions: [{ deckId: 'deck_A', revision: 1, minimum: 4 }] };
+  replies['deck-versions'] = data;
+  assert.deepEqual(await handle.deckVersions(watch), data);
+  for (const extra of [{ text: 'Private' }, { minimum: 10 }, { power: 91 }, { name: 'Mine' }, { revision: -1 }]) {
+    replies['deck-versions'] = { versions: [{ ...data.versions[0], ...extra }] };
+    await assert.rejects(handle.deckVersions(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
 });

@@ -1,6 +1,6 @@
-import { mountDeckSelection } from './deck-selection.mjs?v=2';
+import { mountDeckSelection } from './deck-selection.mjs?v=3';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
-import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=2';
+import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=3';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
@@ -182,26 +182,47 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), { expanding: true });
     }, 'secondary-action');
     more.hidden = true;
-    let deck, selection, selectionEpoch = 0, minimum = 0;
+    let deck, selection, selectionWatch, selectionTimer, keepSelectionOpen = false, lastReload = 0, selectionEpoch = 0, minimum = 0;
     const deckPanel = node('div');
     let selectedDecks = loadMatchingDecks && handle.interest ? [] : null;
     async function loadSelection() {
       if (!loadMatchingDecks || kind !== 'player' || !handle.interest) return;
       const epoch = ++selectionEpoch;
+      clearTimeout(selectionTimer);
+      selectionWatch?.abort();
+      const controller = selectionWatch = new AbortController();
+      if (selection) keepSelectionOpen = deckPanel.querySelector('details')?.open === true;
       selection?.close();
       selection = undefined;
       selectedDecks = [];
       deckPanel.replaceChildren(node('p', 'Checking My Decks…'));
       try {
-        const snapshot = await loadMatchingDecks();
+        const snapshot = await loadMatchingDecks({ signal: controller.signal, retire() {
+          if (controller.signal.aborted || epoch !== selectionEpoch || !current(view)) return;
+          controller.abort();
+          selectionEpoch++;
+          keepSelectionOpen = deckPanel.querySelector('details')?.open === true;
+          selection?.close();
+          selection = undefined;
+          selectedDecks = [];
+          rankCards();
+          deckPanel.replaceChildren(node('p', 'My Decks changed or disconnected. Suggestions are paused.'),
+            button('Retry My Decks', loadSelection));
+          if (doc.hidden || Date.now() - lastReload < 2000) return;
+          lastReload = Date.now();
+          selectionTimer = setTimeout(() => { if (current(view) && !doc.hidden) void loadSelection(); }, 150);
+        } });
         if (epoch !== selectionEpoch || !current(view) || !snapshot.isCurrent()) return;
         deckPanel.replaceChildren();
         selection = mountDeckSelection({ ...snapshot, root: deckPanel,
           isCurrent: () => current(view) && snapshot.isCurrent(), onChange: rankCards });
+        if (keepSelectionOpen) deckPanel.querySelector('details').open = true;
         // A preference change may have completed a browse during the deck read.
         if (fitViews.length) rankCards();
       } catch {
         if (epoch !== selectionEpoch || !current(view)) return;
+        controller.abort();
+        rankCards();
         deckPanel.replaceChildren(node('p', 'Could not check your deck choices. Suggestions are paused.'),
           button('Retry My Decks', loadSelection));
       }
@@ -285,7 +306,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       } else view.resumeBrowse();
     }
     doc.addEventListener('visibilitychange', onVisibility);
-    release = () => { view.availability?.close(); selection?.close(); deck?.close(); clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
+    release = () => { clearTimeout(selectionTimer); selectionWatch?.abort(); view.availability?.close(); selection?.close(); deck?.close(); clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
     async function load(limit = browseLimit, { expanding = false, returning = false, restoreScroll } = {}) {
       const epoch = ++readEpoch, type = kind, area = areaId;
       const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;

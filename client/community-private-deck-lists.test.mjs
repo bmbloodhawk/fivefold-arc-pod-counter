@@ -1,0 +1,185 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { normalizePrivateDeckList } from './community-private-deck-values.mjs';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs';
+
+const deckId = 'deck_one', original = '1 Sol Ring', replacement = '1 Ponder\n36 Island';
+const settle = () => new Promise(resolve => setImmediate(resolve));
+
+test('canonical text preserves quantities, Commander and Deck while rejecting unsupported or malformed whole imports', () => {
+  const canonical = 'Commander\n1 Norin the Wary\nDeck\n36 Mountain\n1 Fire // Ice';
+  assert.equal(normalizePrivateDeckList(' commander:\r\n1x Norin   the Wary\r\nDeck\n36 Mountain\n1 Fire // Ice\n'), canonical);
+  assert.equal(normalizePrivateDeckList(canonical), canonical);
+  for (const bad of [' ', 'Deck', '1 Card\nDeck', '1 Card\nSideboard\n2 Forest', '1 Sol Ring\n0 Mountain',
+    'https://archidekt.com/decks/1', '1 www.example.org', '1 card\u0000', '1 card\uFFFD', '1 <tag>',
+    '1 Island\n1 Forest\nnot a card line', '999 Mountain\n2 Island', '1 A\n'.repeat(501),
+    '1 ' + 'A'.repeat(161), ('1 ' + 'é'.repeat(100) + '\n').repeat(81)]) assert.throws(() => normalizePrivateDeckList(bad));
+});
+
+test('only guarded owner snapshots and exact idempotent list changes use the local social routes', async t => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  let snapshot = { deckId, revision: 0, text: null }, receipt;
+  const calls = [];
+  const handle = createPrivateDeckListsRequest({
+    getAccountAccess: () => lease, getAccountToken: async () => 'test', isAccountAccessCurrent: value => value === lease,
+    async fetchImpl(url, options) {
+      assert.ok(url.startsWith('/api/community/social/'));
+      assert.equal(options.headers['x-account-target'], lease.targetAccountId);
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      calls.push(JSON.parse(options.body));
+      if (url.endsWith('/deck-list')) {
+        assert.equal(options.headers.accept, 'text/event-stream');
+        const data = JSON.stringify({ targetAccountId: lease.targetAccountId, data: snapshot });
+        return new Response(new ReadableStream({ start(controller) {
+          controller.enqueue(new TextEncoder().encode('data: ' + data + '\n\n'));
+        } }), { headers: { 'content-type': 'text/event-stream' } });
+      }
+      assert.ok(url.endsWith('/set-deck-list'));
+      if (!receipt) throw new Error('Lost');
+      return Response.json({ targetAccountId: lease.targetAccountId, data: receipt });
+    },
+  }).open();
+  t.after(handle.close);
+  const watch = { signal: new AbortController().signal, retire() {} };
+  assert.deepEqual(await handle.read({ deckId }, watch), snapshot);
+  assert.throws(() => handle.read({ deckId }));
+  assert.throws(() => handle.read({ deckId, name: 'private' }, watch));
+  for (const patch of [{ deckId: 'deck_two' }, { text: original }, { revision: 1, text: '1x Sol Ring' }, { notes: 'private' }]) {
+    snapshot = { deckId, revision: 0, text: null, ...patch };
+    await assert.rejects(handle.read({ deckId }, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  const input = { deckId, revision: 0, action: 'save', text: '  1x Sol Ring\r\n' };
+  assert.throws(() => handle.set({ ...input, action: 'clear' }));
+  assert.throws(() => handle.set({ ...input, text: 'https://example.com' }));
+  await assert.rejects(handle.set(input), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  input.text = replacement;
+  receipt = { deckId, revision: 1 };
+  await handle.retry();
+  assert.deepEqual(calls.at(-2), calls.at(-1));
+  assert.equal(calls.at(-1).text, original);
+  receipt = { deckId, revision: 2 };
+  assert.deepEqual(await handle.set({ action: 'clear', deckId, revision: 1 }), receipt);
+  lease.profileEpoch++;
+  await assert.rejects(handle.read({ deckId }, watch), { code: 'COMMUNITY_SOCIAL_STALE' });
+});
+
+async function fixture(t) {
+  await import('./deck-match-index.mjs?v=1');
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const doc = { createElement(tag) {
+    const handlers = {};
+    return { ownerDocument: doc, tag, children: [], value: '', textContent: '', focus() {}, setAttribute() {},
+      append(...items) { items.forEach(item => { item.parent = this; this.children.push(item); }); },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      remove() { this.parent.children = this.parent.children.filter(el => el !== this); },
+      addEventListener(event, handler) { handlers[event] = handler; }, fire(name = 'click') { return handlers[name](); },
+      tree() { return [this, ...this.children.flatMap(el => el.tree())]; },
+      text() { return this.tree().map(el => el.textContent).join(' '); },
+      get(name) { return this.tree().find(el => el.tag === name); },
+      button(name) { return this.tree().find(el => el.tag === 'button' && el.textContent === name); },
+      contains(el) { return this.tree().includes(el); } };
+  } };
+  const root = doc.createElement('section');
+  const state = { row: { deckId, text: original, revision: 1 }, watches: [], writes: [], exits: 0 };
+  const handle = { opened: Promise.resolve(true), isCurrent: () => !state.closed, close() { state.closed = true; },
+    async read(input, watch) { assert.deepEqual(input, { deckId }); state.watches.push(watch); return structuredClone(state.row); },
+    async set(input) {
+      assert.ok(state.watches.at(-1).signal.aborted);
+      state.writes.push(input);
+      state.row = { deckId, revision: input.revision + 1, text: input.text ?? null };
+      if (state.uncertain) throw new Error('Lost');
+    },
+    hasUncertain: () => state.uncertain, async retry() { state.retried = true; state.uncertain = false; },
+  };
+  const view = mountPrivateDeckLists({ root, handle, onBack: () => state.exits++, decks: [
+    { deckId, name: 'One', commanderName: 'Norin', notes: 'private notes' }, { deckId: 'deck_hidden', name: 'Archived', archived: true },
+  ] });
+  await view.ready;
+  assert.doesNotMatch(root.text(), /Archived|private notes/);
+  assert.equal(state.watches.length, 0);
+  root.button('Open list').fire();
+  await settle();
+  const tick = async () => { t.mock.timers.tick(250); await settle(); };
+  const type = value => { const field = root.get('textarea'); field.value = value; field.fire('input'); };
+  const file = async input => { const chooser = root.get('input'); chooser.files = [input]; await chooser.fire('change'); };
+  t.after(view.close);
+  return { root, view, state, tick, type, file };
+}
+
+test('manual checks recalculate locally, save only on request and confirm clearing the list', async t => {
+  const { root, state, tick, type, view } = await fixture(t);
+  await tick();
+  assert.match(root.text(), /Matched 1 of 1/);
+  type(replacement);
+  assert.equal(root.button('Save list').disabled, true);
+  await tick();
+  assert.match(root.text(), /Matched 37 of 37.*36 front-face lands/);
+  assert.equal(view.canClose(), false);
+  assert.deepEqual(state.writes, []);
+  root.button('Save list').fire();
+  await settle();
+  assert.deepEqual(state.writes, [{ deckId, revision: 1, action: 'save', text: replacement }]);
+  assert.equal(view.canClose(), true);
+  root.button('Clear saved list').fire();
+  const stale = root.button('Confirm clear');
+  root.button('Cancel').fire(); stale.fire();
+  assert.equal(state.writes.length, 1);
+  root.button('Clear saved list').fire(); root.button('Confirm clear').fire();
+  await settle();
+  assert.deepEqual(state.writes[1], { deckId, revision: 2, action: 'clear' });
+  assert.equal(root.get('textarea').value, '');
+});
+
+test('invalid files and late reads cannot replace the last valid draft or send it', async t => {
+  const { root, state, tick, type, file, view } = await fixture(t);
+  await file({ name: 'cards.txt', size: 30, text: async () => replacement });
+  assert.equal(root.get('textarea').value, replacement);
+  for (const bad of [{ name: 'list.csv', size: 12, text: () => assert.fail() },
+    { name: 'bad.txt', size: 16385, text: () => assert.fail() },
+    { name: 'bad.txt', size: 10, text: async () => '1 Missing unknown fixture card' },
+    { name: 'bad.txt', size: 10, text: async () => '1 Ponder\nhttps://example.com' }]) {
+    await file(bad); await tick();
+    assert.equal(root.get('textarea').value, replacement);
+    assert.match(root.text(), /File not loaded/);
+    assert.equal(root.button('Save list').disabled, false);
+  }
+  const gate = Promise.withResolvers();
+  const late = file({ name: 'old.txt', size: 12, text: () => gate.promise });
+  type('2 Mountain');
+  gate.resolve('3 Island'); await late;
+  await tick();
+  assert.equal(root.get('textarea').value, '2 Mountain');
+  type('https://moxfield.com/decks/stub'); await tick();
+  assert.equal(root.button('Save list').disabled, true);
+  view.back();
+  assert.equal(state.exits, 0);
+  root.button('Discard edits').fire(); await settle();
+  assert.equal(root.get('textarea').value, original);
+  assert.deepEqual(state.writes, []);
+});
+
+test('retirement clears the list, prompts to compare a newer revision, and never replays a different edit', async t => {
+  const { root, state, tick, type, view } = await fixture(t);
+  type(replacement);
+  const old = state.watches[0];
+  old.retire();
+  assert.equal(root.get('textarea'), undefined);
+  assert.ok(old.signal.aborted);
+  state.row = { deckId, revision: 2, text: '4 Plains' };
+  root.button('Check saved version').fire(); await settle();
+  old.retire();
+  assert.match(root.text(), /Another version was saved/);
+  root.button('Edit my draft').fire();
+  await tick();
+  assert.equal(root.get('textarea').value, replacement);
+  state.uncertain = true;
+  root.button('Save list').fire(); await settle();
+  assert.equal(view.canClose(), false);
+  root.button('Retry same action').fire(); await settle();
+  assert.equal(state.retried, true);
+  assert.deepEqual(state.writes, [{ deckId, revision: 2, action: 'save', text: replacement }]);
+  assert.equal(view.canClose(), true);
+  view.close();
+  assert.ok(state.closed);
+  assert.equal(root.text(), '');
+});

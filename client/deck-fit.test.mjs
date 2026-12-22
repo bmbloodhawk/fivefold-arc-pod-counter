@@ -104,3 +104,10 @@ test('all planned seats count and alternatives are independent, optional and nev
   assert.equal(tableFit([{ deck: mine }, { deck: {} }]).label, 'Unrated');
   assert.equal(tableFit([{ deck: mine }, { deck: mine }]).label, 'Good fit');
 });
+
+test('an automatic lower bound downgrades a questionable fit without inventing power', () => {
+  const warning = { ...mine, minimum: 4 };
+  assert.equal(compareDecks(warning, mine).label, 'Talk first');
+  assert.deepEqual(rankDeckPairs([warning, mine], [mine]).map(row => row.mine), [1, 0]);
+  assert.equal(warning.bracket, 3);
+});

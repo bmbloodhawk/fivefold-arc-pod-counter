@@ -85,6 +85,10 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   } else if (mine?.power !== undefined || theirs?.power !== undefined) caution('Power estimates are incomplete.');
 
   if (!legacy) {
+    // A partial card check is a lower-bound warning, never a calibrated rating.
+    if (known(mine?.minimum, 5) && [mine.bracket, theirs?.bracket].some(value => known(value, 5) && value < mine.minimum)) {
+      caution('Your private list suggests bracket ' + mine.minimum + ' or higher. Check both estimates.');
+    }
     check(theirs, prefs, 'Their deck');
     check(mine, theirPrefs ?? {}, 'Your deck');
     if (prefs.similarSkill === true || theirPrefs?.similarSkill === true) {

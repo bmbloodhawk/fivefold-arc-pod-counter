@@ -512,3 +512,42 @@ test('temporary status preserves the mutual match but pauses new discovery and n
   assert.equal((await browse('carol', false)).availabilityMode, undefined);
   assert.equal((await browse('bob')).choice.state, 'matched');
 });
+
+test('only the owner can load a private list and removing the My Decks entry retires and scrubs it with the pilot disabled', async t => {
+  const f = await fixture(t), app = await f.open();
+  const response = await app.request('alice', '/api/account/decks', { commanderName: 'Krenko', name: 'Goblins' });
+  assert.equal(response.status, 201);
+  const { deck: { deckId } } = await response.json();
+  const text = 'Commander\n1 Krenko, Mob Boss\nDeck\n1 Ancient Tomb\n1 Sol Ring\n97 Mountain';
+  const save = { deckId, revision: 0, action: 'save', text };
+  assert.deepEqual(await app.mutate('alice', 'set-deck-list', save), { deckId, revision: 1 });
+  const read = await app.snapshot('alice', 'deck-list', { deckId });
+  assert.equal(read.text, text);
+  const versions = await app.snapshot('alice', 'deck-versions');
+  assert.deepEqual(versions.versions, [{ deckId, revision: 1, minimum: 4 }]);
+  const other = await app.snapshot('bob', 'deck-versions');
+  assert.deepEqual(other.versions, []);
+  await other.cancel();
+  assert.equal((await app.request('bob', social + 'deck-list', { deckId }, 'POST', { accept: 'text/event-stream' })).status, 409);
+  assert.equal((await app.request('bob', social + 'set-deck-list', save)).status, 409);
+  const disabled = await f.open(false);
+  async function exported(subject) {
+    const receipt = await disabled.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences.personalDeckLists;
+  }
+  assert.deepEqual(await exported('alice'), [{ deckId, revision: 1, text }]);
+  assert.equal(await exported('bob'), undefined);
+  const path = '/api/account/decks/' + deckId;
+  assert.equal((await disabled.request('alice', path, { archived: true }, 'PATCH')).status, 200);
+  await Promise.all([read.retired(), versions.retired()]);
+  assert.equal((await disabled.request('alice', path, { archived: false }, 'PATCH')).status, 200);
+  const restored = await app.snapshot('alice', 'deck-list', { deckId });
+  assert.equal(restored.text, text);
+  const deletion = await disabled.request('alice', path, undefined, 'DELETE');
+  assert.equal(deletion.status, 204, await deletion.text());
+  await restored.retired();
+  assert.equal(await exported('alice'), undefined);
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Ancient Tomb'));
+});

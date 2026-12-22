@@ -210,3 +210,23 @@ test('a broken Tonight selection cannot widen to all decks, even after reopening
   recovered.close();
   assert.deepEqual(mount(t, win).selected().map(item => item.label), [second]);
 });
+
+test('private list changes clear stale estimates while preserving selected decks and local warnings', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.select('Commander bracket', 2);
+  view.close();
+  const library = [{ ...decks[0], listRevision: 1, minimum: 4 }];
+  const changed = mount(t, win, 'acct_1', library);
+  assert.equal(changed.selected()[0].matching.bracket, 0);
+  assert.equal(changed.selected()[0].matching.minimum, 4);
+  assert.match(changed.text(), /Game Changers suggest bracket 4/);
+  changed.select('Commander bracket', 4);
+  changed.close();
+  const same = mount(t, win, 'acct_1', library);
+  assert.equal(same.selected()[0].matching.bracket, 4);
+  same.close();
+  const cleared = mount(t, win);
+  assert.equal(cleared.selected()[0].matching.bracket, 0);
+  assert.equal(cleared.selected()[0].matching.minimum, undefined);
+});

@@ -1,4 +1,4 @@
-import { tableFit } from './deck-fit.mjs?v=2';
+import { tableFit } from './deck-fit.mjs?v=3';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);

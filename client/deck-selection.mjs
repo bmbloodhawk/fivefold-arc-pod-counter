@@ -21,10 +21,10 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   const doc = root.ownerDocument, win = doc.defaultView;
   const key = selectionKey(accountId);
   const pool = new Map();
-  for (const { deckId, archived, name, commanderName, updatedAt } of decks) {
+  for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, minimum = 0 } of decks) {
     if (archived || !id(deckId) || !Number.isSafeInteger(updatedAt) || updatedAt < 0) continue;
     const label = [name, commanderName].filter(value => typeof value === 'string' && value.trim()).join(' / ');
-    if (label) pool.set(deckId, { label, updatedAt });
+    if (label) pool.set(deckId, { label, updatedAt, listRevision, minimum });
   }
   let closed = false, temporary = false, timer, tonight, enabled = false, revised = false;
   const choices = new Map();
@@ -46,7 +46,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   }
   function persist() {
     write('localStorage', enabled ? Array.from(choices, ([deckId, matching]) =>
-      ({ deckId, updatedAt: pool.get(deckId).updatedAt, matching })) : null);
+      ({ deckId, updatedAt: pool.get(deckId).updatedAt, listRevision: pool.get(deckId).listRevision, matching })) : null);
   }
   function persistTonight() {
     write('sessionStorage', tonight ? { until: tonight.until, ids: [...tonight.ids] } : null);
@@ -54,6 +54,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   const saved = read('localStorage'), override = read('sessionStorage');
   const now = Date.now();
   const validSaved = Array.isArray(saved) && saved.every(item => id(item?.deckId)
+    && Number.isSafeInteger(item.listRevision ?? 0) && (item.listRevision ?? 0) >= 0
     && Number.isSafeInteger(item.updatedAt) && item.updatedAt >= 0
     && validMatching(item.matching, true) && Object.hasOwn(item.matching, 'disruption'))
     && new Set(saved.map(item => item.deckId)).size === saved.length;
@@ -66,7 +67,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
     for (const item of saved ?? []) {
       const deck = pool.get(item.deckId);
       if (!deck) continue;
-      const changed = deck.updatedAt !== item.updatedAt;
+      const changed = deck.updatedAt !== item.updatedAt || deck.listRevision !== (item.listRevision ?? 0);
       if (changed) revised = true;
       choices.set(item.deckId, changed ? unknown() : item.matching);
     }
@@ -94,7 +95,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
     if (!enabled) return null;
     const filter = tonight?.until > Date.now() ? tonight.ids : null;
     return Array.from(choices).filter(([deckId]) => !filter || filter.has(deckId))
-      .map(([deckId, matching]) => ({ label: pool.get(deckId).label, matching: structuredClone(matching) }));
+      .map(([deckId, matching]) => ({ label: pool.get(deckId).label, matching: { ...structuredClone(matching), ...(pool.get(deckId).minimum ? { minimum: pool.get(deckId).minimum } : {}) } }));
   }
   function describe(message = '') {
     const selection = selected();
@@ -215,6 +216,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
         }
         describe(); onChange();
       }), editor);
+      if (deck.minimum) row.append(node('p', 'Private list check · Game Changers suggest bracket ' + deck.minimum + ' or higher. Confirm the estimate.', 'nearby-help'));
       if (checkedNow && !tonight) editor.append(estimates(choices.get(deckId)));
       rows.append(row);
     }

@@ -1,0 +1,149 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { communitySocialRoute, createCommunitySocial, socialAccountData } from '../src/community-social-http.js';
+import { watchPendingRead } from '../src/pending-read.js';
+
+const conflict = { status: 409 }, invalid = { status: 400 };
+const simple = '1 Sol Ring\n36 Island';
+async function setup() {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const ids = {}, accounts = [];
+  for (const providerSubject of ['alice', 'bob']) {
+    const accountId = await history.ensureAccount(providerSubject);
+    ids[providerSubject] = accountId;
+    accounts.push({ providerSubject, accountId });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory: history, manifest: { accounts, areas: ['fixture-salem'] } });
+  const service = createCommunitySocial(discovery), offline = socialAccountData(store);
+  const create = async name => (await history.createDeck(ids[name], { name: 'Private', commanderName: 'Talrand' })).deckId;
+  const deckId = await create('alice');
+  const call = async (name, op, input, watch) => (await service.deckLists[op](name, ids[name], input, watch)).data;
+  const read = watch => call('alice', 'deck-list', { deckId }, watch);
+  const save = (revision, text = simple, id = deckId) => call('alice', 'set-deck-list', { deckId: id, action: 'save', revision, text });
+  const clear = revision => call('alice', 'set-deck-list', { deckId, action: 'clear', revision });
+  const versions = () => call('alice', 'deck-versions', {});
+  const remove = async () => {
+    await history.removeDeck(ids.alice, deckId);
+    await offline.deckLists.remove(ids.alice, deckId);
+  };
+  return { store, history, ids, discovery, service, offline, deckId, create, call, read, save, clear, versions, remove };
+}
+
+test('private lists are owner-only, never alter My Decks metadata, and reject invalid inputs', async () => {
+  const f = await setup();
+  const { deckId } = f;
+  assert.deepEqual(await f.read(), { deckId, revision: 0, text: null });
+  const initial = await f.history.decks(f.ids.alice);
+  await assert.rejects(f.call('bob', 'deck-list', { deckId }), conflict);
+  await assert.rejects(f.call('bob', 'set-deck-list', { deckId, action: 'save', revision: 0, text: simple }), conflict);
+  await assert.rejects(f.service.deckLists['deck-list']('alice', f.ids.bob, { deckId }), conflict);
+  await assert.rejects(f.call('alice', 'deck-list', { deckId, owner: f.ids.alice }), invalid);
+  for (const text of ['', '1', '0 Mox', 'Sol Ring', '1 Sol Ring\nSideboard\n1 Island', '1 <script>', '1 https://example.com',
+    '1 Island\u0000', '1 ' + 'A'.repeat(161), '999 Island\n2 Swamp', '1 A\n'.repeat(501), ('1 ' + '龍'.repeat(100) + '\n').repeat(55)]) {
+    await assert.rejects(f.save(0, text), invalid);
+  }
+  await f.save(0);
+  assert.deepEqual(await f.history.decks(f.ids.alice), initial);
+  assert.deepEqual(await f.call('bob', 'deck-versions', {}), { versions: [] });
+  assert.equal((await f.offline.export(f.ids.bob)).personalDeckLists, undefined);
+  assert.deepEqual((await f.offline.export(f.ids.alice)).personalDeckLists, [{ deckId, revision: 1, text: simple }]);
+  assert.equal([...f.store.values].filter(([, value]) => JSON.stringify(value).includes('Sol Ring')).length, 1);
+});
+
+test('canonical list changes increment once, lost acknowledgements replay, stale clears never overwrite newer text', async () => {
+  const f = await setup(), { deckId } = f;
+  assert.deepEqual(await f.clear(0), { deckId, revision: 0 });
+  const guards = [];
+  await f.read((store, keys) => guards.push(watchPendingRead(store, keys)));
+  assert.deepEqual(await f.save(0, '1x  Sol Ring\r\n36 Island\r\n'), { deckId, revision: 1 });
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  assert.deepEqual(await f.read(), { deckId, revision: 1, text: simple });
+  assert.equal((await f.save(0)).revision, 1);
+  assert.equal((await f.save(1)).revision, 1);
+  const replacement = 'Commander\n1 Talrand\nDeck\n1 Ancient Tomb';
+  assert.equal((await f.save(1, replacement)).revision, 2);
+  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 2, minimum: 4 }] });
+  await assert.rejects(f.save(1), conflict);
+  await assert.rejects(f.clear(1), conflict);
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
+  assert.equal((await f.clear(2)).revision, 3);
+  assert.equal((await f.clear(2)).revision, 3);
+  await assert.rejects(f.save(2), conflict);
+  assert.deepEqual(await f.read(), { deckId, revision: 3, text: null });
+  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 3, minimum: 0 }] });
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Ancient Tomb'));
+  assert.equal((await f.offline.export(f.ids.alice)).personalDeckLists, undefined);
+});
+
+test('disabled pilot cleanup and first-write races cannot resurrect removed decks or closed accounts', async () => {
+  for (const event of ['deck', 'account']) {
+    const f = await setup(), update = f.store.update.bind(f.store);
+    let held = false;
+    f.store.update = async (path, change, options) => {
+      if (path.includes('/private-deck-lists-v1/') && options?.beforeWrite && !held) {
+        held = true;
+        return update(path, change, { beforeWrite: async () => {
+          await options.beforeWrite();
+          if (event === 'deck') await f.remove();
+          else await f.offline.deckLists.erase(f.ids.alice);
+        } });
+      }
+      return update(path, change, options);
+    };
+    await assert.rejects(f.save(0), conflict);
+    await assert.rejects(f.read(), conflict);
+    assert.ok(held);
+    assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
+    assert.deepEqual(await f.offline.deckLists.export(f.ids.alice), []);
+  }
+});
+
+test('only set-deck-list receives a larger body limit; versions contain no source text or deck metadata', async () => {
+  const f = await setup();
+  const limits = [];
+  async function route(operation, input, watchAccess) {
+    const url = new URL('http://local/api/community/social/' + operation);
+    const req = { method: 'POST', url: url.pathname, headers: { 'x-account-target': f.ids.alice, 'content-type': 'application/json' } };
+    return communitySocialRoute({ req, url, service: f.service, verifySubject: async () => 'alice', admit: () => true,
+      readBody: async limit => { limits.push(limit); return input; }, watchAccess });
+  }
+  const text = ('1 ' + 'A'.repeat(150) + '\n').repeat(100).trim();
+  const input = { deckId: f.deckId };
+  assert.equal((await route('deck-list', input)).status, 400);
+  const saved = await route('set-deck-list', { ...input, revision: 0, action: 'save', text });
+  assert.deepEqual(saved.data.data, { ...input, revision: 1 });
+  const versions = await route('deck-versions', {}, () => {});
+  assert.deepEqual(versions.data.data, { versions: [{ ...input, revision: 1, minimum: 0 }] });
+  const guards = [];
+  const current = await route('deck-list', input, (store, keys) => guards.push(watchPendingRead(store, keys)));
+  assert.equal(current.data.data.text, text);
+  assert.deepEqual(limits, [35 * 1024, 4096, 4096]);
+  await f.remove();
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  assert.deepEqual(await f.versions(), { versions: [] });
+  await f.remove();
+});
+
+test('deck-list capacity, current ownership and archive status are checked separately from the metadata collection', async () => {
+  const f = await setup();
+  await f.save(0);
+  for (let count = 1; count < 32; count++) await f.save(0, simple, await f.create('alice'));
+  const extra = await f.create('alice');
+  await assert.rejects(f.save(0, simple, extra), { code: 'COMMUNITY_SOCIAL_LIMIT' });
+  assert.equal((await f.versions()).versions.length, 32);
+  await f.clear(1);
+  assert.equal((await f.save(0, simple, extra)).revision, 1);
+  await f.history.updateDeck(f.ids.alice, extra, { archived: true });
+  await assert.rejects(f.save(1, simple, extra), conflict);
+  assert.equal((await f.versions()).versions.length, 32);
+  assert.equal((await f.offline.deckLists.export(f.ids.alice)).length, 32);
+  await f.history.removeDeck(f.ids.alice, extra);
+  assert.equal((await f.versions()).versions.length, 32);
+  assert.equal((await f.offline.deckLists.export(f.ids.alice)).length, 31);
+  await f.offline.deckLists.remove(f.ids.alice, extra);
+  await f.offline.deckLists.erase(f.ids.alice);
+  assert.equal(await f.offline.deckLists.pending(f.ids.alice), false);
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
+});

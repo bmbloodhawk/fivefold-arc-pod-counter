@@ -263,7 +263,7 @@ export function createCompetitionHub(adapter) {
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
   function socialScreen(mode, source, previous = communityScreen) {
     if (!socialEnabled) return;
-    const label = { messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
+    const label = { lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -275,6 +275,17 @@ export function createCompetitionHub(adapter) {
       handleBack: () => current() && mounted?.back() === true };
     conversation = owner;
     const returnToFeed = () => { if (current()) void run(previous); };
+    if (mode === 'lists') {
+      root.textContent = 'Loading My Decks…';
+      void adapter.readPrivateDeckLibrary().then(library => {
+        if (!current()) return;
+        if (!library.isCurrent()) return retireConversation();
+        root.replaceChildren();
+        mounted = adapter.openPrivateDeckLists({ root, decks: library.decks, isCurrent: () => current() && library.isCurrent(),
+          onBack: returnToFeed, onUnavailable: () => { if (current()) retireConversation(); } });
+      }).catch(() => { if (current()) root.textContent = 'Could not load My Decks. Go back and try again.'; });
+      return;
+    }
     if (mode === 'messages') {
       mounted = adapter.openPersonalMessages({ root, source, isCurrent: current, onBack: returnToFeed,
         onUnavailable: () => { if (current()) retireConversation(); } });
@@ -306,6 +317,7 @@ export function createCompetitionHub(adapter) {
     let social, reviewer = false, changingPost = false, retiredDuringChange = false;
     const nav = () => `<nav class="community-tabs" aria-label="Community">
       ${button('feedRefresh', 'Feed', true)}
+      ${withSocial && adapter.openPrivateDeckLists ? button('feedDeckLists', 'Private deck lists') : ''}
       ${withSocial && adapter.mountDeckTable ? button('feedTable', 'Compare decks') : ''}
       ${available('nearbyButton') ? button('feedPlayers', 'Find players') : ''}
       ${button('feedPods', 'Pods')}
@@ -332,6 +344,7 @@ export function createCompetitionHub(adapter) {
       redrawing = true;
       try { draw('Community', nav() + (partialFeed ? '<p role="status">Personal posts are unavailable. Tap Feed to retry.</p>' : '') + html); } finally { redrawing = false; }
       addReviewerAction();
+      bind('#feedDeckLists', () => socialScreen('lists'));
       bind('#feedTable', () => socialScreen('table'));
       bind('#feedCompose', () => socialScreen('compose'));
       bind('#feedFollowing', () => socialScreen('following'));

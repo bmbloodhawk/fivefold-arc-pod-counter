@@ -1,9 +1,10 @@
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=1';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=1';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=3';
-import { clearDeckSelection } from './deck-selection.mjs?v=2';
-import { mountDeckTable } from './deck-table-view.mjs?v=1';
+import { clearDeckSelection } from './deck-selection.mjs?v=3';
+import { mountDeckTable } from './deck-table-view.mjs?v=2';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
@@ -20,15 +21,15 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=67';
+import { createCompetitionHub } from './competition-ui.js?v=68';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=19';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=7';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=8';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=5';
-import { mountNearbyView } from './nearby-view.mjs?v=36';
+import { mountNearbyView } from './nearby-view.mjs?v=37';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -167,6 +168,9 @@ let pendingIntroductionLink = null, introductionRestoreReady = false, startupInt
 const competitionHub = createCompetitionHub({
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
   mountDeckTable, mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
+  readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), false)(),
+  openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
+    handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
   openPersonalMessages: options => mountPersonalMessages({ ...options,
     handle: createPersonalMessagesRequest(privateChallengeOptions).open() }),
   openPersonalModeration: options => mountPersonalModeration({ ...options,
@@ -1560,18 +1564,31 @@ let deckEditorOpen = false;
 let libraryCheck;
 let decksDialogOpening = 0;
 let deckLibraryRequest = 0;
-function matchingDeckReader(lease) {
-  return async () => {
+function matchingDeckReader(lease, includeVersions = true) {
+  return async watch => {
+    requirePersonalLease(lease);
+    const lists = new Map();
+    if (includeVersions) {
+      const social = createCommunitySocialRequest(privateChallengeOptions).open();
+      watch.signal.addEventListener('abort', social.close, { once: true });
+      const { versions } = await social.deckVersions(watch);
+      requirePersonalLease(lease);
+      for (const row of versions) lists.set(row.deckId, row);
+    }
     const token = await personalAccountToken(lease);
     requirePersonalLease(lease);
     const response = await personalFetch(lease, '/api/account/decks', {
+      signal: watch?.signal,
       headers: { authorization: 'Bearer ' + token, 'x-account-target': lease.targetAccountId },
     });
     if (!response.ok) throw new Error('Could not load My Decks.');
     const { decks } = await response.json();
     requirePersonalLease(lease);
-    return { accountId: lease.targetAccountId, isCurrent: () => isPersonalLeaseCurrent(lease),
-      decks: decks.map(({ deckId, name, commanderName, archived, updatedAt }) => ({ deckId, name, commanderName, archived, updatedAt })) };
+    return { accountId: lease.targetAccountId, isCurrent: () => !watch?.signal.aborted && isPersonalLeaseCurrent(lease),
+      decks: decks.map(({ deckId, name, commanderName, archived, updatedAt }) => ({
+        deckId, name, commanderName, archived, updatedAt,
+        listRevision: lists.get(deckId)?.revision ?? 0, minimum: lists.get(deckId)?.minimum ?? 0,
+      })) };
   };
 }
 function renderDeckLibrary() {
