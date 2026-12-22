@@ -1,7 +1,7 @@
 import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=1';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=3';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=10';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=11';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=3';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=8';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';

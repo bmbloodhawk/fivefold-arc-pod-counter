@@ -370,3 +370,47 @@ test('text import warns on unknown names and avoids claiming a comparison agains
   assert.match(root.text(), /Same quantities and names/);
   assert.doesNotMatch(root.text(), /Unrecognized cards|Review text import/);
 });
+
+const annotated = '1x Krenko, Mob Boss (m13) 138 [Commander{top}]\n1x Sol Ring (cmm) 410 [Ramp]\n98x Mountain (abc) 123 [Land]';
+const stripped = 'Commander\n1 Krenko, Mob Boss\nDeck\n1 Sol Ring\n98 Mountain';
+
+test('pasted export needs review, local conversion and explicit save, even after cancel', async t => {
+  const { root, state, tick, type, view } = await fixture(t);
+  type(annotated); await tick();
+  assert.equal(root.button('Save list').disabled, true);
+  root.button('Review pasted export').fire();
+  assert.match(root.text(), /100 cards.*Export details removed from 3 lines/);
+  assert.equal(root.tree().find(el => el.readOnly).value, stripped);
+  const stale = root.button('Use imported list');
+  view.back(); await tick();
+  stale.fire();
+  assert.equal(root.get('textarea').value, annotated);
+  root.button('Save list').fire();
+  root.button('Review pasted export').fire();
+  root.button('Use imported list').fire();
+  assert.equal(root.get('textarea').value, stripped);
+  assert.match(root.text(), /Matched 100 of 100/);
+  assert.deepEqual(state.writes, []);
+  root.button('Save list').fire(); await settle();
+  assert.deepEqual(state.writes, [{ deckId, revision: 1, action: 'save', text: stripped }]);
+});
+
+test('decorated files preserve edits on failure and typing retires both kinds of export preview', async t => {
+  const { root, state, tick, type, file } = await fixture(t);
+  const load = content => file({ name: 'export.txt', size: content.length, text: async () => content });
+  type('1 Ponder (LRW) 79 *F*'); await tick();
+  const stale = root.button('Review pasted export');
+  type(replacement); await tick();
+  stale.fire();
+  await load(annotated + '\n1 Island [Sideboard]'); await tick();
+  assert.match(root.text(), /File not loaded/);
+  assert.equal(root.get('textarea').value, replacement);
+  await load(annotated);
+  assert.equal(root.tree().find(el => el.readOnly).value, stripped);
+  const use = root.button('Use imported list');
+  type('1 Sol Ring (CMM) 410 *F* [Notes]'); await tick();
+  use.fire();
+  assert.equal(root.button('Save list').disabled, true);
+  assert.equal(root.button('Review pasted export'), undefined);
+  assert.deepEqual(state.writes, []);
+});

@@ -2,6 +2,7 @@ import { appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
+import { parseDeckTextExport } from './community-deck-text-export.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
 import { inspectDeckList } from './deck-match.mjs?v=10';
 
@@ -374,6 +375,37 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       if (!save.disabled) compareLists(preview, text, checked, 'Since last save');
       showReport(result, analysis);
     }
+    function reviewImport(ticket, analysis, parsed, csv, source) {
+      cancel = () => { analyze(); source.focus(); };
+      function apply() {
+        if (ticket !== generation) return;
+        start();
+        field.value = analysis.canonical;
+        updateDraft();
+        show(analysis);
+      }
+      info.textContent = csv ? 'Review CSV import' : 'Review text import';
+      const converted = node('textarea'), convertedLabel = node('label', 'Converted list', 'select-field');
+      converted.readOnly = true;
+      converted.rows = 8;
+      converted.value = analysis.canonical;
+      convertedLabel.append(converted);
+      const { count, matched } = analysis.report;
+      const metadata = csv ? ' · ' + parsed.ignoredColumns +
+        (parsed.ignoredColumns === 1 ? ' metadata column ignored' : ' metadata columns ignored') : '';
+      preview.append(node('p', count + (count === 1 ? ' card' : ' cards') + metadata));
+      if (matched == null) preview.append(node('p', 'Card names could not be checked offline.'));
+      else if (count !== matched) preview.append(node('p', 'Unrecognized cards · ' + (count - matched) + '. Check names before saving.'));
+      if (parsed?.annotatedRows) {
+        preview.append(node('p', 'Export details removed from ' + parsed.annotatedRows +
+          (parsed.annotatedRows === 1 ? ' line.' : ' lines.') + ' Check the commander and card names.'));
+      }
+      if (source === files) compareLists(preview, field.value, analysis.canonical, 'Compared with current list');
+      else compareLists(preview, text, analysis.canonical, 'Since last save');
+      preview.append(convertedLabel, node('p', 'Using this list replaces your draft, including unsaved edits. Nothing uploads until you choose Save list.'));
+      controls.replaceChildren(button('Use imported list', apply), button('Cancel', cancel));
+      converted.focus();
+    }
     function analyze(warning = '') {
       if (!current() || !body.contains(field)) return;
       const ticket = start();
@@ -382,7 +414,17 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       info.textContent = warning || (field.value.trim() ? 'Checking cards…' : 'Enter one quantity and card name per line.');
       if (field.value.trim()) timer = setTimeout(async () => {
         try {
-          const analysis = await inspect(field.value);
+          const parsed = field.value === text ? null : parseDeckTextExport(field.value);
+          const analysis = await inspect(parsed?.text ?? field.value);
+          if (parsed && current() && ticket === generation) {
+            info.textContent = warning || 'Review the pasted export before saving.';
+            preview.append(button('Review pasted export', () => {
+              if (ticket !== generation) return;
+              preview.replaceChildren();
+              reviewImport(ticket, analysis, parsed, false, field);
+            }));
+            return;
+          }
           if (current() && ticket === generation) {
             show(analysis);
             if (warning) info.textContent = warning;
@@ -408,32 +450,10 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         if (csv ? file.size > deckCsvBytes : !/\.(txt|dec)$/i.test(file.name) || file.size > privateDeckListBytes) throw new Error();
         const content = await file.text();
         if (!current() || ticket !== generation) return;
-        const parsed = csv ? parseDeckCsv(content) : null;
-        const analysis = await inspect(csv ? parsed.text : content);
+        const parsed = csv ? parseDeckCsv(content) : parseDeckTextExport(content);
+        const analysis = await inspect(parsed?.text ?? content);
         if (!current() || ticket !== generation) return;
-        function apply() {
-          if (ticket !== generation) return;
-          start();
-          field.value = analysis.canonical;
-          updateDraft();
-          show(analysis);
-        }
-        info.textContent = csv ? 'Review CSV import' : 'Review text import';
-        const converted = node('textarea'), convertedLabel = node('label', 'Converted list', 'select-field');
-        converted.readOnly = true;
-        converted.rows = 8;
-        converted.value = analysis.canonical;
-        convertedLabel.append(converted);
-        const { count, matched } = analysis.report;
-        const metadata = csv ? ' · ' + parsed.ignoredColumns +
-          (parsed.ignoredColumns === 1 ? ' metadata column ignored' : ' metadata columns ignored') : '';
-        preview.append(node('p', count + (count === 1 ? ' card' : ' cards') + metadata));
-        if (matched == null) preview.append(node('p', 'Card names could not be checked offline.'));
-        else if (count !== matched) preview.append(node('p', 'Unrecognized cards · ' + (count - matched) + '. Check names before saving.'));
-        compareLists(preview, field.value, analysis.canonical, 'Compared with current list');
-        preview.append(convertedLabel, node('p', 'Using this list replaces your draft, including unsaved edits. Nothing uploads until you choose Save list.'));
-        controls.replaceChildren(button('Use imported list', apply), button('Cancel', cancel));
-        converted.focus();
+        reviewImport(ticket, analysis, parsed, csv, files);
       } catch {
         if (!current() || ticket !== generation) return;
         analyze(csv ? 'File not loaded. Check the CSV headers, quantities, card names and board values. Your list is unchanged.'
@@ -441,7 +461,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       }
     });
     body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision),
-      node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. Links are unsupported.'),
+      node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. You can also paste a text export with set codes and collector numbers. Links are unsupported.'),
       label, fileLabel,
       node('small', 'TXT or DEC up to 16 KB. CSV up to ' + Math.floor(deckCsvBytes / 1024) +
         ' KB needs Quantity and Name headers. Board and Commander are optional. Review before replacing your draft.'),
