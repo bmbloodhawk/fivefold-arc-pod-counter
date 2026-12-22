@@ -64,6 +64,9 @@ const numbers = (count, prefix = '') => Array.from({ length: count + 1 }, (_, n)
 const turns = numbers(20, 'Turn ');
 const audience = 'The host and confirmed Pod members can see your commander and estimates. Guests cannot. Your card list stays private.';
 const linkNotice = 'Changing or clearing that saved list removes this plan from comparisons. The list and other card names stay private.';
+function privateEstimate({ minimum }) {
+  return minimum ? 'Only you · Your private list suggests bracket ' + minimum + ' or higher. Check your estimate before sharing.' : '';
+}
 function linkExplanation(source, ownLinked) {
   if (source) return 'Sharing this summary links it to the selected saved list. ' + linkNotice;
   if (ownLinked) return 'Editing keeps the existing saved list link. ' + linkNotice;
@@ -205,18 +208,19 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
         // A malformed link must never silently become an independent plan.
         if (!validSource(row.listSource)) return [];
         const { deckId, revision } = row.listSource;
-        return [{ deck, listSource: { deckId, revision } }];
+        const estimate = Object.hasOwn(row, 'minimum') && [3, 4, 5].includes(row.minimum) ? { minimum: row.minimum } : {};
+        return [{ deck, listSource: { deckId, revision }, ...estimate }];
       });
       if (page === 'table') privateChoices();
     } catch { retire(); }
   }
   function updateSuggestion() {
     if (!suggestion || !choices.length) return;
-    const fit = evaluate(choices.map(row => row.deck));
+    const fit = evaluate(choices);
     const pick = fit.suggestions.find(row => row.seat === 0);
     suggestion.hidden = !pick;
     suggestion.textContent = pick ? 'Consider ' + choices[pick.alternative].deck.commander + ' · ' + pick.label +
-      ' for the group. This suggestion is private and optional.' : '';
+      ' for the group. This suggestion is private and optional. ' + privateEstimate(choices[pick.alternative]) : '';
   }
   function privateChoices() {
     privatePanel.replaceChildren();
@@ -241,7 +245,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     select.addEventListener('change', () => {
       if (!current() || !body.contains(select)) return;
       const row = choices[select.value];
-      notice.textContent = row ? linkExplanation(row.listSource, snapshot.ownLinked) : '';
+      notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked)].filter(Boolean).join(' ') : '';
     });
     privatePanel.append(label, notice, button('Copy to draft', () => {
       const row = choices[select.value];
@@ -250,8 +254,10 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       editor();
     }));
   }
-  function evaluate(alternatives) {
+  function evaluate(options) {
     const { own, others, unknown } = snapshot;
+    // Only the local comparison sees this hint. The shared draft and list reference stay separate.
+    const alternatives = options.map(({ deck, minimum }) => minimum ? { ...deck, minimum } : deck);
     return tableFit([{ deck: own ?? {}, alternatives, preferences }, ...others.map(deck => ({ deck })),
       ...Array.from({ length: unknown }, () => ({ deck: {} }))]);
   }
@@ -368,6 +374,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     screen('editor', 'Your planned deck');
     const { deck } = draft;
     const link = linkExplanation(draft.listSource, snapshot.ownLinked);
+    if (draft.minimum) body.append(node('p', privateEstimate(draft)));
     if (link) body.append(node('p', link));
     const form = node('form', '', 'social-compose');
     const label = node('label', 'Commander'), input = node('input');
@@ -422,6 +429,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
         return;
       }
       screen('preview', 'Review your plan');
+      if (draft.minimum) body.append(node('p', privateEstimate(draft)));
       body.append(node('h4', deck.commander), node('p', description(deck)), node('p', audience),
         node('p', link || 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
         button('Keep editing', editor), button('Share my plan', () => save(deck), true));

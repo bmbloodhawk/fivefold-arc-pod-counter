@@ -110,7 +110,9 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
         // label, list-derived warning, identifier, notes or other metadata.
         if (destination === 'meetup' && hasList === true && Number.isSafeInteger(listRevision) && listRevision > 0) {
           // Only the meetup writer needs a private pointer for automatic withdrawal.
-          return { commander: commanderName ?? '', matching: structuredClone(matching), listSource: { deckId, revision: listRevision } };
+          // Keep the local bracket warning out of both the shared declaration and the revision pointer.
+          return { commander: commanderName ?? '', matching: structuredClone(matching), listSource: { deckId, revision: listRevision },
+            ...([3, 4, 5].includes(minimum) ? { minimum } : {}) };
         }
         if (destination !== 'private') return { commander: commanderName ?? '', matching: structuredClone(matching) };
         return { label, matching: { ...structuredClone(matching), ...(minimum ? { minimum } : {}) } };

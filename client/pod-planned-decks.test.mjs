@@ -258,6 +258,42 @@ test('owner can withdraw a prior declaration using only its saved proof without 
 });
 const listSource = { deckId: 'deck_secret', revision: 7 };
 
+test('a linked private bracket hint lowers local fit without changing the declaration or exposing the hint', async t => {
+  const linked = { ...alternatives[0], minimum: 5, listSource };
+  const table = { ...snapshot, own: { ...deck, bracket: 5 }, unknown: 0 };
+  const { root, state } = await screen(t, table, { deckChoices: [linked] });
+  assert.match(root.text(), /Consider Private option · Talk first.*Only you · Your private list suggests bracket 5 or higher/);
+  root.set('Copy a summary', '0');
+  assert.match(root.text(), /suggests bracket 5[^·]+Sharing this summary links it/);
+  root.button('Copy to draft').fire();
+  assert.match(root.text(), /Only you · Your private list suggests bracket 5/);
+  assert.equal(root.field('Commander bracket').value, '3');
+  root.submit();
+  assert.match(root.text(), /Only you · Your private list suggests bracket 5/);
+  assert.match(root.text(), /Bracket 3 · Usual threat/);
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, commander: linked.commander }, listSource }]);
+  const other = { ...alternatives[0], commander: 'Closer plan' };
+  const ranked = await screen(t, table, { deckChoices: [linked, other] });
+  assert.match(ranked.root.text(), /Consider Closer plan · Good fit/);
+  assert.doesNotMatch(ranked.root.text(), /suggests bracket/);
+});
+
+test('only a linked choice with a recognized numeric hint gets a private estimate, never a same-commander plan', async t => {
+  const linked = { ...alternatives[0], commander: deck.commander, listSource, matching: { ...deck, minimum: 5 } };
+  const deckChoices = [3, 4, 2, 6, '4', undefined].map(minimum => ({ ...linked, minimum }));
+  deckChoices.push({ commander: deck.commander, matching: deck, minimum: 5 });
+  const { root } = await screen(t, { ...snapshot, own: deck, ownLinked: true }, { deckChoices });
+  for (const [index, choice] of deckChoices.entries()) {
+    root.set('Copy a summary', String(index));
+    if (index < 2) assert.match(root.text(), new RegExp('suggests bracket ' + choice.minimum));
+    else assert.doesNotMatch(root.text(), /suggests bracket/);
+  }
+  root.set('Copy a summary', '0');
+  root.button('Edit my plan').fire();
+  assert.doesNotMatch(root.text(), /suggests bracket/);
+});
+
 test('an optional disruption estimate can be changed or cleared independently of categories', async t => {
   const own = { ...deck, disruptionLevel: 'moderate', disruption: ['control'] };
   const { root, state } = await screen(t, { ...snapshot, own, others: [{ ...second, disruptionLevel: 'heavy' }] });
@@ -338,12 +374,13 @@ test('list link checks reject source leakage, malformed consent and stale drafts
     await assert.rejects(f.handle.read(target, f.watch));
   }
   for (const patch of [{ deck: null, listSource }, { listSource: { ...listSource, text: 'secret' } },
+    { minimum: 4 }, { deck: { ...deck, minimum: 4 } }, { listSource: { ...listSource, minimum: 4 } },
     { listSource: { ...listSource, revision: 0 } }, { listSource: { ...listSource, deckId: 'acct_bad' } },
     { deck: { ...deck, listSource } }]) assert.throws(() => f.handle.update({ ...saved, ...patch }));
   let local;
   const { root, state } = await screen(t, snapshot, { loadChoices: async watch => {
     local = watch;
-    return [{ ...alternatives[0], listSource }, { ...alternatives[0], commander: 'Invalid', listSource: null }];
+    return [{ ...alternatives[0], listSource, minimum: 4 }, { ...alternatives[0], commander: 'Invalid', listSource: null }];
   } });
   await settle();
   assert.doesNotMatch(root.text(), /Invalid/);
@@ -352,6 +389,6 @@ test('list link checks reject source leakage, malformed consent and stale drafts
   root.submit();
   const stale = root.button('Share my plan');
   local.retire(); stale.fire();
-  assert.doesNotMatch(root.text(), /Private option|deck_secret/);
+  assert.doesNotMatch(root.text(), /Private option|deck_secret|suggests bracket/);
   assert.deepEqual(state.receipts, []);
 });

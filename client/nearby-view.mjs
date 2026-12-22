@@ -1,5 +1,5 @@
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { mountDeckSelection } from './deck-selection.mjs?v=10';
+import { mountDeckSelection } from './deck-selection.mjs?v=11';
 import { mountDeckMatch } from './deck-match.mjs?v=6';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=7';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';

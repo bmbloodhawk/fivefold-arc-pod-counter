@@ -261,7 +261,17 @@ test('only the planned meetup copy references a saved list, and a new version cl
     accountId: 'acct_1', decks: [{ ...deck, ...overrides }], isCurrent: () => true,
   }, win);
   const [published] = view.deckChoices();
-  assert.deepEqual(read({}), [{ ...published, listSource: { deckId: 'deck_a', revision: 3 } }]);
+  assert.deepEqual(read({}), [{ ...published, listSource: { deckId: 'deck_a', revision: 3 }, minimum: 4 }]);
+  for (const minimum of [3, 4, 5]) {
+    const [choice] = read({ listRevision: 4, minimum });
+    assert.equal(choice.minimum, minimum);
+    assert.equal(choice.matching.bracket, 0);
+    assert.deepEqual(choice.listSource, { deckId: 'deck_a', revision: 4 });
+    assert.ok(!Object.hasOwn(choice.matching, 'minimum'));
+  }
+  for (const minimum of [0, 2, 6, '3', null]) assert.ok(!Object.hasOwn(read({ minimum })[0], 'minimum'));
+  assert.ok(!Object.hasOwn(read({ hasList: false })[0], 'minimum'));
+  assert.ok(!Object.hasOwn(read({ listRevision: 0 })[0], 'minimum'));
   assert.doesNotMatch(JSON.stringify(published), /minimum|deck_a|listSource|listRevision|notes/);
   assert.equal(read({ listRevision: 4 })[0].matching.bracket, 0);
   assert.equal(read({ listRevision: 4 })[0].listSource.revision, 4);
