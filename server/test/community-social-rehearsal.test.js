@@ -1,3 +1,4 @@
+import { PersonalMessageStore } from '../src/community-personal-messages-store.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import test from 'node:test';
@@ -131,7 +132,7 @@ test('separate staging adapters retain private data duties with competitions shu
 
 // Start the executable twice against the same disposable loopback database.
 // Stubs are confined to the child. No developer environment is passed through.
-async function startTrialProcess(env, accountId, db, signal) {
+async function startTrialProcess(env, accountId, db, signal, deckId) {
   const moduleUrl = name => JSON.stringify(new URL('../src/' + name + '.js', import.meta.url).href);
   const program = `
     import { Server } from 'node:http';
@@ -159,15 +160,22 @@ async function startTrialProcess(env, accountId, db, signal) {
           if (process.env.POD_COMMUNITY_SOCIAL_MODE) {
             const post = await fetch(path + 'publish', { headers, method: 'POST',
               body: JSON.stringify({ createRequestId: 'startup_test', audience: 'only-me', text: 'Restart test' }) });
-            result = { capability: capability.status, post: post.status };
+            const save = (revision, text) => fetch(path + 'set-deck-list', { headers, method: 'POST',
+              body: JSON.stringify({ deckId: ${JSON.stringify(deckId)}, revision, action: 'save', text }) });
+            const first = await save(0, '1 Sol Ring');
+            const edit = await save(1, '1 Summon: Bahamut');
+            result = { capability: capability.status, post: post.status, first: first.status, edit: edit.status };
           } else {
             const previous = await fetch(origin + '/api/account/export', { headers: { ...headers,
               accept: ${JSON.stringify(ACCOUNT_EXPORT_ACCEPT)},
               'x-community-updates-representation': ${JSON.stringify(COMMUNITY_UPDATES_REPRESENTATION)} } });
-            const text = (await previous.json()).export?.preferences?.personalPosts?.[0]?.text;
+            const prefs = (await previous.json()).export?.preferences;
+            const text = prefs?.personalPosts?.[0]?.text;
+            const list = prefs?.personalDeckLists?.[0];
+            const sent = prefs?.personalMessages?.[0]?.messages?.map(row => row.text);
             const deleted = await fetch(origin + '/api/account', { method: 'DELETE', headers, body: JSON.stringify({
               targetAccountId: headers['x-account-target'], deletionId: '32345678-1234-1234-1234-123456789abc' }) });
-            result = { capability: capability.status, exported: previous.status, text, deleted: deleted.status };
+            result = { capability: capability.status, exported: previous.status, text, list, sent, deleted: deleted.status };
           }
           console.log('TRIAL ' + JSON.stringify(result));
         } finally {
@@ -197,10 +205,34 @@ test('executable retains export and erasure after removing every staging feature
   const accountId = await history.ensureAccount('author'), peer = await history.ensureAccount('peer');
   const scope = { accounts: [{ providerSubject: 'author', accountId }, { providerSubject: 'peer', accountId: peer }],
     pods: ['pod_trial'], plans: [{ podId: 'pod_trial', planId: 'plan_' + 'c'.repeat(64) }], areas: ['fixture-salem'] };
-  assert.deepEqual(await startTrialProcess(settings(scope), accountId, db, t.signal), { capability: 200, post: 200 });
-  assert.deepEqual(await startTrialProcess({ APP_ENV: 'staging' }, accountId, db, t.signal),
-    { capability: 404, exported: 200, text: 'Restart test', deleted: 204 });
-  assert.doesNotMatch(JSON.stringify(db.read('/staging.json')), /Restart test/);
+  const { deckId } = await history.createDeck(accountId, { name: 'Synthetic deck', commanderName: 'Kess' });
+  assert.deepEqual(await startTrialProcess(settings(scope), accountId, db, t.signal, deckId),
+    { capability: 200, post: 200, first: 200, edit: 200 });
+
+  // Seed the on-disk shape of a worker exit after reserving a send. Only
+  // the acknowledged message belongs in an export. Erasure must also remove the pending marker.
+  const store = accountHistoryStoreForEnvironment(ledger, 'staging');
+  const messages = new PersonalMessageStore(store);
+  const confirm = async () => {};
+  await messages.register(accountId, peer, confirm);
+  await messages.append(accountId, peer, { requestId: 'sent_sample', text: 'Confirmed note' }, Date.now(), confirm);
+  let marker;
+  const interrupted = new PersonalMessageStore({ ...store, async update(...args) {
+    if (marker) throw Error('Stopped worker');
+    const result = await store.update(...args);
+    marker = result?.pending?.[0];
+    return result;
+  } });
+  await assert.rejects(interrupted.append(accountId, peer, { requestId: 'pending_sample', text: 'Unsent note' },
+    Date.now(), confirm), /Stopped worker/);
+  assert.ok(marker && JSON.stringify(db.read('/staging.json')).includes(marker));
+  assert.doesNotMatch(JSON.stringify(db.read('/staging.json')), /Unsent note/);
+  assert.deepEqual(await startTrialProcess({ APP_ENV: 'staging' }, accountId, db, t.signal, deckId),
+    { capability: 404, exported: 200, text: 'Restart test', list: { deckId, revision: 2, text: '1 Summon: Bahamut' },
+      sent: ['Confirmed note'], deleted: 204 });
+  const retained = JSON.stringify(db.read('/staging.json'));
+  assert.doesNotMatch(retained, /Restart test|Confirmed note|Summon: Bahamut/);
+  assert.equal(retained.includes(marker), false);
   assert.equal(await history.isAccountAvailable(peer), true);
 });
 
