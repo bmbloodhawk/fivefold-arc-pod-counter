@@ -2619,6 +2619,7 @@ export function createRealtimeServer(options = {}) {
   const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
+    recheck: createSocialRechecks({ interval: options.podLiveRecheckMs }),
     readJson, admit: admitPodConversation, enabled: surface => surface === 'discussions' ? feedEnabled && conversationEnabled
       : surface === 'feed' ? feedEnabled : conversationEnabled });
   const account = async (req) => {

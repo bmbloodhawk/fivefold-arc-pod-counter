@@ -238,11 +238,18 @@ export class PodGroupService {
     // Do not adopt a replacement membership (or its new history boundary)
     // while an earlier seat's read or mutation is still pending.
     const writing = purpose === 'create' || purpose === 'revise';
-    let seat, writeRevoked = false;
-    const observe = async (...args) => {
-      const checked = await readMember(...args), { member } = checked;
+    const monitorSeat = controls.captureSeat !== undefined || controls.expectedSeat !== undefined;
+    let seat, liveSeat = controls.expectedSeat, writeRevoked = false;
+    const observe = async (account, ...args) => {
+      const checked = await readMember(account, ...args), { member } = checked;
       const current = { id: member.id, identity: member.identityId, revision: member.membershipRevision ?? 0,
         floor: member.historyFromVersion, restricted: Object.hasOwn(member, 'historyFromVersion') };
+      if (monitorSeat) {
+        const observed = digest(['pod-live-seat-v1', account, podId, current.id, current.identity, current.revision,
+          member.role, member.moderator === true, current.restricted, current.floor ?? null]);
+        if (liveSeat === undefined) liveSeat = observed;
+        if (liveSeat !== observed) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      }
       seat ??= current;
       if (writeRevoked || Object.keys(current).some(key => current[key] !== seat[key])) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       return checked;
@@ -267,7 +274,7 @@ export class PodGroupService {
         controls.onMember?.(initial.member);
         // A revocation may complete while a later storage observation is
         // returning an older snapshot. Watch only this viewer and Pod seat.
-        if (discussions || seat.restricted || writing) {
+        if (discussions || seat.restricted || writing || monitorSeat) {
           finishAccount = watchPendingRead(this.accountHistory.store ?? this.accountHistory, [current]);
           finishMember = watchPendingRead(this.competitions.store ?? this.competitions,
             [current, podId + '/' + initial.member.id], writing ? () => { writeRevoked = true; } : undefined);
@@ -372,7 +379,9 @@ export class PodGroupService {
       }
     }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
-    return { targetAccountId: accountId, data: format(result, accountId, canModerate(finalMembership.member)) };
+    const receipt = { targetAccountId: accountId, data: format(result, accountId, canModerate(finalMembership.member)) };
+    controls.captureSeat?.(liveSeat);
+    return receipt;
   }
 
   // Bounded preview. The full, paginated conversation remains in its Pod.
@@ -812,14 +821,14 @@ export class PodGroupService {
     watchAccess?.(this.registry.store ?? this.registry, [podId]);
   }
 
-  async authorizeLive(subject, target, input, { watchAccess } = {}) {
+  async authorizeLive(subject, target, input, { watchAccess, captureSeat, expectedSeat, readOnly = false } = {}) {
     const value = captureMemberLive(input);
     return this.#run(subject, target, value.podId, false, 'live-authorize',
       accountId => this.registry.prepareMemberLiveAuthorization(accountId, value), () => ({ podId: value.podId }),
       { parentId: value.parentId, liveBinding: JSON.stringify(value), discussions: value.surface === 'discussions',
-        onMember: member => this.#watchSeat(watchAccess, target, value.podId, member) });
+        captureSeat, expectedSeat, readOnly, onMember: member => this.#watchSeat(watchAccess, target, value.podId, member) });
   }
-  async liveEntry(subject, target, input, { readOnly = false, verifyAccess } = {}) {
+  async liveEntry(subject, target, input, { readOnly = false, verifyAccess, expectedSeat } = {}) {
     const value = captureMemberLive(input, true);
     return this.#run(subject, target, value.podId, false, 'live-entry',
       async accountId => {
@@ -829,7 +838,7 @@ export class PodGroupService {
       },
       (saved, accountId, admin) => ({ podId: value.podId, ...(value.kind === 'comment' ? { parentId: value.parentId } : {}), entry: saved.removed === true
         ? { id: saved.id, kind: saved.kind, removed: true } : row(saved, accountId, admin) }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly, discussions: value.surface === 'discussions' });
+      { parentId: value.parentId, liveBinding: JSON.stringify(value), readOnly, expectedSeat, discussions: value.surface === 'discussions' });
   }
   async selectedReply(subject, target, input) {
     fields(input, ['podId', 'parentId', 'replyId']);

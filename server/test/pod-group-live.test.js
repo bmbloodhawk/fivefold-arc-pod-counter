@@ -434,3 +434,40 @@ test('a membership revoked during stream authorization cannot send a ready frame
   assert.deepEqual(frames(res), []);
   assert.doesNotMatch(res.body, /PRIVATE|acct_alice|member_alice/);
 });
+
+test('idle seat check and event delivery share the original grant until stream closure', async () => {
+  const seat = 'b'.repeat(64);
+  for (const surface of ['conversation', 'feed', 'discussions']) {
+    let check, stopped = 0, delivery;
+    const f = fixture({ recheck(run) { check = run; return () => { stopped++; }; } });
+    const original = f.service.authorizeLive;
+    f.service.authorizeLive = async (subject, target, input, hooks) => {
+      if (hooks.captureSeat) hooks.captureSeat(seat);
+      else assert.deepEqual(hooks, { readOnly: true, expectedSeat: seat });
+      return original(subject, target, input);
+    };
+    f.service.liveEntry = async (subject, target, input, hooks) => {
+      delivery = hooks;
+      throw Object.assign(new Error('Membership changed'), { code: 'COMPETITION_ACCESS' });
+    };
+    const { req, res } = await f.open(surface);
+    req.headers.authorization = 'Bearer changed';
+    assert.equal(await check(), true);
+    assert.deepEqual(f.calls.verify, ['Bearer alice', 'Bearer alice']);
+    const row = entry(surface === 'feed' ? 'post' : 'message');
+    f.live.publish({ podId: 'pod_live', kind: row.kind, id: row.id });
+    await settle();
+    assert.deepEqual(delivery, { readOnly: true, expectedSeat: seat });
+    assert.deepEqual(frames(res), [{ type: 'ready' }, { type: 'closed' }]);
+    assert.equal(stopped, 1);
+    assert.equal(await check(), false);
+    assert.equal(f.calls.authorize.length, 2);
+  }
+});
+
+test('idle seat monitor cannot start without service membership proof', async () => {
+  const f = fixture({ recheck() { assert.fail('Missing proof'); } });
+  const { res } = await f.open();
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(frames(res), []);
+});

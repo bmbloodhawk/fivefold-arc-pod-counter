@@ -3089,6 +3089,21 @@ test('cross-instance Pod aggregate feed skips repeated reads for an empty snapsh
   });
 });
 
+for (const action of ['demotion', 'removal']) {
+  test('cross-instance idle Pod discussions close on remote ' + action, { timeout: 30000 }, async t => {
+    const f = await fixture(t), writer = await f.open({ podFeedEnabled: true });
+    const pod = '/api/competitions/pod/' + f.pod;
+    const targetId = (await writer(pod, { token: 'bob' })).data.me;
+    const change = input => writer(pod + '/members', { method: 'POST', input: { ...input, targetId } });
+    if (action === 'demotion') assert.equal((await change({ action: 'moderator', enabled: true })).status, 200);
+    // No messages or other events wake the observing server. Demotion alone
+    // changes the viewer's privileges while retaining ordinary membership.
+    const path = '/api/competitions/pods/' + f.pod + '/discussions/events';
+    await checkRemotePodSnapshot(f, path, { targetAccountId: f.bob }, { type: 'ready' }, () =>
+      change(action === 'demotion' ? { action: 'moderator', enabled: false } : { action: 'remove' }));
+  });
+}
+
 async function checkRemotePodSnapshot(f, path, input, expected, revoke) {
   // The local REST fixture is shared, but neither store identity nor the
   // process-local membership watchers are shared between the servers.
@@ -3104,7 +3119,7 @@ async function checkRemotePodSnapshot(f, path, input, expected, revoke) {
     return read(key);
   };
   const observer = await f.open({
-    appEnv: 'test', podFeedEnabled: true, podReportRecheckMs: interval, podFeedRecheckMs: interval,
+    appEnv: 'test', podFeedEnabled: true, podReportRecheckMs: interval, podFeedRecheckMs: interval, podLiveRecheckMs: interval,
     accountHistory: new AccountHistory({ store: accounts }), competitionStore: store, competitions, competitionEraser: competitions,
     podContentPrivacy: { registry, setups },
     accountVerifier: { async verify(token) { assert.equal(token, 'bob'); checks++; return { providerSubject: token }; } },

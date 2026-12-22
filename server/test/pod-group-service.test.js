@@ -2727,3 +2727,73 @@ test('report detail never captures a seat invalidated during final source proof'
   await pending;
   assert.deepEqual(seats, []);
 });
+
+for (const surface of ['conversation', 'feed', 'discussions']) test('live seat continuity for ' + surface + ' requires the same active membership even after rejoin', async t => {
+  const f = await fixture(), { accounts, service, competitions, store } = f, podId = f.pod.id;
+  const { id, kind } = (surface === 'feed'
+    ? await service.createFeed('alice', accounts.alice, { podId, kind: 'post', createRequestId: 'seat_feed_post', content: { text: 'Post' } })
+    : await f.create('alice')).data.entry;
+  const subscription = { podId, surface }, entry = { ...subscription, id, kind };
+  const captures = [], captureSeat = seat => captures.push(seat);
+  const authorize = options => service.authorizeLive('bob', accounts.bob, subscription, options);
+  const open = await authorize({ captureSeat });
+  assert.equal(captures.length, 1);
+  assert.match(captures[0], /^[a-f0-9]{64}$/);
+  assert.deepEqual(open, { targetAccountId: accounts.bob, data: { podId } });
+  const options = { expectedSeat: captures[0], readOnly: true };
+  const live = () => service.liveEntry('bob', accounts.bob, entry, options);
+  const readScope = competitions.readScope, read = store.read.bind(store);
+  const update = store.update, write = store.write;
+  let reads = 0;
+  try {
+    competitions.readScope = () => assert.fail('live recheck must use observeScope');
+    store.update = store.write = () => assert.fail('live recheck must not write');
+    store.read = key => { reads++; return read(key); };
+    assert.deepEqual(await authorize(options), open);
+    t.diagnostic(surface + ' idle service point reads ' + reads);
+    assert.equal((await live()).data.entry.id, id);
+    await assert.rejects(service.authorizeLive('carol', accounts.carol, subscription, options), denied);
+    await assert.rejects(authorize({ ...options, expectedSeat: null }), denied);
+  } finally {
+    competitions.readScope = readScope;
+    store.read = read;
+    store.update = update;
+    store.write = write;
+  }
+  await f.leave('bob');
+  await competitions.joinPod(accounts.bob, f.invite.token, { displayName: 'Bob' });
+  await assert.rejects(authorize({ ...options, captureSeat }), denied);
+  await assert.rejects(live(), denied);
+  assert.equal(captures.length, 1);
+  assert.deepEqual(await authorize({ captureSeat }), open);
+  assert.notEqual(captures[1], captures[0]);
+  assert.equal((await service.liveEntry('bob', accounts.bob, entry)).data.entry.id, id);
+});
+
+test('live seat continuity checks every observation including an intermediate role or history change', async () => {
+  const f = await fixture(), { service, accounts, competitions } = f;
+  const subscription = { podId: f.pod.id, surface: 'discussions' };
+  const { id, kind } = (await f.create('alice')).data.entry;
+  const captures = [], captureSeat = seat => captures.push(seat);
+  const authorize = options => service.authorizeLive('bob', accounts.bob, subscription, options);
+  await authorize({ captureSeat });
+  const options = { expectedSeat: captures[0], readOnly: true };
+  const member = competitions.member.bind(competitions);
+  for (const delta of [{ role: 'admin' }, { moderator: true }, { historyFromVersion: 1 }]) {
+    for (const position of [1, 2, 3]) {
+      let count = 0;
+      competitions.member = (...args) => {
+        const original = member(...args);
+        return ++count === position ? { ...original, ...delta } : original;
+      };
+      await assert.rejects(authorize({ ...options, captureSeat }), denied);
+      count = 0;
+      await assert.rejects(service.liveEntry('bob', accounts.bob, { ...subscription, id, kind }, options), denied);
+      if (position !== 1) {
+        count = 0;
+        await assert.rejects(authorize({ captureSeat }), denied);
+      }
+    }
+  }
+  assert.equal(captures.length, 1);
+});

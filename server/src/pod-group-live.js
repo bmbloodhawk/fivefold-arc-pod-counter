@@ -54,7 +54,7 @@ function recipientEntry(value, subscriber, event) {
 
 // Process-local, foreground best effort. Only bounded opaque metadata waits in
 // queues; each delivered row is freshly authorized for its exact recipient.
-export function createPodGroupLive({ service, verifySubject, readJson, admit, enabled } = {}) {
+export function createPodGroupLive({ service, verifySubject, readJson, admit, enabled, recheck } = {}) {
   const subscribers = new Set(), pending = new Set();
   let work = 0;
   function drop(subscriber) {
@@ -92,6 +92,16 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       subscriber.invalidated?.add(owner).add(peer);
     }
   }
+  // An idle socket can outlive the membership that opened it. Pin that
+  // original seat even when the same account has already rejoined the Pod.
+  async function checkAccess(subscriber) {
+    if (subscriber.closed) return false;
+    const subject = await verifySubject(subscriber.authRequest);
+    if (subscriber.closed || subject !== subscriber.subject) return false;
+    const result = await service.authorizeLive(subscriber.subject, subscriber.target, subscriber.context,
+      { readOnly: true, expectedSeat: subscriber.seat });
+    return !subscriber.closed && authorized(structuredClone(result), subscriber);
+  }
   function wake() { for (const subscriber of subscribers) if (work < MAX_WORK) void pump(subscriber); }
   async function pump(subscriber) {
     if (subscriber.closed || subscriber.blocked || subscriber.pumping || !subscriber.queue.length && !subscriber.gap) return;
@@ -108,13 +118,15 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
           if (subscriber.closed) return;
           if (typeof subject !== 'string' || subject !== subscriber.subject) { close(subscriber); return; }
           if (gap) {
-            const result = await service.authorizeLive(subject, subscriber.target, subscriber.context);
+            const result = await service.authorizeLive(subject, subscriber.target, subscriber.context,
+              subscriber.seat ? { readOnly: true, expectedSeat: subscriber.seat } : undefined);
             if (subscriber.closed) return;
             if (!authorized(structuredClone(result), subscriber)) throw new TypeError('Invalid live authority receipt.');
             write(subscriber, { type: 'missed' });
           } else {
             const result = await service.liveEntry(subject, subscriber.target, { podId: event.podId, surface: subscriber.surface,
-              kind: event.kind, id: event.id, ...(event.parentId ? { parentId: event.parentId } : {}) });
+              kind: event.kind, id: event.id, ...(event.parentId ? { parentId: event.parentId } : {}) },
+              subscriber.seat ? { readOnly: true, expectedSeat: subscriber.seat } : undefined);
             if (subscriber.closed) return;
             write(subscriber, { type: 'entry', entry: recipientEntry(result, subscriber, event) });
           }
@@ -218,17 +230,28 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
         || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
       if (surface === 'feed' && body.parentId && !body.parentId.startsWith('post_') && enabled('conversation') !== true) return json(res, 404, 'GROUP_ROUTE_UNAVAILABLE');
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
-      subscriber.context = { podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) };
-      let result;
-      try { result = await service.authorizeLive(subject, subscriber.target, subscriber.context, { watchAccess: subscriber.watchAccess }); }
-      catch (error) { return sourceFailure(res, error); }
+      subscriber.context = Object.freeze({ podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) });
+      let result, seat;
+      try {
+        result = await service.authorizeLive(subject, subscriber.target, subscriber.context, {
+          watchAccess: subscriber.watchAccess, ...(recheck ? { captureSeat: value => { seat = value; } } : {}),
+        });
+      } catch (error) { return sourceFailure(res, error); }
       if (subscriber.closed) return true;
       if (!authorized(structuredClone(result), subscriber)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+      if (recheck) {
+        if (typeof seat !== 'string' || !/^[a-f0-9]{64}$/.test(seat)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+        subscriber.seat = seat;
+      }
       if (subscriber.revoked || !subscriber.invalidated || subscriber.invalidated.has(subscriber.target)) return json(res, 403, 'COMPETITION_ACCESS');
       delete subscriber.invalidated;
       pending.delete(subscriber); subscribers.add(subscriber);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
-      write(subscriber, { type: 'ready' }); return true;
+      if (write(subscriber, { type: 'ready' }) && recheck) {
+        try { subscriber.guards.push(recheck(() => checkAccess(subscriber), () => close(subscriber))); }
+        catch { close(subscriber); }
+      }
+      return true;
     } catch { if (!subscriber.closed) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE'); return true; }
     finally { work--; pending.delete(subscriber); if (!subscribers.has(subscriber)) drop(subscriber); wake(); }
   }
