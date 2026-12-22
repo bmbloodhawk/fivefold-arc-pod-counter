@@ -1,5 +1,8 @@
 import { nearbyFixtureAreas } from './nearby-areas.mjs?v=3';
 
+const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+const periods = ['Night · 00:00–05:59', 'Morning · 06:00–11:59', 'Afternoon · 12:00–17:59', 'Evening · 18:00–23:59'];
+
 export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const panel = node('section'), form = node('form'), field = node('div'), label = node('label', 'Area'), area = node('select');
@@ -15,20 +18,60 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   status.setAttribute('role', 'status'); status.textContent = 'Opening Come Play…';
   results.className = 'nearby-cards';
   child.id = 'comePlaySurface';
-  panel.append(form, status, results); root.append(panel, child);
+  // Keep the comparison outside the search form and scoped to this visit.
+  const compare = node('details'), fields = node('div'), times = new Map();
+  compare.hidden = true;
+  fields.className = 'nearby-filters';
+  compare.append(node('summary', 'Compare start times'),
+    node('p', 'Choose which clock to use. Your choices stay private for this visit. All events remain visible.'), fields);
+  const deviceZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const zone = preference('comePlayBrowseZone', 'Compare using', 'Event time', ['Device time · ' + deviceZone]);
+  const day = preference('comePlayBrowseDay', 'Preferred day', 'Any day', weekdays);
+  const period = preference('comePlayBrowseTime', 'Preferred start time', 'Any time', periods);
+  panel.append(form, compare, status, results); root.append(panel, child);
   let closed = false, available = false, busy = false, shownArea, opened;
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   const focus = element => { if (!doc.hidden) element.focus({ preventScroll: true }); };
+  function preference(id, title, any, options) {
+    const group = node('div'), select = node('select'), label = node('label', title);
+    group.className = 'select-field'; select.autocomplete = 'off';
+    select.id = id;
+    label.htmlFor = select.id;
+    for (const name of [any, ...options]) {
+      const option = node('option', name);
+      option.value = name === any ? '' : name;
+      select.append(option);
+    }
+    select.value = '';
+    select.addEventListener('change', () => { if (current() && !opened && !busy) compareTimes(); });
+    group.append(label, select); fields.append(group);
+    return select;
+  }
+  function compareTimes() {
+    compare.hidden = !times.size;
+    const active = !!(day.value || period.value);
+    let count = 0;
+    for (const { local, device, converted, notice } of times.values()) {
+      const slot = zone.value ? device : local;
+      converted.hidden = !zone.value;
+      const match = (!day.value || day.value === slot.day) && (!period.value || period.value === slot.period);
+      notice.hidden = !active;
+      notice.textContent = active ? match ? 'Matches your time' : 'Outside your time' : '';
+      if (match) count++;
+    }
+    status.textContent = !times.size ? 'No upcoming events in this area.'
+      : active ? 'Events matching your time · ' + count + ' of ' + times.size : '';
+  }
   function close() {
     if (closed) return;
-    closed = true; opened?.close(); handle.close(); panel.remove(); child.remove();
+    closed = true; times.clear(); opened?.close(); handle.close(); panel.remove(); child.remove();
   }
   function fail(error) {
     if (!attached()) return;
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return; }
     status.textContent = 'Could not open upcoming events. Try again.';
   }
-  function clear() { results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
+  function clear() { times.clear(); compare.hidden = true; results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
   function open(card, trigger, article) {
     if (!current() || opened || busy) return;
     const scrollTop = scroller?.scrollTop;
@@ -41,11 +84,8 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       if (reload) { focus(area); void browse(); return; }
       if (!unavailable) { focus(trigger); return; }
       const sibling = article.nextElementSibling ?? article.previousElementSibling;
-      article.remove();
-      if (!sibling) {
-        status.textContent = 'No upcoming events in this area.';
-        if (scroller) scroller.scrollTop = 0;
-      }
+      article.remove(); times.delete(article); compareTimes();
+      if (!sibling && scroller) scroller.scrollTop = 0;
       focus(sibling?.querySelector('button') ?? area);
     };
     panel.hidden = true;
@@ -57,14 +97,24 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       } });
     } catch (error) { restore(); fail(error); }
   }
+  const deviceDate = new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short', timeZone: deviceZone });
+  function clock(instant, timeZone) {
+    const parts = new Intl.DateTimeFormat('en-US', { weekday: 'long', hour: 'numeric', hourCycle: 'h23', timeZone })
+      .formatToParts(instant);
+    const day = parts.find(part => part.type === 'weekday').value;
+    const hour = Number(parts.find(part => part.type === 'hour').value);
+    return { day, period: periods[Math.floor(hour / 6)] };
+  }
   function add(card) {
     const article = node('article'), title = node('h4', card.title), openButton = node('button', 'Open ' + card.title);
-    const date = node('time', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: card.timeZone }).format(card.startsAt)
+    const date = node('time', new Intl.DateTimeFormat(undefined, { dateStyle: 'full', timeStyle: 'short', timeZone: card.timeZone }).format(card.startsAt)
       + ' · ' + card.timeZone);
     article.className = 'nearby-card'; date.dateTime = new Date(card.startsAt).toISOString(); openButton.type = 'button';
     openButton.addEventListener('click', () => open(card, openButton, article));
     if (card.kind === 'tournament') article.append(node('p', 'Tournament'));
-    article.append(title, date);
+    const notice = node('p'), converted = node('p', 'Device time · ' + deviceDate.format(card.startsAt) + ' · ' + deviceZone);
+    times.set(article, { local: clock(card.startsAt, card.timeZone), device: clock(card.startsAt, deviceZone), converted, notice });
+    article.append(title, date, converted, notice);
     if (card.venueCaption) {
       const caption = node('p', card.venueCaption); caption.className = 'pod-group-text'; article.append(caption);
     }
@@ -81,7 +131,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       if (!current()) return;
       shownArea = selected;
       data.cards.forEach(add);
-      status.textContent = data.cards.length ? '' : 'No upcoming events in this area.';
+      compareTimes();
     } catch (error) { fail(error); }
     finally { busy = area.disabled = submit.disabled = false; }
   }
