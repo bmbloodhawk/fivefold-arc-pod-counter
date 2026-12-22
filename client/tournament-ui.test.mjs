@@ -1546,6 +1546,117 @@ test('Pod visibility acknowledgement cannot change a replacement account or reop
   }
 });
 
+function socialPilotFixture(start, options = {}) {
+  let access = start;
+  const opens = [], reads = [], closes = [], nearby = [];
+  const f = privateViewerHarness({ accountAccess: access, currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial() {
+      const lease = access, index = opens.push(lease.targetAccountId);
+      const opened = options.capability?.(lease, index) ?? Promise.resolve({ enabled: true, syntheticOnly: true });
+      return { opened, close() { closes.push(index); }, isCurrent: () => access === lease,
+        async read() { await opened; reads.push(lease.targetAccountId); return options.read?.() ?? { posts: [] }; } };
+    },
+    mountNearby(value) { nearby.push(value); return { close() {} }; },
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true,
+        communitySocialEnabled: options.enabled !== false, communitySocialPilot: true });
+      if (url.endsWith('/mine')) return ok({ pods: [], tournaments: [] });
+      if (url === '/api/community/feed') return ok({ targetAccountId: access.targetAccountId, data: { entries: [
+        { podId: 'pod_game', podName: 'Game Pod', entry: { id: 'post_one', kind: 'post',
+          author: { label: 'Host' }, createdAt: 123, content: { text: 'Private gathering' } } },
+      ] } });
+      assert.fail(url);
+    } });
+  return { ...f, opens, reads, closes, nearby, change(lease) { access = lease; f.setAccess(lease); },
+    async feed() { f.elements.get('#communityButton').click(); await f.settle(); } };
+}
+
+test('Community pilot requires both flags and a current synthetic capability before exposing personal controls', async () => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_alice' };
+  for (const options of [{ enabled: false }, { capability: async () => null },
+    { capability: async () => ({ enabled: true, syntheticOnly: false }) },
+    { capability: async () => { throw Object.assign(new Error('Unavailable'), { status: 403 }); } },
+    { capability() { throw new Error('Could not open'); } }]) {
+    const f = socialPilotFixture(lease, options);
+    await f.hub.init();
+    await f.feed();
+    assert.match(f.content.innerHTML, /Private gathering/);
+    assert.doesNotMatch(f.content.innerHTML, /feedFriends|feedCompose/);
+    f.hub.openNearby(); await f.settle();
+    assert.equal(f.nearby.at(-1).openSocial, undefined);
+    assert.deepEqual(f.reads, []);
+    if (options.enabled === false) assert.deepEqual(f.opens, []);
+  }
+});
+
+test('Community pilot rechecks on restored login and profile retirement and ignores late success from another account', async () => {
+  const gate = Promise.withResolvers();
+  const alice = { status: 'authorized', targetAccountId: 'acct_alice' };
+  const bob = { status: 'authorized', targetAccountId: 'acct_bob' };
+  const f = socialPilotFixture({ status: 'guest' }, { capability: (lease, index) => index === 1 ? gate.promise
+    : Promise.resolve(lease === bob ? null : { enabled: true, syntheticOnly: true }) });
+  await f.hub.init();
+  assert.deepEqual(f.opens, []);
+  f.change(alice); f.hub.authChanged(true, { restored: true });
+  f.change(bob); f.hub.authChanged(true);
+  gate.resolve({ enabled: true, syntheticOnly: true });
+  await f.feed();
+  assert.deepEqual(f.opens, ['acct_alice', 'acct_bob']);
+  assert.deepEqual(f.closes, [1, 2]);
+  assert.deepEqual(f.reads, []);
+  assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
+  f.change(alice); f.hub.authChanged(true, { restored: true });
+  await f.feed();
+  assert.match(f.content.innerHTML, /feedFriends/);
+  assert.deepEqual(f.reads, ['acct_alice']);
+  f.hub.retireCommunitySocial();
+  assert.doesNotMatch(f.content.innerHTML, /feedFriends|Private gathering/);
+  f.change({ ...alice, viewGeneration: 2 });
+  f.hub.openNearby(); await f.settle();
+  assert.equal(typeof f.nearby.at(-1).openSocial, 'function');
+  assert.equal(f.opens.length, 5);
+  f.change({ status: 'guest' }); f.hub.authChanged(false); await f.settle();
+  assert.equal(f.opens.length, 5);
+});
+
+test('Community pilot bounds both a shared pending capability and a stalled personal snapshot without losing Pod access', async () => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_alice' };
+  for (const probe of [true, false]) {
+    const gate = Promise.withResolvers();
+    const f = socialPilotFixture(lease, probe ? { capability: () => gate.promise } : { read: () => gate.promise });
+    await f.hub.init();
+    await f.feed();
+    assert.equal(f.opens.length, probe ? 1 : 2);
+    assert.equal(f.timeouts.size, 1);
+    await f.poll();
+    assert.match(f.content.innerHTML, /Private gathering/);
+    assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
+    gate.resolve(probe ? { enabled: true, syntheticOnly: true } : { posts: [] });
+    await f.settle();
+    assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
+    assert.deepEqual(f.closes, probe ? [1] : [1, 2]);
+  }
+});
+
+test('Community pilot keeps the Pod preview if opening personal posts throws after approval and can retry', async () => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_alice' };
+  const f = socialPilotFixture(lease, { capability(_, index) {
+    if (index === 2) throw new Error('Opening failed');
+    return Promise.resolve({ enabled: true, syntheticOnly: true });
+  } });
+  await f.hub.init();
+  await f.feed();
+  assert.match(f.content.innerHTML, /Private gathering/);
+  assert.match(f.content.innerHTML, /Personal posts are unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
+  assert.deepEqual(f.reads, []);
+  f.content.querySelector('#feedRefresh').click(); await f.settle();
+  assert.match(f.content.innerHTML, /feedFriends/);
+  assert.deepEqual(f.reads, ['acct_alice']);
+  assert.equal(f.timeouts.size, 0);
+});
+
 test('Community can keep an authorized Pod snapshot when the personal stream fails, but never after account retirement', async () => {
   for (const changed of [false, true]) {
     let privateWatch, closes = 0;

@@ -59,6 +59,41 @@ async function fixture() {
     capacity(value) { occupied = value; } };
 }
 
+test('pilot deck comparisons require the exact allowed Pod and plan even for previously stored declarations', async t => {
+  const f = await fixture();
+  const crossPod = { ...plan, podId: 'pod_other' };
+  const crossPlan = { ...plan, postId: 'plan_' + 'c'.repeat(64) };
+  const retiredPod = { ...plan, podId: 'pod_retired' };
+  const old = [];
+  for (const target of [crossPod, crossPlan, retiredPod]) {
+    const input = await f.input('guest', deck, target);
+    await f.set('guest', input);
+    old.push({ ...input, revision: 1 });
+  }
+  f.discovery.socialScope = {
+    allowsPod: id => id === plan.podId || id === crossPod.podId,
+    allowsPlan: (pod, post) => pod === crossPod.podId ? post === crossPlan.postId : post === plan.postId,
+  };
+  const prove = t.mock.method(f.service.pods, 'meetupDeckEligibility');
+  for (const row of old) {
+    const { podId, postId } = row;
+    await assert.rejects(f.call('host', { podId, postId }), conflict);
+    await assert.rejects(f.call('guest', { podId, postId, ownEstimate: true }), conflict);
+    await assert.rejects(f.set('guest', row), conflict);
+    await assert.rejects(f.set('guest', { ...row, deck: null }), conflict);
+  }
+  assert.equal(prove.mock.callCount(), 0);
+  assert.deepEqual(await f.call('guest', { mine: true }), { declarations: [] });
+  assert.equal((await f.service.repository.export(f.ids.guest)).length, 3);
+  const current = await f.input('guest');
+  await f.set('guest', current);
+  assert.deepEqual((await f.call('host')).others, [deck]);
+  assert.deepEqual(await f.call('guest', { mine: true }), { declarations: [{ ...current, revision: 1 }] });
+  f.close();
+  await f.set('guest', { ...current, revision: 1, deck: null });
+  assert.deepEqual(await f.call('guest', { mine: true }), { declarations: [] });
+});
+
 test('only voluntary anonymous summaries are projected and unknown counts include larger meetups and blocked participants', async () => {
   const f = await fixture();
   await assert.rejects(f.call('held'), conflict);

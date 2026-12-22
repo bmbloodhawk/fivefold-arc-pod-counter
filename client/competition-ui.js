@@ -49,7 +49,7 @@ export function createCompetitionHub(adapter) {
   let viewerRequestController = null;
   let conversation = null;
   let ownedPodNames = new Map(), ownedPodNamesLease = null;
-  let socialEnabled = false, podReportsEnabled = false, reportScreen = false, reportWatch = null;
+  let socialConfigured = false, socialPilot = false, socialAccess, podReportsEnabled = false, reportScreen = false, reportWatch = null;
   const stopConversation = () => {
     const current = conversation; conversation = null;
     try { current?.close(); } catch { /* Retire this owner even if its cleanup fails. */ }
@@ -127,6 +127,48 @@ export function createCompetitionHub(adapter) {
     void run(() => action(form, event.currentTarget), event.submitter);
   });
   const accountAccess = () => adapter.getAccountAccess?.();
+  const socialEnabled = () => socialConfigured && (!socialPilot || Boolean(socialAccess?.granted
+    && adapter.isAccountAccessCurrent?.(socialAccess.lease)));
+  function resetSocialAccess() {
+    const old = socialAccess;
+    socialAccess = undefined;
+    old?.cancel?.();
+  }
+  // Public configuration advertises the pilot. Only an account-bound capability
+  // can enable its controls. Share one pending check across simultaneous opens.
+  function checkSocialAccess() {
+    if (!socialPilot || !socialConfigured) return;
+    if (socialAccess && adapter.isAccountAccessCurrent?.(socialAccess.lease)) return socialAccess.ready;
+    resetSocialAccess();
+    const lease = accountAccess();
+    if (lease?.status !== 'authorized' || !adapter.isAccountAccessCurrent?.(lease)) return;
+    const access = socialAccess = { lease, granted: false };
+    access.ready = new Promise(resolve => {
+      let handle, done = false;
+      function finish(granted = false, definitive = false) {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        delete access.cancel;
+        if (socialAccess === access) {
+          if (granted || definitive) access.granted = granted;
+          else socialAccess = undefined;
+        }
+        try { handle?.close(); } catch { /* A failed cleanup cannot block Pod access. */ }
+        resolve();
+      }
+      const timeout = setTimeout(finish, 1500);
+      access.cancel = finish;
+      try {
+        handle = adapter.openCommunitySocial();
+        Promise.resolve(handle.opened).then(value => {
+          if (!done) finish(value?.enabled === true && value.syntheticOnly === true && handle.isCurrent()
+            && adapter.isAccountAccessCurrent(lease), value === null);
+        }).catch(error => finish(false, error?.status === 403));
+      } catch { finish(); }
+    });
+    return access.ready;
+  }
   const entrantCapability = scopeId => guests[scopeId]?.guestToken ?? null;
   const sameSeat = original => {
     const now = session();
@@ -294,7 +336,7 @@ export function createCompetitionHub(adapter) {
     };
   }
   function socialScreen(mode, source, previous = communityScreen, podContacts, focusReplyId) {
-    if (!socialEnabled) return;
+    if (!socialEnabled()) return;
     const label = { contributions: 'My Pod contributions', mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
@@ -364,15 +406,19 @@ export function createCompetitionHub(adapter) {
     const lease = accountAccess(), navigation = navigationEpoch;
     if (lease?.status === 'guest') return signInThen(communityScreen);
     checkAccountAccess(lease);
+    if (socialPilot) {
+      await checkSocialAccess();
+      if (navigation !== navigationEpoch || document.hidden || !adapter.isAccountAccessCurrent?.(lease)) return;
+    }
     const available = id => document.querySelector('#' + id)?.hidden === false;
     let activity;
-    let withSocial = socialEnabled && !sourcePodId, partialFeed = false;
+    let withSocial = socialEnabled() && !sourcePodId, partialFeed = false;
     let social, reviewer = false, changingPost = false, retiredDuringChange = false;
     const personalFilters = ['Friends', 'Following', 'Mine', 'Games', 'Events', 'Saved'];
     const filtered = withSocial && personalFilters.includes(initialFilter);
     const podFilters = ['Pods', 'Discussions'];
     const podOnly = withSocial && podFilters.includes(initialFilter);
-    const podPage = Boolean(sourcePodId && socialEnabled);
+    const podPage = Boolean(sourcePodId && socialEnabled());
     const older = boundaries.length > 0;
     const olderPlayers = older && !podPage;
     const newer = () => communityScreen(sourcePodId, true, initialFilter, undefined, authorRef, boundaries.slice(0, -1));
@@ -464,17 +510,31 @@ export function createCompetitionHub(adapter) {
     let recommended = saved.recommended;
     let result, morePersonal = false, paged = false;
     try {
-      if (withSocial && !podOnly) social = adapter.openCommunitySocial();
+      if (withSocial && !podOnly) {
+        try { social = adapter.openCommunitySocial(); }
+        catch (error) {
+          if (!socialPilot || older || filtered || !adapter.isAccountAccessCurrent(lease)) throw error;
+          resetSocialAccess();
+          withSocial = false;
+          partialFeed = true;
+        }
+      }
       const recent = !filtered && !expanded && !recommended && social?.readLatest;
       const socialWatch = { signal: watch.signal, retire() { if (!partialFeed) watch.retire(); } };
       const query = filtered ? { filter: initialFilter, ...(authorRef ? { authorRef } : {}) } : {};
       paged = Boolean(social?.readPage && !recent && !['Mine', 'Saved'].includes(initialFilter));
       if (olderPlayers && !paged) throw new Error('Feed changed.');
-      const personalRead = paged
+      let personalRead = paged
         ? social.readPage({ ...query, ...(older ? { before: boundaries.at(-1) } : {}) }, socialWatch)
         : filtered
         ? social.readFiltered(query, socialWatch)
         : social?.[recent ? 'readLatest' : 'read'](socialWatch);
+      if (socialPilot && personalRead && !older && !filtered) {
+        // A separate social snapshot must not indefinitely hold an authorized Pod feed.
+        let timeout;
+        const limit = new Promise((_, reject) => { timeout = setTimeout(() => reject(new Error('Feed timed out.')), 5000); });
+        personalRead = Promise.race([personalRead, limit]).finally(() => clearTimeout(timeout));
+      }
       const [podFeed, personal] = await Promise.all([
         olderPlayers || filtered && initialFilter !== 'Events' ? { targetAccountId: lease.targetAccountId, data: { entries: [] } }
           : request('community/feed', { watch, body: { targetAccountId: lease.targetAccountId, ...scope } }),
@@ -483,6 +543,7 @@ export function createCompetitionHub(adapter) {
           // A separate, still-authorized Pod snapshot can remain available.
           partialFeed = true;
           withSocial = false;
+          if (socialPilot) resetSocialAccess();
           social.close();
           social = undefined;
           return null;
@@ -587,7 +648,7 @@ export function createCompetitionHub(adapter) {
         <button type="button" id="feedLatest" class="text-action" aria-pressed="${!recommended}">Latest</button>
         <button type="button" id="feedRecommended" class="text-action" aria-pressed="${recommended}">Recommended</button>
         </div>${recommended ? `<p class="competition-help">On this page, favorite ${withSocial ? 'friends and ' : ''}Pods get priority, then upcoming meetups within each group. Choices are saved on this device.</p>` : ''}`;
-      const checkSeats = entry => socialEnabled && entry.kind === 'meetup' && entry.content.status === 'scheduled';
+      const checkSeats = entry => socialEnabled() && entry.kind === 'meetup' && entry.content.status === 'scheduled';
       const cards = visible.map(({ podId, podName, entry, personal }, i) => {
         if (personal) return `<div id="personal${i}"></div>`;
         const meetup = entry.kind === 'meetup', value = entry.content;
@@ -798,13 +859,15 @@ export function createCompetitionHub(adapter) {
     const lease = accountAccess(), signedIn = Boolean(await token(lease));
     checkAccountAccess(lease);
     if (navigation !== navigationEpoch) return;
+    const eligibility = signedIn && kind === 'pod' && socialPilot && checkSocialAccess();
     const mine = signedIn ? await request('mine') : { pods: [], tournaments: [] };
+    if (eligibility) await eligibility;
     checkAccountAccess(lease);
     if (navigation !== navigationEpoch) return;
     ownedPodNamesLease = signedIn ? lease : null; ownedPodNames = new Map(mine.pods.map(pod => [pod.id, pod.name]));
     const entries = kind === 'pod' ? mine.pods : [...mine.tournaments,
       ...Object.values(guests).filter(row => !mine.tournaments.some(event => event.id === row.id))];
-    const contributions = kind === 'pod' && signedIn && socialEnabled && adapter.mountContributions && (podConversationEnabled || podFeedEnabled);
+    const contributions = kind === 'pod' && signedIn && socialEnabled() && adapter.mountContributions && (podConversationEnabled || podFeedEnabled);
     draw(kind === 'pod' ? 'My Pods' : 'Tournaments', `
       <p>${kind === 'pod' ? 'Your recurring groups. Each Pod has its own rating.' : 'Standalone events. Results never change Pod ratings.'}</p>
       <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}${kind === 'pod' && signedIn && storeAccountCurrent(lease) ? button('hubVenueEventLinks', 'Venue event links') : ''}</div>
@@ -958,8 +1021,14 @@ export function createCompetitionHub(adapter) {
       },
     };
   }
-  function nearbyScreen(previous) {
+  async function nearbyScreen(previous) {
     if (typeof adapter.mountNearby !== 'function') return;
+    if (socialPilot) {
+      const navigation = navigationEpoch, lease = accountAccess();
+      await checkSocialAccess();
+      if (navigation !== navigationEpoch || document.hidden) return;
+      checkAccountAccess(lease);
+    }
     const returnHome = previous || (() => close());
     draw('Nearby', '<div id="nearbySurface"></div>', returnHome);
     const root = content.querySelector('#nearbySurface'), navigation = navigationEpoch, stamp = viewStamp;
@@ -973,10 +1042,10 @@ export function createCompetitionHub(adapter) {
     conversation = owner;
     try {
       mounted = adapter.mountNearby({ root, areaFavorites: areaPreferenceControls(current),
-        onMessage: socialEnabled && adapter.openPersonalMessages ? peer => {
+        onMessage: socialEnabled() && adapter.openPersonalMessages ? peer => {
           if (current() && owner.canClose()) void run(() => socialScreen('messages', peer, () => nearbyScreen(returnHome)));
         } : undefined,
-        openSocial: socialEnabled ? adapter.openCommunitySocial : undefined, isForeground: current, onBack: returnHome,
+        openSocial: socialEnabled() ? adapter.openCommunitySocial : undefined, isForeground: current, onBack: returnHome,
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }
@@ -1020,6 +1089,12 @@ export function createCompetitionHub(adapter) {
     if (typeof mount !== 'function') return;
     const queue = reference && queueLink ? () => queueLink(reference) : null;
     if (!await needAccount(queue ? null : () => publicLinkScreen(surface, reference, opener), surface, queue)) return;
+    if (surface === 'come-play-browse' && socialPilot) {
+      const epoch = navigationEpoch, lease = accountAccess();
+      await checkSocialAccess();
+      if (epoch !== navigationEpoch || document.hidden) return;
+      checkAccountAccess(lease);
+    }
     const returnHome = () => { close(); if (!dialog.open && !document.hidden && opener?.isConnected && !opener.disabled && opener.getClientRects().length) opener.focus({ preventScroll: true }); };
     draw(title, '<div id="' + rootId + '"></div>', returnHome);
     const root = content.querySelector('#' + rootId), navigation = navigationEpoch, stamp = viewStamp;
@@ -1029,7 +1104,7 @@ export function createCompetitionHub(adapter) {
       close() { if (retired) return; retired = true; mounted?.close(); root.replaceChildren(); },
       canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
     const current = () => !retired && conversation === owner && isScreenCurrent(); conversation = owner;
-    try { mounted = mount({ root, ...(surface === 'come-play-browse' && socialEnabled ? { enableFavorites: true } : {}),
+    try { mounted = mount({ root, ...(surface === 'come-play-browse' && socialEnabled() ? { enableFavorites: true } : {}),
       ...(surface === 'come-play' ? { id: reference } : { reference }), isCurrent: current,
       onBack: returnHome, onUnavailable: () => { if (current()) retireConversation(); } }); }
     catch { if (current()) retireConversation(); }
@@ -1171,7 +1246,9 @@ export function createCompetitionHub(adapter) {
   async function scopeScreen(kind, id) { return kind === 'pod' ? podScreen(id) : eventScreen(id); }
   async function podScreen(id) {
     const navigation = navigationEpoch, lease = accountAccess();
+    const eligibility = socialPilot && checkSocialAccess();
     const pod = await request(route('pod', id));
+    if (eligibility) { await eligibility; checkAccountAccess(lease); }
     if (navigation !== navigationEpoch) return;
     drawPodOverview(pod, lease);
   }
@@ -1291,7 +1368,7 @@ export function createCompetitionHub(adapter) {
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
         if (selectedCommunityMeetup) options.selectedCommunityMeetup = selectedCommunityMeetup;
-        options.plannedDecksEnabled = socialEnabled && !venueSource;
+        options.plannedDecksEnabled = socialEnabled() && !venueSource;
         if (podMentionsEnabled) options.mentionMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;
         if (venueSource) {
@@ -1392,7 +1469,7 @@ export function createCompetitionHub(adapter) {
       ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(memberCard).join('')}</div>` : ''}
       ${banned.length ? `<details><summary>Banned members (${banned.length})</summary>${banned.map(memberCard).join('')}</details>` : ''}
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
-    if (socialEnabled && adapter.openPersonalMessages) {
+    if (socialEnabled() && adapter.openPersonalMessages) {
       const members = pod.members.filter(row => row.status === 'active')
         .map(({ id, name }, index) => ({ id, name, rank: index + 1 })).filter(row => row.id !== pod.me);
       if (members.length) {
@@ -1415,7 +1492,7 @@ export function createCompetitionHub(adapter) {
       if (ownerRules && pod.ownerId === pod.me && !successor) { message('Appoint another admin before leaving, or delete the Pod if it is no longer needed.'); return; }
       const transfer = ownerRules && pod.ownerId === pod.me ? `Ownership will pass to ${successor.name}, the current admin appointed earliest. ` : '';
       return confirmScreen('Leave this Pod?', transfer + 'You lose access to the member list and history. Your results and rating stay with you. Your posts, messages and replies stay in the Pod.'
-        + (socialEnabled && adapter.mountContributions && (podConversationEnabled || podFeedEnabled)
+        + (socialEnabled() && adapter.mountContributions && (podConversationEnabled || podFeedEnabled)
           ? ' To remove your own items after leaving, open My Pods and choose My Pod contributions.' : ''), async () => {
         await request(route('pod', pod.id, 'members'), { body: { action: 'leave' } }); context = null; await home('pod');
       }, () => podMenu(pod));
@@ -2254,7 +2331,12 @@ export function createCompetitionHub(adapter) {
       const config = await request('config', { noAccount: true, viewAware: false });
       if (configRevision === storeConfigRevision) storeReferencesEnabled = config.storeReferencesEnabled === true;
       enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true; communityUpdatesEnabled = config.communityUpdatesEnabled === true;
-      socialEnabled = config.communitySocialEnabled === true && typeof adapter.openCommunitySocial === 'function';
+      if (configRevision === storeConfigRevision) {
+        resetSocialAccess();
+        socialConfigured = config.communitySocialEnabled === true && typeof adapter.openCommunitySocial === 'function';
+        socialPilot = socialConfigured && config.communitySocialPilot === true;
+        checkSocialAccess();
+      }
       podReportsEnabled = config.podReportsEnabled === true;
       podFriendlyChallengesEnabled = config.podFriendlyChallengesEnabled === true;
       podPlayerToPodHandoffEnabled = config.podPlayerToPodHandoffEnabled === true;
@@ -2346,6 +2428,11 @@ export function createCompetitionHub(adapter) {
     retireIntroductionReport: () => { if (conversation?.surface === 'introduction-report') retireConversation(); },
     retireExternalAttendance: () => { if (conversation?.surface === 'external-attendance') retireConversation(); },
     retireNearby: () => { if (['nearby', 'nearby-publication', 'nearby-player-report', 'nearby-pod-report'].includes(conversation?.surface)) retireConversation(); },
+    retireCommunitySocial() {
+      if (!socialPilot) return;
+      resetSocialAccess();
+      if (['feed', 'social'].includes(conversation?.surface)) retireConversation();
+    },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     clearRequestActivity: () => conversation?.clearActivity?.(),
@@ -2409,6 +2496,8 @@ export function createCompetitionHub(adapter) {
     },
     clearPending() { setPending(null); },
     authChanged(signedIn, { restored = false } = {}) {
+      resetSocialAccess();
+      if (signedIn) checkSocialAccess();
       ownedPodNames = new Map(); ownedPodNamesLease = null;
       retireReportScreen(); retireConversation(); stopInviteScanner();
       if (!restored) authEpoch++;

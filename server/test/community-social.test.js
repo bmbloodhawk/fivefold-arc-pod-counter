@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRealtimeServer } from '../src/app.js';
-import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { AccountHistory, MemoryAccountHistoryStore, accountHistoryStoreForEnvironment } from '../src/account-history.js';
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
@@ -12,20 +12,22 @@ const areaId = 'fixture-salem';
 const preferences = { availability: [], deckExpectations: [] };
 const draft = { createRequestId: 'friends_post', text: 'Join our table?' };
 
-async function fixture(t, extras = []) {
-  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+async function fixture(t, extras = [], rehearsal = false) {
+  const backing = new MemoryAccountHistoryStore();
+  const store = rehearsal ? accountHistoryStoreForEnvironment(backing, 'staging') : backing;
+  const history = new AccountHistory({ store });
   const names = ['alice', 'bob', ...extras], ids = {};
   for (const name of [...names, 'outsider']) ids[name] = await history.ensureAccount(name);
   const manifest = { areas: [areaId], accounts: names.map(providerSubject => ({ providerSubject, accountId: ids[providerSubject] })) };
   const registry = new PodGroupRegistry({ store }), setups = new TrackerSetupStore({ store, authorize: () => false });
-  const competitions = new Competitions({ store, podContentEraser: registry });
-  async function open(enabled = true) {
+  const competitions = new Competitions({ store, podContentEraser: registry, podOwnershipEnabled: rehearsal });
+  async function open(enabled = true, overrides = {}) {
     let verified = 0;
     const app = createRealtimeServer({ appEnv: 'test', autoRecoverRooms: false, accountHistory: history,
       accountVerifier: { verify: async token => { verified++; return { providerSubject: token }; } },
       competitions, competitionEraser: competitions, podContentPrivacy: { registry, setups },
       nearbyTestManifest: enabled ? manifest : undefined, communitySocialTestEnabled: enabled,
-      podConversationEnabled: true, podFeedEnabled: true });
+      podConversationEnabled: true, podFeedEnabled: true, ...overrides });
     await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
     t.after(async () => {
       app.closePrivateChallengeLive();
@@ -97,7 +99,7 @@ async function fixture(t, extras = []) {
     }
     return { request, json, mutate, snapshot, offer, connect, verified: () => verified };
   }
-  return { ids, store, open, competitions };
+  return { ids, store, open, competitions, manifest, backing };
 }
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
@@ -112,6 +114,27 @@ test('mounted social routes default off before auth, and reject out-of-cohort or
   assert.equal((await app.request('outsider', social + 'capability')).status, 403);
   assert.equal((await app.request('alice', social + 'read', {})).status, 400);
   assert.equal((await app.request('alice', social + 'publish', draft, 'POST', { 'x-account-target': f.ids.bob })).status, 409);
+});
+
+test('mounted social capability requires a current available account matching the exact cohort pair', async t => {
+  const { open, ids, store } = await fixture(t), app = await open(), path = social + 'capability';
+  const before = structuredClone(store.values);
+  assert.deepEqual(await app.json('alice', path), { enabled: true, syntheticOnly: true });
+  const mismatch = await app.request('alice', path, undefined, 'GET', { 'x-account-target': ids.bob });
+  assert.equal(mismatch.status, 409);
+  assert.equal((await mismatch.json()).error.code, 'ACCOUNT_TARGET_CHANGED');
+  const missing = await fetch(mismatch.url, { headers: { authorization: 'Bearer alice' }, signal: AbortSignal.timeout(5000) });
+  assert.equal(missing.status, 400);
+  assert.deepEqual(store.values, before);
+
+  // Simulate an account replacement while the original cohort is still loaded.
+  const read = store.read.bind(store);
+  store.read = async key => key.startsWith('account-history/subjects/') ? { accountId: ids.outsider } : read(key);
+  assert.equal((await app.request('alice', path)).status, 409);
+  assert.equal((await app.request('alice', path, undefined, 'GET', { 'x-account-target': ids.outsider })).status, 403);
+  store.read = async key => key === 'account-history/accounts/' + ids.alice + '.json' ? null : read(key);
+  assert.equal((await app.request('alice', path)).status, 409);
+  assert.deepEqual(store.values, before);
 });
 
 test('mounted friend acceptance opens friends posts, and unfriend and author removal close active feeds', async t => {
@@ -1310,4 +1333,35 @@ test('mounted pending counts require the social pilot, current target and exact 
     { kinds: ['inbox'] }, { kinds: ['__proto__'] }, { ...body, target: ids.bob }]) {
     assert.equal((await app.request('alice', route, bad)).status, 400);
   }
+});
+
+test('local rehearsal requires fictional areas and explicit scope, retains cleanup after the switch closes', async t => {
+  const f = await fixture(t, [], true);
+  const podId = 'pod_test', planId = 'plan_' + 'a'.repeat(64);
+  const scope = { ...f.manifest, pods: [podId], plans: [{ podId, planId }] };
+  const opts = { appEnv: 'staging', nearbyStagingCohort: scope, communitySocialRehearsal: 'on' };
+  for (const change of [{ appEnv: 'production' }, { communitySocialRehearsal: undefined },
+    { nearbyStagingCohort: { ...scope, areas: ['us-or-salem'] } },
+    { nearbyStagingCohort: { ...scope, plans: [] } }, { podFeedEnabled: false }, { podConversationEnabled: false }]) {
+    const denied = await f.open(true, { ...opts, ...change });
+    assert.equal((await denied.request('alice', social + 'capability')).status, 404);
+    assert.equal(denied.verified(), 0);
+  }
+  const app = await f.open(false, opts);
+  assert.equal((await app.json('alice', social + 'capability')).syntheticOnly, true);
+  assert.equal((await app.request('outsider', social + 'capability')).status, 403);
+  await app.mutate('alice', 'publish', draft);
+  const off = await f.open(false, { appEnv: 'staging', communitySocialRehearsal: 'privacy',
+    podConversationEnabled: false, podFeedEnabled: false });
+  assert.equal((await off.request('alice', social + 'publish', draft)).status, 404);
+  const receipt = await off.json('alice', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  assert.equal(captureAccountExportManifest(receipt, f.ids.alice).export.preferences.personalPosts[0].text, draft.text);
+  const result = await off.request('alice', '/api/account', {
+    targetAccountId: f.ids.alice, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  assert.ok([...f.backing.values.keys()].every(key => key.startsWith('staging/')));
+  assert.ok(!JSON.stringify([...f.backing.values]).includes(draft.text));
 });

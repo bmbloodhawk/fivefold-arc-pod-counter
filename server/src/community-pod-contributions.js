@@ -40,13 +40,19 @@ export class CommunityPodContributions {
     if (!this.discovery.allowsPair(subject, target)) throw conflict();
   }
 
+  #allowsPod(podId) {
+    const scope = this.discovery.socialScope;
+    return scope == null || scope.allowsPod?.(podId) === true;
+  }
+
   async ['my-contributions'](subject, target, input) {
     this.#check(subject, target);
     if (!exact(input, ['cursor']) || input.cursor !== null && typeof input.cursor !== 'string') throw invalid();
     const { targetAccountId, data } = await this.owned.exportPage(subject, target, { limit: 6, cursor: input.cursor });
     if (targetAccountId !== target) throw conflict();
     // Preserve the export cursor even when every physical slot is filtered.
-    const entries = data.entries.filter(entry => kinds.includes(entry.kind) && entry.state === undefined).map(summary);
+    const entries = data.entries.filter(entry => kinds.includes(entry.kind) && entry.state === undefined
+      && this.#allowsPod(entry.podId)).map(summary);
     return { accountId: target, data: { entries, nextCursor: data.nextCursor } };
   }
 
@@ -54,6 +60,7 @@ export class CommunityPodContributions {
     this.#check(subject, target);
     const { event, revision } = point(input);
     const { podId, id, kind, parentId } = event;
+    if (!this.#allowsPod(podId)) throw failure(403);
     const { authority } = this.discovery, registry = this.registry;
     let visible = false;
     const completed = await authority.run(subject, target, {}, async owner => {
@@ -81,6 +88,7 @@ export class CommunityPodContributions {
         || current.parentId !== parentId || current.revision !== revision)) throw conflict();
       visible = current !== null;
       await authority.confirm(subject, owner);
+      if (!this.#allowsPod(podId)) throw failure(403);
       // The existing conditional drain checks the revision against the
       // published body atomically. An exact retry can finish a prior drain.
       const receipt = await registry.removePublished(scope, placement, revision);

@@ -25,7 +25,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=89';
+import { createCompetitionHub } from './competition-ui.js?v=90';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -540,6 +540,7 @@ function retireAccountView(view = accountDeleteView, { keepProfile = false } = {
     $('#playingNowButton').hidden = true; competitionHub.retirePlayingNow?.();
     $('#publicIntroductionButton').hidden = true; competitionHub.retirePublicIntroduction?.();
     $('#nearbyButton').hidden = true; competitionHub.retireNearby?.();
+    competitionHub.retireCommunitySocial?.();
     $('#privateChallengesButton').hidden = true;
     competitionHub.retirePrivateChallenges?.();
     competitionHub.retirePodConversation?.();

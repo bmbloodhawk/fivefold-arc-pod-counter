@@ -149,7 +149,12 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
     if (!admit({ subject, operation: operation === 'withdraw-contribution' ? 'remove'
       : capability || stream || ['my-contributions', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
-    if (capability) return reply(200, { enabled: true, syntheticOnly: true });
+    const target = req.headers['x-account-target'];
+    if (capability) {
+      const current = await service.discovery.authority.confirm(subject, target);
+      if (!service.discovery.allowsPair(subject, current)) return failure(403, 'FORBIDDEN');
+      return reply(200, { enabled: true, syntheticOnly: true });
+    }
     const body = await readBody(operation === 'set-deck-list' ? 35 * 1024 : 4096);
     const handler = contributions ? service.contributions
       : planned ? service.plannedDecks
@@ -163,7 +168,6 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
       : ['mentions', 'set-mentions', 'thread', 'discuss', 'block'].includes(operation) ? service.discussion
       : ['follow', 'following'].includes(operation) ? service.follows
       : operation === 'list' || operation === 'change' ? service.friends : service.posts;
-    const target = req.headers['x-account-target'];
     const recheck = stream && typeof onRecheck === 'function' && recheckedReads.has(operation);
     const input = recheck ? structuredClone(body) : undefined;
     const invoke = handler[operation].bind(handler);

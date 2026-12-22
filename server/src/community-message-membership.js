@@ -24,7 +24,8 @@ export async function resolveMessageMembership(discovery, competitions, { viewer
   const { podId, memberId } = target ?? {};
   const accounts = discovery.manifest?.accounts;
   if (!competitions || !accounts?.has(viewer) || typeof podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,96}$/.test(podId)
-    || !memberIdValid(memberId)) return null;
+    || !memberIdValid(memberId) || (discovery.socialScope !== undefined
+      && discovery.socialScope?.allowsPod?.(podId) !== true)) return null;
   const { history } = discovery;
   const observers = [];
   function watch(store, keys) {

@@ -136,7 +136,13 @@ export class CommunityPlannedDecks {
       });
     } finally { if (guards.map(finish => finish()).some(Boolean)) throw conflict(); }
   }
+  #allowed({ podId, postId }) {
+    const { socialScope } = this.discovery;
+    return socialScope === undefined || (socialScope?.allowsPod?.(podId) === true
+      && socialScope.allowsPlan?.(podId, postId) === true);
+  }
   async #proof(scope, plan, includeSeats) {
+    if (!this.#allowed(plan)) throw conflict();
     const { account, track, watchAccess } = scope;
     const accounts = includeSeats ? this.discovery.manifest.accounts : undefined;
     const proof = await this.pods?.meetupDeckEligibility?.(account, plan.podId, plan.postId, { track, watchAccess, accounts });
@@ -169,7 +175,7 @@ export class CommunityPlannedDecks {
   async ['planned-decks'](subject, accountTarget, input, watchAccess, { rechecking = false } = {}) {
     if (exact(input, ['mine']) && input.mine === true) {
       return this.#run(subject, accountTarget, async ({ account, watch }) =>
-        ({ declarations: await this.repository.read(account, null, watch) }), watchAccess);
+        ({ declarations: (await this.repository.read(account, null, watch)).filter(row => this.#allowed(row)) }), watchAccess);
     }
     const estimate = exact(input, ['podId', 'postId', 'ownEstimate']) && input.ownEstimate === true;
     if ((!estimate && !exact(input, ['podId', 'postId'])) || !target(input)) throw invalid();
@@ -254,8 +260,10 @@ export class CommunityPlannedDecks {
     const captured = { ...input, deck: input.deck === null ? null : summary(input.deck),
       ...(input.listSource ? { listSource: { ...input.listSource } } : {}) };
     return this.#run(subject, accountTarget, async scope => {
-      // Withdrawal requires only the exact stored token and revision, even
-      // after losing the seat or deleting the private deck.
+      // Inside the pilot scope, withdrawal survives seat loss and deck deletion.
+      // A retired plan is no longer manageable here. Account export and erasure
+      // remain independent of the current pilot scope.
+      if (!this.#allowed(captured)) throw conflict();
       const plan = captured.deck ? await this.#prepare(scope, captured) : captured;
       const confirm = async () => {
         await scope.confirm();

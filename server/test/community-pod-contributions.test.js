@@ -27,13 +27,13 @@ async function fixture(t) {
   const events = [];
   const service = new CommunityPodContributions(discovery, { registry, publishRemoval: event => events.push(event) });
   let serial = 0;
-  async function publish(kind, text, author = 'writer', parentId) {
-    const scope = { podId, kind, ownerId: ids[author], createRequestId: 'contribute_' + ++serial, ...(parentId ? { parentId } : {}) };
+  async function publish(kind, text, author = 'writer', parentId, destination = podId) {
+    const scope = { podId: destination, kind, ownerId: ids[author], createRequestId: 'contribute_' + ++serial, ...(parentId ? { parentId } : {}) };
     const content = kind === 'meetup' ? { title: text, startsAt: 1900000000000, timeZone: 'UTC',
       place: { kind: 'remote', label: 'Private place' }, status: 'scheduled' } : { text };
     const entry = await registry.stage(scope, content);
     await registry.publish(scope, entry.revision);
-    return { scope, input: pointer({ ...entry, podId, parentId }) };
+    return { scope, input: pointer({ ...entry, podId: destination, parentId }) };
   }
   async function mount(enabled = true) {
     const app = createRealtimeServer({ appEnv: 'test', autoRecoverRooms: false, accountHistory,
@@ -175,4 +175,36 @@ test('Pod contributions enforce the revision during removal even when an edit wi
   await assert.rejects(withdrawMessage(message.input), { status: 409 });
   assert.equal((await f.registry.readPublished(message.scope)).content.text, 'Later revision');
   assert.deepEqual(f.events, []);
+});
+
+test('Pod contributions scope filters every page and denies out-of-scope removal without changing unscoped ownership', async t => {
+  const f = await fixture(t), writer = f.ids.writer;
+  const allowed = await f.publish('post', 'In scope');
+  const excluded = await f.publish('message', 'Outside pilot', 'writer', undefined, 'pod_other');
+  for (let i = 0; i < 6; i++) await f.publish('post', 'Outside pilot', 'writer', undefined, 'pod_other');
+  await f.leave();
+  const scoped = new CommunityPodContributions(Object.assign(Object.create(f.service.discovery), {
+    socialScope: { allowsPod: podId => podId === f.podId },
+  }), f.service.groups);
+  const before = structuredClone(f.store.values);
+  let cursor = null;
+  const seen = new Set(), entries = [];
+  do {
+    const page = (await scoped[list]('writer', writer, { cursor })).data;
+    entries.push(...page.entries.map(pointer));
+    cursor = page.nextCursor;
+    assert.ok(!seen.has(cursor));
+    seen.add(cursor);
+  } while (cursor);
+  assert.ok(seen.size > 1);
+  assert.deepEqual(entries, [allowed.input]);
+  let lookups = 0;
+  const resolve = f.registry.resolveRemoval.bind(f.registry);
+  f.registry.resolveRemoval = (...args) => { lookups++; return resolve(...args); };
+  await assert.rejects(scoped[withdraw]('writer', writer, excluded.input), { status: 403 });
+  assert.equal(lookups, 0);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(f.store.values, before);
+  assert.deepEqual((await scoped[withdraw]('writer', writer, allowed.input)).data, { removed: true });
+  assert.deepEqual((await f.service[withdraw]('writer', writer, excluded.input)).data, { removed: true });
 });

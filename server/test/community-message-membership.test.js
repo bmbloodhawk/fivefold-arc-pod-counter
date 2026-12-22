@@ -27,8 +27,21 @@ async function fixture(t, scoped = false) {
     const value = await resolveMessageMembership(discovery, competitions, scope, source);
     return { value, invalidated: guards.map(finish => finish()).some(Boolean) };
   };
-  return { store, accounts, competitions, alice, bob, pod, joined, target, reverse, leave, join, observe, retired: () => retired };
+  return { discovery, store, accounts, competitions, alice, bob, pod, joined, target, reverse, leave, join, observe, retired: () => retired };
 }
+
+test('a shared Pod outside the social scope cannot establish or renew either direction of a contact', async t => {
+  const f = await fixture(t, true);
+  f.discovery.socialScope = { allowsPod: id => id === f.pod.id };
+  assert.equal((await f.observe()).value.peer, f.bob);
+  const read = t.mock.method(f.competitions, 'identity');
+  f.discovery.socialScope = { allowsPod: id => id === 'pod_elsewhere' };
+  assert.equal((await f.observe()).value, null);
+  assert.equal((await f.observe(f.bob, f.reverse)).value, null);
+  f.discovery.socialScope = {};
+  assert.equal((await f.observe()).value, null);
+  assert.equal(read.mock.callCount(), 0);
+});
 
 for (const scoped of [false, true]) test('message contacts bind current Pod aliases and both admissions, scoped identities ' + scoped, async t => {
   const f = await fixture(t, scoped);

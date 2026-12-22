@@ -2319,7 +2319,10 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
   const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
   const privateFollowConfigured = Object.hasOwn(options, 'privateFollowTestManifest');
-  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured;
+  // Local rehearsal only. No environment switch until retention is guaranteed
+  // on every worker, including after pilot access is disabled.
+  const pilotRetention = appEnv === 'staging' && Object.hasOwn(options, 'communitySocialRehearsal');
+  const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured || pilotRetention;
   const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || registryPrivacyConfigured;
   const { registry, setups } = options.podContentPrivacy ?? {};
   const validRegistry = registry instanceof PodGroupRegistry;
@@ -2488,7 +2491,7 @@ export function createRealtimeServer(options = {}) {
   } });
   const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
     : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
-  const socialData = appEnv === 'test' && podPrivacyReady ? socialAccountData(accountHistory.store) : null;
+  const socialData = (appEnv === 'test' || pilotRetention) && podPrivacyReady ? socialAccountData(accountHistory.store) : null;
   const exportPersonal = async (accountId, pages) => {
     const personal = await accountHistory.export(accountId, pages);
     const [reports, podReports, push] = await Promise.all([
@@ -2613,7 +2616,18 @@ export function createRealtimeServer(options = {}) {
   const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
   const friendlyLive = createFriendlyChallengeLive({ service: friendlyChallenges, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation });
-  const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
+  const pilotActive = pilotRetention && options.communitySocialRehearsal === 'on'
+    && stagingAreas?.syntheticOnly === true && nearbyDiscovery?.cohortOnly === true;
+  if (pilotActive) {
+    const pods = new Set(stagingNearby.pods);
+    const plans = stagingNearby.plans;
+    Object.defineProperty(nearbyDiscovery, 'socialScope', { value: Object.freeze({
+      allowsPod: podId => pods.has(podId),
+      allowsPlan: (podId, planId) => plans.some(plan => plan.podId === podId && plan.planId === planId),
+    }) });
+  }
+  const socialRequested = pilotActive || appEnv === 'test' && options.communitySocialTestEnabled === true;
+  const communitySocial = socialData && socialRequested && nearbyDiscovery && feedEnabled && conversationEnabled
     ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
   const recheckNearbyPod = createSocialRechecks({ interval: options.nearbyPodRecheckMs });
   const recheckPodFeed = createSocialRechecks({ interval: options.podFeedRecheckMs });
@@ -2973,7 +2987,7 @@ export function createRealtimeServer(options = {}) {
         if (url.pathname === '/api/community/feed') return json(res, 403, { error: { code: 'COMPETITION_ACCESS', message: 'Sign in to open Community.' } }, { 'cache-control': 'no-store' });
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, ...(communitySocial ? { communitySocialEnabled: true } : {}), storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
+          return json(res, 200, { ...response.data, ...(communitySocial ? { communitySocialEnabled: true, communitySocialPilot: true } : {}), storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
         }
         const changedPod = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})(?:\/members)?$/.exec(url.pathname);
         if (changedPod && response.status === 200 && req.method !== 'GET') friendlyLive.podChanged(changedPod[1]);
