@@ -68,7 +68,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, focusEntryId, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -1387,8 +1387,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         const title = articles.get(selectedMeetup.planId)?.item.querySelector('h3');
         if (title) { title.tabIndex = -1; title.focus(); }
       }
-      if (selectedPost) {
-        const article = articles.get(selectedPost)?.item;
+      if (selectedPost || focusEntryId) {
+        const article = articles.get(selectedPost || focusEntryId)?.item;
         if (article) { article.tabIndex = -1; article.focus(); }
       }
       if (!selectedInvitation) startStream();

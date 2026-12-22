@@ -721,9 +721,9 @@ export class PodGroupRegistry {
     const selected = reduce ? refs.filter(ref => ref.purpose === 'actor' && ref.role === attempt.role) : refs;
     if (!selected.length) throw invalid();
     const check = () => reduce ? this.assertNearbyRequestOwn(selected[0]) : this.#confirmRequestSet(selected);
-    // A planned game's host can be restricted while the conditional read
-    // waits. Check at each write attempt, including after a storage retry.
-    const beforeWrite = attempt.next.plan && !reduce ? confirm : undefined;
+    // Matching consent or a planned host's permissions may change while
+    // the conditional read waits. Recheck before each attempted write.
+    const beforeWrite = (attempt.operation === undefined || attempt.next.plan) && !reduce ? confirm : undefined;
     await check();
     if (!beforeWrite) await confirm();
     let saved, failure;
@@ -2144,7 +2144,7 @@ export class PodGroupRegistry {
     }
     return { id: entry.id, kind: entry.kind, removed: true };
   }
-  async finalizeMemberResponse(requester, id, purpose, handle, confirmAuthors, parentId, liveBinding, confirmReader) {
+  async finalizeMemberResponse(requester, id, purpose, handle, confirmAuthors, parentId, liveBinding, confirmReader, guardPage) {
     const batch = this.#memberBatches.get(handle);
     if (!batch) throw invalid();
     // Every recognized attempt consumes the handle, including invalid bindings,
@@ -2218,6 +2218,7 @@ export class PodGroupRegistry {
         const captured = siblings && await checkDiscussionRows(batch.candidates, 2, deliver);
         const keys = batch.candidates.flatMap(row => row.removed ? [row.id] : [row.entry.id, row.enrollment.authorKey]);
         keys.push(key);
+        guardPage?.(this.store, keys);
         const checked = await this.#point.checkDiscussionPage(keys, async attempt => {
           if (attempt) firstHeads = undefined;
           const page = [];

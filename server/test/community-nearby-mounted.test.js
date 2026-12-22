@@ -265,3 +265,34 @@ for (const action of ['retire', 'recreate']) test(`mounted v2 export rejects ${a
   assert.equal(response.status, 409, response.text); assert.equal(response.data.error.code, 'ACCOUNT_TARGET_CHANGED');
   assert.deepEqual(Object.keys(response.data), ['error']); assert.equal(response.text.includes('Rowan'), false);
 });
+
+test('Nearby browser transport publishes, matches and withdraws without sharing an incoming choice', async t => {
+  const { createNearbyRequest } = await import('../../client/nearby-request.mjs');
+  const f = await fixture(t), app = await f.open();
+  function client(subject) {
+    const lease = { uid: subject, status: 'authorized', targetAccountId: f.accounts[subject], sessionKey: 'testing',
+      hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+    return createNearbyRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: () => true, getAccountToken: async () => subject,
+      fetchImpl: (path, options) => fetch('http://127.0.0.1:' + app.server.address().port + path, options) }).open();
+  }
+  const a = client('viewer'), b = client('player');
+  await Promise.all([a.opened, b.opened]);
+  const preferences = { deckExpectations: [], availability: [] };
+  const matching = { bracket: 3, pace: 7, consistency: 'medium' };
+  for (const handle of [a, b]) await handle.saveProfile({ ...profile, expectedRevision: 0, acceptChallenges: false, matching });
+  const read = async handle => (await handle.browse('player', profile.areaId, preferences)).players[0];
+  async function choose(handle, interested) {
+    const { choice, listingId, publicationRevision } = await read(handle);
+    await handle.interest({ revision: choice.revision, choiceVersion: choice.choiceVersion, interested,
+      target: { kind: 'player', listingId, publicationRevision, areaId: profile.areaId } });
+  }
+  const before = await read(b);
+  await choose(a, true);
+  assert.deepEqual(await read(b), before);
+  await choose(b, true);
+  assert.equal((await read(a)).choice.state, 'matched');
+  await choose(a, false);
+  assert.equal((await read(b)).choice.state, 'interested');
+  assert.equal((await read(a)).choice.state, 'available');
+  a.close(); b.close();
+});

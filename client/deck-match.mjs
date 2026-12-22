@@ -1,0 +1,266 @@
+import { deckNameKey as key, roleRules } from './deck-match-rules.mjs?v=1';
+// Wizards Commander Brackets beta, 2026-12-14. Recheck when the guidance changes.
+// https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026
+const changers = [
+  "Drannith Magistrate",
+  "Enlightened Tutor",
+  "Farewell",
+  "Humility",
+  "Serra's Sanctum",
+  "Smothering Tithe",
+  "Teferi's Protection",
+  "Cyclonic Rift",
+  "Displacer Kitten",
+  "Fierce Guardianship",
+  "Force of Will",
+  "Gifts Ungiven",
+  "Intuition",
+  "Mana Drain",
+  "Mystical Tutor",
+  "Narset, Parter of Veils",
+  "Rhystic Study",
+  "Thassa's Oracle",
+  "Ad Nauseam",
+  "Bolas's Citadel",
+  "Braids, Cabal Minion",
+  "Demonic Consultation",
+  "Demonic Tutor",
+  "Entomb",
+  "Griselbrand",
+  "Imperial Seal",
+  "Necropotence",
+  "Opposition Agent",
+  "Orcish Bowmasters",
+  "Tainted Pact",
+  "Tergrid, God of Fright",
+  "Vampiric Tutor",
+  "Gamble",
+  "Jeska's Will",
+  "Underworld Breach",
+  "Crop Rotation",
+  "Gaea's Cradle",
+  "Natural Order",
+  "Seedborn Muse",
+  "Survival of the Fittest",
+  "Sylvan Primordial",
+  "Worldly Tutor",
+  "Aura Shards",
+  "Grand Arbiter Augustin IV",
+  "Notion Thief",
+  "Ancient Tomb",
+  "Chrome Mox",
+  "Field of the Dead",
+  "Gemstone Caverns",
+  "Glacial Chasm",
+  "Grim Monolith",
+  "Lion's Eye Diamond",
+  "Mana Vault",
+  "Mishra's Workshop",
+  "Mox Amber",
+  "Mox Diamond",
+  "Mox Opal",
+  "The One Ring",
+  "The Tabernacle at Pendrell Vale"
+];
+const fastMana = new Set(["Ancient Tomb","Chrome Mox","Gaea's Cradle","Gemstone Caverns","Grim Monolith","Lion's Eye Diamond","Mana Vault","Mishra's Workshop","Mox Amber","Mox Diamond","Mox Opal","Serra's Sanctum"]);
+function bracketSignals(names) {
+  const cards = changers.filter(name => names.has(key(name)));
+  const fast = cards.filter(name => fastMana.has(name));
+  const minimum = cards.length > 6 || fast.length > 3 ? 5 : cards.length > 3 || fast.length ? 4 : cards.length ? 3 : 0;
+  return { cards, fast, minimum };
+}
+
+const limit = 65536;
+const examples = [
+  ['Mana acceleration', ['Sol Ring', 'Arcane Signet', 'Mana Vault', 'Chrome Mox', 'Dark Ritual', 'Cultivate', 'Farseek', 'Nature’s Lore', 'Three Visits', 'Llanowar Elves', 'Birds of Paradise']],
+  ['Searching for specific cards', ['Demonic Tutor', 'Vampiric Tutor', 'Mystical Tutor', 'Enlightened Tutor', 'Worldly Tutor', 'Gamble', 'Chord of Calling', 'Fabricate']],
+  ['Interaction', ['Swords to Plowshares', 'Path to Exile', 'Beast Within', 'Chaos Warp', 'Counterspell', 'Swan Song', 'Force of Will', 'Negate', 'Generous Gift', 'Assassin’s Trophy', 'Anguished Unmaking', 'Pongify']],
+  ['Board disruption', ['Cyclonic Rift', 'Wrath of God', 'Farewell', 'Blasphemous Act', 'Toxic Deluge', 'Damnation', 'Vandalblast']],
+  ['Possible finishers', ['Craterhoof Behemoth', 'Torment of Hailfire', 'Thassa’s Oracle', 'Approach of the Second Sun', 'Exsanguinate']],
+];
+const pairs = [
+  ['Thassa’s Oracle', 'Demonic Consultation'], ['Thassa’s Oracle', 'Tainted Pact'],
+  ['Sanguine Bond', 'Exquisite Blood'], ['Walking Ballista', 'Heliod, Sun-Crowned'],
+  ['Dualcaster Mage', 'Twinflame'], ['Kiki-Jiki, Mirror Breaker', 'Zealous Conscripts'],
+];
+// Seven draws without replacement. These small binomial coefficients fit
+// safely in integer precision and avoid noise from repeated random hands.
+function combinations(n, k) {
+  if (k > n) return 0;
+  let count = 1;
+  for (let i = 1; i <= k; i++) count = count * (n - i + 1) / i;
+  return count;
+}
+
+function openingHand(library, lands) {
+  const total = combinations(library, 7);
+  const probabilities = Array.from({ length: 8 }, (_, k) =>
+    combinations(lands, k) * combinations(library - lands, 7 - k) / total);
+  return { library, lands, probabilities };
+}
+
+const basics = /^(?:(?:snow-covered )?(?:plains|island|swamp|mountain|forest)|wastes)$/;
+
+export function inspectDeckList(text, index) {
+  if (typeof text !== 'string' || text.length > limit || /[\0\uFFFD]/.test(text)) {
+    throw new Error('Use a plain text deck list up to 64 KB.');
+  }
+  const names = new Set();
+  let matched = 0, lands = 0, mana = 0;
+  let inCommandZone = false, commanders = 0, ambiguous = false;
+  const roles = roleRules.map(() => new Set());
+  let excluded = false, count = 0, skipped = 0;
+  for (const raw of text.split(/\r\n?|\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const heading = line.replace(/^(?:\/\/|#)\s*/, '').replace(/:$/, '');
+    if (/^(?:sideboard|maybeboard|considering|tokens|companion)$/i.test(heading)) { excluded = true; continue; }
+    if (/^(?:commanders?|deck|mainboard|main deck)$/i.test(heading)) {
+      inCommandZone = /^commanders?$/i.test(heading);
+      excluded = false;
+      continue;
+    }
+    if (excluded || /^(?:#|\/\/|SB:)/i.test(line)) continue;
+    if (line.length > 512) { skipped++; continue; }
+    const entry = /^(?:([1-9]\d{0,2})x?\s+)?(.+)$/i.exec(line);
+    const name = entry?.[2].replace(/\s+(?:\([a-z0-9]{2,8}\)\s+\S+|#|\*F\*|\[).*/i, '').trim();
+    if (!name || name.length > 160 || !/\p{L}/u.test(name) || /[<>:\t]|^\d+\s/.test(name)) { skipped++; continue; }
+    const quantity = Number(entry[1] ?? 1);
+    count += quantity;
+    const id = key(name);
+    const front = id.split(' // ')[0];
+    if (inCommandZone) commanders += quantity;
+    // The index has no copy-limit exceptions. Withhold odds on unusual
+    // repeats rather than assume an accidental double paste was intentional.
+    if ((quantity > 1 || names.has(front)) && !basics.test(front)) ambiguous = true;
+    names.add(front);
+    if (!index || !Object.hasOwn(index, id)) continue;
+    const [value, flags] = index[id];
+    matched += quantity;
+    if (value === -1) {
+      if (inCommandZone) ambiguous = true;
+      lands += quantity;
+      continue;
+    }
+    mana += value * quantity;
+    roles.forEach((group, i) => { if (flags & (1 << i)) group.add(name); });
+  }
+  if (!count) throw new Error('Paste one card per line, for example 1 Sol Ring.');
+  const hits = (index ? examples.slice(-1) : examples).map(([label, cards]) => [label, cards.filter(card => names.has(key(card)))])
+    .filter(([, cards]) => cards.length);
+  if (index) {
+    roles.forEach((group, i) => {
+      if (group.size) hits.push([roleRules[i][0], [...group]]);
+    });
+  }
+  for (const pair of pairs) {
+    if (pair.every(card => names.has(key(card)))) hits.push(['Possible combo to discuss', pair]);
+  }
+  if (!index) return { count, skipped, hits };
+  const average = matched > lands ? (mana / (matched - lands)).toFixed(2) : null;
+  const opening = count === 100 && matched === count && !skipped && !ambiguous && [1, 2].includes(commanders)
+    ? openingHand(count - commanders, lands) : null;
+  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening };
+}
+
+export function mountDeckMatch({ doc, root, onMinimum = () => {} }) {
+  const node = (tag, text = '') => {
+    const el = doc.createElement(tag);
+    el.textContent = text;
+    return el;
+  };
+  const panel = node('details'), paste = node('textarea'), file = node('input'), result = node('div');
+  const analyze = node('button', 'Check cards'), clear = node('button', 'Clear list');
+  const pasteLabel = node('label', 'Paste your deck list'), fileLabel = node('label', 'Or choose a text file');
+  panel.className = 'private-deck';
+  analyze.className = 'primary-action';
+  clear.className = 'secondary-action';
+  paste.rows = 4;
+  paste.placeholder = 'Commander\n1 Norin the Wary\nDeck\n1 Sol Ring';
+  paste.autocomplete = 'off';
+  paste.spellcheck = false;
+  file.type = 'file';
+  file.accept = '.txt,.dec,text/plain';
+  for (const field of [paste, file]) field.style.maxWidth = '100%';
+  pasteLabel.append(paste);
+  fileLabel.append(file);
+  analyze.type = clear.type = 'button';
+  result.setAttribute('role', 'status');
+  panel.append(node('summary', 'Check a deck privately'),
+    node('p', 'Optional. This list stays on this device for this view only. Use the results to choose your preferences. Game Changer warnings update the player cards here only. Your listing stays unchanged.'),
+    pasteLabel, fileLabel, analyze, clear, result);
+  root.append(panel);
+  let version = 0;
+  function reset() {
+    onMinimum(0);
+    version++;
+    paste.value = file.value = '';
+    result.replaceChildren();
+  }
+  async function inspect() {
+    const current = ++version;
+    result.replaceChildren();
+    try {
+      result.textContent = 'Loading card index…';
+      const index = await import('./deck-match-index.mjs?v=1').catch(() => null);
+      if (current !== version) return;
+      result.replaceChildren();
+      const { count, skipped, hits, matched, lands, average, signals, opening } = inspectDeckList(paste.value, index?.cards);
+      result.append(node('p', 'Estimated cards from the list • ' + count + (skipped ? ' · Lines skipped • ' + skipped : '')));
+      if (index) {
+        const { cards, fast, minimum } = signals;
+        onMinimum(minimum);
+        result.append(node('strong', minimum ? 'Game Changers suggest bracket ' + minimum + ' or higher' : 'No Game Changers recognized'),
+          node('p', 'December 2026 beta · ' + cards.length + ' Game Changers · ' + fast.length + ' permanent fast mana. ' +
+            'This checks only those limits. Combos, strategy and intent can change the fit.'));
+        if (cards.length) result.append(node('p', cards.join(', ')));
+        result.append(node('p', 'MTGJSON · ' + index.date + ' · Matched ' + matched + ' of ' + count +
+          ' · Lands ' + lands + (average === null ? '' : ' · Average nonland mana value ' + average)));
+        if (opening) {
+          const odds = node('details');
+          const percent = probability => (probability * 100).toFixed(1) + '%';
+          const middle = opening.probabilities.slice(2, 5).reduce((sum, value) => sum + value, 0);
+          odds.append(node('summary', 'Opening seven · ' + percent(middle) + ' chance of 2–4 lands'),
+            node('p', opening.lands + ' front-face lands in a ' + opening.library +
+              '-card library. Assumes a random shuffle before mulligans. Ignores colors and alternate land faces. Deck legality is unchecked.'));
+          const distribution = node('ul');
+          opening.probabilities.forEach((value, k) =>
+            distribution.append(node('li', k + (k === 1 ? ' land' : ' lands') + ' · ' + percent(value))));
+          odds.append(distribution);
+          result.append(odds);
+        } else {
+          result.append(node('p', 'For opening odds, use 100 recognized cards. Put Commander on its own line before one or two commanders and Deck before the library. Skipped lines and repeats other than basic lands disable odds.'));
+        }
+      } else result.append(node('p', 'Card index unavailable. Checking a small built-in sample only.'));
+      for (const [label, names] of hits) {
+        const row = node('p');
+        row.append(node('strong', label), node('br'), node('span', names.slice(0, 8).join(', ') + (names.length > 8 ? ' and ' + (names.length - 8) + ' more' : '')));
+        result.append(row);
+      }
+      if (!hits.length) result.append(node('p', 'No role or combo hints found. You can still play with an unrated deck.'));
+      result.append(node('p', 'Statistics cover matched cards only. Role hints use common nonland wording on the first face and a few named examples. They may overlap, miss cards or be wrong. This cannot establish a bracket, game speed, consistency or whether a combo works in your deck.'));
+    } catch (error) {
+      result.textContent = error.message;
+    }
+  }
+  paste.addEventListener('input', () => { version++; onMinimum(0); file.value = ''; result.replaceChildren(); });
+  file.addEventListener('change', async () => {
+    const chosen = file.files?.[0];
+    if (!chosen) return;
+    reset();
+    const current = version;
+    if (chosen.size > limit) { result.textContent = 'Choose a file up to 64 KB.'; return; }
+    result.textContent = 'Reading list…';
+    try {
+      const text = await chosen.text();
+      if (current !== version) return;
+      paste.value = text;
+      await inspect();
+    } catch {
+      if (current === version) result.textContent = 'Could not read the file. Try pasting the list.';
+    }
+  });
+  analyze.addEventListener('click', inspect);
+  clear.addEventListener('click', () => { reset(); paste.focus(); });
+  return { close() { reset(); panel.remove(); } };
+}

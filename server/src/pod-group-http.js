@@ -164,6 +164,7 @@ const momentSources = { ...storySources, serviceMethod: 'personalMomentSources' 
 const deckSources = { ...storySources, serviceMethod: 'deckFieldNoteSources' };
 const feedEdit = { ...edit, serviceMethod: 'editFeed' };
 const feedRemove = { ...remove, serviceMethod: 'removeFeed' };
+const communityFeed = { ...open, serviceMethod: 'communityFeed', optional: ['targetAccountId', 'podId'] };
 const discussionOpen = { ...feedOpen, serviceMethod: 'openDiscussions' };
 const discussionHistory = { ...feedPage, serviceMethod: 'discussions' };
 const report = { ...create, operation: 'report', serviceMethod: 'submitReport',
@@ -217,6 +218,10 @@ function capturePage(feed, podId, parentId, input, discussions = false) {
 function capture(route, { podId, id, parentId, feed, discussions, podToPod }, body) {
   if (!fields(body, route.required, route.optional)) throw new TypeError();
   const { targetAccountId: target, ...input } = body;
+  if (route === communityFeed) {
+    if (target !== undefined && !accountId(target) || input.podId !== undefined && !friendlyPodId(input.podId)) throw new TypeError();
+    return { target, input };
+  }
   const context = parentId ? { podId, parentId } : { podId };
   if (route.operation !== 'open' && !accountId(target)) throw new TypeError();
   if (route === crossContact) {
@@ -505,15 +510,16 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
 export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, scopedChallengeAccess, friendlyChallenges, playerToPodChallenges, podToPodChallenges,
   podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service }) {
   const path = prefix.exec(url.pathname);
-  if (!path && !prefix.test(req.url ?? '')) return null;
+  const personal = url.pathname === '/api/community/feed';
+  if (!personal && !path && !prefix.test(req.url ?? '')) return null;
   const feed = path?.[2] === 'feed';
-  const discussions = path?.[2] === 'discussions';
+  const discussions = personal || path?.[2] === 'discussions';
   if ((feed ? feedEnabled : enabled) !== true || discussions && feedEnabled !== true) return missing();
-  if (!path || (req.url !== undefined && req.url !== url.pathname) || url.search || url.pathname.includes('%')) return invalid();
-  const podId = path[1], parts = url.pathname.slice(path[0].length).split('/');
+  if ((!path && !personal) || (req.url !== undefined && req.url !== url.pathname) || url.search || url.pathname.includes('%')) return invalid();
+  const podId = path?.[1], parts = personal ? [] : url.pathname.slice(path[0].length).split('/');
   const podToPod = parts[0] === 'pod-to-pod-challenges';
-  if (!/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
-  const route = discussions ? matchDiscussions(parts)
+  if (!personal && !/^pod_[A-Za-z0-9_-]{1,100}$/.test(podId)) return invalid();
+  const route = personal ? communityFeed : discussions ? matchDiscussions(parts)
     : (feed ? matchFeed : match)(parts, req.method);
   if (feed && parts[2] === 'comments' && !postKey.test(parts[1]) && enabled !== true) return missing();
   if (!route || [participation, changeParticipation, blockInvitations].includes(route) && challengeEnabled !== true) return missing();
@@ -570,7 +576,9 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
   let value;
   try {
-    if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
+    if (personal) {
+      value = await handler.communityFeed(subject, captured.target, captured.input);
+    } else if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
       context.includeFollowing = true;
       value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });
     } else if (route === discussionHistory && captured.input.cursor && captured.input.limit === 3 && req.headers['x-pod-first-readable'] === '1') {
@@ -586,6 +594,21 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     return serviceFailure(cause, mutation);
   }
   try {
+    if (personal) {
+      const saved = structuredClone(value);
+      if (!fields(saved, ['targetAccountId', 'data']) || !accountId(saved.targetAccountId)
+        || captured.target !== undefined && saved.targetAccountId !== captured.target
+        || !fields(saved.data, ['entries', 'hasMore']) || typeof saved.data.hasMore !== 'boolean'
+        || !Array.isArray(saved.data.entries) || saved.data.entries.length > 12) throw new TypeError();
+      for (const item of saved.data.entries) {
+        if (!fields(item, ['podId', 'podName', 'entry']) || !friendlyPodId(item.podId)
+          || captured.input.podId && captured.input.podId !== item.podId
+          || cleanText(item.podName, 'Pod name') !== item.podName
+          || !memberRow(item.podId, item.entry, item.entry.kind === 'post')) throw new TypeError();
+        item.entry = storyEntryRepresentation(item.entry, includeStory);
+      }
+      return response(200, saved);
+    }
     const saved = publicResult(route, context, value);
     if (saved.data.entry) saved.data.entry = storyEntryRepresentation(saved.data.entry, includeStory);
     if (saved.data.entries) saved.data.entries = saved.data.entries.map(entry => storyEntryRepresentation(entry, includeStory));

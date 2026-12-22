@@ -138,6 +138,7 @@ class NearbyRequestService {
     const sender = await this.#sender(account, input.sender), resolver = input.target.kind === 'player' ? this.players : this.pods;
     if (!resolver) throw requestMissing();
     const witness = await resolver.resolveForRequest(account, input.target);
+    if (input.target.kind === 'player' && witness.point.matching) await resolver.authorizeContact(account, witness, sender.kind);
     const recipient = input.target.kind === 'player' ? { kind: 'self', accountId: witness.accountId }
       : { kind: 'pod', accountId: witness.accountId, podId: witness.id, ownerBinding: witness.point.ownerBinding };
     const source = input.mode === 'planned' ? await this.#readPlan(account, input.plan) : null;
@@ -153,6 +154,7 @@ class NearbyRequestService {
     if (fixed.source && await this.history.isAccountAvailable(fixed.point.actors.recipient.accountId) !== true) throw requestConflict();
     const version = fixed.source && await this.#confirmPlan(fixed.source);
     const current = await fixed.resolver.confirmForRequest(account, fixed.witness);
+    if (input.target.kind === 'player' && current.point.matching) await fixed.resolver.authorizeContact(account, current, sender.kind);
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
     if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
     return version;

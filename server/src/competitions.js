@@ -406,7 +406,7 @@ export class Competitions {
       throw error;
     }
   }
-  async list(accountId) {
+  async list(accountId, { previewPods } = {}) {
     // First-time account users have no memberships; reads never create an identity.
     if (!accountId) return { pods: [], tournaments: [] };
     const directory = this.identityStore ? null : await this.directory();
@@ -414,10 +414,12 @@ export class Competitions {
     if (!identityId || (directory && !directory.identities[identityId])) return { pods: [], tournaments: [] };
     const scopes = this.identityStore ? await this.identityStore.memberships(identityId) : Object.keys(directory.scopes[identityId] || {});
     const result = { pods: [], tournaments: [] };
-    for (const id of scopes) {
+    const candidates = previewPods ? scopes.filter(id => id.startsWith('pod_')) : scopes;
+    if (previewPods) result.hasMore = candidates.length > previewPods;
+    for (const id of previewPods ? candidates.slice(0, previewPods) : candidates) {
       const kind = id.startsWith('pod_') ? 'pod' : 'tournament';
       let scope;
-      try { scope = await this.readScope(kind, id); }
+      try { scope = previewPods ? await this.observeScope(kind, id) : await this.readScope(kind, id); }
       catch (error) { if (error.status === 404) continue; throw error; }
       const me = Object.values(scope.members).find(item => item.identityId === identityId
         && (kind === 'pod' ? active(item) : ['active', 'pending', 'left'].includes(item.status)));

@@ -209,6 +209,7 @@ export class PodGroupService {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
         accountId = current;
         const initial = await observe(current);
+        controls.onMember?.(initial.member);
         // A revocation may complete while a later storage observation is
         // returning an older snapshot. Watch only this viewer and Pod seat.
         if (discussions) {
@@ -257,8 +258,11 @@ export class PodGroupService {
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
-        witnesses => this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions ? purpose : null),
-        controls.parentId, controls.liveBinding, purpose === 'discussions' ? confirmReader : undefined); }
+        async witnesses => {
+          if (controls.checkBlocks) await controls.checkBlocks(witnesses.keys());
+          return this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions ? purpose : null);
+        },
+        controls.parentId, controls.liveBinding, purpose === 'discussions' ? confirmReader : undefined, controls.guardPage); }
     catch (error) {
       // This handle was prepared internally from a valid public request. An
       // invalid final receipt is an unknown source outcome, not a caller error.
@@ -268,6 +272,67 @@ export class PodGroupService {
     if (revoked) throw asFailure({ code: revoked });
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
     return { targetAccountId: accountId, data: format(result, accountId, finalMembership.member.role === 'admin') };
+  }
+
+  // Bounded preview. The full, paginated conversation remains in its Pod.
+  async communityFeed(subject, target, input) {
+    fields(input, [], ['podId']);
+    if (input.podId !== undefined && (typeof input.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId))) throw invalid();
+    const guards = [];
+    const guardPage = (store, keys) => guards.push(watchPendingRead(store, keys));
+    let changed = false, result;
+    try {
+      result = await this.authority.run(subject, target, { capture: target === undefined }, async account => {
+        guardPage(this.accountHistory.store ?? this.accountHistory, [account]);
+        const sources = input.podId ? { pods: [{ id: input.podId }], hasMore: false }
+          : await this.competitions.list(account, { previewPods: 4 });
+        // Share only request-local checks across Pods. Watch both directions through the final account check.
+        if (!this.invitationBlocks) throw safeFailure({ code: 'GROUP_SERVICE_UNAVAILABLE' });
+        const checks = new Map(), hiddenAuthors = new Set();
+        const checkBlocks = owners => Promise.all([...owners].filter(owner => owner !== account).map(owner => {
+          if (!checks.has(owner)) {
+            guards.push(this.invitationBlocks.watchBetween(account, owner));
+            checks.set(owner, this.invitationBlocks.between(account, owner).then(blocked => {
+              if (blocked) hiddenAuthors.add(owner);
+            }));
+          }
+          return checks.get(owner);
+        }));
+        // Keep the first Pod protected while slower sources and the final
+        // account check settle. Wait for all workers before releasing guards.
+        const pages = await Promise.allSettled(sources.pods.map(async ({ id }) => {
+          let member;
+          const onMember = initial => {
+            member = initial;
+            guardPage(this.competitions.store ?? this.competitions, [account, id + '/' + member.id]);
+          };
+          const page = await this.#discussions(subject, account, { podId: id, limit: 3 }, false, undefined,
+            { readOnly: true, guardPage, onMember, checkBlocks, hiddenAuthors });
+          return { id, member, data: page.data };
+        }));
+        const failed = pages.find(page => page.status === 'rejected');
+        if (failed) throw failed.reason;
+        const entries = [];
+        let hasMore = sources.hasMore === true;
+        await Promise.all(pages.map(async ({ value: { id, member, data } }) => {
+          const current = await this.#member(account, id, undefined, false, { readOnly: true });
+          if (current.member.id !== member.id || current.member.identityId !== member.identityId
+            || current.member.membershipRevision !== member.membershipRevision || current.member.role !== member.role) {
+            throw safeFailure({ code: 'COMPETITION_ACCESS' });
+          }
+          if (data.nextCursor) hasMore = true;
+          for (const entry of data.entries) {
+            if (!entry.removed) entries.push({ podId: id, podName: current.scope.name, entry });
+          }
+        }));
+        entries.sort((a, b) => b.entry.createdAt - a.entry.createdAt || b.entry.id.localeCompare(a.entry.id));
+        return { entries, hasMore };
+      });
+    } finally {
+      for (const finish of guards) if (finish()) changed = true;
+    }
+    if (changed) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
+    return { targetAccountId: result.accountId, data: result.data };
   }
 
   async #challengeIdentities(ids) {
@@ -578,15 +643,15 @@ export class PodGroupService {
   async openFeed(subject, input) { return this.#feed(subject, undefined, input, true); }
   async feed(subject, target, input) { return this.#feed(subject, target, input, false); }
   async comments(subject, target, input) { return this.#feed(subject, target, input, false, true); }
-  async #discussions(subject, target, input, capture, preference) {
+  async #discussions(subject, target, input, capture, preference, controls) {
     fields(input, ['podId'], capture ? ['limit'] : ['limit', 'cursor']);
     const { podId, ...page } = input, options = captureGroupDiscussions(podId, page);
     return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options, preference),
       (saved, accountId, admin) => {
-        const project = page => ({ entries: page.entries.map(entry => entry.removed === true
+        const project = page => ({ entries: page.entries.filter(entry => !controls?.hiddenAuthors?.has(entry.ownerId)).map(entry => entry.removed === true
           ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: page.nextCursor });
         return { podId, ...project(saved), ...(saved.following ? { following: project(saved.following) } : {}) };
-      });
+      }, controls);
   }
   async openDiscussions(subject, input, preference) { return this.#discussions(subject, undefined, input, true, preference); }
   async discussions(subject, target, input, preference) { return this.#discussions(subject, target, input, false, preference); }

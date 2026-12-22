@@ -13,7 +13,7 @@ function createRoot() {
     createElement(tagName) {
       const listeners = new Map(), attributes = new Map();
       return {
-        tagName: tagName.toUpperCase(), ownerDocument: doc, textContent: '', hidden: false, children: [], dataset: {}, scrollTop: 0,
+        tagName: tagName.toUpperCase(), ownerDocument: doc, textContent: '', hidden: false, children: [], dataset: {}, style: {}, scrollTop: 0,
         append(...nodes) { for (const child of nodes) { child.parentNode = this; this.children.push(child); } },
         replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
         remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(child => child !== this); this.parentNode = null; },
@@ -648,4 +648,78 @@ test('rapid weekly selections use one ranking request for the final choices', as
   assert.deepEqual(calls, [[], ['tue-morning','thu-evening']]);
   toggle('fri-evening'); view.close(); t.mock.timers.tick(400);
   assert.equal(calls.length, 2);
+});
+
+test('matching cards support pass, undo, mutual arrangement and withdrawal by button', async () => {
+  const root = createRoot(), calls = [], matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const row = { displayName: 'Robin', introduction: '', matching, direct: false, reasons: [], listingId: 'nl_card', publicationRevision: 1 };
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: { requests: true } } }), isCurrent: () => true, close() {},
+    async browse() { return { players: [{ ...row, choice: { revision: 1, choiceVersion: calls.length, state: calls.at(-1)?.interested ? 'matched' : 'available' } }] }; },
+    async interest(input) { calls.push(input); return { saved: true }; }
+  } });
+  await view.ready;
+  const button = text => root.querySelectorAll('button').find(el => el.textContent === text);
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  assert.equal(button('Challenge'), undefined);
+  assert.ok(root.querySelectorAll('strong').some(node => node.textContent === 'Good fit'));
+  root.querySelector('textarea').value = '1 Ancient Tomb';
+  button('Check cards').click();
+  await import('./deck-match-index.mjs?v=1'); await flush();
+  assert.ok(root.querySelectorAll('strong').some(node => node.textContent === 'Talk first'));
+  assert.equal(calls.length, 0);
+  button('Clear list').click();
+  assert.ok(root.querySelectorAll('strong').some(node => node.textContent === 'Good fit'));
+  button('Pass').click();
+  assert.equal(button('Interested'), undefined);
+  button('Show passed players').click(); await flush();
+  button('Interested').click(); await flush();
+  button('Arrange a game').click();
+  assert.ok(button('Set up a game'));
+  view.back(); await flush();
+  button('Withdraw interest').click(); await flush();
+  assert.equal(button('Arrange a game'), undefined);
+  assert.deepEqual(calls.map(change => change.interested), [true, false]);
+  view.close();
+});
+
+test('public listing previews optional estimates and leaves unsolicited requests off', async () => {
+  const root = createRoot(), saved = [];
+  const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
+    displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [] };
+  const view = mountNearbyPublication({ root, handle: {
+    opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
+    profile: async () => ({ profile }),
+    saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: 2, matching: body.matching } }; },
+  } });
+  await view.ready;
+  const toggle = root.querySelectorAll('label').find(label => label.children.some(child => child.textContent === 'Allow mutual matching')).children[0];
+  assert.equal(toggle.checked, false);
+  toggle.checked = true; toggle.change();
+  const [bracket, pace, consistency] = root.querySelectorAll('select');
+  bracket.value = '3'; bracket.change(); pace.value = '8'; pace.change(); consistency.value = 'medium'; consistency.change();
+  root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} });
+  assert.equal(saved.length, 0);
+  assert.ok(root.querySelectorAll('p').some(el => el.textContent.includes('Only mutual matches')));
+  root.querySelectorAll('button').find(el => el.textContent === 'Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { bracket: 3, pace: 8, consistency: 'medium' });
+  assert.equal(saved[0].acceptChallenges, false);
+  assert.equal(view.isDirty(), false);
+  view.close();
+});
+
+test('ranking keeps matches first and unrated players ahead of a likely power gap', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = [{ matching: { ...matching, pace: 5 } }, {}, { matching }, { matching, choice: { state: 'matched' } }]
+    .map((row, i) => ({ ...row, reasons: [], introduction: '', displayName: 'Player ' + i, listingId: 'nl_' + i }));
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {},
+    async browse() { return { players }; }
+  } });
+  await view.ready;
+  assert.deepEqual(root.querySelectorAll('article').map(card => card.dataset.listingId), ['nl_3', 'nl_2', 'nl_1', 'nl_0']);
+  view.close();
 });

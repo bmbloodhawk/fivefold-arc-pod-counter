@@ -129,7 +129,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     close() { this.open = false; this.listeners.get('close')?.(); }
   }
   const elements = new Map();
-  for (const id of ['competitionDialog', 'competitionContent', 'competitionTitle', 'competitionStatus', 'competitionBack', 'competitionClose', 'competitionContextButton', 'competitionSetupStatus', 'competitionIntermissionButton', 'competitionLobbyButton', 'myPodsButton', 'tournamentsButton']) elements.set(`#${id}`, new Element());
+  for (const id of ['competitionDialog', 'competitionContent', 'competitionTitle', 'competitionStatus', 'competitionBack', 'competitionClose', 'competitionContextButton', 'competitionSetupStatus', 'competitionIntermissionButton', 'competitionLobbyButton', 'communityButton', 'myPodsButton', 'tournamentsButton']) elements.set(`#${id}`, new Element());
   const browserWindow = { addEventListener: (type, listener) => addEvent(windowEvents, type, listener), removeEventListener: (type, listener) => removeEvent(windowEvents, type, listener) };
   const document = { hidden: false, activeElement: null, defaultView: browserWindow, querySelector: selector => elements.get(selector),
     addEventListener: (type, listener) => addEvent(documentEvents, type, listener), removeEventListener: (type, listener) => removeEvent(documentEvents, type, listener) };
@@ -1238,4 +1238,85 @@ test('enclosing Discussions Back lets the compose screen return before retiring 
   back.click(); await f.settle();
   assert.equal(handled, 2); assert.equal(closed, 1); assert.ok(f.content.querySelector('#podPlay'));
   f.elements.get('#competitionClose').click();
+});
+
+for (const mode of ['open', 'empty', 'changed', 'hidden', 'filter']) test('Community personal feed ' + mode, async () => {
+  let mounted;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_alice' },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    mountPodFeed() {}, mountPodConversation() {},
+    mountPodDiscussions(options) { mounted = options; return { close() {} }; },
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      if (url === '/api/community/feed') {
+        assert.equal(JSON.parse(options.body).targetAccountId, 'acct_alice');
+        if (mode === 'changed') f.setAccess({ status: 'guest' });
+        if (mode === 'hidden') f.hidden(true);
+        return ok({ targetAccountId: 'acct_alice', data: { hasMore: mode === 'filter', entries: mode === 'empty' ? [] : [{
+          podId: 'pod_conversation', podName: 'Friday', entry: { id: 'post_one', kind: 'post',
+            author: { label: 'Alice' }, createdAt: 123, content: { text: 'private <test>' } } }] } });
+      }
+      if (url.endsWith('/pod/pod_conversation')) return ok(conversationPod());
+      assert.fail(url);
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  if (mode === 'empty') return assert.match(f.content.innerHTML, /Use an invite/);
+  if (mode === 'filter') {
+    f.content.querySelector('#feedFilter').click(); await f.settle();
+    f.content.querySelector('#filterPod0').click(); await f.settle();
+    assert.match(f.content.innerHTML, /All Pods/);
+    f.content.querySelector('#feedReset').click(); await f.settle();
+    return assert.match(f.content.innerHTML, /Filter by Pod/);
+  }
+  if (mode !== 'open') return assert.doesNotMatch(f.content.innerHTML, /private/);
+  assert.match(f.content.innerHTML, /private &lt;test&gt;/);
+  f.content.querySelector('#filterMeetups').click();
+  assert.doesNotMatch(f.content.innerHTML, /private/);
+  f.content.querySelector('#filterAll').click();
+  f.content.querySelector('#thread0').click(); await f.settle();
+  assert.ok(mounted, f.elements.get('#competitionStatus').textContent); assert.equal(mounted.focusEntryId, 'post_one');
+  assert.equal(mounted.podId, 'pod_conversation');
+});
+
+test('Community remembers device feed order per account, keeps Latest chronological and clears retired views', async () => {
+  let account = 'acct_1';
+  const access = () => ({ status: 'authorized', targetAccountId: account });
+  const f = privateViewerHarness({ accountAccess: access(), currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      if (url === '/api/community/feed') return ok({ targetAccountId: account, data: {
+        entries: ['New', 'Old'].map((label, i) => ({ podId: 'pod_' + i, podName: 'Secret ' + label,
+          entry: { id: 'post_' + i, kind: 'post', author: { label: 'Member' }, createdAt: 123 - i, content: { text: label } } })) } });
+      assert.fail(url);
+    } });
+  await f.hub.init();
+  const open = async () => { f.elements.get('#communityButton').click(); await f.settle(); };
+  const first = () => f.content.querySelector('#source0').textContent;
+  await open();
+  assert.equal(first(), 'Secret New');
+  f.content.querySelector('#favorite1').click();
+  assert.equal(first(), 'Secret New');
+  f.content.querySelector('#feedRecommended').click();
+  assert.equal(first(), 'Secret Old');
+  assert.doesNotMatch(JSON.stringify([...f.stored]), /Secret|Member/);
+  f.hub.retirePodFeed();
+  assert.equal(f.content.innerHTML, '');
+  await open();
+  assert.equal(first(), 'Secret Old');
+  f.content.querySelector('#feedFilter').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Friday Pod/);
+  f.setAccess({ status: 'guest' });
+  f.hub.retirePodFeed();
+  assert.equal(f.content.innerHTML, '');
+  account = 'acct_2'; f.setAccess(access()); await open();
+  assert.equal(first(), 'Secret New');
+  assert.equal(f.content.querySelector('#favorite1').getAttribute('aria-pressed'), 'false');
+  f.hub.clearFeedPreferences('acct_1');
+  account = 'acct_1'; f.setAccess(access()); await open();
+  assert.equal(first(), 'Secret New');
 });

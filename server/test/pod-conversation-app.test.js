@@ -2764,3 +2764,111 @@ test('review source-last preflight rejects owner succession during final directo
 
   assert.equal(result.status, 404, 'final directory wait must not hide newer source membership or owner tenure');
 });
+
+test('personal Community feed reuses private Discussions and excludes other Pods and deleted bodies', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const path = '/api/community/feed';
+  const feed = (token = 'alice', input = {}) => request(path, { method: 'POST', token, input });
+  const second = await f.competitionEraser.createPod(f.alice, { name: 'Second Pod', displayName: 'Alice' });
+  const posts = '/api/competitions/pods/' + second.id + '/feed/posts';
+  const first = await request(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, 'First message') });
+  const post = await request(posts, { method: 'POST', input: { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text: 'Second post' } } });
+  assert.equal(first.status, 201);
+  assert.equal(post.status, 201);
+  const start = f.databaseCalls.length, now = performance.now();
+  const result = await feed();
+  const reads = f.databaseCalls.slice(start);
+  t.diagnostic('Two Pods, one root each, local fixture: ' + reads.length + ' calls in ' + Math.round(performance.now() - now) + ' ms');
+  assert.ok(reads.every(call => call.method === 'GET'));
+  assert.equal(result.status, 200, JSON.stringify(result.data));
+  assert.equal(result.cache, 'no-store');
+  assert.deepEqual(result.data, { targetAccountId: f.alice, data: { hasMore: false, entries: [
+    { podId: second.id, podName: 'Second Pod', entry: post.data.data.entry },
+    { podId: f.pod, podName: 'Friday Pod', entry: first.data.data.entry },
+  ] } });
+  assert.deepEqual((await feed('bob')).data.data.entries.map(item => item.podId), [f.pod]);
+  assert.equal((await feed('bob', { podId: second.id })).status, 403);
+  assert.equal((await feed('bob', { targetAccountId: f.alice })).status, 409);
+  assert.equal((await feed('bob', { podIds: [second.id] })).status, 400);
+  assert.equal((await feed(null)).status, 401);
+  assert.equal((await feed('alice', { podId: second.id })).data.data.entries.length, 1);
+  const endpoint = posts + '/' + post.data.data.entry.id;
+  assert.equal((await request(endpoint, { method: 'PATCH', input: { targetAccountId: f.alice, requestId: randomUUID(), expectedRevision: 1, content: { text: 'Revised' } } })).status, 200);
+  assert.equal((await feed()).data.data.entries[0].entry.content.text, 'Revised');
+  assert.equal((await request(endpoint, { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
+  assert.deepEqual((await feed()).data.data.entries.map(item => item.podId), [f.pod]);
+  await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+  assert.deepEqual((await feed('bob')).data.data.entries, []);
+  await f.accountHistory.ensureAccount('carol');
+  assert.deepEqual((await feed('carol')).data.data, { entries: [], hasMore: false });
+  const disabled = await f.open();
+  assert.equal((await disabled(path, { method: 'POST', input: {} })).status, 404);
+});
+
+test('personal Community feed rejects a completed private page when membership changes while a sibling is pending', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  await f.competitionEraser.createPod(f.bob, { name: 'Other Pod', displayName: 'Bob' });
+  assert.equal((await request(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, 'Private discussion') })).status, 201);
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  let ready = 0;
+  f.registry.finalizeMemberResponse = async (...args) => {
+    const result = await finalize(...args);
+    if (++ready === 2) await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+    return result;
+  };
+  const response = await request('/api/community/feed', { method: 'POST', input: {}, token: 'bob' });
+  assert.equal(ready, 2);
+  assert.equal(response.status, 403);
+  assert.doesNotMatch(JSON.stringify(response.data), /Private discussion|Friday Pod|Other Pod/);
+});
+
+test('personal Community feed bounds reads and still accepts a filter beyond the preview', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const ids = [f.pod];
+  for (let i = 1; i < 5; i++) ids.push((await f.competitionEraser.createPod(f.alice, { name: 'Pod ' + i, displayName: 'Alice' })).id);
+  const prepare = f.registry.prepareMemberDiscussions.bind(f.registry), seen = new Set();
+  f.registry.prepareMemberDiscussions = async (account, podId, page, ...rest) => {
+    assert.equal(page.limit, 3);
+    seen.add(podId);
+    return prepare(account, podId, page, ...rest);
+  };
+  const read = input => request('/api/community/feed', { method: 'POST', input });
+  assert.deepEqual((await read({})).data.data, { entries: [], hasMore: true });
+  assert.equal(seen.size, 4);
+  const excluded = ids.find(id => !seen.has(id));
+  assert.deepEqual((await read({ podId: excluded })).data.data, { entries: [], hasMore: false });
+  assert.equal(seen.size, 5);
+});
+
+test('personal feed hides blocked authors both ways and retains the same Pod and own posts', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  const feed = token => request('/api/community/feed', { method: 'POST', input: {}, token });
+  for (const [token, account] of [['alice', f.alice], ['bob', f.bob]]) {
+    const result = await request(conversation(f.pod, 'entries'), { method: 'POST', token, input: message(account, token + ' private') });
+    assert.equal(result.status, 201);
+  }
+  assert.equal((await feed('bob')).data.data.entries.length, 2);
+  const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+  await blocks.block(f.bob, f.alice, 'Player');
+  for (const token of ['alice', 'bob']) {
+    const page = await feed(token);
+    assert.equal(page.status, 200);
+    assert.deepEqual(page.data.data.entries.map(item => item.entry.content.text), [token + ' private']);
+  }
+  await blocks.unblock(f.bob, (await blocks.list(f.bob))[0].id);
+  assert.equal((await feed('alice')).data.data.entries.length, 2);
+});
+
+test('personal feed fails closed if a block lands after source projection', async t => {
+  const f = await fixture(t), request = await f.open({ podFeedEnabled: true });
+  await request(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, 'Private body') });
+  const finalize = f.registry.finalizeMemberResponse.bind(f.registry);
+  f.registry.finalizeMemberResponse = async (...args) => {
+    const page = await finalize(...args);
+    await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
+    return page;
+  };
+  const result = await request('/api/community/feed', { method: 'POST', input: {}, token: 'bob' });
+  assert.equal(result.status, 409);
+  assert.doesNotMatch(JSON.stringify(result.data), /Private body/);
+});

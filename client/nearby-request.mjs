@@ -1,3 +1,4 @@
+import { validMatching } from './nearby-matching.mjs?v=1';
 import { availabilityIds } from './nearby-preferences.mjs?v=1';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
@@ -36,7 +37,9 @@ function visitData(data, response) {
   return { ...data, discovery: capabilityData(data.discovery, response, true) };
 }
 function profile(value) {
-  if (!exact(value, ['revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
+  const optional = Object.hasOwn(value ?? {}, 'matching') ? ['matching'] : [];
+  if (optional.length && !validMatching(value.matching)) fail();
+  if (!exact(value, [...optional, 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
     || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
     || value.areaId !== null && !area(value.areaId) || !text(value.displayName, 64, true) || !text(value.introduction, 160, true)
     || !tags(value.deckExpectations, decks) || !tags(value.availability, availabilityIds)) fail();
@@ -46,7 +49,18 @@ function publicRows(value, limit) {
   if (!Array.isArray(value) || value.length > limit) fail();
   const seen = new Set();
   for (const row of value) {
-    if (!exact(row, ['listingId', 'publicationRevision', 'displayName', 'introduction', 'reasons']) || !listing(row.listingId) || seen.has(row.listingId)
+    const optional = [];
+    if (Object.hasOwn(row ?? {}, 'matching')) {
+      if (!validMatching(row.matching) || typeof row.direct !== 'boolean') fail();
+      optional.push('matching', 'direct');
+      if (Object.hasOwn(row, 'choice')) {
+        const choice = row.choice;
+        if (!exact(choice, ['revision', 'choiceVersion', 'state']) || !integer(choice.revision) || !choice.revision
+          || !integer(choice.choiceVersion) || !['available', 'interested', 'matched'].includes(choice.state)) fail();
+        optional.push('choice');
+      }
+    }
+    if (!exact(row, [...optional, 'listingId', 'publicationRevision', 'displayName', 'introduction', 'reasons']) || !listing(row.listingId) || seen.has(row.listingId)
       || !integer(row.publicationRevision) || row.publicationRevision < 1 || !text(row.displayName, 64) || !text(row.introduction, 160, true)
       || !Array.isArray(row.reasons) || row.reasons.length > 2 || !row.reasons.every(reason => text(reason, 320))) fail();
     seen.add(row.listingId);
@@ -184,6 +198,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
     }
     const saveProfile = async (input, podId) => {
       const body = structuredClone(input), fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
+      if (!podId && Object.hasOwn(body ?? {}, 'matching')) fields.push('matching');
       if (!exact(body, ['expectedRevision', ...fields]) || !integer(body.expectedRevision) || podId !== undefined && !pod(podId)) throw failure('NEARBY_INPUT');
       try { profile({ revision: body.expectedRevision, listingId: null, ...Object.fromEntries(fields.map(key => [key, body[key]])) }); } catch { throw failure('NEARBY_INPUT'); }
       return call('/api/community/nearby/' + (podId ? 'pods/' : '') + 'profile', { ...(podId ? { podId } : {}), ...body }, { method: 'PUT', mutation: true, reduce: body.discoverable === false, validate: data => {
@@ -209,6 +224,10 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       podFollow,
       podCapability: () => call('/api/community/nearby/pods/capability', undefined, { capability: true }),
       ownPod: podId => { if (!pod(podId)) throw failure('NEARBY_INPUT'); return call('/api/community/nearby/pods/own', { podId }, { validate: data => { if (!exact(data, ['profile'])) fail(); profile(data.profile); } }); },
+      interest: input => call('/api/community/nearby/interest', input, {
+        mutation: true, reduce: input.interested === false,
+        validate: data => { if (!exact(data, ['saved']) || data.saved !== true) fail(); }
+      }),
       browse(kind, areaId, preferences, limit = 12) {
         if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw failure('NEARBY_INPUT');
         const key = kind === 'pod' ? 'pods' : 'players';

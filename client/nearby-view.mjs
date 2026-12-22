@@ -1,5 +1,7 @@
+import { mountDeckMatch } from './deck-match.mjs?v=2';
+import { deckFit } from './deck-fit.mjs?v=1';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=7';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=8';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
@@ -16,6 +18,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
   let areas = nearbyFixtureAreas, fictional = true, podFollows = false;
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
+  const passed = new Set();
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
   const button = (label, action, className) => { const el = node('button', label, className); el.type = 'button'; el.addEventListener('click', action); return el; };
@@ -151,7 +154,33 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), { expanding: true });
     }, 'secondary-action');
     more.hidden = true;
-    content.append(disclosure, list, more);
+    let deck, minimum = 0;
+    const fitViews = [];
+    // Preserve Nearby's time and deck preference order within each group.
+    // Reorder loaded cards locally so a private list never becomes a search query.
+    function rankCards() {
+      const visible = fitViews.filter(item => item.card.parentNode === list);
+      if (!visible.length) return;
+      for (const item of visible) item.rank = item.update();
+      visible.sort((a, b) => a.rank - b.rank);
+      list.replaceChildren(...visible.map(item => item.card));
+    }
+    if (kind === 'player' && handle.interest) {
+      const local = node('div'); disclosure.append(local);
+      deck = mountDeckMatch({ doc, root: local, onMinimum(value) {
+        minimum = value;
+        rankCards();
+      } });
+      content.append(node('p', profile.matching && profile.discoverable && profile.areaId === areaId
+        ? 'Only mutual interest is shared. Pass hides a card for this visit.'
+        : 'To match, enable mutual matching in My public listing for this area.', 'nearby-help'));
+    }
+    const undo = button('Show passed players', () => {
+      if (locked() || !current(view)) return;
+      passed.clear(); undo.hidden = true; void load();
+    });
+    undo.hidden = kind !== 'player' || !passed.size;
+    content.append(disclosure, undo, list, more);
     let refreshOnReturn = !!doc.hidden;
     view.resumeBrowse = () => {
       if (!refreshOnReturn || !current(view) || doc.hidden || childView) return;
@@ -171,7 +200,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       } else view.resumeBrowse();
     }
     doc.addEventListener('visibilitychange', onVisibility);
-    release = () => { clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
+    release = () => { deck?.close(); clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
     async function load(limit = browseLimit, { expanding = false, returning = false, restoreScroll } = {}) {
       const epoch = ++readEpoch, type = kind, area = areaId;
       const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;
@@ -185,17 +214,40 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
         more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
+        fitViews.length = 0;
         let firstNewCard;
         for (const row of rows) {
+          if (type === 'player' && passed.has(row.listingId) && !['matched', 'interested'].includes(row.choice?.state)) continue;
           const card = node('article', undefined, 'nearby-card'); card.dataset.listingId = row.listingId;
           if (visibleIds && !visibleIds.has(row.listingId) && !firstNewCard) firstNewCard = card;
           card.append(node('h4', row.displayName), node('p', row.introduction));
           const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
-          if (!row.reasons.length) reasons.append(node('li', 'No shared preferences.'));
+          if (!row.reasons.length && !row.matching) reasons.append(node('li', 'No shared preferences.'));
           card.append(reasons);
+          const matched = row.choice?.state === 'matched';
+          if (type === 'player' && !row.matching) fitViews.push({ card, update: () => 2 });
+          if (row.matching) {
+            const summary = node('strong'), warning = node('p', '', 'nearby-help');
+            const fit = deckFit(profile.matching, row.matching);
+            function updateFit() {
+              const lower = row.matching.bracket && row.matching.bracket < minimum;
+              const conflict = profile.matching?.bracket && profile.matching.bracket < minimum;
+              const caution = lower || conflict;
+              const label = caution && fit.label !== 'Likely power gap' ? 'Talk first' : fit.label;
+              summary.textContent = (matched ? 'Mutual match · ' : '') + label;
+              warning.hidden = !caution;
+              warning.textContent = caution ? 'Your private list suggests bracket ' + minimum + ' or higher. Check ' +
+                (conflict ? 'your own listing' : 'their preferred bracket') + ' before arranging a game.' : '';
+              return matched ? 0 : label === 'Good fit' ? 1 : label === 'Likely power gap' ? 3 : 2;
+            }
+            fitViews.push({ card, update: updateFit });
+            card.append(summary, warning);
+            for (const reason of fit.reasons) card.append(node('p', reason, 'nearby-help'));
+            if (!row.direct && !matched) card.append(node('p', 'Accepts requests from mutual matches only.'));
+          }
           const actions = node('div', undefined, 'nearby-actions');
           if (requestEnabled) {
-            const challenge = button('Challenge', () => {
+            const challenge = button(matched ? 'Arrange a game' : 'Challenge', () => {
               if (locked()) return;
               listScroll = (root.closest('.competition-content') ?? root).scrollTop;
               const next = { ...structuredClone(row), kind: type, areaId: area };
@@ -210,7 +262,41 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
                 if (current(view) && !locked()) showBlockPlayer(target, row.displayName);
               }, 'secondary-action');
               block.dataset.blockPlayer = 'yes';
-              actions.append(challenge, block);
+              const choice = row.choice;
+              if (choice && handle.interest) {
+                const interested = choice.state === 'available';
+                const interest = button(interested ? 'Interested' : 'Withdraw interest', () => {
+                  if (!currentRead() || locked()) return;
+                  const change = { target, revision: choice.revision, choiceVersion: choice.choiceVersion, interested };
+                  const scroll = (root.closest('.competition-content') ?? root).scrollTop;
+                  void run({ reducing: !interested, send: () => handle.interest(change), done: async () => {
+                    await load(browseLimit, { restoreScroll: scroll });
+                    if (!current(view) || doc.hidden || status.textContent) return;
+                    const updated = [...list.querySelectorAll('article')].find(item => item.dataset.listingId === row.listingId);
+                    updated?.querySelector('button')?.focus({ preventScroll: true });
+                    status.textContent = interested ? 'Interest saved. Only a mutual match is shared.' : 'Interest withdrawn. Existing requests stay separate.';
+                  } });
+                }, interested ? 'primary-action' : 'secondary-action');
+                actions.append(interest);
+              }
+              if (row.direct !== false || matched) actions.append(challenge);
+              if (handle.interest && (!choice || choice.state === 'available')) {
+                const pass = () => {
+                  if (!currentRead() || locked()) return;
+                  passed.add(row.listingId); card.remove(); undo.hidden = false;
+                  status.textContent = 'Passed for this visit.';
+                  (list.querySelector('button') ?? undo).focus({ preventScroll: true });
+                };
+                actions.append(button('Pass', pass, 'secondary-action'));
+                let start;
+                card.addEventListener('touchstart', event => { start = event.touches.length === 1 ? event.touches[0] : null; }, { passive: true });
+                card.addEventListener('touchend', event => {
+                  const end = event.changedTouches[0];
+                  if (start && end && start.clientX - end.clientX > 80 && Math.abs(start.clientY - end.clientY) < 35) pass();
+                  start = null;
+                });
+              }
+              actions.append(block);
             } else actions.append(challenge);
           }
           if (type === 'pod' && typeof handle.podFollow === 'function') {
@@ -234,6 +320,8 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
           if (actions.children.length) card.append(actions);
           list.append(card);
         }
+        if (type === 'player' && profile.matching) rankCards();
+        else for (const item of fitViews) item.update();
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
         if (returning && restoreBlock) {
           const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === restoreBlock.listingId);
@@ -334,7 +422,9 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     });
     const asLabel = node('label', 'Send as', 'select-field'), as = node('select'); asLabel.append(as); entry.el.append(asLabel);
     as.setAttribute('aria-label', 'Send as');
-    as.append(new Option('Just me', 'self'), new Option('A Pod I own', 'pod')); as.value = draft.sender.kind;
+    as.append(new Option('Just me', 'self'));
+    if (selectedCard.direct !== false) as.append(new Option('A Pod I own', 'pod'));
+    as.value = draft.sender.kind;
     const podFields = node('div'); entry.el.append(podFields);
     async function podSelector() {
       podFields.replaceChildren(); if (draft.sender.kind !== 'pod') return;

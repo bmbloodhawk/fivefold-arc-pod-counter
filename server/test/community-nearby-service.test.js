@@ -165,3 +165,103 @@ for (const method of ['get', 'save']) for (const action of ['retire', 'recreate'
   gate.release(); await denied;
   assert.deepEqual(f.store.values.get(nearbyProfilePath(f.accounts.viewer)), { state: 'closed' });
 });
+
+for (const who of ['viewer', 'player']) test('a pending match is suppressed when ' + who + ' withdraws before browse completes', async t => {
+  const f = await fixture(), cards = {};
+  const matching = { bracket: 0, pace: 0, consistency: 'unknown' };
+  for (const name of ['viewer', 'player']) {
+    const saved = await f.profiles.save(f.accounts[name], { ...profile, matching, expectedRevision: 0, acceptChallenges: false });
+    cards[name] = { kind: 'player', listingId: saved.listingId, publicationRevision: 1, areaId: saved.areaId };
+  }
+  const choose = (name, interested) => f.service.interest(name, f.accounts[name], { target: cards[name === 'viewer' ? 'player' : 'viewer'],
+    revision: 1, choiceVersion: interested ? 0 : 1, interested });
+  await choose('viewer', true); await choose('player', true);
+  assert.equal((await f.service.browse('viewer', f.accounts.viewer, browse)).data.players[0].choice.state, 'matched');
+  const entered = deferred(), gate = deferred(); t.after(() => gate.release());
+  const available = f.history.isAccountAvailable.bind(f.history); let viewerReads = 0;
+  f.history.isAccountAvailable = async id => {
+    const result = await available(id);
+    if (id === f.accounts.viewer && ++viewerReads === 2) { entered.release(); await gate.promise; }
+    return result;
+  };
+  const finding = f.service.browse('viewer', f.accounts.viewer, browse); await entered.promise;
+  await choose(who, false); gate.release();
+  assert.deepEqual((await finding).data.players, []);
+  assert.notEqual((await f.service.browse('viewer', f.accounts.viewer, browse)).data.players[0].choice.state, 'matched');
+});
+
+async function choiceFixture() {
+  const f = await fixture(), cards = {};
+  const matching = { bracket: 0, pace: 0, consistency: 'unknown' };
+  const service = createNearbyDiscovery({ appEnv: 'test', accountHistory: f.history, manifest: {
+    ...f.manifest, accounts: [...f.manifest.accounts, { providerSubject: 'unlisted', accountId: f.accounts.unlisted }]
+  } });
+  const state = { ...profile, matching, acceptChallenges: false };
+  for (const name of Object.keys(f.accounts)) {
+    const saved = await f.profiles.save(f.accounts[name], { ...state, expectedRevision: 0 });
+    cards[name] = { kind: 'player', listingId: saved.listingId, publicationRevision: 1, areaId: saved.areaId };
+  }
+  const choose = (name, choiceVersion, interested = true) => service.interest('viewer', f.accounts.viewer,
+    { target: cards[name], revision: 1, choiceVersion, interested });
+  const stored = () => f.profiles.read(f.accounts.viewer, true);
+  return { ...f, cards, state, service, choose, stored };
+}
+
+for (const change of ['edit', 'withdraw']) test('a full private interest list reclaims ' + change + ' slots in the original area read', async () => {
+  const f = await choiceFixture(), path = nearbyProfilePath(f.accounts.viewer);
+  await f.choose('unlisted', 0);
+  const raw = f.store.values.get(path);
+  for (let i = 1; i < 50; i++) raw.interests.push({ listingId: 'nl_retired_' + i, revision: 1, blockVersion: 0 });
+  assert.equal((await f.stored()).interests.length, 50);
+  await f.profiles.save(f.accounts.unlisted, { ...f.state, expectedRevision: 1, introduction: 'Changed', discoverable: change !== 'withdraw' });
+  const query = f.store.queryNearbyArea.bind(f.store), read = f.store.read.bind(f.store);
+  let queries = 0, peerReads = 0;
+  f.store.queryNearbyArea = (...args) => { queries++; return query(...args); };
+  f.store.read = path => { if (path === nearbyProfilePath(f.accounts.unlisted)) peerReads++; return read(path); };
+  assert.deepEqual((await f.choose('player', 1)).data, { saved: true });
+  assert.equal(queries, 1);
+  assert.equal(peerReads, 0);
+  const saved = await f.stored();
+  assert.equal(saved.choiceVersion, 2);
+  assert.equal(saved.revision, 1);
+  assert.deepEqual(saved.interests.map(item => item.listingId), [f.cards.player.listingId]);
+  assert.deepEqual((await f.profiles.export(f.accounts.viewer)).interests, [{ listingId: f.cards.player.listingId, revision: 1 }]);
+  assert.equal(JSON.stringify((await f.service.browse('player', f.accounts.player, browse)).data).includes('interests'), false);
+});
+
+test('a full indexed area retains a live off-page interest and retries do not prune newer state', async () => {
+  const f = await choiceFixture();
+  await f.choose('unlisted', 0);
+  const query = f.store.queryNearbyArea.bind(f.store), read = f.store.read.bind(f.store);
+  let peerReads = 0;
+  f.store.read = path => { if (path === nearbyProfilePath(f.accounts.unlisted)) peerReads++; return read(path); };
+  f.store.queryNearbyArea = async (...args) => {
+    const rows = (await query(...args)).filter(row => row.key !== f.accounts.unlisted);
+    while (rows.length < 50) rows.push({ key: 'acct_outside_' + rows.length, value: { ...rows[0].value, listingId: 'nl_outside_' + rows.length } });
+    return rows;
+  };
+  await f.choose('player', 1);
+  assert.equal(peerReads, 1);
+  const saved = await f.stored();
+  assert.equal(saved.interests.length, 2);
+  await f.profiles.save(f.accounts.unlisted, { ...f.state, expectedRevision: 1, discoverable: false });
+  await f.choose('player', 1);
+  assert.deepEqual(await f.stored(), saved);
+});
+
+test('a stale cleanup cannot overwrite a concurrent choice', async t => {
+  const f = await choiceFixture(), entered = deferred(), gate = deferred(); t.after(() => gate.release());
+  const query = f.store.queryNearbyArea.bind(f.store);
+  let held = false;
+  f.store.queryNearbyArea = async (...args) => {
+    const rows = await query(...args);
+    if (!held) { held = true; entered.release(); await gate.promise; }
+    return rows;
+  };
+  const first = f.choose('player', 0);
+  await entered.promise;
+  await f.choose('unlisted', 0);
+  gate.release();
+  await assert.rejects(first, { code: 'NEARBY_CONFLICT' });
+  assert.deepEqual((await f.stored()).interests.map(item => item.listingId), [f.cards.unlisted.listingId]);
+});

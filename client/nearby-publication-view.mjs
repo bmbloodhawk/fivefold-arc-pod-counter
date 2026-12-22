@@ -2,7 +2,8 @@ import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
-const desired = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
+const desired = profile => ({ ...Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])])),
+  ...(profile.matching ? { matching: { ...profile.matching } } : {}) });
 const clean = value => value.normalize('NFC').trim();
 let fieldSequence = 0;
 
@@ -72,7 +73,7 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       preview = false; locationReady = base.discoverable; locationEpoch++;
       busy = false; render();
       message.textContent = base.discoverable
-        ? base.acceptChallenges ? 'Listing published. Visible in Nearby.' : 'Listing saved. Hidden from Nearby while receiving challenges is off.'
+        ? base.acceptChallenges || base.matching ? 'Listing published. Visible in Nearby.' : 'Listing saved. Hidden from Nearby while receiving challenges is off.'
         : changed() ? 'Listing withdrawn. Your edits are still here and haven’t been saved.' : 'Saved privately. Your listing is withdrawn.';
       onSaved?.(structuredClone(base));
     } catch (error) {
@@ -114,15 +115,21 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       if (confirmed && podId && draft.discoverable && draft.acceptChallenges) {
         body.append(node('p', 'Players can privately follow this public listing. Hiding the listing ends those follows.'));
       }
-      if (confirmed && draft.discoverable && !draft.acceptChallenges) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
+      if (draft.matching) {
+        const { bracket, pace, consistency } = draft.matching;
+        body.append(node('p', 'Public matching preferences: bracket ' + (bracket || 'unknown') + ', win threat ' + (pace ? 'turn ' + pace : 'unknown') + ', consistency ' + consistency + '.'));
+        if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
+      }
+      if (base.matching && changed()) body.append(node('p', 'Changing your listing clears existing interests and matches. Sent requests remain separate.'));
+      if (confirmed && draft.discoverable && !draft.acceptChallenges && !draft.matching) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
       if (confirmed) body.append(button(draft.discoverable ? 'Publish listing' : 'Save private settings', () => void save(change)));
       body.append(button('Back to edit', () => { preview = false; render(); })); controls(); return;
     }
-    body.append(node('p', (fictional ? 'Fictional playtest. ' : '') + 'Only your chosen public name, short introduction, coarse playing area, deck expectations and usual times are published. Receiving challenges is a separate choice.'));
+    body.append(node('p', (fictional ? 'Fictional playtest. ' : '') + 'Published fields include your public name, short introduction, playing area, deck preferences and usual times. Receiving challenges is a separate choice.'));
     if (confirmed) {
       const visibility = !base.discoverable ? 'Your listing was private at the last check.'
-        : base.acceptChallenges ? 'Your listing was visible in Nearby at the last check.'
+        : base.acceptChallenges || base.matching ? 'Your listing was visible in Nearby at the last check.'
         : 'Your listing was hidden at the last check because receiving challenges was off.';
       body.append(node('p', visibility));
     }
@@ -171,6 +178,37 @@ export function mountNearbyPublication({ root, handle, podId, isCurrent = () => 
       form.append(areaLabel); updateLocation();
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
+    if (!podId) {
+      const holder = node('label'), toggle = node('input'), preferences = node('div');
+      toggle.type = 'checkbox'; toggle.checked = !!draft.matching; holder.className = 'nearby-check';
+      holder.append(toggle, doc.createTextNode('Allow mutual matching'));
+      form.append(holder, node('p', 'Interest stays private until you both choose it. For matches only, turn off Receive new challenges. Editing or withdrawing your listing clears matches.'), preferences);
+      function editMatching() {
+        preferences.replaceChildren();
+        if (!draft.matching) return;
+        preferences.append(node('p', 'Optional public deck estimates. Leave any unknown.'));
+        function select(key, label, values) {
+          const wrapper = node('label', label), field = node('select');
+          wrapper.className = 'select-field';
+          for (const value of values) {
+            const option = node('option', String(value || 'Unknown'));
+            option.value = String(value); field.append(option);
+          }
+          field.value = String(draft.matching[key]);
+          field.addEventListener('change', () => { draft.matching[key] = key === 'consistency' ? field.value : Number(field.value); });
+          wrapper.append(field); preferences.append(wrapper);
+        }
+        select('bracket', 'Commander bracket', [0, 1, 2, 3, 4, 5]);
+        select('pace', 'Usual turn to threaten a win', Array.from({ length: 21 }, (_, i) => i));
+        select('consistency', 'How consistently the deck does this', ['unknown', 'low', 'medium', 'high']);
+      }
+      toggle.addEventListener('change', () => {
+        if (toggle.checked) draft.matching = { bracket: 0, pace: 0, consistency: 'unknown' };
+        else delete draft.matching;
+        editMatching();
+      });
+      editMatching();
+    }
     field(form, 'Public name', 'displayName', 64); field(form, 'Short introduction', 'introduction', 160, true);
     appendNearbyPreferences(form, draft);
     let composing = false; form.addEventListener('compositionstart', () => { composing = true; }); form.addEventListener('compositionend', () => { composing = false; });

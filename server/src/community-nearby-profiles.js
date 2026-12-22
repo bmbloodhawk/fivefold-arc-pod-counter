@@ -1,3 +1,5 @@
+import { validMatching } from '../../client/nearby-matching.mjs';
+import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 import { updatePublication } from './pending-publication.js';
 import { availabilityIds } from '../../client/nearby-preferences.mjs';
 import { randomUUID } from 'node:crypto';
@@ -31,30 +33,52 @@ export function nearbyProfilePath(accountId) {
   if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');
   return 'account-history/nearby-profiles-v1/' + accountId + '.json';
 }
-export function decodeNearbyProfile(raw) {
+function matchingFields(input) {
+  if (!Object.hasOwn(input, 'matching')) return {};
+  const { matching } = input;
+  if (!validMatching(matching)) throw failure('NEARBY_INPUT', 400);
+  return { matching: { ...matching } };
+}
+const browseArea = profile => profile.discoverable && (profile.acceptChallenges || profile.matching) ? profile.areaId : null;
+const validVersion = n => Number.isSafeInteger(n) && n >= 0;
+function privateChoices(raw) {
+  const { choiceVersion = 0, interests = [] } = raw;
+  if (!validVersion(choiceVersion) || !Array.isArray(interests) || interests.length > 50 || new Set(interests.map(item => item.listingId)).size !== interests.length
+    || interests.some(item => !shape(item, ['listingId', 'revision', 'blockVersion']) || typeof item.listingId !== 'string'
+      || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(item.listingId) || !validVersion(item.revision) || item.revision < 1 || !validVersion(item.blockVersion))) throw failure('NEARBY_STORAGE');
+  return { choiceVersion, interests };
+}
+export function decodeNearbyProfile(raw, includeChoices = false) {
   if (raw === null) return null;
   if (isDeepStrictEqual(raw, terminal)) return terminal;
   try {
-    if (!shape(raw, ['schemaVersion', 'state', 'revision', 'listingId', 'browseAreaId', 'moderationReceipt', ...fields],
+    if (!shape(raw, ['schemaVersion', 'state', 'revision', 'listingId', 'browseAreaId', 'moderationReceipt', 'matching', 'choiceVersion', 'interests', ...fields],
       ['schemaVersion', 'state', 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'displayName', 'introduction'])
       || raw.schemaVersion !== 1 || raw.state !== 'active' || !Number.isSafeInteger(raw.revision) || raw.revision < 1
       || Object.hasOwn(raw, 'moderationReceipt') && !reportId(raw.moderationReceipt)
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw failure('NEARBY_STORAGE');
     // RTDB removes explicit null fields and empty arrays; absence has these exact meanings.
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
-    const browseAreaId = desired.discoverable && desired.acceptChallenges ? desired.areaId : null;
+    Object.assign(desired, matchingFields(raw));
+    const browseAreaId = browseArea(desired);
+    const choices = privateChoices(raw);
     if ((raw.browseAreaId ?? null) !== browseAreaId) throw failure('NEARBY_STORAGE');
-    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, browseAreaId,
+    return { schemaVersion: 1, state: 'active', revision: raw.revision, listingId: raw.listingId, ...desired, browseAreaId, ...(includeChoices ? choices : {}),
       ...(raw.moderationReceipt ? { moderationReceipt: raw.moderationReceipt } : {}) };
   } catch { throw failure('NEARBY_STORAGE'); }
 }
-const desiredOf = profile => Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])]));
+const desiredOf = profile => ({ ...Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])])), ...matchingFields(profile) });
 const owned = profile => ({ revision: profile?.revision ?? 0, listingId: profile?.listingId ?? null, ...desiredOf(profile ?? defaults) });
+
+// A private write only invalidates the owner's browse and the selected pair.
+export function watchChoice(store, owner, peerListingId) {
+  return watchPendingRead(store, [nearbyProfilePath(owner) + '/choice/' + (peerListingId ?? 'own')]);
+}
 
 export class NearbyProfiles {
   constructor({ store, createId = randomUUID } = {}) { this.store = store; this.createId = createId; }
-  async read(accountId) {
-    try { return decodeNearbyProfile(await this.store.read(nearbyProfilePath(accountId))); }
+  async read(accountId, includeChoices = false) {
+    try { return decodeNearbyProfile(await this.store.read(nearbyProfilePath(accountId)), includeChoices); }
     catch { throw failure('NEARBY_STORAGE'); }
   }
   async get(accountId) {
@@ -62,10 +86,47 @@ export class NearbyProfiles {
     if (profile?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
     return owned(profile);
   }
-  async export(accountId) { const profile = await this.read(accountId); return profile?.state === 'active' ? owned(profile) : undefined; }
+  async export(accountId) {
+    const profile = await this.read(accountId, true);
+    if (profile?.state !== 'active') return undefined;
+    const interests = profile.interests.map(({ listingId, revision }) => ({ listingId, revision }));
+    return { ...owned(profile), ...(interests.length ? { interests } : {}) };
+  }
+  // Keep choices under the owner's existing deletion and export boundary. A
+  // private change never advances the publicly visible publication revision.
+  async choose(accountId, revision, expectedVersion, choice, interested, active) {
+    const path = nearbyProfilePath(accountId);
+    let expected;
+    try {
+      const saved = await updateWithInvalidation(this.store, path, () => [path + '/choice/own', path + '/choice/' + choice.listingId], raw => {
+        const current = decodeNearbyProfile(raw, true);
+        if (!current?.matching || !current.browseAreaId || current.revision !== revision) throw failure('NEARBY_CONFLICT', 409);
+        const version = current.choiceVersion;
+        // An acknowledgement retry must never reapply maintenance using a
+        // later area snapshot. Another listing may have changed since saving.
+        const previous = current.interests.find(item => item.listingId === choice.listingId);
+        if (version === expectedVersion + 1 && (interested ? isDeepStrictEqual(previous, choice) : !previous)) {
+          expected = current; return raw;
+        }
+        if (version !== expectedVersion) throw failure('NEARBY_CONFLICT', 409);
+        const interests = current.interests.filter(item => item.listingId !== choice.listingId
+          && item.blockVersion === choice.blockVersion && active.get(item.listingId) === item.revision);
+        if (interested) interests.push(choice);
+        if (isDeepStrictEqual(interests, current.interests)) { expected = current; return raw; }
+        if (!validVersion(version + 1) || interests.length > 50) throw failure('NEARBY_CONFLICT', 409);
+        expected = { ...current, interests, choiceVersion: version + 1 };
+        return { ...raw, interests, choiceVersion: version + 1 };
+      });
+      if (!expected || !isDeepStrictEqual(decodeNearbyProfile(saved, true), expected)) throw failure('NEARBY_SAVE_UNKNOWN');
+    } catch (cause) {
+      if (['NEARBY_CONFLICT', 'NEARBY_STORAGE'].includes(cause?.code)) throw cause;
+      throw failure('NEARBY_SAVE_UNKNOWN');
+    }
+  }
   async save(accountId, input) {
-    if (!shape(input, ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
+    if (!shape(input, ['expectedRevision', 'matching', ...fields], ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
     const expectedRevision = input.expectedRevision, desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]])));
+    Object.assign(desired, matchingFields(input));
     const listingId = 'nl_' + this.createId();
     if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
     let expected;
@@ -77,7 +138,7 @@ export class NearbyProfiles {
         if (same && (revision === expectedRevision || revision === expectedRevision + 1)) { expected = current; return raw; }
         if (revision !== expectedRevision || revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);
         expected = { schemaVersion: 1, state: 'active', revision: revision + 1, listingId: current?.listingId ?? listingId,
-          ...desired, browseAreaId: desired.discoverable && desired.acceptChallenges ? desired.areaId : null,
+          ...desired, browseAreaId: browseArea(desired),
           ...(current?.moderationReceipt ? { moderationReceipt: current.moderationReceipt } : {}) };
         return structuredClone(expected);
       });

@@ -1402,3 +1402,18 @@ dialog:not(#victoryDialog) { max-height:calc(100dvh - 24px); overflow-y:auto; ov
 #tableOrderStatus { min-height: 2.8em; font-size: .85rem; line-height: 1.4; color: var(--brass); }
 #tableOrderDialog .dialog-actions { grid-template-columns: minmax(0, 1fr); }
 #tableOrderDialog .dialog-actions button { min-height: 48px; }
+
+.community-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-block: 10px; }
+.competition-content .community-tabs button { flex: 1 0 auto; width: auto; min-width: 0; min-height: 44px; padding: 8px 6px; font-size: .9rem; box-shadow: none; }
+.competition-content nav.community-tabs button { background: transparent; border: 0; border-bottom: 2px solid var(--line); border-radius: 0; color: var(--ink); }
+.competition-content nav.community-tabs .primary-action { color: var(--brass); border-bottom-color: currentColor; }
+.competition-content .community-card .text-action { color: var(--brass); padding: 0; background: none; border: none; }
+.competition-content .community-card { color: var(--muted); font-size: .95rem; }
+.competition-content .nearby-view .private-deck label { display: block; margin-block: 10px; }
+.competition-content .nearby-view .private-deck button { width: auto; margin: 4px 6px 4px 0; padding-inline: 12px; }
+.community-card { margin-block: 12px; padding: 14px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); overflow-wrap: anywhere; }
+.community-card p { white-space: pre-wrap; color: var(--ink); line-height: 1.45; margin-block: 8px; }
+.community-card button { min-height: 44px; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
+
+.competition-content .community-tabs [aria-pressed="true"] { color: var(--brass); border-bottom: 2px solid currentColor; }
+.competition-content .community-card [aria-pressed] { display: block; font-size: .9rem; }

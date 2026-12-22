@@ -1376,3 +1376,49 @@ test('native lost peer-ref removal ACK resumes after canonical role erasure with
   assert.deepEqual(await registry.eraseAuthor(recipient.accountId, { limit: 20 }), { erased: true });
   assert.deepEqual(await f.requests.read(original.id), retained);
 });
+
+test('mutual-only matching keeps choices private, requires both current opt-ins and never sends automatically', async t => {
+  const { createNearbyRequestService } = await import('../src/community-nearby-request-service.js');
+  const f = await appFixture(t), service = createNearbyRequestService({ appEnv: 'test', manifest: f.requestManifest, podPrivacyReady: true,
+    accountHistory: f.history, competitions: f.competitions, registry: f.registry, now: () => 1000 });
+  const matching = { bracket: 0, pace: 0, consistency: 'unknown' };
+  const state = { ...publicState, matching, acceptChallenges: false };
+  const alice = await f.profiles.save(f.accounts.alice, { expectedRevision: 0, ...state, displayName: 'Alice' });
+  const bob = await f.profiles.save(f.accounts.bob, { expectedRevision: 1, ...state, matching: { bracket: 3, pace: 8, consistency: 'medium' } });
+  const target = card => ({ kind: 'player', listingId: card.listingId, areaId: card.areaId, publicationRevision: card.revision });
+  const choose = (name, own, other, choiceVersion, interested = true) => f.player.interest('nearby-' + name, f.accounts[name],
+    { revision: own.revision, target: target(other), choiceVersion, interested });
+  const browse = async name => (await f.player.browse('nearby-' + name, f.accounts[name],
+    { areaId: 'fixture-salem', preferences: { deckExpectations: [], availability: [] } })).data.players.find(card => card.matching);
+  const before = await browse('bob');
+  assert.equal(before.choice.state, 'available');
+  assert.equal(before.direct, false);
+  assert.equal((await browse('carol')).choice, undefined);
+  const start = f.db.calls.length, at = performance.now();
+  await choose('alice', alice, bob, 0);
+  t.diagnostic('Interest on local database fixture: ' + (f.db.calls.length - start) + ' calls in ' + Math.round(performance.now() - at) + ' ms');
+  assert.deepEqual(await browse('bob'), before);
+  assert.equal((await browse('alice')).choice.state, 'interested');
+  assert.equal((await f.profiles.export(f.accounts.alice)).interests.length, 1);
+  const body = { ...input, target: target(bob) };
+  const send = () => service.send('nearby-alice', f.accounts.alice, body);
+  await assert.rejects(send, { code: 'NEARBY_REQUEST_CONFLICT' });
+  await choose('bob', bob, alice, 0);
+  assert.equal((await browse('alice')).choice.state, 'matched');
+  assert.equal((await browse('bob')).choice.state, 'matched');
+  assert.equal((await service.preview('nearby-alice', f.accounts.alice, body)).data.preview.mode, 'arrange');
+  await choose('bob', bob, alice, 1, false);
+  await assert.rejects(send, { code: 'NEARBY_REQUEST_CONFLICT' });
+  await assert.rejects(choose('bob', bob, alice, 0), { code: 'NEARBY_CONFLICT' });
+  assert.equal((await browse('alice')).choice.state, 'interested');
+  await choose('bob', bob, alice, 2);
+  assert.equal((await send()).data.request.status, 'pending');
+  const blocks = new MeetupInvitationBlocks(f.store);
+  await blocks.block(f.accounts.bob, f.accounts.alice, 'Alice');
+  assert.equal(await browse('bob'), undefined);
+  await blocks.unblock(f.accounts.bob, (await blocks.list(f.accounts.bob))[0].id);
+  assert.notEqual((await browse('alice')).choice.state, 'matched');
+  await f.profiles.save(f.accounts.alice, { expectedRevision: 1, ...state, displayName: 'Alice', discoverable: false });
+  assert.equal((await f.profiles.export(f.accounts.alice)).interests, undefined);
+  assert.equal(await browse('bob'), undefined);
+});

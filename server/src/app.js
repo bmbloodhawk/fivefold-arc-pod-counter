@@ -2873,7 +2873,7 @@ export function createRealtimeServer(options = {}) {
           return json(res, updates.status, updates.data, updates.headers);
         }
       }
-      if (url.pathname.startsWith('/api/competitions/')) {
+      if (url.pathname.startsWith('/api/competitions/') || url.pathname === '/api/community/feed') {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
@@ -2906,6 +2906,7 @@ export function createRealtimeServer(options = {}) {
             return;
           }
         }
+        if (url.pathname === '/api/community/feed') return json(res, 403, { error: { code: 'COMPETITION_ACCESS', message: 'Sign in to open Community.' } }, { 'cache-control': 'no-store' });
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
           return json(res, 200, { ...response.data, storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });

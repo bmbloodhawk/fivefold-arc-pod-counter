@@ -13,14 +13,14 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=53';
+import { createCompetitionHub } from './competition-ui.js?v=55';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=29';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=12';
-import { mountNearbyView } from './nearby-view.mjs?v=24';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=7';
+import { createNearbyRequest } from './nearby-request.mjs?v=13';
+import { mountNearbyView } from './nearby-view.mjs?v=26';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=8';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=13';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=3';
@@ -35,9 +35,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=11';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=8';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=53';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=54';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=30';
-import { mountPodGroupView } from './pod-group-view.mjs?v=60';
+import { mountPodGroupView } from './pod-group-view.mjs?v=61';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=6';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
@@ -211,10 +211,10 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup }) => mountPodGroupView({
+  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup, focusEntryId }) => mountPodGroupView({
     root, handle: venueMeetup ? podDiscussionsRequests.fromVenueMeetup(venueMeetup.lease, venueMeetup.selection)
-      : podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE, firstReadable: true }), onBack, onUnavailable, isForeground, showBack,
-    challengeContext, attendanceMembers, mentionMembers, discussions: true, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
+      : focusEntryId ? podDiscussionsRequests.open(podId, { limit: 20 }) : podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE, firstReadable: true }), onBack, onUnavailable, isForeground, showBack,
+    challengeContext, attendanceMembers, mentionMembers, discussions: true, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
       sourcePodId: podId,
       probe: () => createPrivateChallengeRequest(privateChallengeOptions).open(),
@@ -2022,6 +2022,7 @@ function applyAccountDeletionResult(view, result) {
   }
   if ((view.deletionId && result.intent?.deletionId !== view.deletionId)
     || result.intent?.targetAccountId !== view.targetAccountId) return;
+  if (result.status === 'complete') competitionHub.clearFeedPreferences?.(view.targetAccountId);
   if (!result.appliesToView) {
     if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {
       retireAccountView(view, { keepProfile: true }); renderAccountRecovery();

@@ -1,0 +1,154 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { inspectDeckList, mountDeckMatch } from './deck-match.mjs';
+
+test('quantity, set suffix, comments and sideboard', () => {
+  const list = inspectDeckList('Commander\r\n1 Norin the Wary\r\nDeck\n1x Sol Ring (CMM) 396 *F*\n20 Mountain\n# private\n1 Chaos Warp [Removal]\nSideboard:\n1 Counterspell');
+  assert.equal(list.count, 23);
+  assert.deepEqual(list.hits, [['Mana acceleration', ['Sol Ring']], ['Interaction', ['Chaos Warp']]]);
+});
+
+test('possible pair requires both names in included sections', () => {
+  const list = inspectDeckList("1 Thassa's Oracle\n1 DEMONIC CONSULTATION\nMaybeboard\n1 Tainted Pact");
+  assert.deepEqual(list.hits.at(-1), ['Possible combo to discuss', ['Thassa’s Oracle', 'Demonic Consultation']]);
+  assert.deepEqual(inspectDeckList('1 Walking Ballista\nSB: 1 Heliod, Sun-Crowned').hits, []);
+});
+
+test('does not infer strength or echo unrecognized lines', () => {
+  assert.deepEqual(inspectDeckList('99 Mountain\nPrivate note\n<script>\n0 Sol Ring'), { count: 100, skipped: 2, hits: [] });
+  for (const text of ['', '\0', 'a'.repeat(65537), 'https://example.com']) assert.throws(() => inspectDeckList(text));
+});
+
+function fixture() {
+  const nodes = [];
+  const doc = { createElement(tag) {
+    const el = { tag, style: {}, children: [], value: '', append(...items) { this.children.push(...items); },
+      addEventListener(name, handler) { this[name] = handler; }, replaceChildren() { this.children = []; this.textContent = ''; },
+      setAttribute() {}, focus() {}, remove() { this.removed = true; } };
+    nodes.push(el);
+    return el;
+  } };
+  const root = doc.createElement('section');
+  const widget = mountDeckMatch({ doc, root });
+  const find = tag => nodes.find(node => node.tag === tag);
+  return { widget, nodes, paste: find('textarea'), file: find('input'), result: find('div'), panel: find('details') };
+}
+
+test('local file shows evidence, fields are unnamed and controls never submit', async () => {
+  const { file, paste, result, nodes } = fixture();
+  file.files = [{ size: 10, text: async () => '1 Sol Ring' }];
+  await file.change();
+  assert.equal(paste.value, '1 Sol Ring');
+  assert.ok(result.children.some(row => row.children[2]?.textContent === 'Sol Ring'));
+  assert.ok(!file.name && !paste.name);
+  assert.ok(nodes.filter(n => n.tag === 'button').every(n => n.type === 'button'));
+  nodes.find(n => n.textContent === 'Clear list').click();
+  assert.equal(paste.value, '');
+  assert.equal(result.children.length, 0);
+});
+
+test('ignores stale file reads after typing or closing', async () => {
+  for (const close of [false, true]) {
+    const { widget, paste, file, panel, result } = fixture();
+    file.files = [{ size: 10, text: async () => '1 Sol Ring' }];
+    const pending = file.change();
+    paste.value = '1 Forest';
+    if (close) widget.close();
+    else paste.input();
+    await pending;
+    assert.equal(paste.value, close ? '' : '1 Forest');
+    assert.equal(Boolean(panel.removed), close);
+    assert.equal(result.children.length, 0);
+  }
+});
+
+test('oversized files rejected before reading', async () => {
+  const { file, result } = fixture();
+  file.files = [{ size: 65537, text: () => assert.fail() }];
+  await file.change();
+  assert.match(result.textContent, /64 KB/);
+});
+
+test('public index counts copies and excludes lands and unknowns from mana average', async () => {
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  const analysis = inspectDeckList('36 Forest\n1 Sol Ring\n1 Ponder\n1 Cultivate\n1 Counterspell\n1 Farewell\n1 Unknown fixture', cards);
+  assert.equal(analysis.count, 42);
+  assert.equal(analysis.matched, 41);
+  assert.equal(analysis.lands, 36);
+  assert.equal(analysis.average, '2.60');
+  assert.deepEqual(analysis.hits, [
+    ['Mana or land search', ['Sol Ring', 'Cultivate']], ['Card draw', ['Ponder']],
+    ['Library search', ['Cultivate']], ['Targeted answers', ['Counterspell']], ['Mass removal', ['Farewell']],
+  ]);
+  assert.equal(inspectDeckList('1 Forest', cards).average, null);
+  assert.equal(inspectDeckList('1 Bala Ged Recovery', cards).average, '3.00');
+});
+
+test('generated index has broad coverage and contains only numeric card details', async () => {
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  assert.ok(Object.keys(cards).length > 30000);
+  assert.ok(Object.values(cards).every(row => row.length === 2 && Number.isFinite(row[0]) && Number.isInteger(row[1]) && row[1] >= 0 && row[1] < 32));
+});
+
+test('closing during lazy index loading retires the pending result', async () => {
+  const { widget, paste, result, nodes } = fixture();
+  paste.value = '1 Sol Ring';
+  const pending = nodes.find(node => node.textContent === 'Check cards').click();
+  widget.close();
+  await pending;
+  assert.equal(result.children.length, 0);
+  assert.equal(result.textContent, '');
+});
+
+test('December 2026 Game Changer thresholds are lower bounds, independent of role hints', () => {
+  const check = text => inspectDeckList(text, {}).signals.minimum;
+  assert.equal(check('Sol Ring'), 0);
+  assert.equal(check('Demonic Tutor'), 3);
+  assert.equal(check('Tergrid, God of Fright // Tergrid’s Lantern'), 3);
+  assert.equal(check('Ancient Tomb'), 4);
+  assert.equal(check('Demonic Tutor\nGamble\nForce of Will\nFarewell'), 4);
+  assert.equal(check('Chrome Mox\nMana Vault\nMox Amber\nMox Opal'), 5);
+  assert.equal(check('Demonic Tutor\nGamble\nForce of Will\nFarewell\nEntomb\nImperial Seal\nCrop Rotation'), 5);
+});
+
+test('opening odds use all eight exact seven-card outcomes and exclude the commander', () => {
+  const index = { leader: [3, 0], forest: [-1, 0] };
+  const spells = Array.from({ length: 63 }, (_, i) => 'spell' + i);
+  for (const name of spells) index[name] = [2, 0];
+  const text = ['Commander', '1 Leader', 'Deck', '36 Forest', ...spells, 'Sideboard', '1 Unrecognized'].join('\n');
+  const { opening } = inspectDeckList(text, index);
+  // Reference counts computed independently with Python math.comb.
+  const counts = [553270671, 2446038756, 4428173610, 4253048100, 2339176455, 736265376, 122710896, 8347680];
+  assert.deepEqual(opening, { library: 99, lands: 36, probabilities: counts.map(count => count / 14887031544) });
+});
+
+test('two commanders stay outside the library and only front-face lands count', async () => {
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  const text = 'Commanders:\nRograkh, Son of Rohgahh\nSilas Renn, Seeker Adept\nMainboard\n97 Island\nBala Ged Recovery // Bala Ged Sanctuary';
+  const { opening } = inspectDeckList(text, cards);
+  assert.deepEqual(opening, { library: 98, lands: 97, probabilities: [0, 0, 0, 0, 0, 0, 7 / 98, 91 / 98] });
+});
+
+test('withhold opening odds on missing zones, incomplete matches, repeats and malformed lists', async () => {
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  const prefix = 'Commander\nNorin the Wary\nDeck\n';
+  for (const text of ['Norin the Wary\n99 Mountain', prefix + '98 Mountain', prefix + '100 Mountain',
+    prefix + '98 Mountain\nUnknown fixture', prefix + '99 Mountain\n<script>',
+    prefix + '97 Mountain\n2 Sol Ring', prefix + '98 Mountain\nNorin the Wary',
+    'Commander\n1 Mountain\nDeck\n99 Mountain', 'Commander\nNorin the Wary\nSol Ring\nPonder\nDeck\n97 Island']) {
+    assert.equal(inspectDeckList(text, cards).opening, null, text);
+  }
+});
+
+test('opening-hand disclosure is private and clears on edit', async () => {
+  const { paste, result, nodes } = fixture();
+  paste.value = 'Commander\nNorin the Wary\nDeck\n99 Mountain';
+  await nodes.find(node => node.textContent === 'Check cards').click();
+  const disclosure = result.children.find(row => row.tag === 'details');
+  assert.match(disclosure.children[0].textContent, /Opening seven · 0.0%/);
+  assert.match(disclosure.children[1].textContent, /before mulligans/);
+  assert.equal(disclosure.children[2].children.length, 8);
+  assert.equal(disclosure.children[2].children[7].textContent, '7 lands · 100.0%');
+  paste.input();
+  assert.equal(result.children.length, 0);
+});

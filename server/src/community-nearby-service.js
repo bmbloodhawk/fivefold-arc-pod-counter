@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
-import { NearbyProfiles, decodeNearbyProfile, nearbyProfilePath } from './community-nearby-profiles.js';
+import { NearbyProfiles, decodeNearbyProfile, nearbyProfilePath, watchChoice } from './community-nearby-profiles.js';
 import { currentListings, watchPublication } from './pending-publication.js';
 import { nearbyAccountId, nearbyAreaId, nearbyCollectionPath } from './database-nearby-query.js';
 import { rankNearbyPlayers } from './community-nearby-ranking.js';
@@ -77,18 +77,95 @@ class NearbyDiscovery {
   async #resolvePlayer(viewer, input, allowOwnBlock = false) {
     const target = captureNearbyTarget(input);
     if (target.kind !== 'player' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
-    const rows = (await this.#area(target.areaId)).filter(row => row.captured.listingId === target.listingId);
+    const area = await this.#area(target.areaId);
+    const rows = area.filter(row => row.captured.listingId === target.listingId);
     if (rows.length !== 1 || rows[0].captured.revision !== target.publicationRevision) throw requestConflict();
     const result = await this.#candidate(viewer, rows[0], allowOwnBlock);
-    if (!result) throw requestConflict(); return result;
+    if (!result) throw requestConflict();
+    return { result, area };
   }
   // Trusted composition after the request service has captured its viewer.
-  resolveForRequest(viewer, input) { return this.#resolvePlayer(viewer, input); }
+  async resolveForRequest(viewer, input) { return (await this.#resolvePlayer(viewer, input)).result; }
   // A retry may observe the viewer's completed block before its response arrives.
-  resolveForPlayerBlock(viewer, input) { return this.#resolvePlayer(viewer, input, true); }
+  async resolveForPlayerBlock(viewer, input) { return (await this.#resolvePlayer(viewer, input, true)).result; }
   async confirmForRequest(viewer, witness) {
     const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
     if (!result) throw requestConflict(); return result;
+  }
+  async #blockVersion(owner) { return (await this.blocks.publicVersion(owner)).blockVersion ?? 0; }
+  async #mutual(viewer, own, recipient, other, version) {
+    if (!own?.matching || !other?.matching || !own.browseAreaId || own.browseAreaId !== other.browseAreaId) return false;
+    const sent = own.interests.find(item => item.listingId === other.listingId && item.revision === other.revision);
+    const received = other.interests.find(item => item.listingId === own.listingId && item.revision === own.revision);
+    if (!sent || !received) return false;
+    const [a, b] = await Promise.all([version ?? this.#blockVersion(viewer), this.#blockVersion(recipient)]);
+    return sent.blockVersion === a && received.blockVersion === b;
+  }
+  // Reporting and blocking use the public listing independently of contact permission.
+  async authorizeContact(viewer, witness, senderKind) {
+    if (witness.point.acceptChallenges) return;
+    if (senderKind !== 'self') throw requestConflict();
+    const store = this.history.store, peer = witness.accountId;
+    const checks = [watchChoice(store, viewer, witness.point.listingId),
+      watchPublication(store, nearbyProfilePath(peer), witness.point.revision, this.blocks, viewer, peer)];
+    try {
+      const own = await this.profiles.read(viewer, true);
+      if (!own?.matching) throw requestConflict();
+      checks.push(watchChoice(store, peer, own.listingId),
+        watchPublication(store, nearbyProfilePath(viewer), own.revision, this.blocks, viewer, peer));
+      const other = await this.profiles.read(peer, true);
+      if (other?.revision !== witness.point.revision || !await this.#mutual(viewer, own, peer, other)
+        || await this.blocks.between(viewer, peer)) throw requestConflict();
+    } finally {
+      if (checks.map(finish => finish()).some(Boolean)) throw requestConflict();
+    }
+  }
+  async #activeChoices(viewer, own, area) {
+    // Reuse the publication snapshot, never the ranked page or a contact
+    // filter. Missing rows in a full indexed window may simply be off-page.
+    const active = new Map();
+    const retain = (id, card) => {
+      if (id !== viewer && this.manifest.accounts.has(id) && card.matching) active.set(card.listingId, card.revision);
+    };
+    for (const { accountId, captured } of area) retain(accountId, captured);
+    if (!this.cohortOnly && area.length === 50 && own.interests.some(item => !active.has(item.listingId))) {
+      const unseen = [...this.manifest.accounts].filter(id => id !== viewer && !area.some(row => row.accountId === id));
+      const remaining = await readNearbyStagingArea(unseen, own.browseAreaId, id => this.profiles.read(id));
+      for (const [id, card] of remaining) retain(id, card);
+    }
+    return active;
+  }
+  async interest(subject, target, input) {
+    if (!shape(input, ['target', 'revision', 'choiceVersion', 'interested']) || typeof input.interested !== 'boolean'
+      || ![input.revision, input.choiceVersion].every(n => Number.isSafeInteger(n) && n >= 0)) throw failure('NEARBY_INPUT', 400);
+    const fixed = structuredClone(input);
+    return this.#run(subject, target, async viewer => {
+      const own = await this.profiles.read(viewer, true);
+      if (!own?.matching || fixed.choiceVersion > own.choiceVersion || own.revision !== fixed.revision || own.browseAreaId !== fixed.target?.areaId) throw failure('NEARBY_CONFLICT', 409);
+      const blockVersion = await this.#blockVersion(viewer);
+      const { result: { point }, area } = await this.#resolvePlayer(viewer, fixed.target);
+      if (!point.matching) throw failure('NEARBY_CONFLICT', 409);
+      const choice = { listingId: point.listingId, revision: point.revision, blockVersion };
+      const active = await this.#activeChoices(viewer, own, area);
+      await this.profiles.choose(viewer, own.revision, fixed.choiceVersion, choice, fixed.interested, active);
+      return { saved: true };
+    });
+  }
+  async #browseCandidate(viewer, candidate, own, version) {
+    const row = await this.#candidate(viewer, candidate);
+    if (!row?.point.matching) return row;
+    const other = row.point;
+    row.contact = { matching: other.matching, direct: other.acceptChallenges };
+    if (!own?.matching || own.browseAreaId !== other.browseAreaId) return row;
+    const sent = own.interests.some(item => item.listingId === other.listingId && item.revision === other.revision && item.blockVersion === version);
+    let state = 'available';
+    if (sent) {
+      candidate.guards.push(watchChoice(this.history.store, row.accountId, own.listingId));
+      const latest = await this.profiles.read(row.accountId, true);
+      state = latest?.revision === other.revision && await this.#mutual(viewer, own, row.accountId, latest, version) ? 'matched' : 'interested';
+    }
+    row.contact.choice = { revision: own.revision, choiceVersion: own.choiceVersion, state };
+    return row;
   }
   async browse(subject, target, input, limit) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
@@ -99,13 +176,26 @@ class NearbyDiscovery {
     const { accountId, data: eligible } = await currentListings(track => this.#run(subject, target, async viewer => {
       try {
         const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer && this.manifest.accounts.has(row.accountId)), eligible = [];
-        for (const { accountId, captured } of candidates) {
-          track(captured, watchPublication(this.history.store, nearbyProfilePath(accountId), captured.revision, this.blocks, viewer, accountId));
+        for (const candidate of candidates) {
+          const { accountId, captured } = candidate;
+          const guards = [watchPublication(this.history.store, nearbyProfilePath(accountId), captured.revision, this.blocks, viewer, accountId)];
+          if (captured.matching) guards.push(watchChoice(this.history.store, viewer));
+          candidate.guards = guards;
+          track(captured, () => guards.map(finish => finish()).some(Boolean));
         }
+        // Only opted-in cards require matching reads. Never expose incoming
+        // interest through the public revision, ranking or result counts.
+        const own = candidates.some(item => item.captured.matching) ? await this.profiles.read(viewer, true) : null;
+        if (own?.matching && own.browseAreaId === areaId) {
+          for (const { accountId, captured, guards } of candidates) {
+            if (captured.matching) guards.push(watchPublication(this.history.store, nearbyProfilePath(viewer), own.revision, this.blocks, viewer, accountId));
+          }
+        }
+        const version = own?.interests?.length ? await this.#blockVersion(viewer) : 0;
         for (let offset = 0; offset < candidates.length; offset += 8) {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
-          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row => this.#candidate(viewer, row)));
+          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row => this.#browseCandidate(viewer, row, own, version)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }
@@ -114,9 +204,9 @@ class NearbyDiscovery {
     }));
     try {
       const rotationDay = Math.floor(this.now() / 86_400_000);
-      const revisions = new Map(eligible.map(row => [row.point.listingId, row.point.revision]));
+      const listings = new Map(eligible.map(row => [row.point.listingId, row]));
       const players = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay, limit })
-        .map(row => ({ ...row, publicationRevision: revisions.get(row.listingId) }));
+        .map(row => ({ ...row, publicationRevision: listings.get(row.listingId).point.revision, ...listings.get(row.listingId).contact }));
       return { accountId, data: limit === undefined ? { players } : { players, hasMore: eligible.length > limit } };
     } catch { throw failure('NEARBY_STORAGE'); }
   }
