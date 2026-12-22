@@ -54,7 +54,7 @@ function recipientEntry(value, subscriber, event) {
 
 // Process-local, foreground best effort. Only bounded opaque metadata waits in
 // queues; each delivered row is freshly authorized for its exact recipient.
-export function createPodGroupLive({ service, verifySubject, readJson, admit, enabled, recheck } = {}) {
+export function createPodGroupLive({ service, verifySubject, readJson, admit, enabled, recheck, liveAudience } = {}) {
   const subscribers = new Set(), pending = new Set();
   let work = 0;
   function drop(subscriber) {
@@ -83,6 +83,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
   // A prior snapshot may already be drawn. Retire both viewers without
   // naming the other party, exposing the reason or publishing a deletion.
   function retirePair(owner, peer) {
+    liveAudience?.retirePair(owner, peer);
     for (const subscriber of subscribers) {
       if (subscriber.target === owner || subscriber.target === peer) close(subscriber);
     }
@@ -100,7 +101,8 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     if (subscriber.closed || subject !== subscriber.subject) return false;
     const result = await service.authorizeLive(subscriber.subject, subscriber.target, subscriber.context,
       { readOnly: true, expectedSeat: subscriber.seat });
-    return !subscriber.closed && authorized(structuredClone(result), subscriber);
+    if (subscriber.closed || !authorized(structuredClone(result), subscriber)) return false;
+    return !subscriber.audience || await subscriber.audience.current();
   }
   function wake() { for (const subscriber of subscribers) if (work < MAX_WORK) void pump(subscriber); }
   async function pump(subscriber) {
@@ -242,6 +244,10 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       if (recheck) {
         if (typeof seat !== 'string' || !/^[a-f0-9]{64}$/.test(seat)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
         subscriber.seat = seat;
+        if (liveAudience) {
+          subscriber.audience = liveAudience.open(subscriber.target, subscriber.podId);
+          subscriber.guards.push(subscriber.audience.close);
+        }
       }
       if (subscriber.revoked || !subscriber.invalidated || subscriber.invalidated.has(subscriber.target)) return json(res, 403, 'COMPETITION_ACCESS');
       delete subscriber.invalidated;

@@ -3104,7 +3104,46 @@ for (const action of ['demotion', 'removal']) {
   });
 }
 
-async function checkRemotePodSnapshot(f, path, input, expected, revoke) {
+for (const [blocker, later] of [['alice', false], ['bob', false], ['alice', true]]) {
+  test('cross-instance idle Pod history retires after ' + blocker + ' blocks ' + (later ? 'after pagination' : 'after opening'),
+    { timeout: 30000 }, async t => {
+      const f = await fixture(t), writer = await f.open({ podFeedEnabled: true });
+      const base = '/api/competitions/pods/' + f.pod + '/discussions/';
+      const create = (token, text) => writer(conversation(f.pod, 'entries'), {
+        token, method: 'POST', input: message(f[token], text),
+      });
+      const text = 'Already delivered private message';
+      assert.equal((await create('alice', text)).status, 201);
+      if (later) assert.equal((await create('bob', 'Own recent message')).status, 201);
+      const open = observer => observer(base + 'open', { token: 'bob', method: 'POST', input: { limit: 1 } });
+      let cursor;
+      const beforeOpen = async observer => {
+        const result = await open(observer);
+        assert.equal(result.status, 200);
+        assert.deepEqual(result.data.data.entries.map(row => row.content.text), [later ? 'Own recent message' : text]);
+        cursor = result.data.data.nextCursor;
+        if (later) assert.ok(cursor);
+      };
+      const afterReady = async observer => {
+        if (!later) return;
+        const page = await observer(base + 'history', { token: 'bob', method: 'POST',
+          input: { targetAccountId: f.bob, cursor, limit: 1 } });
+        assert.equal(page.status, 200);
+        assert.deepEqual(page.data.data.entries.map(row => row.content.text), [text]);
+      };
+      await checkRemotePodSnapshot(f, base + 'events', { targetAccountId: f.bob }, { type: 'ready' }, async () => {
+        // Block on the writer's account wrapper only. No message or membership
+        // event is published to the observer after the history is rendered.
+        const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+        await blocks.block(f[blocker], blocker === 'alice' ? f.bob : f.alice, 'Player');
+        const fresh = await writer(base + 'open', { token: 'bob', method: 'POST', input: { limit: 10 } });
+        assert.ok(!JSON.stringify(fresh.data).includes(text));
+        return fresh;
+      }, { beforeOpen, afterReady });
+    });
+}
+
+async function checkRemotePodSnapshot(f, path, input, expected, revoke, { beforeOpen, afterReady } = {}) {
   // The local REST fixture is shared, but neither store identity nor the
   // process-local membership watchers are shared between the servers.
   const store = competitionStoreForEnvironment(f.ledger, 'staging');
@@ -3126,6 +3165,7 @@ async function checkRemotePodSnapshot(f, path, input, expected, revoke) {
   });
   const controller = new AbortController();
   try {
+    await beforeOpen?.(observer);
     const response = await fetch(observer.origin + path, {
       method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json' },
       body: JSON.stringify(input), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
@@ -3146,6 +3186,7 @@ async function checkRemotePodSnapshot(f, path, input, expected, revoke) {
       return JSON.parse(data.slice(6));
     }
     assert.deepEqual(await frame(), expected);
+    await afterReady?.(observer);
     if (!revoke) {
       const initial = [checks, scopeReads];
       await new Promise(resolve => setTimeout(resolve, interval * 4));

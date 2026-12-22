@@ -68,7 +68,7 @@ const canModerate = member => member.role === 'admin'
 export class PodGroupService {
   constructor({ accountHistory, competitions, registry, replyDelivery, invitationDelivery, meetupAnnouncementDelivery, mentionDelivery, invitationBlocks, gameStories, deckNotes,
     externalAttendanceEnabled = false, readNearbyAttendanceInvite, allowFixtureAttendanceInvites = true, authorizeExternalAttendance,
-    publishRemoval = () => {} } = {}) {
+    liveAudience, publishRemoval = () => {} } = {}) {
     this.authority = new ExistingAccountAuthority({ accountHistory });
     this.accountHistory = accountHistory;
     if (['identity', 'readScope', 'member', 'participantDirectory', 'name'].some(key => typeof competitions?.[key] !== 'function')
@@ -83,6 +83,7 @@ export class PodGroupService {
     this.readNearbyAttendanceInvite = readNearbyAttendanceInvite;
     this.allowFixtureAttendanceInvites = allowFixtureAttendanceInvites;
     this.authorizeExternalAttendance = authorizeExternalAttendance;
+    this.liveAudience = liveAudience;
     this.publishRemoval = publishRemoval;
   }
 
@@ -380,6 +381,12 @@ export class PodGroupService {
     }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
     const receipt = { targetAccountId: accountId, data: format(result, accountId, canModerate(finalMembership.member)) };
+    if (this.liveAudience && readContent && !controls.visibility && purpose !== 'live-authorize') {
+      // Only authors left after the final block and history filters. Merged
+      // Community feed pages have their own exact contributor rechecks.
+      const entries = purpose === 'live-entry' ? [result] : [result.root, ...(result.entries ?? []), ...(result.following?.entries ?? [])];
+      this.liveAudience.delivered(accountId, podId, entries.filter(entry => entry && !entry.removed).map(entry => entry.ownerId));
+    }
     controls.captureSeat?.(liveSeat);
     return receipt;
   }

@@ -22,6 +22,7 @@ import { PodToPlayerActionEnvelope } from './pod-to-player-action-envelope.js';
 import { podToPlayerRoute } from './pod-to-player-http.js';
 import { PodScopedChallengeAccess } from './pod-scoped-challenge-access.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
+import { createPodLiveAudience } from './pod-live-audience.js';
 import { createPodGroupLive } from './pod-group-live.js';
 import { podGroupExportRoute } from './pod-group-export-http.js';
 import { PodGroupOwnedExportService } from './pod-group-owned-export-service.js';
@@ -2565,7 +2566,8 @@ export function createRealtimeServer(options = {}) {
     manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
     accountHistory, competitions, registry, guests: publicSeats ? guests : null, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && nearbySeats) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
-  const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry,
+  const liveAudience = invitationBlocks && (conversationEnabled || feedEnabled) ? createPodLiveAudience(invitationBlocks) : undefined;
+  const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry, liveAudience,
     replyDelivery, mentionDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,
     invitationBlocks, gameStories, deckNotes, externalAttendanceEnabled: Boolean(externalAttendance), readNearbyAttendanceInvite,
@@ -2619,7 +2621,7 @@ export function createRealtimeServer(options = {}) {
   }
   const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
-  const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
+  const podLive = createPodGroupLive({ service: podConversation, liveAudience, verifySubject: verifyPodSubject,
     recheck: createSocialRechecks({ interval: options.podLiveRecheckMs }),
     readJson, admit: admitPodConversation, enabled: surface => surface === 'discussions' ? feedEnabled && conversationEnabled
       : surface === 'feed' ? feedEnabled : conversationEnabled });
