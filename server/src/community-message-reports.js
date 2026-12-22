@@ -26,7 +26,7 @@ export class CommunityMessageReports {
       guards.push(watchPendingRead(this.store, keys));
       if (live) watchAccess?.(this.store, keys);
     };
-    let grant;
+    let grant, reviewParties;
     try {
       const result = await authority.run(subject, target, {}, async account => {
         if (!this.discovery.allowsPair(subject, account)) throw forbidden();
@@ -36,8 +36,11 @@ export class CommunityMessageReports {
           await authority.confirm(subject, account);
           if (review && await this.reports.grant(account) !== grant) throw forbidden();
         };
-        return operation({ account, watch, confirm });
+        return operation({ account, watch, confirm, checkBeforeRelease: parties => { reviewParties = parties; } });
       });
+      // Another worker can add a block while the selected message and its
+      // report are loading. Recheck just the two parties after account checks.
+      if (reviewParties && (await this.discovery.blocks.blockedAmong(result.accountId, reviewParties)).length) throw conflict();
       if (review && await this.reports.grant(result.accountId) !== grant) throw forbidden();
       return result;
     } finally { if (guards.map(finish => finish()).some(Boolean)) throw conflict(); }
@@ -125,6 +128,7 @@ export class CommunityMessageReports {
       const item = await this.#source(row.reporter, row.author, row.item.messageId, scope.watch);
       const current = (await this.reports.read(row.reporter)).find(([id]) => id === reportId);
       if (!isDeepStrictEqual(current?.[1], row.item)) throw conflict();
+      scope.checkBeforeRelease([row.reporter, row.author]);
       return { reportId, reason: row.item.reason, item };
     }, watchAccess);
   }

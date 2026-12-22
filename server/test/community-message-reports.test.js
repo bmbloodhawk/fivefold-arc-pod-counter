@@ -3,6 +3,7 @@ import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { friendId } from '../src/community-friendship-store.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { CommunityMessageReports } from '../src/community-message-reports.js';
 import { messageGrantKey, PersonalMessageStore } from '../src/community-personal-messages-store.js';
 import { CommunityPersonalMessages } from '../src/community-personal-messages.js';
@@ -122,3 +123,27 @@ test('erasing either actor fences a delayed first report even after source verif
     assert.doesNotMatch(JSON.stringify([...store.values]), /message_report_|Private body/);
   }
 });
+
+for (const [left, right] of [['sender', 'reviewer'], ['reviewer', 'recipient']]) {
+  test('reported text stays private after a remote block during source read by ' + left, async () => {
+    const { ids, store, submit, queue, call } = await fixture();
+    await submit();
+    const { items: [{ reportId }] } = await queue();
+    const read = store.read.bind(store);
+    // One backing store, separate watcher identities as on separate workers.
+    const remote = new MeetupInvitationBlocks({ read, update: store.update.bind(store) });
+    let changed = false;
+    store.read = async path => {
+      const result = await read(path);
+      if (!changed && path.includes('personal-messages-v1/')) {
+        changed = true;
+        await remote.block(ids[left], ids[right], 'Player');
+      }
+      return result;
+    };
+    await assert.rejects(call('review', 'reviewer', { reportId }), { status: 409 });
+    assert.ok(changed);
+    assert.deepEqual(await queue(), { items: [], more: false });
+    await assert.rejects(call('reviewed', 'reviewer', { reportId, requestId: 'review_late' }), { status: 409 });
+  });
+}
