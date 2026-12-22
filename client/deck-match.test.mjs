@@ -254,3 +254,68 @@ test('combined odds require an eligible opening and two complete recognized pair
   }
   assert.equal(inspectDeckList(valid).anyPairDraws, undefined);
 });
+
+// Independent reference count: enumerate the actual subsets of pair pieces
+// in hand, then choose enough lands and fill out the hand with ordinary cards.
+function jointCase(pieces, commanders, lands, complete) {
+  const library = 100 - commanders.length;
+  const filler = Array.from({ length: library - pieces.length - lands }, (_, i) => 'Spell ' + i);
+  const text = pairList([...pieces, ...filler], commanders);
+  const index = { ...pairIndex, ...Object.fromEntries(filler.map(name => [name.toLowerCase(), [1, 0]])) };
+  const report = inspectDeckList(text, index);
+  const choose = (n, k) => {
+    if (k < 0 || k > n) return 0n;
+    let result = 1n;
+    for (let i = 1; i <= k; i++) result = result * BigInt(n - i + 1) / BigInt(i);
+    return result;
+  };
+  assert.deepEqual(report.pairLandDraws.map(row => row.turn), [3, 6]);
+  for (const { turn, probability } of report.pairLandDraws) {
+    const draws = 7 + turn;
+    let count = 0n;
+    for (let mask = 0; mask < 2 ** pieces.length; mask++) {
+      const picked = pieces.filter((_, i) => mask & (1 << i));
+      if (!complete(new Set([...commanders, ...picked]))) continue;
+      for (let k = turn; k <= draws - picked.length; k++) {
+        count += choose(lands, k) * choose(filler.length, draws - k - picked.length);
+      }
+    }
+    const wanted = Number(count) / Number(choose(library, draws));
+    assert.ok(Math.abs(wanted - probability) < 1e-14, 'turn ' + turn + ' expected ' + wanted + ', got ' + probability);
+  }
+  return report;
+}
+
+test('natural pair and land-drop odds use a joint hand, not independent marginal probabilities', () => {
+  const report = jointCase(overlap.slice(0, 2), ['Leader'], 36, hand => hand.has(oracle) && hand.has(overlap[1]));
+  for (const { turn, probability } of report.pairLandDraws) {
+    const pair = report.pairDraws[0].chances.find(row => row.turn === turn).probability;
+    const lands = report.landDraws.find(row => row.turn === turn).keep;
+    assert.ok(probability < pair * lands);
+  }
+});
+
+test('joint hand counts cover overlapping and disjoint pairs, command zone pieces and thin mana bases', () => {
+  const shared = hand => hand.has(oracle) && (hand.has(overlap[1]) || hand.has(overlap[2]));
+  jointCase(allPieces, ['Leader'], 37, hand => shared(hand)
+    || [3, 5, 7, 9].some(i => hand.has(allPieces[i]) && hand.has(allPieces[i + 1])));
+  jointCase(overlap.slice(1), [oracle, 'Leader'], 36, shared);
+  const thin = jointCase(overlap, ['Leader'], 3, shared);
+  assert.ok(thin.pairLandDraws[0].probability > 0);
+  assert.equal(thin.pairLandDraws[1].probability, 0);
+  const both = jointCase([], overlap.slice(0, 2), 36, shared);
+  for (const { turn, probability } of both.pairLandDraws) {
+    assert.ok(Math.abs(probability - both.landDraws[turn - 1].keep) < 1e-14);
+  }
+  jointCase([], overlap.slice(0, 2), 98, shared);
+});
+
+test('joint odds require a complete opening, a recognized pair and consistent nonland pieces', () => {
+  const text = pairList(overlap);
+  for (const report of [inspectDeckList(text), inspectDeckList(pairList([]), pairIndex),
+    inspectDeckList(text.replace('96 Island', '95 Island'), pairIndex),
+    inspectDeckList(text, { ...pairIndex, 'tainted pact': [-1, 0] }),
+    inspectDeckList(text, { ...pairIndex, 'demonic consultation': [null, 0] })]) {
+    assert.equal(Object.hasOwn(report, 'pairLandDraws'), false);
+  }
+});

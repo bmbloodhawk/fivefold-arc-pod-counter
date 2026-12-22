@@ -94,8 +94,7 @@ function combinations(n, k) {
 }
 
 const drawTurns = [3, 6, 9];
-function combinedPairDraws(library, requirements) {
-  if (!requirements.length) return [];
+function pairChance(requirements) {
   // Inclusion-exclusion over at most 63 nonempty subsets. Intersections
   // require each distinct library piece once, even when two pairs share it.
   const coefficients = new Map();
@@ -107,12 +106,38 @@ function combinedPairDraws(library, requirements) {
     }
   }
   include(0, new Set(), 1);
-  return drawTurns.map(turn => {
+  return (population, draws) => {
     let probability = 0;
     for (const [needed, coefficient] of coefficients) {
-      probability += coefficient * combinations(7 + turn, needed) / combinations(library, needed);
+      probability += coefficient * combinations(draws, needed) / combinations(population, needed);
     }
-    return { turn, probability };
+    return probability;
+  };
+}
+
+function combinedPairDraws(library, requirements) {
+  if (!requirements.length) return [];
+  const chance = pairChance(requirements);
+  return drawTurns.map(turn => ({ turn, probability: chance(library, 7 + turn) }));
+}
+
+function pairLandDraws({ library, lands }, requirements) {
+  const nonlands = library - lands, chance = pairChance(requirements);
+  return [3, 6].map(turn => {
+    const draws = 7 + turn;
+    let probability = 0;
+    // With one draw each turn, having t lands by turn t guarantees every
+    // earlier drop: at most t - k of those lands arrived after turn k.
+    for (let k = Math.max(turn, draws - nonlands); k <= Math.min(draws, lands); k++) {
+      // Probability of k lands followed by the remaining nonlands, times
+      // all arrangements. Condition pair odds on those nonland slots only.
+      let weight = combinations(draws, k);
+      for (let i = 0; i < draws; i++) {
+        weight *= (i < k ? lands - i : nonlands - (i - k)) / (library - i);
+      }
+      probability += weight * chance(nonlands, draws - k);
+    }
+    return { turn, probability: Math.min(1, probability) };
   });
 }
 
@@ -157,7 +182,7 @@ export function inspectDeckList(text, index) {
   if (typeof text !== 'string' || text.length > limit || /[\0\uFFFD]/.test(text)) {
     throw new Error('Use a plain text deck list up to 64 KB.');
   }
-  const names = new Set(), commandZone = new Set();
+  const names = new Set(), commandZone = new Set(), nonlands = new Set();
   let matched = 0, lands = 0, mana = 0;
   let inCommandZone = false, commanders = 0, ambiguous = false;
   const roles = roleRules.map(() => new Set());
@@ -194,6 +219,7 @@ export function inspectDeckList(text, index) {
       lands += quantity;
       continue;
     }
+    if (Number.isFinite(value) && value >= 0) nonlands.add(front);
     mana += value * quantity;
     roles.forEach((group, i) => { if (flags & (1 << i)) group.add(name); });
   }
@@ -223,6 +249,8 @@ export function inspectDeckList(text, index) {
   const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
   const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
   return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+    ...(pairDraws.length && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))))
+      ? { pairLandDraws: pairLandDraws(opening, requirements) } : {}),
     ...(tutorDraws ? { tutorDraws } : {}),
     ...(opening ? { landDraws: landDraws(opening.library, opening.lands) } : {}) };
 }

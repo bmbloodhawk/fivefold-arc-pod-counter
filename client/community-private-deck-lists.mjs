@@ -2,7 +2,7 @@ import { createPublicCardRequest, exactPublicObject as exact } from './public-ca
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=7';
+import { inspectDeckList } from './deck-match.mjs?v=8';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -257,6 +257,14 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         odds.append(node('strong', pair.join(' + ')),
           node('p', needed === 2 ? 'Draw both pieces' : needed === 1 ? 'Draw the other piece' : 'Both in the command zone'),
           byTurn(chances));
+      }
+      if (report.pairLandDraws?.length) {
+        odds.append(node('strong', 'Pair plus every land drop'),
+          node('p', 'Keep the first seven. Count hands with a recognized pair available and a front-face land for every turn so far.'));
+        for (const { turn, probability } of report.pairLandDraws) {
+          odds.append(node('p', 'Turn ' + turn + ' · Pair and ' + turn + '+ lands · ' + (100 * probability).toFixed(2) + '%'));
+        }
+        odds.append(node('small', 'Turn six requires more lands, so the chance can drop. This does not check mana colors, tapped lands or whether you can cast the pair.'));
       }
       if (report.tutorDraws) {
         const { tutors, chances } = report.tutorDraws;

@@ -319,3 +319,20 @@ test('a private tutor scenario keeps natural odds and disappears after removing 
   assert.match(root.text(), /Draw both pieces By turn 3 · 0.9%/);
   assert.deepEqual(state.writes, []);
 });
+
+test('private combo report distinguishes drawing pieces from also hitting the land drops', async t => {
+  const { root, state, tick, type } = await fixture(t);
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  const spells = Object.keys(cards).filter(name => cards[name][0] !== -1 && /^[a-z ]+$/i.test(name)).slice(0, 61);
+  const list = 'Commander\n1 Kess, Dissident Mage\nDeck\n36 Island\n1 Thassa’s Oracle\n1 Demonic Consultation\n' + spells.map(name => '1 ' + name).join('\n');
+  type(list);
+  await tick();
+  assert.match(root.text(), /Draw both pieces By turn 3 · 0.9%/);
+  assert.match(root.text(), /Pair plus every land drop.*Turn 3 · Pair and 3\+ lands · 0.58%.*Turn 6 · Pair and 6\+ lands · 0.28%/);
+  assert.match(root.text(), /chance can drop.*whether you can cast the pair/);
+  type(list.replace('Demonic Consultation', 'Mountain'));
+  assert.doesNotMatch(root.text(), /Pair plus every land drop/);
+  await tick();
+  assert.doesNotMatch(root.text(), /Pair plus every land drop/);
+  assert.deepEqual(state.writes, []);
+});
