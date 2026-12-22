@@ -134,6 +134,7 @@ test('manual checks recalculate locally, save only on request and confirm cleari
 test('invalid files and late reads cannot replace the last valid draft or send it', async t => {
   const { root, state, tick, type, file, view } = await fixture(t);
   await file({ name: 'cards.txt', size: 30, text: async () => replacement });
+  root.button('Use imported list').fire();
   assert.equal(root.get('textarea').value, replacement);
   for (const bad of [{ name: 'list.xlsx', size: 12, text: () => assert.fail() },
     { name: 'bad.txt', size: 16385, text: () => assert.fail() },
@@ -217,7 +218,7 @@ test('CSV previews the entire converted list and saves only after separate accep
   await file(csvFile());
   assert.equal(save.disabled, true);
   save.fire();
-  assert.match(root.text(), /Review CSV import.*37 cards.*1 metadata column ignored.*Nothing uploads until/);
+  assert.match(root.text(), /Review CSV import.*37 cards.*1 metadata column ignored.*37 added · 3 removed.*Nothing uploads until/s);
   assert.doesNotMatch(root.text(), /private metadata|other detail/);
   const [draft, preview] = root.tree().filter(el => el.tag === 'textarea');
   assert.equal(draft.value, '3 Forest');
@@ -335,4 +336,37 @@ test('private combo report distinguishes drawing pieces from also hitting the la
   await tick();
   assert.doesNotMatch(root.text(), /Pair plus every land drop/);
   assert.deepEqual(state.writes, []);
+});
+
+test('TXT and DEC review preserves the active draft, shows section moves and compares accepted edits against saved rows', async t => {
+  const { root, state, type, tick, file } = await fixture(t);
+  const draft = '1 Sol Ring\n1 Norin the Wary\n3 Mountain';
+  const incoming = 'Commander\n1 Norin the Wary\nDeck\n1 Sol Ring\n1 Mountain\n1 Mountain';
+  type(draft); await tick();
+  assert.match(root.text(), /Since last save · 4 added · 0 removed/);
+  for (const name of ['list.txt', 'list.DEC']) {
+    await file({ name, size: incoming.length, text: async () => incoming });
+    assert.equal(root.get('textarea').value, draft);
+    assert.match(root.text(), /Review text import.*4 cards.*Compared with current list · 1 added · 2 removed/);
+    assert.match(root.text(), /Removed 1 Norin the Wary\n1 Mountain Added Commander · 1 Norin the Wary/);
+    const use = root.button('Use imported list');
+    root.button('Cancel').fire(); await tick();
+    use.fire();
+    assert.equal(root.get('textarea').value, draft);
+  }
+  await file({ name: 'new.txt', size: incoming.length, text: async () => incoming });
+  root.button('Use imported list').fire();
+  assert.equal(root.get('textarea').value, incoming);
+  assert.match(root.text(), /Since last save · 3 added · 0 removed/);
+  assert.deepEqual(state.writes, []);
+});
+
+test('text import warns on unknown names and avoids claiming a comparison against invalid rows', async t => {
+  const { root, type, tick, file } = await fixture(t);
+  type('unfinished'); await tick();
+  await file({ name: 'new.txt', size: 30, text: async () => '1 Sol Ring\n3 UnknownFixture' });
+  assert.match(root.text(), /Unrecognized cards · 3.*current draft has invalid lines/);
+  type('1 sol ring'); await tick();
+  assert.match(root.text(), /Same quantities and names/);
+  assert.doesNotMatch(root.text(), /Unrecognized cards|Review text import/);
 });

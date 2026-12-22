@@ -287,6 +287,50 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     }
     result.append(node('small', 'Hints may miss cards or combos. They do not establish legality, bracket, power or win speed.'));
   }
+  function compareLists(target, before, after, label) {
+    if (!before?.trim()) return;
+    let previous;
+    try { previous = normalizePrivateDeckList(before); }
+    catch {
+      target.append(node('p', 'The current draft has invalid lines. Review the full replacement below.'));
+      return;
+    }
+    // Keep distinct printings and unknown names visible. A move between
+    // Commander and Deck counts once in each section, even for the same card.
+    const changes = new Map();
+    for (const [list, sign] of [[previous, -1], [after, 1]]) {
+      let section = 'Deck';
+      for (const line of list.split('\n')) {
+        if (line === 'Commander' || line === 'Deck') { section = line; continue; }
+        const split = line.indexOf(' '), name = line.slice(split + 1);
+        const id = section + '\n' + name.normalize('NFC').toLowerCase();
+        const row = changes.get(id) ?? { section, name, count: 0 };
+        row.count += sign * Number(line.slice(0, split));
+        changes.set(id, row);
+      }
+    }
+    const added = [], removed = [];
+    let plus = 0, minus = 0;
+    for (const { section, name, count } of changes.values()) {
+      if (!count) continue;
+      const line = (section === 'Commander' ? 'Commander · ' : '') + Math.abs(count) + ' ' + name;
+      if (count > 0) { plus += count; added.push(line); }
+      else { minus -= count; removed.push(line); }
+    }
+    if (!plus && !minus) {
+      target.append(node('p', label + ' · Same quantities and names in each section.'));
+      return;
+    }
+    const details = node('details');
+    details.append(node('summary', label + ' · ' + plus + ' added · ' + minus + ' removed'),
+      node('p', 'Compares names as entered. Moving a card between sections counts as removing and adding it.'));
+    for (const [heading, entries] of [['Removed', removed], ['Added', added]]) {
+      if (!entries.length) continue;
+      const lines = node('p', entries.join('\n'), 'pod-group-text');
+      details.append(node('strong', heading), lines);
+    }
+    target.append(details);
+  }
   function editor({ deckId, text, revision }) {
     const field = node('textarea'), label = node('label', 'Private list', 'select-field');
     field.rows = 8; field.autocomplete = 'off'; field.spellcheck = false;
@@ -327,6 +371,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       checked = analysis.canonical;
       save.disabled = checked === text;
       info.textContent = save.disabled ? 'Matches the saved version.' : 'Ready to save privately.';
+      if (!save.disabled) compareLists(preview, text, checked, 'Since last save');
       showReport(result, analysis);
     }
     function analyze(warning = '') {
@@ -373,16 +418,20 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
           updateDraft();
           show(analysis);
         }
-        if (!csv) return apply();
-        info.textContent = 'Review CSV import';
+        info.textContent = csv ? 'Review CSV import' : 'Review text import';
         const converted = node('textarea'), convertedLabel = node('label', 'Converted list', 'select-field');
         converted.readOnly = true;
         converted.rows = 8;
         converted.value = analysis.canonical;
         convertedLabel.append(converted);
-        preview.append(node('p', parsed.cardCount + (parsed.cardCount === 1 ? ' card' : ' cards') +
-          ' · ' + parsed.ignoredColumns + (parsed.ignoredColumns === 1 ? ' metadata column ignored' : ' metadata columns ignored')),
-          convertedLabel, node('p', 'Using this list replaces your draft, including unsaved edits. Nothing uploads until you choose Save list.'));
+        const { count, matched } = analysis.report;
+        const metadata = csv ? ' · ' + parsed.ignoredColumns +
+          (parsed.ignoredColumns === 1 ? ' metadata column ignored' : ' metadata columns ignored') : '';
+        preview.append(node('p', count + (count === 1 ? ' card' : ' cards') + metadata));
+        if (matched == null) preview.append(node('p', 'Card names could not be checked offline.'));
+        else if (count !== matched) preview.append(node('p', 'Unrecognized cards · ' + (count - matched) + '. Check names before saving.'));
+        compareLists(preview, field.value, analysis.canonical, 'Compared with current list');
+        preview.append(convertedLabel, node('p', 'Using this list replaces your draft, including unsaved edits. Nothing uploads until you choose Save list.'));
         controls.replaceChildren(button('Use imported list', apply), button('Cancel', cancel));
         converted.focus();
       } catch {
