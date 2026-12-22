@@ -2319,8 +2319,8 @@ export function createRealtimeServer(options = {}) {
   const nearbyRequestConfigured = Object.hasOwn(options, 'nearbyRequestTestManifest');
   const nearbyPrivacyConfigured = nearbyPodConfigured || nearbyRequestConfigured;
   const privateFollowConfigured = Object.hasOwn(options, 'privateFollowTestManifest');
-  // Local rehearsal only. No environment switch until retention is guaranteed
-  // on every worker, including after pilot access is disabled.
+  // Staging startup supplies privacy mode even if pilot settings were removed.
+  // Only an explicit synthetic rehearsal can expose the scoped routes.
   const pilotRetention = appEnv === 'staging' && Object.hasOwn(options, 'communitySocialRehearsal');
   const registryPrivacyConfigured = nearbyPrivacyConfigured || privateFollowConfigured || pilotRetention;
   const podPrivacyRequired = options.podContentPrivacy !== undefined || nominalPodToPlayerMode !== 'off' || registryPrivacyConfigured;

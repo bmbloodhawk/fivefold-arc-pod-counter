@@ -3143,16 +3143,48 @@ for (const [blocker, later] of [['alice', false], ['bob', false], ['alice', true
     });
 }
 
-async function podReceiptWorker(f, podAudienceReceiptKey) {
+async function podReceiptWorker(f, podAudienceReceiptKey, communityPodCursorKey) {
   const store = competitionStoreForEnvironment(f.ledger, 'staging');
   const accounts = accountHistoryStoreForEnvironment(f.ledger, 'staging');
   const registry = new PodGroupRegistry({ store });
   const competitions = new Competitions({ store, podOwnershipEnabled: true, podContentEraser: registry });
   const setups = new TrackerSetupStore({ store: accounts, authorize: () => false });
-  return f.open({ appEnv: 'test', podFeedEnabled: true, podAudienceReceiptKey,
+  return f.open({ appEnv: 'test', podFeedEnabled: true, podAudienceReceiptKey, communityPodCursorKey,
     accountHistory: new AccountHistory({ store: accounts }), competitionStore: store, competitions,
     competitionEraser: competitions, podContentPrivacy: { registry, setups } });
 }
+
+test('paged Community Pod feed crosses workers and checks current blocks and membership on page two', { timeout: 120000 }, async t => {
+  const f = await fixture(t), communityPodCursorKey = randomBytes(32), podAudienceReceiptKey = randomBytes(32);
+  const first = await f.open({ appEnv: 'test', podFeedEnabled: true, communityPodCursorKey, podAudienceReceiptKey });
+  const second = await podReceiptWorker(f, podAudienceReceiptKey, communityPodCursorKey);
+  const page = (worker, cursor) => worker('/api/community/feed', { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob, podId: f.pod, limit: 6, cursor } });
+  const send = async (token, text) => {
+    const result = await first(conversation(f.pod, 'entries'), { method: 'POST', token, input: message(f[token], text) });
+    assert.equal(result.status, 201);
+    return result.data.data.entry.id;
+  };
+  const kept = await send('bob', 'My earlier message');
+  await send('alice', 'Hidden after page one');
+  const recent = [];
+  for (let i = 0; i < 6; i++) recent.unshift(await send('alice', 'Recent message ' + i));
+  const start = await page(first, null);
+  assert.equal(start.status, 200);
+  assert.deepEqual(start.data.data.entries.map(row => row.entry.id), recent);
+  const cursor = start.data.data.nextCursor;
+  assert.ok(cursor);
+  await new MeetupInvitationBlocks(f.accountHistory.store).block(f.bob, f.alice, 'Alice');
+  const next = await page(second, cursor);
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.data.data.entries.map(row => row.entry.id), [kept]);
+  assert.equal(next.data.data.nextCursor, null);
+  assert.equal(next.data.data.hasMore, false);
+  await f.competitionEraser.podMemberAction(f.bob, f.pod, { action: 'leave' });
+  const denied = await page(second, cursor);
+  assert.equal(denied.status, 403);
+  assert.doesNotMatch(JSON.stringify(denied.data), /earlier message|Hidden after page one/);
+});
 
 const audienceHeaders = { authorization: 'Bearer bob', 'content-type': 'application/json', 'x-pod-audience': '1' };
 
