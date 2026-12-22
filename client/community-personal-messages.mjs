@@ -11,7 +11,7 @@ const messages = {
   UNAVAILABLE: 'Messages are unavailable. Please try again.',
 };
 const failure = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
-const policies = { matches: 'Friends, matches & Pod contacts', friends: 'Friends only', off: 'No one' };
+const policies = { matches: 'Friends, matches & approved chats', friends: 'Friends only', off: 'No one' };
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
 const messageText = text => typeof text === 'string' && !!text && text.trim() === text && text.length <= 500
@@ -43,6 +43,20 @@ function messageRequestValid(body) {
     && podKey(body.podId) && memberKey(body.memberId) && revision(body.version);
   return exact(body, ['action', 'friendId', 'revision', 'requestId']) && hex(body.friendId)
     && revision(body.revision) && ['accept', 'decline', 'cancel', 'disconnect', 'block'].includes(body.action);
+}
+
+const personalPostId = value => typeof value === 'string' && /^personal_post_[a-f0-9]{64}$/.test(value);
+function permissionsValid(data) {
+  return exact(data, ['permissions']) && Array.isArray(data.permissions) && data.permissions.length <= 49
+    && data.permissions.every(row => exact(row, ['friendId', 'status', 'revision']) && hex(row.friendId)
+      && ['incoming', 'outgoing', 'accepted'].includes(row.status) && revision(row.revision))
+    && new Set(data.permissions.map(row => row.friendId)).size === data.permissions.length;
+}
+function permissionValid(body) {
+  if (!requestId(body?.requestId) || !hex(body.friendId)) return false;
+  if (body.action === 'invite') return exact(body, ['action', 'friendId', 'postId', 'requestId']) && personalPostId(body.postId);
+  return exact(body, ['action', 'friendId', 'revision', 'requestId']) && revision(body.revision)
+    && ['accept', 'remove'].includes(body.action);
 }
 
 function sourceValid(body) {
@@ -107,6 +121,11 @@ export function createPersonalMessagesRequest(options) {
         if (!sourceValid(body)) throw failure('INPUT');
         const { friendId } = body;
         return snapshot('messages', body, watch, data => historyValid(data, friendId));
+      },
+      messagePermissions: watch => snapshot('message-permissions', {}, watch, permissionsValid),
+      messagePermission(body) {
+        if (!permissionValid(body)) throw failure('INPUT');
+        return write('message-permission', body);
       },
       messageRequests: watch => snapshot('message-requests', {}, watch, messageRequestsValid),
       messageRequest(body) {
@@ -190,8 +209,10 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
   status.setAttribute('role', 'status');
   panel.append(status, body);
   root.append(panel);
-  let page = podContacts && !source ? 'picker' : 'inbox';
-  let selected = source ? structuredClone(source) : null;
+  const invitation = exact(source, ['authorRef', 'postId']) && hex(source.authorRef) && personalPostId(source.postId)
+    ? { friendId: source.authorRef, postId: source.postId } : null;
+  let page = invitation ? 'invite' : podContacts && !source ? 'picker' : 'inbox';
+  let selected = source && !invitation ? structuredClone(source) : null;
   let closed = false, writing = false, pending, watch, reconnectTimer, confirmation, draft = '', lastReconnect = 0;
   const current = () => !closed && isCurrent() && handle.isCurrent();
   function node(tag, text, style) {
@@ -247,8 +268,8 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     if (!current()) unavailable();
     else if (confirmation) confirmation();
     else if (canClose()) {
-      if (!source && selected) { selected = null; void load(); }
-      else if (page === 'requests') { page = 'inbox'; void load(); }
+      if ((!source || invitation) && selected) { selected = null; void load(); }
+      else if (page === 'requests' || page === 'permissions') { page = 'inbox'; void load(); }
       else onBack?.();
     }
     return true;
@@ -294,8 +315,16 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       if (!await handle.opened || !current()) return unavailable();
       if (watch !== controller) return;
       const options = { signal: controller.signal, retire };
-      const result = await (selected ? handle.messages(selected, options)
-        : page === 'requests' ? handle.messageRequests(options) : handle.inbox(options));
+      let result;
+      if (selected) result = await handle.messages(selected, options);
+      else if (page === 'requests') result = await handle.messageRequests(options);
+      else if (page === 'permissions' || page === 'invite') {
+        result = await handle.messagePermissions(options);
+        if (page === 'invite' && watch === controller && current()) {
+          const { receive } = await handle.inbox(options);
+          result = { ...result, receive };
+        }
+      } else result = await handle.inbox(options);
       if (watch !== controller) return;
       if (!current()) return unavailable();
       status.textContent = notice;
@@ -304,6 +333,7 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
         conversation(result);
       } else if (page === 'picker') picker(result.receive);
       else if (page === 'requests') requests(result.requests);
+      else if (page === 'permissions' || page === 'invite') permissions(result);
       else inbox(result);
       displayed = true;
     } catch (error) {
@@ -333,7 +363,8 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
         }, 'text-action')));
       } else {
         pending = undefined;
-        await load(operation === 'messageRequest' ? 'That change wasn’t saved. Check your message requests and settings.'
+        await load(operation === 'messagePermission' ? 'Could not change message permission. Check your messages and settings.'
+          : operation === 'messageRequest' ? 'That change wasn’t saved. Check your message requests and settings.'
           : error.message || messages.UNAVAILABLE);
       }
       return;
@@ -341,6 +372,7 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     writing = false;
     pending = undefined;
     if (!current()) return unavailable();
+    if (operation === 'messagePermission') return load('Message permissions updated.');
     if (operation === 'messageRequest') {
       if (page === 'picker') { page = 'inbox'; return load('Message request sent.'); }
       return load('Message requests updated.');
@@ -367,9 +399,10 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       event.preventDefault();
       if (root.contains(settings) && !update.disabled) void save('receive', { receive: select.value, revision });
     });
-    settings.append(label, node('small', 'Pod members must ask first. Only accepted Pod contacts can message you through a Pod. Stricter settings end Pod permissions.'), update);
+    settings.append(label, node('small', 'Pod requests and invitations from public posts require your acceptance. Stricter settings end both kinds of permission.'), update);
     body.append(settings);
-    body.append(button('Message requests', () => { page = 'requests'; void load(); }));
+    body.append(actions(button('Message requests', () => { page = 'requests'; void load(); }),
+      button('Message permissions', () => { page = 'permissions'; void load(); })));
     if (loadDecks) body.append(button('Manage shared decks', () => deckAccess()));
     // An unavailable reviewer check never delays a player's private inbox.
     const controller = watch;
@@ -386,6 +419,43 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       body.append(open);
     }
     body.append(button('Refresh messages', () => load(), 'text-action'));
+  }
+  function permissions({ permissions, receive }) {
+    const fromPost = page === 'invite';
+    const rows = fromPost ? permissions.filter(row => row.friendId === invitation.friendId) : permissions;
+    const name = friendId => 'Player ' + friendId.slice(0, 8);
+    const change = (action, target) => save('messagePermission', { action, ...target, requestId: doc.defaultView.crypto.randomUUID() });
+    if (fromPost && !rows.length) {
+      body.append(node('h4', 'Invite ' + name(invitation.friendId) + ' to chat?'));
+      if (receive !== 'matches') {
+        body.append(node('p', 'Your message settings turn off invitations.'), button('Go back', back));
+        return;
+      }
+      body.append(node('p', 'This sends an invitation without a message. If the author accepts, either of you can start a private chat.'),
+        node('p', 'This permission lasts even if the post is deleted. You can remove it in Message permissions.'),
+        actions(button('Cancel', back), button('Send invitation', () => change('invite', invitation), 'primary-action')));
+      return;
+    }
+    body.append(actions(node('h4', 'Message permissions'), button(fromPost ? 'Go back' : 'Back to messages', back, 'text-action')),
+      node('p', 'These invitations started from public posts. Acceptance lets either player message the other. Friendship and Pod requests are separate.'));
+    if (!rows.length) body.append(node('p', 'No invitations or approved chats.'));
+    for (const { friendId, status, revision } of rows) {
+      const card = node('article', '', 'social-post'), controls = actions();
+      const target = { friendId, revision };
+      card.append(node('strong', name(friendId)), node('small', { incoming: 'Received', outgoing: 'Sent', accepted: 'Accepted' }[status]), controls);
+      if (status === 'incoming') controls.append(button('Accept', () => change('accept', target)));
+      if (status === 'accepted') controls.append(button('Message', () => { selected = { friendId }; void load(); }));
+      const label = { incoming: 'Decline', outgoing: 'Cancel invitation', accepted: 'Remove permission' }[status];
+      controls.append(button(label, () => {
+        confirmation = () => load();
+        const detail = status === 'incoming' ? 'This player won’t be able to invite you again.'
+          : status === 'outgoing' ? 'The player will no longer be able to accept this invitation.'
+          : 'Past messages remain available. Friends, mutual matches and approved Pod contacts may still message each other.';
+        body.replaceChildren(node('h4', label + ' · ' + name(friendId) + '?'), node('p', detail),
+          actions(button('Go back', confirmation), button('Confirm', () => change('remove', target))));
+      }));
+      body.append(card);
+    }
   }
   function changeRequest(action, target) {
     void save('messageRequest', { action, ...target, requestId: doc.defaultView.crypto.randomUUID() });

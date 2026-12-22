@@ -279,7 +279,7 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, 
 // Cards share one request handle and one live feed. Only the active card
 // should suspend refresh while its request settles.
 const changing = new WeakSet();
-export function renderPersonalPost({ root, entry, handle, onShare, onOpenOriginal, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
+export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onOpenOriginal, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
   const { make, button, status, requestId } = elements(root);
   const article = make('article', undefined, 'community-card social-post');
   const controls = make('div', undefined, 'social-actions');
@@ -317,6 +317,11 @@ export function renderPersonalPost({ root, entry, handle, onShare, onOpenOrigina
       const toggle = button(label, () => submit('follow'));
       toggle.setAttribute('aria-label', label + ' ' + entry.author);
       controls.append(toggle);
+      if (onInvite && !attributed) {
+        const invite = button('Invite to chat', () => navigate(onInvite, { authorRef: entry.authorRef, postId: entry.postId }), 'text-action');
+        invite.setAttribute('aria-label', 'Invite ' + entry.author + ' to chat');
+        controls.append(invite);
+      }
     }
     if (entry.mine) controls.append(button('Delete post', () => {
       if (!current()) return;

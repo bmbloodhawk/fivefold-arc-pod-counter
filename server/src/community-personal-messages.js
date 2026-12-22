@@ -1,3 +1,4 @@
+import { capturePermission, MessagePermissions } from './community-message-permissions.js';
 import { captureRequest, PodMessageRequests } from './community-pod-message-requests.js';
 import { digest } from './competition-values.js';
 import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
@@ -23,6 +24,7 @@ export class CommunityPersonalMessages {
     this.repository = new PersonalMessageStore(this.store);
     this.friends = new CommunityFriendshipStore(this.store);
     this.now = now;
+    this.permissions = new MessagePermissions(discovery, this.repository);
     this.requests = new PodMessageRequests(discovery, this.repository, competitions);
   }
   async #run(subject, target, watchAccess, operation) {
@@ -46,7 +48,7 @@ export class CommunityPersonalMessages {
     if (!peer) throw conflict();
     return peer;
   }
-  async #access(scope, peer, start) {
+  async #access(scope, peer, start, skipPermission = false) {
     const { viewer, watch, track, watchAccess } = scope;
     const { history, blocks } = this.discovery;
     watch([peer, digest(viewer + ':' + peer)]);
@@ -75,16 +77,30 @@ export class CommunityPersonalMessages {
       || match.other.browseAreaId !== start.target.areaId)) throw conflict();
     const accepted = row?.state === 'friends' && await this.friends.current(row) && await this.friends.retained(viewer, peer);
     const pod = !accepted && !match ? await this.requests.accepted(scope, peer) : null;
-    if (!accepted && !match && !pod) return neutral;
-    watchAccess?.(this.store, [...keys]);
+    const permission = !skipPermission && !accepted && !match && !pod ? await this.permissions.accepted(scope, peer) : null;
+    if (!accepted && !match && !pod && !permission) return neutral;
+    if (!permission) watchAccess?.(this.store, [...keys]);
     watch([preferenceKey(peer)]);
     const settings = await this.repository.read(peer);
     const receive = settings?.receive ?? 'matches';
-    const consent = pod ? pod.consent : accepted ? ['friend', row.revision] : match
-      ? ['mutual-v2', match.own.revision, match.other.revision, ...match.generations] : null;
+    const consent = permission ?? pod?.consent ?? (accepted ? ['friend', row.revision]
+      : ['mutual-v2', match.own.revision, match.other.revision, ...match.generations]);
     const sendToken = digest(['message-access-v1', viewer, peer, a, b, consent, settings?.revision ?? 0]);
     return { ...neutral, displayName: match?.other.displayName ?? pod?.displayName ?? neutral.displayName, sendToken,
-      related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match || pod)) };
+      related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match || pod || permission)) };
+  }
+
+  async ['message-permissions'](subject, target, body, watchAccess) {
+    if (!exact(body, [])) throw invalid();
+    return this.#run(subject, target, watchAccess, scope => this.permissions.list(scope));
+  }
+
+  async ['message-permission'](subject, target, body) {
+    const input = capturePermission(body);
+    return this.#run(subject, target, undefined, scope => {
+      const peer = this.#resolve(scope.viewer, input.friendId);
+      return this.permissions.change(scope, peer, input, async () => (await this.#access(scope, peer, undefined, true)).related);
+    });
   }
 
   async ['message-requests'](subject, target, body, watchAccess) {

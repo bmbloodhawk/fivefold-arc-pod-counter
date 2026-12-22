@@ -100,7 +100,7 @@ async function fixture(t, extras = []) {
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'planned-deck', 'planned-decks', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -855,4 +855,52 @@ test('mounted planned decks require a confirmed seat, retire on withdrawal and a
   const cleared = await app.snapshot('bob', 'planned-decks', { mine: true });
   assert.deepEqual(cleared.declarations, []);
   await cleared.cancel();
+});
+
+test('mounted public chat invitations require consent, revoke live sending and retain reportable history', async t => {
+  const f = await fixture(t), app = await f.open();
+  await app.mutate('alice', 'publish', { createRequestId: 'public_invite', text: 'Join us', audience: 'public' });
+  const feed = await app.snapshot('bob', 'read');
+  const [{ authorRef: friendId, postId }] = feed.posts;
+  await feed.cancel();
+  const invite = { action: 'invite', friendId, postId, requestId: 'invite_author' };
+  const stream = { accept: 'text/event-stream' };
+  assert.equal((await app.request('bob', social + 'message-permission', { ...invite, text: 'Unwanted' })).status, 400);
+  await app.mutate('bob', 'message-permission', invite);
+  const pending = await app.snapshot('alice', 'message-permissions');
+  assert.equal(pending.permissions.length, 1);
+  const [{ status, revision }] = pending.permissions;
+  assert.equal(status, 'incoming');
+  const aliceRef = pending.permissions[0].friendId;
+  assert.notEqual(aliceRef, friendId);
+  assert.doesNotMatch(JSON.stringify(pending), /acct_|personal_post_|Join us/);
+  for (const subject of ['bob', 'alice']) {
+    assert.equal((await app.request(subject, social + 'messages', { friendId: subject === 'alice' ? aliceRef : friendId }, 'POST', stream)).status, 409);
+  }
+  await app.mutate('alice', 'message-permission', { action: 'accept', friendId: aliceRef, revision, requestId: 'accept_bob' });
+  await pending.retired();
+  const accepted = await app.snapshot('alice', 'message-permissions');
+  assert.equal(accepted.permissions[0].status, 'accepted');
+  const conversation = await app.snapshot('bob', 'messages', { friendId });
+  assert.equal(conversation.canSend, true);
+  const send = { friendId, sendToken: conversation.sendToken, requestId: 'send_bob', text: 'See you soon' };
+  await app.mutate('bob', 'send', send);
+  await conversation.retired();
+  const live = await app.snapshot('bob', 'messages', { friendId });
+  const disabled = await f.open(false);
+  const receipt = await disabled.json('alice', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  const { messagePermissions } = captureAccountExportManifest(receipt, f.ids.alice).export.preferences;
+  assert.equal(messagePermissions[0].friendId, aliceRef);
+  assert.ok(!JSON.stringify(messagePermissions).includes(postId));
+  await app.mutate('alice', 'message-permission', { action: 'remove', friendId: aliceRef,
+    revision: accepted.permissions[0].revision, requestId: 'remove_chat' });
+  await live.retired();
+  await accepted.retired();
+  assert.equal((await app.request('bob', social + 'send', { ...send, requestId: 'send_stale', sendToken: live.sendToken })).status, 409);
+  const retained = await app.snapshot('alice', 'messages', { friendId: aliceRef });
+  assert.equal(retained.canSend, false);
+  assert.equal(retained.messages[0].text, send.text);
+  await retained.cancel();
 });

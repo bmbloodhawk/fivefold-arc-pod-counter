@@ -10,7 +10,7 @@ const conversation = { friendId, displayName, sendToken, canSend: true, messages
 const send = { friendId, sendToken, text: 'Count me in', requestId: 'request_id' };
 function fixture(t) {
   const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
-  const replies = { 'message-reviewer': { reviewer: false }, inbox: { receive: 'matches', revision: 0, conversations: [{ friendId, displayName, updatedAt: 40 }] },
+  const replies = { 'message-permissions': { permissions: [] }, 'message-reviewer': { reviewer: false }, inbox: { receive: 'matches', revision: 0, conversations: [{ friendId, displayName, updatedAt: 40 }] },
     messages: structuredClone(conversation), send: { saved: true }, receive: { saved: true }, block: { blocked: true } };
   const calls = [], streams = [];
   const handle = createPersonalMessagesRequest({
@@ -26,7 +26,7 @@ function fixture(t) {
       if (!result) throw new Error('Lost acknowledgement');
       if (result instanceof Response) return result;
       const payload = { targetAccountId: lease.targetAccountId, data: result };
-      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list', 'message-review', 'message-requests'].includes(operation) && !replies.plain) {
+      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list', 'message-review', 'message-requests', 'message-permissions'].includes(operation) && !replies.plain) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(controller) {
           streams.push(controller);
@@ -550,7 +550,7 @@ test('Pod picker uses standings to disambiguate duplicate names and hides unrank
   replies['message-request'] = { saved: true };
   await click(root, 'Send message request');
   assert.deepEqual(calls.find(c => c.operation === 'message-request').body, { ...request, memberId: 'member_peer' });
-  assert.match(root.text(), /Friends, matches & Pod contacts/);
+  assert.match(root.text(), /Friends, matches & approved chats/);
 });
 
 test('Pod aliases allow eighty Unicode characters across message history and inbox', async t => {
@@ -563,4 +563,88 @@ test('Pod aliases allow eighty Unicode characters across message history and inb
       else await assert.rejects(read());
     }
   }
+});
+
+const post = { authorRef: friendId, postId: 'personal_post_' + 'f'.repeat(64) };
+const permission = { friendId, revision: 1, status: 'incoming' };
+const invite = { action: 'invite', friendId, postId: post.postId, requestId: 'request_id' };
+
+test('message permissions pin post and player, require active streams, and reject private or malformed fields', async t => {
+  const { handle, replies, watch } = fixture(t);
+  assert.throws(() => handle.messagePermissions());
+  for (const rows of [[permission, permission], [{ ...permission, name: 'Private' }], [{ ...permission, status: 'blocked' }],
+    [{ ...permission, revision: 0 }], [{ ...permission, friendId: 'acct_other' }]]) {
+    replies['message-permissions'] = { permissions: rows };
+    await assert.rejects(handle.messagePermissions(watch));
+  }
+  for (const patch of [{ action: 'accept' }, { postId: 'bad' }, { text: 'extra' }, { friendId: null }, { revision: 1 }]) {
+    assert.throws(() => handle.messagePermission({ ...invite, ...patch }));
+  }
+  const accept = { action: 'accept', friendId, revision: 1, requestId: 'request_id' };
+  for (const patch of [{ revision: -1 }, { postId: post.postId }, { action: 'block' }, { alias: 'private' }]) {
+    assert.throws(() => handle.messagePermission({ ...accept, ...patch }));
+  }
+});
+
+test('public post invitation sends nothing automatically, accepts no free text, retries the frozen reference and blocks repeat invites', async t => {
+  const { root, replies, calls, view } = await screen(t, post);
+  assert.ok(!root.find('textarea'));
+  assert.match(root.text(), /Player aaaaaaaa/);
+  assert.doesNotMatch(root.text(), /Kim|Friday|personal_post_/);
+  assert.ok(!calls.some(c => c.operation === 'message-permission'));
+  await click(root, 'Send invitation');
+  assert.equal(view.canClose(), false);
+  replies['message-permission'] = { saved: true };
+  replies['message-permissions'] = { permissions: [{ ...permission, status: 'outgoing' }, { ...permission, friendId: sendToken }] };
+  await click(root, 'Retry same action');
+  assert.deepEqual(calls.filter(c => c.operation === 'message-permission').map(c => c.body), [invite, invite]);
+  assert.doesNotMatch(root.text(), /bbbbbbbb/);
+  assert.ok(!root.button('Send invitation'));
+  assert.ok(!root.button('Message'));
+  await click(root, 'Cancel invitation');
+  await click(root, 'Confirm');
+  assert.deepEqual(calls.filter(c => c.operation === 'message-permission').at(-1).body,
+    { action: 'remove', friendId, revision: 1, requestId: 'request_id' });
+});
+
+test('message permissions stay opt-in, require approval before opening, protect drafts and explain separate access on removal', async t => {
+  const { root, replies, calls, view, type } = await screen(t);
+  assert.ok(!calls.some(c => c.operation === 'message-permissions'));
+  replies['message-permissions'] = { permissions: [permission] };
+  replies['message-permission'] = { saved: true };
+  await click(root, 'Message permissions');
+  assert.ok(!root.button('Message'));
+  assert.ok(!root.find('textarea'));
+  replies['message-permissions'] = { permissions: [{ ...permission, status: 'accepted', revision: 2 }] };
+  await click(root, 'Accept');
+  await click(root, 'Message');
+  assert.deepEqual(calls.at(-1).body, { friendId });
+  type('Draft'); view.back();
+  assert.equal(root.find('textarea').value, 'Draft');
+  await click(root, 'Discard draft');
+  view.back(); await settle();
+  await click(root, 'Remove permission');
+  assert.match(root.text(), /Past messages remain available.*mutual matches.*Pod contacts/);
+  await click(root, 'Confirm');
+  assert.deepEqual(calls.filter(c => c.operation === 'message-permission').map(c => c.body), [
+    { action: 'accept', friendId, revision: 1, requestId: 'request_id' },
+    { action: 'remove', friendId, revision: 2, requestId: 'request_id' },
+  ]);
+});
+
+test('message permission confirmations retire on access loss and restrictive settings disallow invitations', async t => {
+  for (const receive of ['friends', 'off']) {
+    const { root } = await screen(t, post, undefined, undefined, receive);
+    assert.ok(!root.button('Send invitation'));
+    assert.match(root.text(), /turn off invitations/);
+  }
+  const { root, replies, streams, calls } = await screen(t);
+  replies['message-permissions'] = { permissions: [permission] };
+  await click(root, 'Message permissions');
+  await click(root, 'Decline');
+  const stale = root.button('Confirm');
+  streams.at(-1).close(); await settle();
+  assert.doesNotMatch(root.text(), /aaaaaaaa/);
+  stale.fire();
+  assert.ok(!calls.some(c => c.operation === 'message-permission'));
 });

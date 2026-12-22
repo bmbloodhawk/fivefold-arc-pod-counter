@@ -473,3 +473,19 @@ for (const audience of ['friends', 'only-me', 'public']) test('link share to ' +
   assert.deepEqual(state.writes, [{ text: 'My thoughts', topic: 'advice', audience, createRequestId: 'request_1', sharedPostId }]);
   view.close();
 });
+
+test('Invite to chat opens only a current public author confirmation and passes no copied text', () => {
+  const { options, state } = fixture(), opened = [];
+  const render = patch => renderPersonalPost({ ...options, entry: { ...publicPost, ...patch }, onInvite: row => opened.push(row) });
+  for (const patch of [{ mine: true }, { audience: 'friends' }, { sharedFrom: null }]) {
+    assert.equal(render(patch).button('Invite to chat'), undefined);
+  }
+  const card = render({}), invite = card.button('Invite to chat');
+  invite.fire();
+  state.unknown = true;
+  invite.fire();
+  state.unknown = false;
+  card.remove();
+  invite.fire();
+  assert.deepEqual(opened, [{ authorRef: publicPost.authorRef, postId: publicPost.postId }]);
+});

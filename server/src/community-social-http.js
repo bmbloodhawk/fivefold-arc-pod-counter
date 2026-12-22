@@ -1,3 +1,4 @@
+import { MessagePermissionStore } from './community-message-permissions.js';
 import { CommunityPlannedDecks, PlannedDeckStore } from './community-planned-decks.js';
 import { CommunityMessageReports } from './community-message-reports.js';
 import { CommunityDeckShares } from './community-private-deck-shares.js';
@@ -13,7 +14,7 @@ import { createCommunityFriendships, CommunityFriendshipStore } from './communit
 import { CommunityPersonalPosts, exportPersonalPosts, hasPersonalPosts, erasePersonalPosts } from './community-personal-posts.js';
 
 // The live dispatcher and the route must agree on every guarded snapshot.
-const streamPaths = new Set(['planned-decks', 'message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
+const streamPaths = new Set(['planned-decks', 'message-permissions', 'message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
 export const isCommunitySocialStream = path => streamPaths.has(path);
 
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -27,24 +28,26 @@ export function socialAccountData(store) {
   const discussion = new CommunityPersonalDiscussion(store);
   const reports = new CommunityPersonalReports(store);
   const messages = new PersonalMessageStore(store);
+  const permissions = new MessagePermissionStore(store);
   const availability = new CommunityAvailability(store);
   const deckLists = new CommunityPrivateDeckLists(store);
   const deckShares = new CommunityDeckShares(store);
   const plans = new PlannedDeckStore(store);
   return {
     reports, deckLists,
-    cleanup: [friends, follows, saves, reports, discussion, messages, availability, plans, deckShares, deckLists, {
+    cleanup: [friends, follows, saves, reports, discussion, messages, permissions, availability, plans, deckShares, deckLists, {
       pending: account => hasPersonalPosts(store, account),
       erase: account => erasePersonalPosts(store, account),
     }],
     async export(account, pages) {
       const [friendships, personalFollows, personalSaves, personalDiscussion, personalReports, privateMessages, personalAvailability,
-        personalDeckLists, personalDeckShares, plannedDecks, { posts }] = await Promise.all([
+        personalDeckLists, personalDeckShares, plannedDecks, messagePermissions, { posts }] = await Promise.all([
         friends.export(account), follows.export(account), saves.export(account), discussion.export(account),
         reports.export(account, pages && (cursor => { pages.personalReports = cursor; })), messages.export(account), availability.export(account),
-        deckLists.export(account), deckShares.export(account), plans.export(account), exportPersonalPosts(store, account),
+        deckLists.export(account), deckShares.export(account), plans.export(account), permissions.export(account), exportPersonalPosts(store, account),
       ]);
-      return { ...privateMessages, ...(plannedDecks.length ? { plannedDecks } : {}), ...(personalDeckShares.length ? { personalDeckShares } : {}),
+      return { ...privateMessages, ...(messagePermissions.length ? { messagePermissions } : {}),
+        ...(plannedDecks.length ? { plannedDecks } : {}), ...(personalDeckShares.length ? { personalDeckShares } : {}),
         ...(personalDeckLists.length ? { personalDeckLists } : {}), ...(personalAvailability ? { personalAvailability } : {}),
         ...(friendships.length ? { friendships } : {}), ...(personalFollows.length ? { personalFollows } : {}),
         ...(personalReports.length ? { personalReports } : {}), ...(personalDiscussion.length ? { personalDiscussion } : {}),
@@ -73,7 +76,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const operation = url.pathname.slice('/api/community/social/'.length);
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
-  const messages = ['message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
+  const messages = ['message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
   const planned = ['planned-decks', 'planned-deck'].includes(operation);

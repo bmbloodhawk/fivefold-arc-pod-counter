@@ -509,6 +509,10 @@ export function createCompetitionHub(adapter) {
             void run(() => socialScreen('thread', { postId, authorRef }));
           };
           const article = adapter.renderPersonalPost({ root, entry: personal, handle: social,
+            onInvite: adapter.openPersonalMessages && (source => {
+              if (!content.contains(root) || !canRedraw()) return;
+              void run(() => socialScreen('messages', source));
+            }),
             onShare: ({ postId }) => {
               if (!content.contains(root) || !canRedraw()) return;
               void run(() => socialScreen('compose', { postId }));
