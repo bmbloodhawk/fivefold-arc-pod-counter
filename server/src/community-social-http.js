@@ -12,7 +12,7 @@ import { createCommunityFriendships, CommunityFriendshipStore } from './communit
 import { CommunityPersonalPosts, exportPersonalPosts, hasPersonalPosts, erasePersonalPosts } from './community-personal-posts.js';
 
 // The live dispatcher and the route must agree on every guarded snapshot.
-const streamPaths = new Set(['message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
+const streamPaths = new Set(['message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
 export const isCommunitySocialStream = path => streamPaths.has(path);
 
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -51,7 +51,7 @@ export function socialAccountData(store) {
   };
 }
 
-export function createCommunitySocial(discovery, now) {
+export function createCommunitySocial(discovery, now, competitions = null) {
   const friends = createCommunityFriendships(discovery);
   const follows = new CommunityPersonalFollows({ discovery, friends });
   const saves = new CommunityPersonalSaves(discovery.history.store, discovery.history);
@@ -59,7 +59,7 @@ export function createCommunitySocial(discovery, now) {
   const discussion = new CommunityPersonalDiscussion(discovery.history.store, discovery, now);
   const moderation = new PersonalReportService(discovery, discussion, now);
   const messageReports = new CommunityMessageReports(discovery, now);
-  const messages = new CommunityPersonalMessages(discovery, now);
+  const messages = new CommunityPersonalMessages(discovery, now, competitions);
   const availability = new CommunityAvailability(discovery.history.store, discovery, now);
   const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
   const deckShares = new CommunityDeckShares(discovery.history.store, discovery, deckLists);
@@ -70,7 +70,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const operation = url.pathname.slice('/api/community/social/'.length);
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
-  const messages = ['inbox', 'messages', 'send', 'receive'].includes(operation);
+  const messages = ['message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
   const deckShares = ['deck-shares', 'shared-decks', 'share-deck'].includes(operation);
@@ -104,7 +104,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     if (error?.code === 'ACCOUNT_TARGET_CHANGED') return reply(409, { error: { code: error.code, message: 'Your account changed.' } });
     if ([400, 413].includes(error?.status)) return failure(400, 'INPUT');
     if (error?.status === 403) return failure(403, 'FORBIDDEN');
-    if (operation === 'block' && error?.code === 'GROUP_CONTENT_LIMIT')
+    if (['block', 'message-request'].includes(operation) && error?.code === 'GROUP_CONTENT_LIMIT')
       return reply(409, { error: { code: 'GROUP_CONTENT_LIMIT', message: 'The blocked player list is full.' } });
     if (error?.status === 409) return failure(409, error.code?.endsWith('_LIMIT') ? 'LIMIT' : 'CONFLICT');
     return failure(503, 'UNAVAILABLE');

@@ -1,3 +1,4 @@
+import { captureRequest, PodMessageRequests } from './community-pod-message-requests.js';
 import { digest } from './competition-values.js';
 import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
 import { captureNearbyTarget } from './community-nearby-request-values.js';
@@ -16,12 +17,13 @@ function capture(body) {
 }
 
 export class CommunityPersonalMessages {
-  constructor(discovery, now = Date.now) {
+  constructor(discovery, now = Date.now, competitions = null) {
     this.discovery = discovery;
     this.store = discovery.history.store;
     this.repository = new PersonalMessageStore(this.store);
     this.friends = new CommunityFriendshipStore(this.store);
     this.now = now;
+    this.requests = new PodMessageRequests(discovery, this.repository, competitions);
   }
   async #run(subject, target, watchAccess, operation) {
     if (!this.discovery.allowsSubject(subject)) throw forbidden();
@@ -72,16 +74,34 @@ export class CommunityPersonalMessages {
     if (start && (!match || match.other.listingId !== start.target.listingId || match.other.revision !== start.target.publicationRevision
       || match.other.browseAreaId !== start.target.areaId)) throw conflict();
     const accepted = row?.state === 'friends' && await this.friends.current(row) && await this.friends.retained(viewer, peer);
-    if (!accepted && !match) return neutral;
+    const pod = !accepted && !match ? await this.requests.accepted(scope, peer) : null;
+    if (!accepted && !match && !pod) return neutral;
     watchAccess?.(this.store, [...keys]);
     watch([preferenceKey(peer)]);
     const settings = await this.repository.read(peer);
     const receive = settings?.receive ?? 'matches';
-    const consent = accepted ? ['friend', row.revision] : match
+    const consent = pod ? pod.consent : accepted ? ['friend', row.revision] : match
       ? ['mutual-v2', match.own.revision, match.other.revision, ...match.generations] : null;
     const sendToken = digest(['message-access-v1', viewer, peer, a, b, consent, settings?.revision ?? 0]);
-    return { ...neutral, displayName: match?.other.displayName ?? neutral.displayName, sendToken,
-      related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match)) };
+    return { ...neutral, displayName: match?.other.displayName ?? pod?.displayName ?? neutral.displayName, sendToken,
+      related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match || pod)) };
+  }
+
+  async ['message-requests'](subject, target, body, watchAccess) {
+    if (!exact(body, [])) throw invalid();
+    return this.#run(subject, target, watchAccess, scope => this.requests.list(scope));
+  }
+
+  async ['message-request'](subject, target, body) {
+    const input = captureRequest(body);
+    const result = await this.#run(subject, target, undefined, scope => input.action === 'request'
+      ? this.requests.start(scope, input)
+      : this.requests.change(scope, this.#resolve(scope.viewer, input.friendId), input));
+    if (input.action !== 'block') return result;
+    const { accountId, data } = result;
+    await this.discovery.blocks.block(accountId, data.peer, 'Player ' + input.friendId.slice(0, 8), data.blockVersion);
+    await this.discovery.authority.confirm(subject, accountId);
+    return { accountId, data: { saved: true } };
   }
 
   async inbox(subject, target, body, watchAccess) {

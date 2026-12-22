@@ -94,13 +94,13 @@ async function fixture(t, extras = []) {
     }
     return { request, json, mutate, snapshot, connect, verified: () => verified };
   }
-  return { ids, store, open };
+  return { ids, store, open, competitions };
 }
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -641,4 +641,40 @@ test('mounted private message review retires when the participant erases their a
   await context.retired();
   assert.deepEqual(await f.app.mutate('reviewer', 'message-queue', { offset: 0 }), { items: [], more: false });
   assert.doesNotMatch(JSON.stringify([...f.store.values]), /Selected private message|Unrelated private message/);
+});
+
+test('Pod contact requires consent, grants no deck access and retires the open thread on leaving', async t => {
+  const { ids, competitions, open } = await fixture(t);
+  const pod = await competitions.createPod(ids.alice, { name: 'Private Pod', displayName: 'A' });
+  const invite = await competitions.invite(ids.alice, 'pod', pod.id);
+  const joined = await competitions.joinPod(ids.bob, invite.token, { displayName: 'B' });
+  const app = await open();
+  const request = { action: 'request', podId: pod.id, memberId: joined.me, version: joined.version, requestId: 'ask_alice' };
+  assert.equal((await app.request('alice', social + 'message-request', { ...request, text: 'Not yet' })).status, 400);
+  assert.deepEqual(await app.mutate('alice', 'message-request', request), { saved: true });
+  const pending = await app.snapshot('bob', 'message-requests');
+  const [{ friendId, revision, status, displayName }] = pending.requests;
+  assert.equal(status, 'incoming');
+  assert.equal(displayName, 'A');
+  const source = { friendId };
+  const stream = { accept: 'text/event-stream' };
+  assert.equal((await app.request('bob', social + 'messages', source, 'POST', stream)).status, 409);
+  await app.mutate('bob', 'message-request', { action: 'accept', friendId, revision, requestId: 'accept_bob' });
+  await pending.retired();
+  const deck = await app.snapshot('bob', 'deck-shares', source);
+  assert.equal(deck.canShare, false);
+  await deck.cancel();
+  const current = await app.snapshot('bob', 'messages', source);
+  assert.equal(current.canSend, true);
+  const send = { friendId, sendToken: current.sendToken, requestId: 'send_bob', text: 'Confirmed' };
+  await app.mutate('bob', 'send', send);
+  await current.retired();
+  const live = await app.snapshot('bob', 'messages', source);
+  await competitions.podMemberAction(ids.bob, pod.id, { action: 'leave' });
+  await live.retired();
+  assert.equal((await app.request('bob', social + 'send', { ...send, requestId: 'send_old' })).status, 409);
+  const history = await app.snapshot('bob', 'messages', source);
+  assert.equal(history.canSend, false);
+  assert.deepEqual(history.messages.map(row => row.text), ['Confirmed']);
+  await history.cancel();
 });

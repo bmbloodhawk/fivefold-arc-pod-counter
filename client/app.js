@@ -1,6 +1,6 @@
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=2';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
-import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=3';
+import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=4';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=4';
 import { clearDeckSelection } from './deck-selection.mjs?v=3';
@@ -21,7 +21,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=68';
+import { createCompetitionHub } from './competition-ui.js?v=69';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';

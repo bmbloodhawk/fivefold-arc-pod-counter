@@ -11,11 +11,9 @@ const messages = {
   UNAVAILABLE: 'Messages are unavailable. Please try again.',
 };
 const failure = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
-const policies = { matches: 'Friends and mutual matches', friends: 'Friends only', off: 'No one' };
+const policies = { matches: 'Friends, matches & Pod contacts', friends: 'Friends only', off: 'No one' };
 const hex = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const time = value => Number.isSafeInteger(value) && value >= 0 && value <= 8_640_000_000_000_000;
-const actor = row => hex(row.friendId) && typeof row.displayName === 'string' && row.displayName.trim()
-  && row.displayName.length <= 64 && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(row.displayName);
 const messageText = text => typeof text === 'string' && !!text && text.trim() === text && text.length <= 500
   && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
 const policy = body => typeof body.receive === 'string' && Object.hasOwn(policies, body.receive)
@@ -25,6 +23,27 @@ const reasons = { spam: 'Spam', harassment: 'Harassment', other: 'Other' };
 const reason = value => typeof value === 'string' && Object.hasOwn(reasons, value);
 const messageReportId = value => typeof value === 'string' && /^message_report_[a-f0-9]{64}$/.test(value);
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
+
+const podKey = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,96}$/.test(value);
+const memberKey = value => typeof value === 'string' && /^member_[A-Za-z0-9_-]{1,93}$/.test(value);
+const podLabel = value => typeof value === 'string' && value.trim() && value.length <= 160
+  && [...value].length <= 80 && !/[\p{Cc}\p{Cs}\u202A-\u202E\u2066-\u2069]/u.test(value);
+const actor = row => hex(row.friendId) && podLabel(row.displayName);
+const revision = value => Number.isSafeInteger(value) && value > 0;
+function messageRequestsValid(data) {
+  return exact(data, ['requests']) && Array.isArray(data.requests) && data.requests.length <= 49
+    && data.requests.every(row => exact(row, ['friendId', 'displayName', 'podName', 'status', 'revision'])
+      && hex(row.friendId) && podLabel(row.displayName) && podLabel(row.podName)
+      && ['incoming', 'outgoing', 'accepted'].includes(row.status) && revision(row.revision))
+    && new Set(data.requests.map(row => row.friendId)).size === data.requests.length;
+}
+function messageRequestValid(body) {
+  if (!requestId(body?.requestId)) return false;
+  if (body.action === 'request') return exact(body, ['action', 'podId', 'memberId', 'version', 'requestId'])
+    && podKey(body.podId) && memberKey(body.memberId) && revision(body.version);
+  return exact(body, ['action', 'friendId', 'revision', 'requestId']) && hex(body.friendId)
+    && revision(body.revision) && ['accept', 'decline', 'cancel', 'disconnect', 'block'].includes(body.action);
+}
 
 function sourceValid(body) {
   if (exact(body, ['friendId'])) return hex(body.friendId);
@@ -88,6 +107,11 @@ export function createPersonalMessagesRequest(options) {
         if (!sourceValid(body)) throw failure('INPUT');
         const { friendId } = body;
         return snapshot('messages', body, watch, data => historyValid(data, friendId));
+      },
+      messageRequests: watch => snapshot('message-requests', {}, watch, messageRequestsValid),
+      messageRequest(body) {
+        if (!messageRequestValid(body)) throw failure('INPUT');
+        return write('message-request', body);
       },
       reportMessage(body) {
         if (!exact(body, ['friendId', 'messageId', 'reason', 'requestId']) || !hex(body.friendId)
@@ -159,13 +183,14 @@ export function createPersonalMessagesRequest(options) {
   } };
 }
 
-export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source, loadDecks }) {
+export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source, loadDecks, podContacts }) {
   const doc = root.ownerDocument;
   const panel = node('section', '', 'community-social');
   const status = node('p', '', 'social-status'), body = node('div', '', 'community-social');
   status.setAttribute('role', 'status');
   panel.append(status, body);
   root.append(panel);
+  let page = podContacts && !source ? 'picker' : 'inbox';
   let selected = source ? structuredClone(source) : null;
   let closed = false, writing = false, pending, watch, reconnectTimer, confirmation, draft = '', lastReconnect = 0;
   const current = () => !closed && isCurrent() && handle.isCurrent();
@@ -223,6 +248,7 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     else if (confirmation) confirmation();
     else if (canClose()) {
       if (!source && selected) { selected = null; void load(); }
+      else if (page === 'requests') { page = 'inbox'; void load(); }
       else onBack?.();
     }
     return true;
@@ -268,14 +294,17 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       if (!await handle.opened || !current()) return unavailable();
       if (watch !== controller) return;
       const options = { signal: controller.signal, retire };
-      const result = await (selected ? handle.messages(selected, options) : handle.inbox(options));
+      const result = await (selected ? handle.messages(selected, options)
+        : page === 'requests' ? handle.messageRequests(options) : handle.inbox(options));
       if (watch !== controller) return;
       if (!current()) return unavailable();
       status.textContent = notice;
       if (selected) {
         selected = { friendId: result.friendId };
         conversation(result);
-      } else inbox(result);
+      } else if (page === 'picker') picker(result.receive);
+      else if (page === 'requests') requests(result.requests);
+      else inbox(result);
       displayed = true;
     } catch (error) {
       if (watch !== controller) return;
@@ -304,13 +333,18 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
         }, 'text-action')));
       } else {
         pending = undefined;
-        await load(error.message || messages.UNAVAILABLE);
+        await load(operation === 'messageRequest' ? 'That change wasn’t saved. Check your message requests and settings.'
+          : error.message || messages.UNAVAILABLE);
       }
       return;
     }
     writing = false;
     pending = undefined;
     if (!current()) return unavailable();
+    if (operation === 'messageRequest') {
+      if (page === 'picker') { page = 'inbox'; return load('Message request sent.'); }
+      return load('Message requests updated.');
+    }
     if (operation === 'reportMessage') return load('Message reported.');
     if (operation === 'messageReviewed') return load('Report marked reviewed.');
     if (operation === 'shareDeck') return load('Deck sharing updated.');
@@ -333,8 +367,9 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       event.preventDefault();
       if (root.contains(settings) && !update.disabled) void save('receive', { receive: select.value, revision });
     });
-    settings.append(label, update);
+    settings.append(label, node('small', 'Pod members must ask first. Only accepted Pod contacts can message you through a Pod. Stricter settings end Pod permissions.'), update);
     body.append(settings);
+    body.append(button('Message requests', () => { page = 'requests'; void load(); }));
     if (loadDecks) body.append(button('Manage shared decks', () => deckAccess()));
     // An unavailable reviewer check never delays a player's private inbox.
     const controller = watch;
@@ -351,6 +386,76 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       body.append(open);
     }
     body.append(button('Refresh messages', () => load(), 'text-action'));
+  }
+  function changeRequest(action, target) {
+    void save('messageRequest', { action, ...target, requestId: doc.defaultView.crypto.randomUUID() });
+  }
+  function picker(receive) {
+    const { podId, name, members, version } = podContacts;
+    if (!podKey(podId) || !revision(version) || !podLabel(name) || !Array.isArray(members)
+      || !members.every(row => memberKey(row?.id) && podLabel(row.name))
+      || new Set(members.map(row => row.id)).size !== members.length) return unavailable();
+    body.append(node('h4', 'Request to message · ' + name));
+    if (receive !== 'matches') {
+      body.append(node('p', 'Your message settings turn off Pod requests.'),
+        button('Message settings', () => { page = 'inbox'; void load(); }));
+      return;
+    }
+    if (!members.length) {
+      body.append(node('p', 'No other active members in this Pod.'));
+      return;
+    }
+    const group = node('div', '', 'social-compose'), label = node('label', 'Pod member'), select = node('select');
+    const blank = node('option', 'Choose a member');
+    blank.value = '';
+    select.autocomplete = 'off';
+    select.append(blank);
+    const key = text => text.normalize('NFKC').trim().toLowerCase();
+    const labels = members.map(row => {
+      const duplicate = members.some(other => other.id !== row.id && key(other.name) === key(row.name));
+      if (!duplicate) return row.name;
+      return revision(row.rank) ? row.name + ' · #' + row.rank + ' in Pod' : null;
+    });
+    const choices = new Set();
+    members.forEach((row, index) => {
+      const title = labels[index];
+      if (!title || labels.some((other, i) => i !== index && other && key(title) === key(other))) return;
+      choices.add(row.id);
+      const option = node('option', title); option.value = row.id; select.append(option);
+    });
+    if (choices.size < members.length) group.append(node('p', 'Members with indistinguishable names are hidden. Check Pod standings before requesting.'));
+    label.append(select);
+    const send = button('Send message request', () => {
+      if (choices.has(select.value)) changeRequest('request', { podId, version, memberId: select.value });
+    }, 'primary-action');
+    send.disabled = true;
+    select.addEventListener('change', () => { send.disabled = !choices.has(select.value); });
+    group.append(label, node('p', 'They will see your member name and the Pod name. You can write a message after they accept.'), send);
+    body.append(group);
+  }
+  function requests(rows) {
+    body.append(actions(node('h4', 'Message requests'), button('Back to messages', back, 'text-action')),
+      node('p', 'Accept to allow private messages through this Pod. Friendship and deck sharing are separate.'));
+    if (!rows.length) body.append(node('p', 'No current requests or accepted Pod contacts.'));
+    for (const row of rows) {
+      const { friendId, revision, displayName, podName } = row;
+      const change = action => changeRequest(action, { friendId, revision });
+      const card = node('article', '', 'social-post');
+      const controls = actions();
+      const title = { incoming: 'Received', outgoing: 'Sent', accepted: 'Accepted' }[row.status];
+      card.append(node('strong', displayName), node('small', podName + ' · ' + title), controls);
+      if (row.status === 'incoming') controls.append(button('Accept', () => change('accept')), button('Decline', () => change('decline')));
+      if (row.status === 'outgoing') controls.append(button('Cancel request', () => change('cancel')));
+      if (row.status === 'accepted') controls.append(button('Message', () => { selected = { friendId }; void load(); }),
+        button('Disconnect', () => confirm('disconnect', 'End this Pod permission? Existing messages stay available. Friends and matches may still message you.')));
+      function confirm(action, text) {
+        confirmation = () => load();
+        body.replaceChildren(node('strong', displayName), node('p', text),
+          actions(button('Cancel', confirmation), button(action === 'block' ? 'Confirm block' : 'Confirm disconnect', () => change(action))));
+      }
+      controls.append(button('Block player', () => confirm('block', 'Block contact both ways? Past messages remain available.'), 'text-action'));
+      body.append(card);
+    }
   }
   function report(friendId, message) {
     const form = node('div', '', 'social-compose');

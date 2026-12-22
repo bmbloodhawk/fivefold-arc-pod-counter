@@ -26,7 +26,7 @@ function fixture(t) {
       if (!result) throw new Error('Lost acknowledgement');
       if (result instanceof Response) return result;
       const payload = { targetAccountId: lease.targetAccountId, data: result };
-      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list', 'message-review'].includes(operation) && !replies.plain) {
+      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list', 'message-review', 'message-requests'].includes(operation) && !replies.plain) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(controller) {
           streams.push(controller);
@@ -82,8 +82,9 @@ test('mutations reject unauthorized fields, replay only the frozen request and s
   await assert.rejects(handle.send(send), { code: 'COMMUNITY_SOCIAL_STALE' });
 });
 
-async function screen(t, source, loadDecks) {
+async function screen(t, source, loadDecks, podContacts, receive = 'matches') {
   const f = fixture(t);
+  f.replies.inbox.receive = receive;
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_id' } }, createElement(tag) {
     const listeners = {};
     return { ownerDocument: doc, tag, textContent: '', children: [], value: '',
@@ -101,7 +102,7 @@ async function screen(t, source, loadDecks) {
     };
   } };
   const root = doc.createElement('div'), state = { back: 0, retired: 0 };
-  const view = mountPersonalMessages({ root, handle: f.handle, source, loadDecks, onBack: () => state.back++, onUnavailable: () => state.retired++ });
+  const view = mountPersonalMessages({ root, handle: f.handle, source, loadDecks, podContacts, onBack: () => state.back++, onUnavailable: () => state.retired++ });
   await view.ready;
   t.after(view.close);
   const type = text => { const field = root.find('textarea'); field.value = text; field.fire('input'); };
@@ -433,4 +434,133 @@ test('message reviewer capability gates the queue, reveals only selected text an
   assert.deepEqual(calls.find(c => c.operation === 'message-reviewed').body, { reportId, requestId: 'request_id' });
   assert.match(root.text(), /Report marked reviewed/);
   assert.doesNotMatch(root.text(), /Friday/);
+});
+
+const podContacts = { podId: 'pod_test', name: 'Local games', version: 5, members: [{ id: 'member_kim', name: 'Kim' }] };
+const request = { action: 'request', podId: 'pod_test', version: 5, memberId: 'member_kim', requestId: 'request_id' };
+const contact = { friendId, displayName, podName: 'Local games', revision: 1, status: 'incoming' };
+
+test('Pod contact request requires an active selection, sends only the versioned reference, returns to Pod via inbox', async t => {
+  const { root, calls, replies, state, view } = await screen(t, undefined, undefined, podContacts);
+  const send = root.button('Send message request');
+  assert.ok(send.disabled);
+  assert.ok(!root.find('textarea'));
+  assert.ok(!root.button('Kim'));
+  const select = root.find('select');
+  select.value = 'member_unknown'; select.fire('change');
+  assert.ok(send.disabled);
+  select.value = 'member_kim'; select.fire('change');
+  assert.equal(send.disabled, false);
+  send.fire(); await settle();
+  assert.equal(view.canClose(), false);
+  replies['message-request'] = { saved: true };
+  await click(root, 'Retry same action');
+  assert.deepEqual(calls.filter(c => c.operation === 'message-request').map(c => c.body), [request, request]);
+  assert.match(root.text(), /Message request sent/);
+  assert.ok(root.button('Message requests'));
+  view.back();
+  assert.equal(state.back, 1);
+});
+
+test('Pod contact picker respects restrictive preferences and never indicates the target blocked a request', async t => {
+  for (const setting of ['friends', 'off']) {
+    const { root } = await screen(t, undefined, undefined, podContacts, setting);
+    assert.ok(!root.button('Send message request'));
+    await click(root, 'Message settings');
+    assert.equal(root.find('select').value, setting);
+  }
+  const { root, replies } = await screen(t, undefined, undefined, podContacts);
+  replies['message-request'] = Response.json({ error: { code: 'COMMUNITY_SOCIAL_CONFLICT', message: 'blocked' } }, { status: 409 });
+  const select = root.find('select');
+  select.value = 'member_kim'; select.fire('change');
+  await click(root, 'Send message request');
+  assert.match(root.text(), /wasn’t saved/);
+  assert.doesNotMatch(root.text(), /blocked/i);
+});
+
+test('message request snapshots reject extra data, unguarded reads, duplicate peers and unversioned actions', async t => {
+  const { handle, watch, replies } = fixture(t);
+  assert.throws(() => handle.messageRequests());
+  for (const requests of [[contact, contact], [{ ...contact, accountId: 'private' }], [{ ...contact, status: 'blocked' }],
+    [{ ...contact, displayName: 'a'.repeat(81) }], [{ ...contact, podName: ' ' }], [{ ...contact, revision: 0 }]]) {
+    replies['message-requests'] = { requests };
+    await assert.rejects(handle.messageRequests(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  for (const patch of [{ version: 0 }, { memberId: 'acct_private' }, { text: 'hidden' }, { action: 'accept' }]) {
+    assert.throws(() => handle.messageRequest({ ...request, ...patch }));
+  }
+  const accept = { action: 'accept', friendId, revision: 1, requestId: 'request_id' };
+  for (const patch of [{ revision: 0 }, { action: 'friends' }, { alias: 'private' }]) {
+    assert.throws(() => handle.messageRequest({ ...accept, ...patch }));
+  }
+});
+
+test('Pod message requests accept, open one conversation and preserve drafts before disconnect', async t => {
+  const { root, replies, type, calls, view } = await screen(t);
+  replies['message-requests'] = { requests: [contact] };
+  replies['message-request'] = { saved: true };
+  await click(root, 'Message requests');
+  assert.ok(!root.button('Message'));
+  assert.ok(!root.find('textarea'));
+  replies['message-requests'] = { requests: [{ ...contact, status: 'accepted', revision: 2 }] };
+  await click(root, 'Accept');
+  await click(root, 'Message');
+  assert.deepEqual(calls.at(-1).body, { friendId });
+  type('Save me');
+  view.back();
+  assert.equal(root.find('textarea').value, 'Save me');
+  await click(root, 'Discard draft');
+  view.back(); await settle();
+  await click(root, 'Disconnect');
+  await click(root, 'Confirm disconnect');
+  assert.deepEqual(calls.filter(c => c.operation === 'message-request').map(c => c.body), [
+    { action: 'accept', friendId, revision: 1, requestId: 'request_id' },
+    { action: 'disconnect', friendId, revision: 2, requestId: 'request_id' },
+  ]);
+});
+
+test('Pod request actions use the watched permission and clear immediately on retirement', async t => {
+  for (const [button, action] of [['Cancel request', 'cancel'], ['Decline', 'decline'], ['Block player', 'block']]) {
+    const { root, replies, calls, streams } = await screen(t);
+    replies['message-requests'] = { requests: [{ ...contact, status: action === 'cancel' ? 'outgoing' : 'incoming' }] };
+    replies['message-request'] = { saved: true };
+    await click(root, 'Message requests');
+    await click(root, button);
+    if (action === 'block') await click(root, 'Confirm block');
+    assert.deepEqual(calls.find(c => c.operation === 'message-request').body, { action, friendId, revision: 1, requestId: 'request_id' });
+    const stale = root.button(button);
+    streams.at(-1).close(); await settle();
+    assert.doesNotMatch(root.text(), /Kim|Local games/);
+    stale.fire();
+    assert.equal(calls.filter(c => c.operation === 'message-request').length, 1);
+  }
+});
+
+test('Pod picker uses standings to disambiguate duplicate names and hides unranked ambiguous recipients', async t => {
+  const members = [{ id: 'member_kim', name: 'Kim', rank: 2 }, { id: 'member_peer', name: 'Kim', rank: 3 },
+    { id: 'member_1', name: 'Riley' }, { id: 'member_2', name: 'Riley' }];
+  const { root, calls, replies } = await screen(t, undefined, undefined, { ...podContacts, members });
+  const select = root.find('select');
+  assert.match(root.text(), /Kim · #2 in Pod/);
+  assert.match(root.text(), /Kim · #3 in Pod/);
+  assert.doesNotMatch(root.text(), /Riley/);
+  select.value = 'member_1'; select.fire('change');
+  assert.ok(root.button('Send message request').disabled);
+  select.value = 'member_peer'; select.fire('change');
+  replies['message-request'] = { saved: true };
+  await click(root, 'Send message request');
+  assert.deepEqual(calls.find(c => c.operation === 'message-request').body, { ...request, memberId: 'member_peer' });
+  assert.match(root.text(), /Friends, matches & Pod contacts/);
+});
+
+test('Pod aliases allow eighty Unicode characters across message history and inbox', async t => {
+  const { replies, handle, watch } = fixture(t);
+  for (const len of [80, 81]) {
+    const alias = '🎲'.repeat(len);
+    replies.messages.displayName = replies.inbox.conversations[0].displayName = alias;
+    for (const read of [() => handle.messages({ friendId }, watch), () => handle.inbox(watch)]) {
+      if (len === 80) await read();
+      else await assert.rejects(read());
+    }
+  }
 });

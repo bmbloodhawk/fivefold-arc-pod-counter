@@ -261,7 +261,7 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
-  function socialScreen(mode, source, previous = communityScreen) {
+  function socialScreen(mode, source, previous = communityScreen, podContacts) {
     if (!socialEnabled) return;
     const label = { lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
@@ -287,7 +287,7 @@ export function createCompetitionHub(adapter) {
       return;
     }
     if (mode === 'messages') {
-      mounted = adapter.openPersonalMessages({ root, source, isCurrent: current, onBack: returnToFeed,
+      mounted = adapter.openPersonalMessages({ root, source, podContacts, isCurrent: current, onBack: returnToFeed,
         onUnavailable: () => { if (current()) retireConversation(); } });
       return;
     }
@@ -1119,6 +1119,15 @@ export function createCompetitionHub(adapter) {
       ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(memberCard).join('')}</div>` : ''}
       ${banned.length ? `<details><summary>Banned members (${banned.length})</summary>${banned.map(memberCard).join('')}</details>` : ''}
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
+    if (socialEnabled && adapter.openPersonalMessages) {
+      const members = pod.members.filter(row => row.status === 'active')
+        .map(({ id, name }, index) => ({ id, name, rank: index + 1 })).filter(row => row.id !== pod.me);
+      if (members.length) {
+        content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podMessageRequest', 'Request a private chat'));
+        bind('#podMessageRequest', () => socialScreen('messages', undefined, () => podScreen(pod.id),
+          { podId: pod.id, version: pod.version, name: pod.name, members }));
+      }
+    }
     if (podReportsEnabled && (pod.role === 'admin' || pod.moderator === true)) {
       content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podReviewReports', 'Review reports'));
       bind('#podReviewReports', () => podReportQueue(pod));

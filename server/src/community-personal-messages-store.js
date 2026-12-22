@@ -166,13 +166,34 @@ export class PersonalMessageStore {
       }
     } finally { for (const finish of releases) finish(); }
   }
+  async request(a, b, watch) {
+    const path = requestPath(a, b);
+    watch?.([path]);
+    return requestRecord(await this.store.read(path), a, b);
+  }
+  async changeRequest(viewer, peer, previous, next, confirm) {
+    const a = actorKey(viewer), b = actorKey(peer);
+    const saved = await updateWithInvalidation(this.store, requestPath(a, b), () => requestKeys(a, b), raw => {
+      if (isDeepStrictEqual(raw, next)) return raw;
+      if (!isDeepStrictEqual(raw, previous) || raw?.state === 'closed') throw messageConflict();
+      return requestRecord(next, a, b);
+    }, { beforeWrite: async () => {
+      if (!await this.retained(viewer, peer)) throw messageConflict();
+      await confirm();
+    } });
+    if (!isDeepStrictEqual(saved, next)) throw messageError();
+  }
   async export(account) {
-    const owner = actorKey(account), guards = [], personalMessages = [];
+    const owner = actorKey(account), guards = [], personalMessages = [], personalMessageRequests = [];
     const watch = keys => guards.push(watchPendingRead(this.store, keys));
     try {
       watch([account]);
       const row = await this.read(account, watch);
       for (const [peer, ref] of contacts(row)) {
+        const request = await this.request(owner, peer, watch);
+        if (request && request.state !== 'closed' && request.actor === owner) {
+          personalMessageRequests.push({ friendId: ref, action: request.action, revision: request.revision });
+        }
         const location = pairPath(owner, peer);
         watch([location]);
         const current = pair(await this.store.read(location), owner, peer);
@@ -181,6 +202,7 @@ export class PersonalMessageStore {
         if (messages.length) personalMessages.push({ friendId: ref, messages });
       }
       return { ...await this.reports.export(account, watch), ...(row?.revision ? { personalMessageReceive: row.receive } : {}),
+        ...(personalMessageRequests.length ? { personalMessageRequests } : {}),
         ...(personalMessages.length ? { personalMessages } : {}) };
     } finally { if (guards.map(finish => finish()).some(Boolean)) throw messageConflict(); }
   }
@@ -195,6 +217,9 @@ export class PersonalMessageStore {
     for (const [peer] of contacts(row)) {
       const saved = await updateWithInvalidation(this.store, pairPath(owner, peer), () => notify(owner, peer), () => closed);
       if (!isDeepStrictEqual(saved, closed)) throw messageError();
+      const request = await updateWithInvalidation(this.store, requestPath(owner, peer),
+        () => requestKeys(owner, peer), () => closed);
+      if (!isDeepStrictEqual(request, closed)) throw messageError();
       await this.reports.forget(peer, owner);
       await this.#link(peer, owner);
     }
@@ -295,4 +320,26 @@ class MessageReportStore {
     if (!isDeepStrictEqual(saved, closed)) throw messageError();
     if (await updateWithInvalidation(this.store, key, () => [key], () => null) !== null) throw messageError();
   }
+}
+
+// One reciprocal record per pair. Request permissions are independent of
+// friendships and Nearby choices. No aliases or free text are stored.
+const requestPath = (a, b) => 'account-history/pod-message-requests-v1/' + digest([a, b].sort()) + '.json';
+export const requestListKey = actor => 'message-requests/' + actor;
+const requestKeys = (a, b) => [requestPath(a, b), requestListKey(a), requestListKey(b)];
+const states = new Map([['request', 'pending'], ['accept', 'accepted'], ['decline', 'declined'],
+  ['cancel', 'cancelled'], ['disconnect', 'disconnected']]);
+function requestRecord(raw, a, b) {
+  if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
+  if (a === b || !exact(raw, ['state', 'revision', 'from', 'to', 'podId', 'senderSeat', 'recipientSeat', 'token',
+    'actor', 'action', 'receipt', 'starts']) || !revision(raw.revision) || !raw.revision
+    || !states.has(raw.action) || states.get(raw.action) !== raw.state
+    || ![a, b].includes(raw.from) || ![a, b].includes(raw.to) || raw.from === raw.to || ![a, b].includes(raw.actor)
+    || ['request', 'cancel'].includes(raw.action) && raw.actor !== raw.from
+    || ['accept', 'decline'].includes(raw.action) && raw.actor !== raw.to
+    || typeof raw.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,96}$/.test(raw.podId)
+    || ![raw.senderSeat, raw.recipientSeat].every(id => typeof id === 'string' && /^member_[A-Za-z0-9_-]{1,93}$/.test(id))
+    || raw.senderSeat === raw.recipientSeat || !hex(raw.token) || !hex(raw.receipt)
+    || !Array.isArray(raw.starts) || !raw.starts.length || raw.starts.length > 128 || !raw.starts.every(hex)) throw messageError();
+  return raw;
 }
