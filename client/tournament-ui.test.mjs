@@ -1805,8 +1805,7 @@ test('Community older player pages replace each snapshot, preserve cursor order 
 
 test('Community selected Pod pages keep scope, cross an empty window and clear on access loss', async () => {
   const podId = 'pod_conversation', targetAccountId = 'acct_alice', calls = [];
-  const cursor = n => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc',
-    key: 'i_' + String(n).padStart(16, '0') + '_message_' + 'a'.repeat(64) })).toString('base64url');
+  const cursor = n => 'cp1.' + (n === 9 ? 'a' : 'b').repeat(730) + 'A';
   const post = n => ({ podId, podName: 'Friday', entry: {
     id: 'message_' + String(n).padStart(64, '0'), kind: 'message', isMine: false, revision: 1,
     createdAt: n, updatedAt: n, content: { text: 'Pod entry ' + n }, author: { label: 'Bob' },

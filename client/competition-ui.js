@@ -1,4 +1,4 @@
-import { validateCommunityPodPage } from './pod-group-request.mjs?v=33';
+import { validateCommunityPodPage } from './pod-group-request.mjs?v=34';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
@@ -454,7 +454,7 @@ export function createCompetitionHub(adapter) {
     shell(withSocial ? '<p>Loading your feed…</p>' : '<p>Checking your Pod memberships…</p>');
     const loading = privateScreen('Feed');
     const scope = sourcePodId ? { podId: sourcePodId, ...(podPage ? { limit: 6 } : {}),
-      ...(older && podPage ? { cursor: boundaries.at(-1) } : {}) } : {};
+      ...(older && podPage ? { cursor: boundaries.at(-1).cursor } : {}) } : {};
     const preferenceKey = feedKey(lease.targetAccountId);
     const saved = feedPreferences(preferenceKey);
     let recommended = saved.recommended;
@@ -485,7 +485,7 @@ export function createCompetitionHub(adapter) {
         }),
       ]);
       result = podPage ? validateCommunityPodPage(podFeed,
-        { targetAccountId: lease.targetAccountId, podId: sourcePodId, cursor: scope.cursor }) : podFeed;
+        { targetAccountId: lease.targetAccountId, podId: sourcePodId, cursor: scope.cursor, previousKey: boundaries.at(-1)?.previousKey }) : podFeed;
       if (podOnly) result.personal = [];
       if (personal) {
         result.personal = personal.posts;
@@ -613,7 +613,14 @@ export function createCompetitionHub(adapter) {
         if (canRedraw() && podPage) void run(() => communityScreen(sourcePodId, false, filter,
           { id: cursors.length ? 'feedNewerPod' : 'feedReset' }, undefined, cursors));
       }
-      content.querySelector('#feedMorePod')?.addEventListener('click', () => podHistory([...boundaries, result.data.nextCursor]));
+      content.querySelector('#feedMorePod')?.addEventListener('click', () => {
+        const last = result.data.entries.at(-1)?.entry;
+        // Only a visible row can supply this local check. The server checks
+        // the actual physical boundary even across completely hidden pages.
+        const previousKey = last ? 'i_' + String(last.createdAt).padStart(16, '0') + '_' + last.id
+          : boundaries.at(-1)?.previousKey ?? null;
+        podHistory([...boundaries, { cursor: result.data.nextCursor, previousKey }]);
+      });
       content.querySelector('#feedNewerPod')?.addEventListener('click', () => podHistory(boundaries.slice(0, -1)));
       content.querySelector('#feedMorePersonal')?.addEventListener('click', () => {
         if (!canRedraw()) return;

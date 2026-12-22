@@ -22,6 +22,7 @@ import { PodToPlayerActionEnvelope } from './pod-to-player-action-envelope.js';
 import { podToPlayerRoute } from './pod-to-player-http.js';
 import { PodScopedChallengeAccess } from './pod-scoped-challenge-access.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
+import { createCommunityPodCursor } from './community-pod-cursor.js';
 import { createPodAudienceReceipts } from './pod-audience-receipts.js';
 import { createPodLiveAudience } from './pod-live-audience.js';
 import { createPodGroupLive } from './pod-group-live.js';
@@ -2567,6 +2568,7 @@ export function createRealtimeServer(options = {}) {
     manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
     accountHistory, competitions, registry, guests: publicSeats ? guests : null, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && nearbySeats) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
+  const podPageCursor = feedEnabled ? createCommunityPodCursor(options.communityPodCursorKey) : undefined;
   const liveAudience = invitationBlocks && (conversationEnabled || feedEnabled) ? createPodLiveAudience(invitationBlocks,
     createPodAudienceReceipts(options.podAudienceReceiptKey)) : undefined;
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry, liveAudience,
@@ -2931,7 +2933,7 @@ export function createRealtimeServer(options = {}) {
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
           let reportCheck, feedCheck;
-          const handleGroup = watchAccess => podGroupRoute({ req, url, watchAccess,
+          const handleGroup = watchAccess => podGroupRoute({ req, url, watchAccess, podPageCursor,
             onFeedCheck: check => { feedCheck = check; },
             onReportCheck: check => { reportCheck = check; }, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
             friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,

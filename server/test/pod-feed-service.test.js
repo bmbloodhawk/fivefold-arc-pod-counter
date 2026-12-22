@@ -6,6 +6,7 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { PodGroupService } from '../src/pod-group-service.js';
+import { createCommunityPodCursor } from '../src/community-pod-cursor.js';
 import { podGroupRoute } from '../src/pod-group-http.js';
 import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
 
@@ -1671,13 +1672,13 @@ test('community feed sources reject membership replacement, moderation and histo
   await assert.rejects(run({ sources }), denied);
 });
 
-async function communityPage(f, body, { service = f.service, onFeedCheck } = {}) {
+async function communityPage(f, body, { service = f.service, onFeedCheck, podPageCursor } = {}) {
   const req = { method: 'POST', url: '/api/community/feed', headers: {
     authorization: 'Bearer fixture', 'content-type': 'application/json', accept: 'text/event-stream',
   } };
   return podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true,
     verifySubject: async () => 'bob', admit: async () => true, readBody: async () => body,
-    service, watchAccess() {}, onFeedCheck });
+    service, watchAccess() {}, onFeedCheck, podPageCursor });
 }
 
 test('Community Pod pages follow exact Discussions order and recheck only the selected older page', async () => {
@@ -1696,23 +1697,25 @@ test('Community Pod pages follow exact Discussions order and recheck only the se
   assert.deepEqual(Object.keys(preview).sort(), ['entries', 'hasMore']);
   f.competitions.list = () => assert.fail('single-Pod history must never list other Pods');
   const ids = new Set();
-  let cursor, check, second;
+  let cursor, canonicalCursor, check, second;
   for (const count of [6, 6, 2]) {
     const input = { ...body, ...(cursor ? { cursor } : {}) };
     f.store.pages.length = 0;
     const result = await communityPage(f, input, { onFeedCheck: fn => { if (ids.size === 6) check = fn; } });
     assert.equal(result.status, 200);
     assert.deepEqual(f.store.pages.map(page => page.limit), [6, 6]);
-    const canonical = (await f.service.discussions('bob', targetAccountId, { podId, limit: 6, cursor })).data;
+    const canonical = (await f.service.discussions('bob', targetAccountId, { podId, limit: 6, cursor: canonicalCursor })).data;
+    canonicalCursor = canonical.nextCursor;
+    cursor = result.data.data.nextCursor;
+    if (canonicalCursor) assert.match(cursor, /^cp1\.[A-Za-z0-9_-]{731}$/);
+    else assert.equal(cursor, null);
     assert.deepEqual(result.data, { targetAccountId, data: {
       entries: canonical.entries.map(entry => ({ podId, podName: 'Private feed', entry })),
-      hasMore: canonical.nextCursor !== null, nextCursor: canonical.nextCursor,
+      hasMore: canonical.nextCursor !== null, nextCursor: cursor,
     } });
     if (ids.size === 6) second = canonical.entries;
     assert.equal(canonical.entries.length, count);
     for (const entry of canonical.entries) ids.add(entry.id);
-    cursor = canonical.nextCursor;
-    if (count === 6) assert.match(cursor, /^pd1\./);
   }
   assert.equal(cursor, null);
   assert.equal(ids.size, 14);
@@ -1735,9 +1738,12 @@ test('Community Pod pages preserve the canonical empty boundary after filtering,
   const canonical = (await f.service.discussions('bob', targetAccountId, { podId, limit: 6 })).data;
   assert.ok(canonical.nextCursor);
   const empty = await communityPage(f, body, { onFeedCheck: () => assert.fail('no visible contributors') });
-  assert.deepEqual(empty.data.data, { entries: [], hasMore: true, nextCursor: canonical.nextCursor });
+  const { nextCursor } = empty.data.data;
+  assert.match(nextCursor, /^cp1\.[A-Za-z0-9_-]{731}$/);
+  assert.deepEqual(empty.data.data, { entries: [], hasMore: true, nextCursor });
+  assert.doesNotMatch(JSON.stringify(empty.data), /pd1\.|PRIVATE_BODY/);
   let check;
-  const input = { ...body, cursor: canonical.nextCursor };
+  const input = { ...body, cursor: nextCursor };
   const next = await communityPage(f, input, { onFeedCheck: fn => { check = fn; } });
   assert.deepEqual(next.data.data.entries.map(row => row.entry.id), [older]);
   assert.equal(next.data.data.nextCursor, null);
@@ -1754,22 +1760,27 @@ test('Community Pod pages reject cross-Pod, unbound, malformed or non-progressin
   const other = await f.competitions.createPod(targetAccountId, { name: 'Other Pod', displayName: 'Bob' });
   for (let i = 0; i < 13; ++i) { f.tick(); await f.post('alice', 'page_boundary_' + i); }
   const body = { targetAccountId, podId, limit: 6 };
-  const first = (await communityPage(f, body)).data.data;
+  const podPageCursor = createCommunityPodCursor();
+  const first = (await communityPage(f, body, { podPageCursor })).data.data;
   const cursor = first.nextCursor;
-  const second = (await communityPage(f, { ...body, cursor })).data.data;
+  assert.equal((await communityPage(f, { ...body, cursor })).status, 400, 'different server key');
+  const canonical = podPageCursor.open(targetAccountId, podId, cursor);
+  assert.match(canonical, /^pd1\./);
+  const second = (await f.service.communityFeed('bob', targetAccountId, { podId, limit: 6, cursor: canonical })).data;
   for (const bad of [{ limit: 6, podId }, { limit: 6, targetAccountId }, { targetAccountId, podId, cursor },
-    { ...body, cursor, podId: other.id }, { ...body, cursor: cursor + '=' }, { ...body, limit: 7 },
+    { ...body, cursor, podId: other.id }, { ...body, cursor, targetAccountId: f.accounts.alice },
+    { ...body, cursor: canonical }, { ...body, cursor: cursor + '=' }, { ...body, limit: 7 },
     { ...body, limit: '6' }, { ...body, cursor: '' }, { ...body, before: cursor }, { ...body, sources: [] }]) {
-    assert.equal((await communityPage(f, bad)).status, 400);
+    assert.equal((await communityPage(f, bad, { podPageCursor })).status, 400);
   }
   assert.equal((await communityPage(f, { ...body, targetAccountId: f.accounts.alice })).status, 409);
-  const badPages = [{ ...second, hasMore: false }, { ...second, nextCursor: cursor },
+  const badPages = [{ ...second, hasMore: false }, { ...second, nextCursor: canonical },
     { ...second, entries: first.entries }, { ...second, entries: second.entries.slice().reverse() },
     { ...second, nextCursor: 'PRIVATE_CURSOR' }, { ...second, entries: [second.entries[0], second.entries[0]] },
     { ...second, entries: [...second.entries, first.entries[0]] }, { ...second, entries: [{ ...second.entries[0], podId: other.id }] }];
   for (const data of badPages) {
     const service = { communityFeed: async () => ({ targetAccountId, data }) };
-    const result = await communityPage(f, { ...body, cursor }, { service });
+    const result = await communityPage(f, { ...body, cursor }, { service, podPageCursor });
     assert.equal(result.status, 503);
     assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CURSOR|Private feed/);
   }

@@ -281,14 +281,18 @@ function discussionRow(row) {
   }
   return row?.kind === 'post' ? feedRow(row) : memberRow(row);
 }
-export function validateCommunityPodPage(value, { targetAccountId, podId, cursor = null }) {
-  if (!targetKey(targetAccountId) || !podKey(podId) || !discussionCursor(cursor, podId)
+const communityPodCursor = value => value === null || typeof value === 'string' && /^cp1\.[A-Za-z0-9_-]{731}$/.test(value);
+export function validateCommunityPodPage(value, { targetAccountId, podId, cursor = null, previousKey = null }) {
+  if (!targetKey(targetAccountId) || !podKey(podId) || !communityPodCursor(cursor)
+    || previousKey !== null && (typeof previousKey !== 'string' || !/^i_\d{16}_/.test(previousKey)
+      || !time(Number(previousKey.slice(2, 18))) || !rootKey(previousKey.slice(19)))
     || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== targetAccountId
     || !fields(value.data, ['entries', 'hasMore', 'nextCursor'])) throw invalid();
   const { entries, hasMore, nextCursor } = value.data;
   if (!Array.isArray(entries) || entries.length > 6 || hasMore !== Boolean(nextCursor)
-    || !discussionCursor(nextCursor, podId, cursor)) throw invalid();
-  let previous = cursor && decodeCursor(cursor).key;
+    || !communityPodCursor(nextCursor) || nextCursor !== null && nextCursor === cursor) throw invalid();
+  // The server checks the hidden physical boundary. Compare visible rows only.
+  let previous = previousKey;
   const ids = new Set(previous ? [previous.slice(19)] : []);
   const rows = [];
   for (const row of entries) {
@@ -302,8 +306,6 @@ export function validateCommunityPodPage(value, { targetAccountId, podId, cursor
     previous = key;
     rows.push({ podId, podName: row.podName, entry });
   }
-  // The last physical row may be hidden, including on an entirely empty page.
-  if (nextCursor && rows.length && decodeCursor(nextCursor).key > previous) throw invalid();
   return { targetAccountId, data: { entries: rows, hasMore, nextCursor } };
 }
 const friendlyReads = new Set(['friendlyPending', 'friendlyOpen', 'friendlyContact', 'friendlyRestriction']);

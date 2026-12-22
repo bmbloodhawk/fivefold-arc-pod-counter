@@ -1,3 +1,4 @@
+import { createCommunityPodCursor } from './community-pod-cursor.js';
 import { podAudienceToken } from './pod-live-audience.js';
 import { assertDiscussionPageRange, assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
 import { captureFriendlyReply, captureFriendlyReplies, friendlyChallengeId, friendlyPlanId, friendlyPlanRevision,
@@ -9,6 +10,8 @@ import { captureDeckNotePage, validateDeckNotePage } from '../../client/deck-fie
 import { captureAttendanceChange, validateAttendanceResult } from '../../client/pod-attendance-values.mjs';
 import { isPodReportId, isPodReportReason, isPodReportRevision, podReportKinds, validatePodReportResult } from '../../client/pod-report-values.mjs';
 
+const defaultPodPageCursor = createCommunityPodCursor();
+const pageToken = token => typeof token === 'string' && /^cp1\.[A-Za-z0-9_-]{731}$/.test(token);
 const prefix = /^\/api\/competitions\/pods\/([^/]*)\/(conversation|feed|discussions)(?:\/|$)/;
 const postKey = /^post_[a-f0-9]{64}$/;
 const parentKey = /^(?:post|message|plan)_[a-f0-9]{64}$/;
@@ -225,13 +228,18 @@ function capturePage(feed, podId, parentId, input, discussions = false) {
   return parentId ? captureGroupComments(podId, parentId, input) : captureGroupFeed(podId, input);
 }
 
-function capture(route, { podId, id, parentId, feed, discussions, podToPod }, body) {
+function capture(route, { podId, id, parentId, feed, discussions, podToPod }, body, podPageCursor) {
   if (!fields(body, route.required, route.optional)) throw new TypeError();
   const { targetAccountId: target, ...input } = body;
   if (route === communityFeed) {
     if (target !== undefined && !accountId(target) || input.podId !== undefined && !friendlyPodId(input.podId)) throw new TypeError();
     if (Object.hasOwn(input, 'limit') || Object.hasOwn(input, 'cursor')) {
-      if (!accountId(target) || input.limit !== 6) throw new TypeError();
+      if (!accountId(target) || !friendlyPodId(input.podId) || input.limit !== 6) throw new TypeError();
+      if (Object.hasOwn(input, 'cursor') && input.cursor !== null) {
+        if (!pageToken(input.cursor)) throw new TypeError();
+        input.cursor = podPageCursor.open(target, input.podId, input.cursor);
+        if (typeof input.cursor !== 'string') throw new TypeError();
+      }
       captureGroupDiscussions(input.podId, { limit: input.limit, cursor: input.cursor });
     }
     return { target, input };
@@ -572,7 +580,8 @@ function reportCheck({ route, handler, verifySubject, authorization, subject, ta
 // Feed and Conversation share transport gates. Their route-specific captures
 // and receipt checks keep their kinds and physical pages separate.
 export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, scopedChallengeAccess, friendlyChallenges, playerToPodChallenges, podToPodChallenges,
-  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess, onReportCheck, onFeedCheck }) {
+  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess, onReportCheck, onFeedCheck,
+  podPageCursor = defaultPodPageCursor }) {
   const path = prefix.exec(url.pathname);
   const personal = url.pathname === '/api/community/feed';
   if (!personal && !path && !prefix.test(req.url ?? '')) return null;
@@ -631,7 +640,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   let captured;
   const parentId = feed && parts[2] === 'comments' ? parts[1] : undefined;
   const point = { feed, discussions, podId, parentId, podToPod, id: parentId ? parts[3] : parts[1] };
-  try { captured = capture(route, point, body); }
+  try { captured = capture(route, point, body, podPageCursor); }
   catch { return invalid(); }
   // Receipt expectations are private to the router across service I/O.
   const context = { ...point, target: captured.target, expectedEntry: captured.expectedEntry, challenge: captured.challenge,
@@ -671,6 +680,13 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   try {
     if (personal) {
       const saved = feedResult(value, captured.target, feedInput, includeStory);
+      // Keep canonical Discussion coordinates private to receipt checks and
+      // rechecks, including on pages where every visible row was stripped.
+      if (feedInput.limit === 6 && saved.data.nextCursor !== null) {
+        const token = podPageCursor.seal(saved.targetAccountId, feedInput.podId, saved.data.nextCursor);
+        if (!pageToken(token)) throw new TypeError();
+        saved.data.nextCursor = token;
+      }
       if (monitorFeed && saved.data.entries.length) {
         const ids = new Set(saved.data.entries.map(item => item.podId));
         if (!Array.isArray(sources) || sources.length !== ids.size
