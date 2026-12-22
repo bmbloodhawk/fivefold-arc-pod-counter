@@ -13,7 +13,12 @@ function key(value) {
 // pilot setting. Production has no Social option, including retention.
 export function communitySocialStagingOptions(env) {
   if (env.APP_ENV !== 'staging') return {};
-  const paused = { communitySocialRehearsal: 'privacy' };
+  // Pod receipts and cursors still cross workers while Social is paused.
+  // Install both keys together or keep only the account privacy duties.
+  const podAudienceReceiptKey = key(env.POD_COMMUNITY_AUDIENCE_KEY);
+  const communityPodCursorKey = key(env.POD_COMMUNITY_CURSOR_KEY);
+  if (!podAudienceReceiptKey || !communityPodCursorKey || podAudienceReceiptKey.equals(communityPodCursorKey)) return { communitySocialRehearsal: 'privacy' };
+  const paused = { communitySocialRehearsal: 'privacy', podAudienceReceiptKey, communityPodCursorKey };
   if (env.POD_COMMUNITY_SOCIAL_MODE !== 'synthetic' || env.POD_COMMUNITY_PUBLIC_MODE === 'on'
     || env.POD_COMMUNITY_WEB_PUSH_MODE === 'on') return paused;
   const roster = nearbyStagingCohortFromEnvironment(env);
@@ -22,8 +27,5 @@ export function communitySocialStagingOptions(env) {
   try {
     if (!isDeepStrictEqual(JSON.parse(raw), roster)) return paused;
   } catch { return paused; }
-  const podAudienceReceiptKey = key(env.POD_COMMUNITY_AUDIENCE_KEY);
-  const communityPodCursorKey = key(env.POD_COMMUNITY_CURSOR_KEY);
-  if (!podAudienceReceiptKey || !communityPodCursorKey || podAudienceReceiptKey.equals(communityPodCursorKey)) return paused;
-  return { communitySocialRehearsal: 'on', podAudienceReceiptKey, communityPodCursorKey };
+  return { ...paused, communitySocialRehearsal: 'on' };
 }

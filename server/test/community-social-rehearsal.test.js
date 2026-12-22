@@ -33,7 +33,9 @@ test('startup retains privacy by default and requires two matching fictional sco
   assert.deepEqual(communitySocialStagingOptions({ APP_ENV: 'staging' }), paused);
   for (const APP_ENV of ['test', 'production', undefined]) assert.deepEqual(communitySocialStagingOptions({ ...env, APP_ENV }), {});
   for (const field of Object.keys(env).filter(k => k !== 'APP_ENV')) {
-    assert.deepEqual(communitySocialStagingOptions({ ...env, [field]: undefined }), paused, field);
+    const options = communitySocialStagingOptions({ ...env, [field]: undefined });
+    assert.equal(options.communitySocialRehearsal, 'privacy', field);
+    if (field.endsWith('_KEY')) assert.deepEqual(options, paused);
   }
   const town = JSON.stringify({ ...scope, areas: ['us-or-salem'] });
   for (const patch of [
@@ -41,7 +43,11 @@ test('startup retains privacy by default and requires two matching fictional sco
     { POD_COMMUNITY_SOCIAL_SCOPE: JSON.stringify({ ...scope, pods: [...pods, 'pod_extra'] }) },
     { POD_COMMUNITY_SOCIAL_SCOPE: town, POD_NEARBY_STAGING_COHORT: town },
     { POD_COMMUNITY_SOCIAL_MODE: 'on' }, { POD_COMMUNITY_PUBLIC_MODE: 'on' }, { POD_COMMUNITY_WEB_PUSH_MODE: 'on' },
+  ]) assert.equal(communitySocialStagingOptions({ ...env, ...patch }).communitySocialRehearsal, 'privacy');
+  for (const patch of [
     { POD_COMMUNITY_AUDIENCE_KEY: env.POD_COMMUNITY_CURSOR_KEY }, { POD_COMMUNITY_CURSOR_KEY: 'invalid' },
+    { POD_COMMUNITY_AUDIENCE_KEY: env.POD_COMMUNITY_AUDIENCE_KEY + '=' },
+    { POD_COMMUNITY_SOCIAL_MODE: undefined, POD_COMMUNITY_CURSOR_KEY: 'x'.repeat(43) },
   ]) assert.deepEqual(communitySocialStagingOptions({ ...env, ...patch }), paused);
   const ready = communitySocialStagingOptions(env);
   assert.equal(ready.communitySocialRehearsal, 'on');
@@ -49,7 +55,7 @@ test('startup retains privacy by default and requires two matching fictional sco
   assert.equal(ready.communityPodCursorKey.length, 32);
 });
 
-test('separate staging adapters retain private data duties with competitions shut down', { timeout: 60000 }, async t => {
+async function stagingFixture(t) {
   const db = await startCompetitionRestFixture();
   t.after(() => db.close());
   function connect() {
@@ -64,12 +70,11 @@ test('separate staging adapters retain private data duties with competitions shu
   const podId = 'pod_fixture', planId = 'plan_' + 'c'.repeat(64);
   const cohort = { accounts: [{ providerSubject: 'author', accountId }, { providerSubject: 'other', accountId: other }],
     pods: [podId], plans: [{ podId, planId }], areas: ['fixture-salem'] };
-  async function open(active, eraser = true) {
+  async function open(active, eraser = true, env = active ? settings(cohort) : { APP_ENV: 'staging' }) {
     const adapter = connect(), personal = accountHistoryStoreForEnvironment(adapter, 'staging');
     const store = competitionStoreForEnvironment(connect(), 'staging');
     const registry = new PodGroupRegistry({ store, reportStore: personal });
     const setups = new TrackerSetupStore({ store: accountHistoryStoreForEnvironment(adapter, 'staging'), authorize: () => false });
-    const env = active ? settings(cohort) : { APP_ENV: 'staging' };
     const app = createRealtimeServer({
       appEnv: 'staging', accountHistory: new AccountHistory({ store: personal }), autoRecoverRooms: false,
       accountVerifier: { verify: async providerSubject => ({ providerSubject }) },
@@ -84,14 +89,19 @@ test('separate staging adapters retain private data duties with competitions shu
       app.server.closeAllConnections();
       await new Promise(resolve => app.server.close(resolve));
     });
-    return (path, body, method = body ? 'POST' : 'GET') =>
+    return (path, body, method = body ? 'POST' : 'GET', headers = {}) =>
       fetch('http://127.0.0.1:' + app.server.address().port + '/api/' + path, {
         method, signal: AbortSignal.timeout(15000),
-        headers: { authorization: 'Bearer author', 'x-account-target': accountId, 'content-type': 'application/json',
+        headers: { authorization: 'Bearer author', 'x-account-target': accountId, 'content-type': 'application/json', ...headers,
           ...(path === 'account/export' ? { accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION } : {}) },
         body: body && JSON.stringify(body),
       });
   }
+  return { db, history, accountId, other, deckId, connect, open, cohort };
+}
+
+test('separate staging adapters retain private data duties with competitions shut down', { timeout: 60000 }, async t => {
+  const { db, history, accountId, other, deckId, open } = await stagingFixture(t);
   const active = await open(true);
   for (const [op, data] of [
     ['publish', { createRequestId: 'private_test', audience: 'only-me', text: 'Retained note' }],
@@ -192,4 +202,62 @@ test('executable retains export and erasure after removing every staging feature
     { capability: 404, exported: 200, text: 'Restart test', deleted: 204 });
   assert.doesNotMatch(JSON.stringify(db.read('/staging.json')), /Restart test/);
   assert.equal(await history.isAccountAvailable(peer), true);
+});
+
+test('Social-only pause keeps Pod receipts and feed cursors valid on another staging worker', { timeout: 60000 }, async t => {
+  const { db, history, accountId, other, connect, open, cohort } = await stagingFixture(t);
+  const domain = new Competitions({ store: competitionStoreForEnvironment(connect(), 'staging'), podOwnershipEnabled: true });
+  const { id: podId } = await domain.createPod(other, { name: 'Fictional group', displayName: 'Host' });
+  const invite = await domain.invite(other, 'pod', podId);
+  await domain.joinPod(accountId, invite.token, { displayName: 'Viewer' });
+  const env = settings({ ...cohort, pods: [podId], plans: [{ podId, planId: cohort.plans[0].planId }] });
+  const active = await open(true, true, env), base = 'competitions/pods/' + podId + '/';
+  const post = { createRequestId: 'retained_post', audience: 'only-me', text: 'Private sample' };
+  assert.equal((await active('community/social/publish', post)).status, 200);
+  for (let i = 0; i < 7; i++) {
+    const created = await active(base + 'conversation/entries', { targetAccountId: other, kind: 'message',
+      createRequestId: 'paused_message_' + i, content: { text: 'Message ' + i } }, 'POST',
+      { authorization: 'Bearer other', 'x-account-target': other });
+    assert.equal(created.status, 201);
+  }
+  const headers = { 'x-pod-audience': '1' };
+  const initial = await active(base + 'discussions/open', { limit: 1 }, 'POST', headers);
+  assert.equal(initial.status, 200);
+  const receipt = initial.headers.get('x-pod-audience');
+  assert.ok(receipt);
+  const page = { targetAccountId: accountId, podId, limit: 6 };
+  const first = await active('community/feed', page);
+  assert.equal(first.status, 200);
+  const { data: { nextCursor } } = await first.json();
+  assert.ok(nextCursor);
+
+  const pausedEnv = { ...env };
+  delete pausedEnv.POD_COMMUNITY_SOCIAL_MODE;
+  const paused = await open(true, true, pausedEnv);
+  assert.equal((await paused('community/social/capability')).status, 404);
+  assert.equal((await paused('community/social/publish', post)).status, 404);
+  const live = await paused(base + 'discussions/events', { targetAccountId: accountId, audience: [receipt] },
+    'POST', { ...headers, accept: 'text/event-stream' });
+  assert.equal(live.status, 200);
+  const reader = live.body.pipeThrough(new TextDecoderStream()).getReader();
+  try {
+    let frame = '';
+    while (!frame.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      assert.equal(done, false);
+      frame += value;
+    }
+    assert.deepEqual(JSON.parse(frame.split('\n\n')[0].slice(6)), { type: 'ready' });
+  } finally { await reader.cancel(); }
+  const second = await paused('community/feed', { ...page, cursor: nextCursor });
+  assert.equal(second.status, 200);
+  assert.deepEqual((await second.json()).data.entries.map(row => row.entry.content.text), ['Message 0']);
+  const exported = await paused('account/export');
+  assert.equal(exported.status, 200);
+  assert.equal(captureAccountExportManifest(await exported.json(), accountId).export.preferences.personalPosts[0].text, post.text);
+  const removed = await paused('account', { targetAccountId: accountId, deletionId: '32345678-1234-1234-1234-123456789abc' }, 'DELETE');
+  assert.equal(removed.status, 204);
+  assert.equal(await history.isAccountAvailable(other), true);
+  assert.ok(db.calls.every(call => call.path.startsWith('/staging/')));
+  assert.doesNotMatch(JSON.stringify(db.read('/staging.json')), /Private sample/);
 });

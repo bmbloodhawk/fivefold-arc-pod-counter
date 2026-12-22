@@ -23,7 +23,7 @@ Start with a Friends post from a phone. Verify absence before acceptance, presen
 
 ## Pause and recovery
 
-Remove the social activation switch across all workers under the approved rollback plan. Preserve the current privacy-capable code, account services and storage. Confirm that capability closes, existing unavailable decisions still restrict discovery when Nearby is enabled, and personal data remains exportable and erasable. A pause does not remove prior posts, change the Nearby roster, erase devices or retract copies. Returning to an older binary can strand retained data or make pending messages unreadable. Verify compatibility before any binary rollback. Do not delete accounts or records as part of rollback.
+Remove the social activation switch across all workers under the approved rollback plan. Preserve the current privacy-capable code, account services, storage and both Pod keys. Confirm a Pod reconnect and the next page of Pod history work on a second worker with a receipt and cursor issued before the pause. Removing or rotating either key can interrupt existing sessions. A valid key pair alone cannot enable Social. Confirm that capability closes, existing unavailable decisions still restrict discovery when Nearby is enabled, and personal data remains exportable and erasable. A pause does not remove prior posts, change the Nearby roster, erase devices or retract copies. Returning to an older binary can strand retained data or make pending messages unreadable. Verify compatibility before any binary rollback. Do not delete accounts or records as part of rollback.
 
 ## Reproduce locally
 
