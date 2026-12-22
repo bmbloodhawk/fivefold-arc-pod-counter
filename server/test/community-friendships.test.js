@@ -59,8 +59,9 @@ test('direct contact and mutual interest are not friendship, and only the recipi
   await f.act('bob', 'accept');
   assert.equal(await f.friends.friendAlias(f.ids.bob, f.ids.alice), 'alice');
   await f.choose('alice', false);
-  assert.equal(await f.friends.friendAlias(f.ids.bob, f.ids.alice), 'Nearby player');
+  assert.equal(await f.friends.friendAlias(f.ids.bob, f.ids.alice), 'Player ' + incoming.friendId.slice(0, 8));
   assert.equal((await f.list('bob'))[0].status, 'friends');
+  assert.equal((await f.list('alice'))[0].displayName, 'Player ' + outgoing.friendId.slice(0, 8));
   await f.act('alice', 'unfriend');
   assert.equal(await f.friends.accepted(f.ids.bob, f.ids.alice), false);
 });
@@ -257,7 +258,7 @@ test('feed index cannot authorize pending, ended, blocked or one-sided pairs and
   assert.equal(changed(pending), false);
   await f.choose('bob', false);
   assert.equal(changed(streams), true);
-  assert.equal(await open()(bob), 'Nearby player');
+  assert.equal(await open()(bob), 'Player ' + f.friends.friendId(alice, bob).slice(0, 8));
   await f.act('bob', 'unfriend');
   assert.equal(changed(pending), true);
   assert.equal(changed(streams), true);

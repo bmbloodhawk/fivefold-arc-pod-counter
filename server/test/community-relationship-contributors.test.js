@@ -95,8 +95,9 @@ test('scoped reads reauthorize names, friendship, unfollow and both block direct
     (await f.read('following', options)).following[0].author];
   assert.deepEqual(await names(), ['peer1', 'peer1']);
   await unmatch();
-  assert.deepEqual(await names(), ['Nearby player', 'Nearby player']);
   const ref = friendId(f.viewer, peer);
+  const label = 'Player ' + ref.slice(0, 8);
+  assert.deepEqual(await names(), [label, label]);
   await f.friends.change('viewer', f.viewer, { action: 'unfriend', friendId: ref, revision: 1, requestId: 'stop_friendship' });
   assert.deepEqual(await f.read('list', options), { friendships: [] });
   assert.equal((await f.read('following', options)).following[0].author, 'Player ' + ref.slice(0, 8));

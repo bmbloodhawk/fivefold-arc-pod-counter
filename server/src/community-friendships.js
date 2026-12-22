@@ -57,7 +57,8 @@ export function createCommunityFriendships(discovery) {
   // permanent access to a player's old Nearby name.
   async function alias(viewer, peer, track, watchAccess) {
     const match = await discovery.currentFriendMatch(viewer, peer, undefined, track, watchAccess);
-    return match?.other.displayName ?? 'Nearby player';
+    // Use the same viewer-specific label as discussion replies and public posts.
+    return match?.other.displayName ?? 'Player ' + friendId(viewer, peer).slice(0, 8);
   }
   async function accepted(viewer, peer, track, watchAccess) {
     if (!track) return guarded(bind => accepted(viewer, peer, bind, watchAccess));
