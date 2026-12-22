@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { accountDeckRoute } from '../src/account-decks-http.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { communitySocialRoute, createCommunitySocial, socialAccountData } from '../src/community-social-http.js';
 import { watchPendingRead } from '../src/pending-read.js';
@@ -64,7 +65,7 @@ test('canonical list changes increment once, lost acknowledgements replay, stale
   assert.equal((await f.save(1)).revision, 1);
   const replacement = 'Commander\n1 Talrand\nDeck\n1 Ancient Tomb';
   assert.equal((await f.save(1, replacement)).revision, 2);
-  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 2, minimum: 4 }] });
+  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 2, hasList: true, minimum: 4 }] });
   await assert.rejects(f.save(1), conflict);
   await assert.rejects(f.clear(1), conflict);
   assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
@@ -72,7 +73,7 @@ test('canonical list changes increment once, lost acknowledgements replay, stale
   assert.equal((await f.clear(2)).revision, 3);
   await assert.rejects(f.save(2), conflict);
   assert.deepEqual(await f.read(), { deckId, revision: 3, text: null });
-  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 3, minimum: 0 }] });
+  assert.deepEqual(await f.versions(), { versions: [{ deckId, revision: 3, hasList: false, minimum: 0 }] });
   assert.ok(!JSON.stringify([...f.store.values]).includes('Ancient Tomb'));
   assert.equal((await f.offline.export(f.ids.alice)).personalDeckLists, undefined);
 });
@@ -115,7 +116,7 @@ test('only set-deck-list receives a larger body limit; versions contain no sourc
   const saved = await route('set-deck-list', { ...input, revision: 0, action: 'save', text });
   assert.deepEqual(saved.data.data, { ...input, revision: 1 });
   const versions = await route('deck-versions', {}, () => {});
-  assert.deepEqual(versions.data.data, { versions: [{ ...input, revision: 1, minimum: 0 }] });
+  assert.deepEqual(versions.data.data, { versions: [{ ...input, revision: 1, hasList: true, minimum: 0 }] });
   const guards = [];
   const current = await route('deck-list', input, (store, keys) => guards.push(watchPendingRead(store, keys)));
   assert.equal(current.data.data.text, text);
@@ -146,4 +147,61 @@ test('deck-list capacity, current ownership and archive status are checked separ
   await f.offline.deckLists.erase(f.ids.alice);
   assert.equal(await f.offline.deckLists.pending(f.ids.alice), false);
   assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
+});
+
+function metadata(f, body, deckId = f.deckId) {
+  const url = new URL('http://local/api/account/decks/' + deckId);
+  return accountDeckRoute({ req: { method: body ? 'PATCH' : 'DELETE' }, url, parts: url.pathname.slice(1).split('/'),
+    readBody: async () => body, account: async () => f.ids.alice, accountHistory: f.history, deckLists: f.offline.deckLists });
+}
+
+test('archive and restore retire grants without losing list text or changing unrelated lists, unlike ordinary metadata edits', async () => {
+  const f = await setup(), second = await f.create('alice');
+  await f.save(0);
+  await f.save(0, '1 Plains', second);
+  await metadata(f, { favorite: true });
+  await metadata(f, { name: 'Renamed' });
+  assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 1, text: simple });
+  const editor = [], versions = [];
+  await f.read((store, keys) => editor.push(watchPendingRead(store, keys)));
+  await f.call('alice', 'deck-versions', {}, (store, keys) => versions.push(watchPendingRead(store, keys)));
+  await metadata(f, { archived: true });
+  assert.ok(editor.map(finish => finish()).some(Boolean));
+  assert.ok(versions.map(finish => finish()).some(Boolean));
+  await assert.rejects(f.read(), conflict);
+  assert.deepEqual((await f.versions()).versions, [{ deckId: second, revision: 1, hasList: true, minimum: 0 }]);
+  await metadata(f, { archived: false });
+  assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 3, text: simple });
+  await assert.rejects(f.clear(1), conflict);
+  await metadata(f);
+  await metadata(f);
+  assert.deepEqual(await f.offline.deckLists.export(f.ids.alice), [{ deckId: second, revision: 1, text: '1 Plains' }]);
+});
+
+test('the archive guard spans metadata failure and advances consent before the archive write begins', async () => {
+  const f = await setup();
+  await f.save(0);
+  f.history.updateDeck = async () => {
+    const [, raw] = [...f.store.values].find(([key]) => key.includes('private-deck-lists-v1/'));
+    assert.equal(raw.lists[f.deckId].revision, 2);
+    await assert.rejects(f.read(), conflict);
+    await assert.rejects(f.versions(), conflict);
+    await assert.rejects(f.save(2, '1 Forest'), conflict);
+    throw new Error('Archive interrupted');
+  };
+  await assert.rejects(metadata(f, { archived: true }), /Archive interrupted/);
+  assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 2, text: simple });
+  assert.deepEqual((await f.versions()).versions, [{ deckId: f.deckId, revision: 2, hasList: true, minimum: 0 }]);
+});
+
+test('metadata changes never create list rows for decks with missing or cleared text', async () => {
+  const f = await setup();
+  await metadata(f, { archived: true });
+  await metadata(f, { archived: false });
+  assert.equal(await f.offline.deckLists.pending(f.ids.alice), false);
+  await f.save(0);
+  await f.clear(1);
+  await metadata(f, { archived: true });
+  await metadata(f, { archived: false });
+  assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 2, text: null });
 });

@@ -79,17 +79,32 @@ export class CommunityPrivateDeckLists {
     } finally { if (finish()) throw conflict(); }
   }
 
-  // The deck DELETE route also invokes this on an already removed deck so
-  // an interrupted cleanup can retry. Advance an existing reservation even
-  // when it has no list yet, fencing a delayed first write to that deck.
-  async withMetadataChange(account, deckId, change) {
+  async withMetadataChange(account, deckId, change, { retireShares = true } = {}) {
+    if (!deckNoteId(deckId)) return change(); // The metadata route validates its own IDs.
     const location = path(account);
     const stopVersions = beginReadInvalidation(this.store, location);
     const stopEditor = beginReadInvalidation(this.store, location + '/delete/' + deckId);
-    try { return await change(); }
+    try {
+      if (!retireShares) return await change();
+      // Retire existing grants before archive, restore or deletion. Even if the metadata
+      // write fails or an archive is undone, the old revision must stay dead.
+      let expected;
+      const saved = await updateWithInvalidation(this.store, location, () => [location + '/' + deckId], raw => {
+        expected = raw;
+        if (!raw || isDeepStrictEqual(raw, closed)) return raw;
+        const row = decode(raw, account), list = row.lists?.[deckId];
+        if (!list?.text) return raw;
+        expected = record(account, row, { ...row.lists, [deckId]: { ...list, revision: list.revision + 1 } });
+        return expected;
+      });
+      if (expected === undefined || !isDeepStrictEqual(saved, expected)) throw failure();
+      return await change();
+    }
     finally { stopEditor(); stopVersions(); }
   }
 
+  // A repeated DELETE finishes interrupted cleanup. Advance an existing
+  // reservation even without text to fence a delayed first write.
   async remove(account, deckId) {
     if (!deckNoteId(deckId)) throw invalid();
     const location = path(account), finish = beginReadInvalidation(this.store, location + '/delete/' + deckId);
@@ -116,11 +131,12 @@ export class CommunityPrivateDeckLists {
         if (!this.discovery.allowsPair(subject, account)) throw conflict();
         const location = path(account), key = location + '/' + deckId;
         const keys = [account, location + '/delete/' + deckId, ...(watchAccess ? [key] : [])];
-        finish = watchPendingRead(this.store, keys);
+        let invalidated = false;
+        finish = watchPendingRead(this.store, keys, () => { invalidated = true; });
         watchAccess?.(this.store, keys);
         const check = async () => {
           const evidence = await ownedDeck(this.store, account, deckId);
-          if (!evidence || evidence.archived) throw conflict();
+          if (invalidated || !evidence || evidence.archived) throw conflict();
         };
         await check();
         const result = await operation(account, location, key, async () => {
@@ -131,6 +147,19 @@ export class CommunityPrivateDeckLists {
         return result;
       });
     } finally { if (finish?.()) throw conflict(); }
+  }
+
+  // Trusted only: the share service verifies the current match, grant and
+  // exact immutable list revision. Never expose the owner or deck metadata.
+  async shareSource(account, deckId, revision, track, watchAccess) {
+    const location = path(account), keys = [account, location + '/delete/' + deckId, location + '/' + deckId];
+    track(watchPendingRead(this.store, keys));
+    const row = decode(await this.store.read(location), account)?.lists?.[deckId];
+    if (!row?.text || row.revision !== revision) return null;
+    const deck = await ownedDeck(this.store, account, deckId);
+    if (!deck || deck.archived) return null;
+    watchAccess?.(this.store, keys);
+    return row.text;
   }
 
   async ['deck-versions'](subject, target, input, watchAccess) {
@@ -150,7 +179,7 @@ export class CommunityPrivateDeckLists {
           if (!active.has(deckId)) continue;
           // Keep the revision after clearing so an earlier estimate cannot revive.
           const minimum = list.text ? inspectDeckList(list.text, {}).signals?.minimum ?? 0 : 0;
-          versions.push({ deckId, revision: list.revision, minimum });
+          versions.push({ deckId, revision: list.revision, hasList: !!list.text, minimum });
         }
         return { versions };
       });

@@ -1,11 +1,11 @@
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=1';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=2';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
-import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=1';
+import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=2';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=3';
 import { clearDeckSelection } from './deck-selection.mjs?v=3';
 import { mountDeckTable } from './deck-table-view.mjs?v=2';
-import { mountDeckMatch } from './deck-match.mjs?v=3';
+import { mountDeckMatch } from './deck-match.mjs?v=4';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
@@ -27,9 +27,9 @@ import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30'
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=19';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=8';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=9';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=5';
-import { mountNearbyView } from './nearby-view.mjs?v=37';
+import { mountNearbyView } from './nearby-view.mjs?v=38';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -172,6 +172,7 @@ const competitionHub = createCompetitionHub({
   openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
     handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
   openPersonalMessages: options => mountPersonalMessages({ ...options,
+    loadDecks: matchingDeckReader(currentPersonalAccess()),
     handle: createPersonalMessagesRequest(privateChallengeOptions).open() }),
   openPersonalModeration: options => mountPersonalModeration({ ...options,
     handle: createCommunityPersonalModerationRequest(privateChallengeOptions).open() }),
@@ -1587,6 +1588,7 @@ function matchingDeckReader(lease, includeVersions = true) {
     return { accountId: lease.targetAccountId, isCurrent: () => !watch?.signal.aborted && isPersonalLeaseCurrent(lease),
       decks: decks.map(({ deckId, name, commanderName, archived, updatedAt }) => ({
         deckId, name, commanderName, archived, updatedAt,
+        hasList: lists.get(deckId)?.hasList === true,
         listRevision: lists.get(deckId)?.revision ?? 0, minimum: lists.get(deckId)?.minimum ?? 0,
       })) };
   };

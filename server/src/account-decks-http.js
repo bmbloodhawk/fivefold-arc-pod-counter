@@ -13,7 +13,8 @@ export async function accountDeckRoute({ req, url, parts, readBody, account, acc
     const accountId = await account(req);
     const body = await readBody();
     const update = () => accountHistory.updateDeck(accountId, parts[3], body);
-    const deck = deckLists ? await deckLists.withMetadataChange(accountId, parts[3], update) : await update();
+    const deck = deckLists ? await deckLists.withMetadataChange(accountId, parts[3], update,
+      { retireShares: typeof body?.archived === 'boolean' }) : await update();
     return { status: 200, data: { deck } };
   }
   if (req.method === 'DELETE' && parts[0] === 'api' && parts[1] === 'account' && parts[2] === 'decks' && parts[3]) {

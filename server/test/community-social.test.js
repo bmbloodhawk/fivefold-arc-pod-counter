@@ -524,7 +524,7 @@ test('only the owner can load a private list and removing the My Decks entry ret
   const read = await app.snapshot('alice', 'deck-list', { deckId });
   assert.equal(read.text, text);
   const versions = await app.snapshot('alice', 'deck-versions');
-  assert.deepEqual(versions.versions, [{ deckId, revision: 1, minimum: 4 }]);
+  assert.deepEqual(versions.versions, [{ deckId, revision: 1, hasList: true, minimum: 4 }]);
   const other = await app.snapshot('bob', 'deck-versions');
   assert.deepEqual(other.versions, []);
   await other.cancel();

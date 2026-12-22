@@ -1,5 +1,5 @@
 import { mountDeckSelection } from './deck-selection.mjs?v=3';
-import { mountDeckMatch } from './deck-match.mjs?v=3';
+import { mountDeckMatch } from './deck-match.mjs?v=4';
 import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=3';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';

@@ -105,7 +105,7 @@ export function inspectDeckList(text, index) {
   if (typeof text !== 'string' || text.length > limit || /[\0\uFFFD]/.test(text)) {
     throw new Error('Use a plain text deck list up to 64 KB.');
   }
-  const names = new Set();
+  const names = new Set(), commandZone = new Set();
   let matched = 0, lands = 0, mana = 0;
   let inCommandZone = false, commanders = 0, ambiguous = false;
   const roles = roleRules.map(() => new Set());
@@ -129,7 +129,7 @@ export function inspectDeckList(text, index) {
     count += quantity;
     const id = key(name);
     const front = id.split(' // ')[0];
-    if (inCommandZone) commanders += quantity;
+    if (inCommandZone) { commanders += quantity; commandZone.add(front); }
     // The index has no copy-limit exceptions. Withhold odds on unusual
     // repeats rather than assume an accidental double paste was intentional.
     if ((quantity > 1 || names.has(front)) && !basics.test(front)) ambiguous = true;
@@ -153,14 +153,22 @@ export function inspectDeckList(text, index) {
       if (group.size) hits.push([roleRules[i][0], [...group]]);
     });
   }
-  for (const pair of pairs) {
-    if (pair.every(card => names.has(key(card)))) hits.push(['Possible combo to discuss', pair]);
-  }
+  const foundPairs = pairs.filter(pair => pair.every(card => names.has(key(card))));
+  for (const pair of foundPairs) hits.push(['Possible combo to discuss', pair]);
   if (!index) return { count, skipped, hits };
   const average = matched > lands ? (mana / (matched - lands)).toFixed(2) : null;
   const opening = count === 100 && matched === count && !skipped && !ambiguous && [1, 2].includes(commanders)
     ? openingHand(count - commanders, lands) : null;
-  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening };
+  // Each required singleton occupies a distinct position in a shuffled library.
+  // Overlapping pairs are correlated. Keep each line separate.
+  const pairDraws = opening ? foundPairs.map(pair => {
+    const needed = pair.filter(card => !commandZone.has(key(card))).length;
+    const chances = [3, 6, 9].map(turn => ({
+      turn, probability: combinations(7 + turn, needed) / combinations(opening.library, needed),
+    }));
+    return { pair, needed, chances };
+  }) : [];
+  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws };
 }
 
 export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {} }) {

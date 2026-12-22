@@ -103,8 +103,8 @@ export function createCommunitySocialRequest(options) {
     }
     return { ...handle,
       deckVersions: watch => snapshot('deck-versions', watch, 'versions', 'deckId', 128,
-        row => exact(row, ['deckId', 'revision', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
-          && positive(row.revision) && [0, 3, 4, 5].includes(row.minimum)),
+        row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
+          && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row) && (index < 32 || row.saved === true)),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),

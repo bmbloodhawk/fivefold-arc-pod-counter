@@ -263,10 +263,10 @@ test('a full block list is a definitive refusal with the correct settings path',
 
 test('list version checks return no names, list contents, or ratings beyond a bracket warning', async t => {
   const { handle, replies, watch } = fixture(t);
-  const data = { versions: [{ deckId: 'deck_A', revision: 1, minimum: 4 }] };
+  const data = { versions: [{ deckId: 'deck_A', revision: 1, hasList: true, minimum: 4 }] };
   replies['deck-versions'] = data;
   assert.deepEqual(await handle.deckVersions(watch), data);
-  for (const extra of [{ text: 'Private' }, { minimum: 10 }, { power: 91 }, { name: 'Mine' }, { revision: -1 }]) {
+  for (const extra of [{ text: 'Private' }, { minimum: 10 }, { hasList: false }, { hasList: 1 }, { power: 91 }, { name: 'Mine' }, { revision: -1 }]) {
     replies['deck-versions'] = { versions: [{ ...data.versions[0], ...extra }] };
     await assert.rejects(handle.deckVersions(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
   }

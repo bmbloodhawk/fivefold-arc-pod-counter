@@ -26,7 +26,7 @@ function fixture(t) {
       if (!result) throw new Error('Lost acknowledgement');
       if (result instanceof Response) return result;
       const payload = { targetAccountId: lease.targetAccountId, data: result };
-      if (['inbox', 'messages'].includes(operation) && !replies.plain) {
+      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list'].includes(operation) && !replies.plain) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(controller) {
           streams.push(controller);
@@ -82,7 +82,7 @@ test('mutations reject unauthorized fields, replay only the frozen request and s
   await assert.rejects(handle.send(send), { code: 'COMMUNITY_SOCIAL_STALE' });
 });
 
-async function screen(t, source) {
+async function screen(t, source, loadDecks) {
   const f = fixture(t);
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_id' } }, createElement(tag) {
     const listeners = {};
@@ -101,7 +101,7 @@ async function screen(t, source) {
     };
   } };
   const root = doc.createElement('div'), state = { back: 0, retired: 0 };
-  const view = mountPersonalMessages({ root, handle: f.handle, source, onBack: () => state.back++, onUnavailable: () => state.retired++ });
+  const view = mountPersonalMessages({ root, handle: f.handle, source, loadDecks, onBack: () => state.back++, onUnavailable: () => state.retired++ });
   await view.ready;
   t.after(view.close);
   const type = text => { const field = root.find('textarea'); field.value = text; field.fire('input'); };
@@ -235,5 +235,119 @@ test('persistent revocation conflicts stop after two attempts and closing cancel
     assert.equal(calls.length, close ? 1 : 3);
     assert.doesNotMatch(root.text(), /Kim|Friday/);
     if (!close) assert.ok(root.button('Refresh messages'));
+  }
+});
+
+const shareToken = 'f'.repeat(64), shareId = 'e'.repeat(64), deckId = 'deck_test', revision = 3;
+const ownerList = { deckId, revision, text: '1 Sol Ring' };
+const share = { friendId, canShare: true, shareToken, outgoing: null, incoming: null };
+const grant = { action: 'share', friendId, shareToken, deckId, revision, requestId: 'request_id' };
+const library = async ({ signal }) => ({ isCurrent: () => !signal.aborted, decks: [
+  { deckId, listRevision: revision, minimum: 0, hasList: true, name: 'Tokens' },
+  { deckId: 'deck_old', listRevision: revision, minimum: 1, hasList: true, name: 'Old', archived: true },
+  { deckId: 'deck_cleared', listRevision: revision, minimum: 0, hasList: false, name: 'Cleared' },
+] });
+async function click(root, label) {
+  root.button(label).fire();
+  await settle();
+}
+
+test('deck snapshots require exact peer, current match, canonical text and a single permission per peer', async t => {
+  const { handle, watch, replies } = fixture(t);
+  for (const patch of [{ friendId: shareId }, { canShare: false, shareToken: null, incoming: { shareId, text: ownerList.text } },
+    { incoming: { shareId, text: 'URL' } }, { outgoing: { deckId, revision, shareId, text: ownerList.text } }]) {
+    replies['deck-shares'] = { ...share, ...patch };
+    await assert.rejects(handle.deckShares(friendId, watch));
+  }
+  const row = { friendId, deckId, revision, shareId };
+  replies['shared-decks'] = { shares: [row, row] };
+  await assert.rejects(handle.sharedDecks(watch));
+  for (const patch of [{ deckId: 'deck_other' }, { text: null }, { text: '1  Unknown' }]) {
+    replies['deck-list'] = { ...ownerList, ...patch };
+    await assert.rejects(handle.deckPreview(deckId, watch));
+  }
+  for (const patch of [{ text: ownerList.text }, { revision: 0 }, { shareToken: null }, { action: 'revoke' }]) {
+    assert.throws(() => handle.shareDeck({ ...grant, ...patch }));
+  }
+});
+
+test('deck sharing requires exact preview and confirmation, preserves draft and retries only the original permission', async t => {
+  const { root, calls, replies, type } = await screen(t, match, library);
+  replies['deck-shares'] = share;
+  replies['deck-list'] = ownerList;
+  type('unsent');
+  for (const cancel of [true, false]) {
+    await click(root, 'Deck lists');
+    await click(root, 'Choose a deck list');
+    assert.doesNotMatch(root.text(), /Old|Cleared/);
+    await click(root, 'Preview Tokens');
+    assert.match(root.text(), /1 Sol Ring/);
+    assert.match(root.text(), /Kim/);
+    assert.ok(!calls.some(c => c.operation === 'share-deck'));
+    if (cancel) await click(root, 'Cancel');
+  }
+  await click(root, 'Confirm share');
+  assert.doesNotMatch(root.text(), /1 Sol Ring/);
+  replies['share-deck'] = { saved: true };
+  await click(root, 'Retry same action');
+  assert.deepEqual(calls.filter(c => c.operation === 'share-deck').map(c => c.body), [grant, grant]);
+  assert.ok(!calls.some(c => c.operation === 'send'));
+  assert.equal(root.find('textarea').value, 'unsent');
+});
+
+test('shared list and private preview retire immediately, stale confirmation cannot submit', async t => {
+  const { root, calls, replies, streams } = await screen(t, match, library);
+  replies['deck-shares'] = { ...share, incoming: { shareId, text: '3 Island' } };
+  replies['deck-list'] = ownerList;
+  await click(root, 'Deck lists');
+  assert.match(root.text(), /3 Island/);
+  streams.at(-1).close();
+  await settle();
+  assert.doesNotMatch(root.text(), /3 Island/);
+  await click(root, 'Refresh messages');
+  await click(root, 'Deck lists');
+  await click(root, 'Choose a deck list');
+  await click(root, 'Preview Tokens');
+  const stale = root.button('Confirm share');
+  streams.at(-1).close();
+  await settle();
+  stale.fire();
+  assert.doesNotMatch(root.text(), /1 Sol Ring/);
+  assert.ok(!calls.some(c => c.operation === 'share-deck'));
+});
+
+test('previous deck permissions are revocable after unmatch or from the inbox without a conversation', async t => {
+  const outgoing = { deckId, revision, shareId };
+  for (const source of [match, undefined]) {
+    const { root, replies, calls } = await screen(t, source, library);
+    replies['deck-shares'] = { ...share, canShare: false, shareToken: null, outgoing };
+    replies['shared-decks'] = { shares: [{ friendId, ...outgoing }] };
+    replies['share-deck'] = { saved: true };
+    await click(root, source ? 'Deck lists' : 'Manage shared decks');
+    assert.match(root.text(), /Previous permission/);
+    assert.ok(!root.button('Choose a deck list'));
+    await click(root, 'Revoke access');
+    assert.deepEqual(calls.find(c => c.operation === 'share-deck').body, { action: 'revoke', friendId, shareId });
+  }
+});
+
+test('deck picker and preview fall back to commander or Deck and Back to messages keeps the draft', async t => {
+  for (const [commanderName, name] of [['Krenko', 'Krenko'], [undefined, 'Deck']]) {
+    const loader = async watch => {
+      const result = await library(watch);
+      Object.assign(result.decks[0], { name: undefined, commanderName });
+      return result;
+    };
+    const { root, replies, type } = await screen(t, match, loader);
+    replies['deck-shares'] = share;
+    replies['deck-list'] = ownerList;
+    type('Still composing');
+    await click(root, 'Deck lists');
+    await click(root, 'Choose a deck list');
+    await click(root, 'Preview ' + name);
+    assert.ok(root.text().includes(name + ' · Version 3'));
+    await click(root, 'Back to messages');
+    assert.equal(root.find('textarea').value, 'Still composing');
+    assert.doesNotMatch(root.text(), /1 Sol Ring/);
   }
 });

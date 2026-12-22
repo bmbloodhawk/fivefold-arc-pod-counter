@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=3';
+import { inspectDeckList } from './deck-match.mjs?v=4';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -225,6 +225,19 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         result.append(node('p', 'Opening seven · ' + (100 * odds).toFixed(1) +
           '% chance of 2–4 front-face lands before mulligans. Assumes a random shuffle.'));
       }
+    }
+    if (report.pairDraws?.length) {
+      const odds = node('details');
+      odds.append(node('summary', 'How often could I draw the combo pieces?'),
+        node('p', 'Assumes seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
+      for (const { pair, needed, chances } of report.pairDraws) {
+        odds.append(node('strong', pair.join(' + ')),
+          node('p', needed === 2 ? 'Draw both pieces' : needed === 1 ? 'Draw the other piece' : 'Both in the command zone'),
+          node('p', chances.map(({ turn, probability }) =>
+            'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / ')));
+      }
+      odds.append(node('small', 'Each pair is separate. These chances ignore mana, timing and opponents. They cannot predict a win.'));
+      result.append(odds);
     }
     if (hits.length) {
       const details = node('details');

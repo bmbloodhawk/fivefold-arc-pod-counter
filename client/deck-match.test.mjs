@@ -182,3 +182,18 @@ test('private library edits automatically refresh only the latest list and reset
   assert.equal(paste.value, '');
   assert.equal(result.children.length, 0);
 });
+
+test('pair draws separate command zone access from two library pieces and suppress incomplete estimates', () => {
+  const index = { leader: [2, 0], plains: [-1, 0], 'walking ballista': [0, 0], 'heliod, sun-crowned': [3, 0] };
+  const pair = '1 Heliod, Sun-Crowned\n1 Walking Ballista';
+  const check = text => inspectDeckList('Commander\n' + text, index).pairDraws;
+  const [both] = check('1 Leader\nDeck\n97 Plains\n' + pair);
+  assert.equal(both.needed, 2);
+  assert.deepEqual(both.chances, [3, 6, 9].map(turn => ({ turn, probability: (7 + turn) * (6 + turn) / (99 * 98) })));
+  const [one] = check('1 Heliod, Sun-Crowned\nDeck\n98 Plains\n1 Walking Ballista');
+  assert.equal(one.needed, 1);
+  assert.equal(one.chances[0].probability, 10 / 99);
+  assert.deepEqual(check('1 Leader\nDeck\n96 Plains\n' + pair), []);
+  assert.deepEqual(check('1 Leader\nDeck\n96 Plains\n1 Unknown\n' + pair), []);
+  assert.deepEqual(check('1 Leader\nDeck\n96 Plains\n1 Walking Ballista\n' + pair), []);
+});

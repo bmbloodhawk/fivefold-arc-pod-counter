@@ -1,3 +1,4 @@
+import { normalizePrivateDeckList } from './community-private-deck-values.mjs?v=1';
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=2';
@@ -46,6 +47,20 @@ function historyValid(data, expected) {
     && new Set(data.messages.map(row => row.messageId)).size === data.messages.length;
 }
 
+const deckKey = id => typeof id === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.test(id);
+const versioned = row => deckKey(row.deckId) && Number.isSafeInteger(row.revision) && row.revision > 0;
+function canonical(text) {
+  try { return normalizePrivateDeckList(text) === text; } catch { return false; }
+}
+function grants(data, friendId) {
+  return exact(data, ['friendId', 'canShare', 'shareToken', 'incoming', 'outgoing']) && data.friendId === friendId
+    && typeof data.canShare === 'boolean' && (data.canShare ? hex(data.shareToken) : data.shareToken === null)
+    && (data.outgoing === null || exact(data.outgoing, ['shareId', 'deckId', 'revision'])
+      && versioned(data.outgoing) && hex(data.outgoing.shareId))
+    && (data.incoming === null || data.canShare && exact(data.incoming, ['shareId', 'text'])
+      && hex(data.incoming.shareId) && canonical(data.incoming.text));
+}
+
 export function createPersonalMessagesRequest(options) {
   const transport = createPublicCardRequest(options, {
     route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
@@ -69,6 +84,28 @@ export function createPersonalMessagesRequest(options) {
         const { friendId } = body;
         return snapshot('messages', body, watch, data => historyValid(data, friendId));
       },
+      sharedDecks: watch => snapshot('shared-decks', {}, watch, data => exact(data, ['shares'])
+        && Array.isArray(data.shares) && data.shares.length <= 49
+        && data.shares.every(row => exact(row, ['friendId', 'shareId', 'deckId', 'revision'])
+          && hex(row.friendId) && hex(row.shareId) && versioned(row))
+        && new Set(data.shares.map(row => row.friendId)).size === data.shares.length),
+      deckShares(friendId, watch) {
+        if (!hex(friendId)) throw failure('INPUT');
+        return snapshot('deck-shares', { friendId }, watch, data => grants(data, friendId));
+      },
+      deckPreview(deckId, watch) {
+        if (!deckKey(deckId)) throw failure('INPUT');
+        return snapshot('deck-list', { deckId }, watch, data => exact(data, ['deckId', 'revision', 'text'])
+          && data.deckId === deckId && versioned(data) && canonical(data.text));
+      },
+      shareDeck(body) {
+        if (!hex(body?.friendId) || !(body.action === 'revoke'
+          ? exact(body, ['action', 'friendId', 'shareId']) && hex(body.shareId)
+          : body.action === 'share' && exact(body, ['action', 'friendId', 'shareToken', 'deckId', 'revision', 'requestId'])
+            && hex(body.shareToken) && versioned(body) && typeof body.requestId === 'string'
+            && /^[A-Za-z0-9_-]{8,100}$/.test(body.requestId))) throw failure('INPUT');
+        return write('share-deck', body);
+      },
       send(body) {
         if (!exact(body, ['friendId', 'sendToken', 'requestId', 'text']) || !hex(body.friendId) || !hex(body.sendToken)
           || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.requestId)
@@ -87,7 +124,7 @@ export function createPersonalMessagesRequest(options) {
   } };
 }
 
-export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source }) {
+export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source, loadDecks }) {
   const doc = root.ownerDocument;
   const panel = node('section', '', 'community-social');
   const status = node('p', '', 'social-status'), body = node('div', '', 'community-social');
@@ -238,8 +275,9 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     }
     writing = false;
     pending = undefined;
-    draft = '';
     if (!current()) return unavailable();
+    if (operation === 'shareDeck') return load('Deck sharing updated.');
+    draft = '';
     await load(operation === 'send' ? 'Sent.' : operation === 'block' ? 'Player blocked.' : 'Message preference saved.');
   }
   function inbox({ conversations, receive, revision }) {
@@ -259,7 +297,9 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       if (root.contains(settings) && !update.disabled) void save('receive', { receive: select.value, revision });
     });
     settings.append(label, update);
-    body.append(settings, node('h4', 'Conversations'));
+    body.append(settings);
+    if (loadDecks) body.append(button('Manage shared decks', () => deckAccess()));
+    body.append(node('h4', 'Conversations'));
     if (!conversations.length) body.append(node('p', 'Start a conversation from Friends or a mutual match in Nearby.'));
     for (const { friendId, displayName, updatedAt } of conversations) {
       const open = button(displayName, () => { selected = { friendId }; void load(); });
@@ -268,11 +308,86 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     }
     body.append(button('Refresh messages', () => load(), 'text-action'));
   }
+  // Use the conversation's watch for every child read. Losing any one
+  // permission removes the list, its preview and all action buttons together.
+  async function deckAccess(peer) {
+    const controller = watch;
+    const active = () => controller === watch && current();
+    const retire = () => {
+      if (watch === controller) disconnected('Deck access changed. Refresh to check again.');
+    };
+    const options = { signal: controller.signal, retire };
+    confirmation = () => load();
+    const heading = peer ? 'Deck lists with ' + peer.displayName : 'Manage shared decks';
+    function show(...items) {
+      body.replaceChildren(actions(node('strong', heading), button('Back to messages', () => load(), 'text-action')), ...items);
+    }
+    function list(text) {
+      const article = node('article', '', 'social-post');
+      article.append(node('p', text, 'pod-group-text'));
+      return article;
+    }
+    function revoke(friendId, { shareId, revision }, name) {
+      return actions(node('span', name + ' · Version ' + revision),
+        button('Revoke access', () => save('shareDeck', { action: 'revoke', friendId, shareId })));
+    }
+    async function preview({ deckId, listRevision, name }, shareToken, library) {
+      show(node('p', 'Checking saved list…'));
+      try {
+        const { revision, text } = await handle.deckPreview(deckId, options);
+        if (!active()) return;
+        if (revision !== listRevision || !library.isCurrent()) return retire();
+        show(node('h4', name + ' · Version ' + revision), node('p', 'Only the card list below will be shared.'), list(text),
+          node('p', 'Share this version with ' + peer.displayName + '? Editing the list or ending the match stops access. They may keep a copy.'),
+          actions(button('Cancel', () => load()), button('Confirm share', () => {
+            if (!library.isCurrent()) return retire();
+            void save('shareDeck', { action: 'share', friendId: peer.friendId, shareToken, deckId, revision,
+              requestId: doc.defaultView.crypto.randomUUID() });
+          }, 'primary-action')));
+      } catch { retire(); }
+    }
+    async function choose(token) {
+      show(node('p', 'Checking My Decks…'));
+      try {
+        const library = await loadDecks(options);
+        if (!active()) return;
+        if (!library.isCurrent()) return retire();
+        const saved = library.decks.filter(row => !row.archived && row.hasList === true && row.listRevision > 0 && deckKey(row.deckId))
+          .map(row => ({ ...row, name: row.name?.trim() || row.commanderName?.trim() || 'Deck' }));
+        show(node('p', saved.length ? 'Choose a list to preview before sharing.' : 'Save a private deck list first.'),
+          ...saved.map(row => button('Preview ' + row.name, () => preview(row, token, library))));
+      } catch { retire(); }
+    }
+    status.textContent = '';
+    show(node('p', 'Checking deck access…'));
+    try {
+      if (!peer) {
+        const { shares } = await handle.sharedDecks(options);
+        if (!active()) return;
+        show(node('p', shares.length ? 'Previous permissions may remain after access ends. Revoking cannot remove copies.' : 'No shared decks.'),
+          ...shares.map(row => revoke(row.friendId, row, 'Player ' + row.friendId.slice(0, 8))));
+        return;
+      }
+      const { canShare, shareToken, outgoing, incoming } = await handle.deckShares(peer.friendId, options);
+      if (!active()) return;
+      show();
+      if (!canShare) body.append(node('p', 'Full deck lists require a current mutual match.'));
+      if (outgoing) body.append(node('p', 'Previous permission may no longer give access. Revoke before sharing a new version. Players may keep copies.'),
+        revoke(peer.friendId, outgoing, 'Your list'));
+      else if (canShare) body.append(button('Choose a deck list', () => choose(shareToken)));
+      if (incoming) {
+        const details = node('details');
+        details.append(node('summary', 'View list from ' + peer.displayName), list(incoming.text));
+        body.append(details);
+      }
+    } catch { retire(); }
+  }
   function conversation({ friendId, displayName, canSend, sendToken, messages: rows }) {
     const header = node('div', '', 'social-actions');
     function controls() {
       confirmation = undefined;
       header.replaceChildren(node('strong', displayName), button('Refresh messages', () => load(), 'text-action'));
+      if (loadDecks) header.append(button('Deck lists', () => deckAccess({ friendId, displayName })));
       if (sendToken) header.append(button('Block player', () => {
         confirmation = controls;
         const cancel = button('Cancel', controls);
