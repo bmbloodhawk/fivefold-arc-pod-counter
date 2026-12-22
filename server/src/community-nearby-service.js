@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { digest } from './competition-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { NearbyProfiles, decodeNearbyProfile, nearbyProfilePath, watchChoice } from './community-nearby-profiles.js';
@@ -26,6 +27,11 @@ function fixtureManifest(value) {
   return { subjects, accounts, areas };
 }
 
+// An old card or retry must not restore interest after either player unblocks.
+// Keep the underlying account IDs and unblock counters off the public card.
+const choiceToken = (viewer, peer, version, peerVersion, revision) =>
+  digest(['nearby-choice-v1', viewer, peer, version, peerVersion, revision]);
+
 class NearbyDiscovery {
   constructor(history, manifest, now, cohortOnly) {
     this.history = history; this.manifest = manifest; this.now = now; this.cohortOnly = cohortOnly;
@@ -42,11 +48,11 @@ class NearbyDiscovery {
     });
   }
   get(subject, target) { return this.#run(subject, target, async accountId => ({ profile: await this.profiles.get(accountId) })); }
-  async save(subject, target, input) {
+  async save(subject, target, input, matching = true) {
     let fixed;
     try { fixed = structuredClone(input); } catch { throw failure('NEARBY_INPUT', 400); }
     if (fixed?.areaId !== null && !this.manifest.areas.has(fixed?.areaId)) throw failure('NEARBY_INPUT', 400);
-    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed) }));
+    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed, matching) }));
   }
   async #area(areaId) {
     if (this.cohortOnly) {
@@ -68,10 +74,13 @@ class NearbyDiscovery {
   }
   async #candidate(viewer, { accountId, captured }, allowOwnBlock = false) {
     if (viewer === accountId || !this.manifest.accounts.has(accountId) || await this.history.isAccountAvailable(accountId) !== true) return null;
-    if ((!allowOwnBlock && await this.blocks.blocks(viewer, accountId)) || await this.blocks.blocks(accountId, viewer)) return null;
+    const blockVersion = allowOwnBlock ? null : await this.blocks.matchingVersion(viewer, accountId);
+    if (!allowOwnBlock && blockVersion === null) return null;
+    const peerVersion = await this.blocks.matchingVersion(accountId, viewer);
+    if (peerVersion === null) return null;
     const current = await this.profiles.read(accountId);
     if (!isDeepStrictEqual(current, captured)) return null;
-    return { accountId, point: captured, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
+    return { accountId, point: captured, blockVersion, peerVersion, projection: { listingId: current.listingId, displayName: current.displayName, introduction: current.introduction,
       deckExpectations: current.deckExpectations, availability: current.availability } };
   }
   async #resolvePlayer(viewer, input, allowOwnBlock = false) {
@@ -92,14 +101,14 @@ class NearbyDiscovery {
     const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
     if (!result) throw requestConflict(); return result;
   }
-  async #blockVersion(owner) { return (await this.blocks.publicVersion(owner)).blockVersion ?? 0; }
-  async #mutual(viewer, own, recipient, other, version) {
+  async #mutual(viewer, own, recipient, other, version, peerVersion) {
     if (!own?.matching || !other?.matching || !own.browseAreaId || own.browseAreaId !== other.browseAreaId) return false;
     const sent = own.interests.find(item => item.listingId === other.listingId && item.revision === other.revision);
     const received = other.interests.find(item => item.listingId === own.listingId && item.revision === own.revision);
     if (!sent || !received) return false;
-    const [a, b] = await Promise.all([version ?? this.#blockVersion(viewer), this.#blockVersion(recipient)]);
-    return sent.blockVersion === a && received.blockVersion === b;
+    const [a, b] = await Promise.all([version ?? this.blocks.matchingVersion(viewer, recipient), peerVersion ?? this.blocks.matchingVersion(recipient, viewer)]);
+    return sent.blockVersion === a && (sent.peerVersion ?? 0) === b
+      && received.blockVersion === b && (received.peerVersion ?? 0) === a;
   }
   // Reporting and blocking use the public listing independently of contact permission.
   async authorizeContact(viewer, witness, senderKind) {
@@ -137,37 +146,47 @@ class NearbyDiscovery {
   }
   async interest(subject, target, input) {
     if (!shape(input, ['target', 'revision', 'choiceVersion', 'interested']) || typeof input.interested !== 'boolean'
-      || ![input.revision, input.choiceVersion].every(n => Number.isSafeInteger(n) && n >= 0)) throw failure('NEARBY_INPUT', 400);
+      || !Number.isSafeInteger(input.revision) || input.revision < 1
+      || typeof input.choiceVersion !== 'string' || !/^[a-f0-9]{64}$/.test(input.choiceVersion)) throw failure('NEARBY_INPUT', 400);
     const fixed = structuredClone(input);
     return this.#run(subject, target, async viewer => {
       const own = await this.profiles.read(viewer, true);
-      if (!own?.matching || fixed.choiceVersion > own.choiceVersion || own.revision !== fixed.revision || own.browseAreaId !== fixed.target?.areaId) throw failure('NEARBY_CONFLICT', 409);
-      const blockVersion = await this.#blockVersion(viewer);
-      const { result: { point }, area } = await this.#resolvePlayer(viewer, fixed.target);
+      if (!own?.matching || own.revision !== fixed.revision || own.browseAreaId !== fixed.target?.areaId) throw failure('NEARBY_CONFLICT', 409);
+      const { result: { point, accountId: peer, blockVersion, peerVersion }, area } = await this.#resolvePlayer(viewer, fixed.target);
       if (!point.matching) throw failure('NEARBY_CONFLICT', 409);
-      const choice = { listingId: point.listingId, revision: point.revision, blockVersion };
+      const token = revision => choiceToken(viewer, peer, blockVersion, peerVersion, revision);
+      // The store only accepts the immediately previous revision as an
+      // idempotent acknowledgement, never as a new write.
+      let expected = own.choiceVersion;
+      if (token(expected) !== fixed.choiceVersion) {
+        expected--;
+        if (expected < 0 || token(expected) !== fixed.choiceVersion) throw failure('NEARBY_CONFLICT', 409);
+      }
+      const choice = { listingId: point.listingId, revision: point.revision, blockVersion, ...(peerVersion ? { peerVersion } : {}) };
       const active = await this.#activeChoices(viewer, own, area);
-      await this.profiles.choose(viewer, own.revision, fixed.choiceVersion, choice, fixed.interested, active);
+      await this.profiles.choose(viewer, own.revision, expected, choice, fixed.interested, active);
       return { saved: true };
     });
   }
-  async #browseCandidate(viewer, candidate, own, version) {
+  async #browseCandidate(viewer, candidate, own) {
     const row = await this.#candidate(viewer, candidate);
     if (!row?.point.matching) return row;
     const other = row.point;
     row.contact = { matching: other.matching, direct: other.acceptChallenges };
     if (!own?.matching || own.browseAreaId !== other.browseAreaId) return row;
-    const sent = own.interests.some(item => item.listingId === other.listingId && item.revision === other.revision && item.blockVersion === version);
+    const { blockVersion: version, peerVersion } = row;
+    const sent = own.interests.some(item => item.listingId === other.listingId && item.revision === other.revision
+      && item.blockVersion === version && (item.peerVersion ?? 0) === peerVersion);
     let state = 'available';
     if (sent) {
       candidate.guards.push(watchChoice(this.history.store, row.accountId, own.listingId));
       const latest = await this.profiles.read(row.accountId, true);
-      state = latest?.revision === other.revision && await this.#mutual(viewer, own, row.accountId, latest, version) ? 'matched' : 'interested';
+      state = latest?.revision === other.revision && await this.#mutual(viewer, own, row.accountId, latest, version, peerVersion) ? 'matched' : 'interested';
     }
-    row.contact.choice = { revision: own.revision, choiceVersion: own.choiceVersion, state };
+    row.contact.choice = { revision: own.revision, choiceVersion: choiceToken(viewer, row.accountId, version, peerVersion, own.choiceVersion), state };
     return row;
   }
-  async browse(subject, target, input, limit) {
+  async browse(subject, target, input, limit, matching = true) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
@@ -175,27 +194,28 @@ class NearbyDiscovery {
     catch { throw failure('NEARBY_INPUT', 400); }
     const { accountId, data: eligible } = await currentListings(track => this.#run(subject, target, async viewer => {
       try {
-        const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer && this.manifest.accounts.has(row.accountId)), eligible = [];
+        const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer
+          && this.manifest.accounts.has(row.accountId) && (matching || row.captured.acceptChallenges)), eligible = [];
         for (const candidate of candidates) {
           const { accountId, captured } = candidate;
           const guards = [watchPublication(this.history.store, nearbyProfilePath(accountId), captured.revision, this.blocks, viewer, accountId)];
-          if (captured.matching) guards.push(watchChoice(this.history.store, viewer));
+          if (matching && captured.matching) guards.push(watchChoice(this.history.store, viewer));
           candidate.guards = guards;
           track(captured, () => guards.map(finish => finish()).some(Boolean));
         }
         // Only opted-in cards require matching reads. Never expose incoming
         // interest through the public revision, ranking or result counts.
-        const own = candidates.some(item => item.captured.matching) ? await this.profiles.read(viewer, true) : null;
+        const own = matching && candidates.some(item => item.captured.matching) ? await this.profiles.read(viewer, true) : null;
         if (own?.matching && own.browseAreaId === areaId) {
           for (const { accountId, captured, guards } of candidates) {
             if (captured.matching) guards.push(watchPublication(this.history.store, nearbyProfilePath(viewer), own.revision, this.blocks, viewer, accountId));
           }
         }
-        const version = own?.interests?.length ? await this.#blockVersion(viewer) : 0;
         for (let offset = 0; offset < candidates.length; offset += 8) {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
-          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row => this.#browseCandidate(viewer, row, own, version)));
+          const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row =>
+            matching ? this.#browseCandidate(viewer, row, own) : this.#candidate(viewer, row)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }

@@ -111,12 +111,17 @@ export class CommunityInvitationDelivery {
     if (!await this.#authorized(route.podId, current, recipientAccountId)) throw unavailable();
     // Observe the same scheduled revision and exact send marker again after
     // the live-authorization waits. The metadata check is the last source read.
+    const organizer = current.found.scope.ownerId;
+    const finish = this.invitationBlocks.watchBetween(recipientAccountId, organizer);
+    let invalidated;
     try {
+      if (await this.invitationBlocks.between(recipientAccountId, organizer)) throw unavailable();
       if (await this.registry.confirmPlanInvitation(current) !== true) throw storage();
     } catch (cause) {
       if (denied(cause) || cause?.code === 'GROUP_CONTENT_CONFLICT') throw unavailable();
       throw cause;
-    }
+    } finally { invalidated = finish(); }
+    if (invalidated) throw unavailable();
     return { ...current, author };
   }
   async #awaitingCommit(job, source) {

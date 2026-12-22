@@ -173,8 +173,11 @@ for (const who of ['viewer', 'player']) test('a pending match is suppressed when
     const saved = await f.profiles.save(f.accounts[name], { ...profile, matching, expectedRevision: 0, acceptChallenges: false });
     cards[name] = { kind: 'player', listingId: saved.listingId, publicationRevision: 1, areaId: saved.areaId };
   }
-  const choose = (name, interested) => f.service.interest(name, f.accounts[name], { target: cards[name === 'viewer' ? 'player' : 'viewer'],
-    revision: 1, choiceVersion: interested ? 0 : 1, interested });
+  const choose = async (name, interested) => {
+    const { choiceVersion } = (await f.service.browse(name, f.accounts[name], browse)).data.players[0].choice;
+    return f.service.interest(name, f.accounts[name], { target: cards[name === 'viewer' ? 'player' : 'viewer'],
+      revision: 1, choiceVersion, interested });
+  };
   await choose('viewer', true); await choose('player', true);
   assert.equal((await f.service.browse('viewer', f.accounts.viewer, browse)).data.players[0].choice.state, 'matched');
   const entered = deferred(), gate = deferred(); t.after(() => gate.release());
@@ -201,15 +204,18 @@ async function choiceFixture() {
     const saved = await f.profiles.save(f.accounts[name], { ...state, expectedRevision: 0 });
     cards[name] = { kind: 'player', listingId: saved.listingId, publicationRevision: 1, areaId: saved.areaId };
   }
-  const choose = (name, choiceVersion, interested = true) => service.interest('viewer', f.accounts.viewer,
-    { target: cards[name], revision: 1, choiceVersion, interested });
+  const choices = async () => (await service.browse('viewer', f.accounts.viewer, browse)).data.players;
+  const versions = [await choices()];
+  const choose = (name, index, interested = true) => service.interest('viewer', f.accounts.viewer,
+    { target: cards[name], revision: 1, choiceVersion: versions[index].find(row => row.listingId === cards[name].listingId).choice.choiceVersion, interested });
+  const refresh = async () => versions.push(await choices());
   const stored = () => f.profiles.read(f.accounts.viewer, true);
-  return { ...f, cards, state, service, choose, stored };
+  return { ...f, cards, state, service, choose, stored, refresh };
 }
 
 for (const change of ['edit', 'withdraw']) test('a full private interest list reclaims ' + change + ' slots in the original area read', async () => {
   const f = await choiceFixture(), path = nearbyProfilePath(f.accounts.viewer);
-  await f.choose('unlisted', 0);
+  await f.choose('unlisted', 0); await f.refresh();
   const raw = f.store.values.get(path);
   for (let i = 1; i < 50; i++) raw.interests.push({ listingId: 'nl_retired_' + i, revision: 1, blockVersion: 0 });
   assert.equal((await f.stored()).interests.length, 50);
@@ -231,7 +237,7 @@ for (const change of ['edit', 'withdraw']) test('a full private interest list re
 
 test('a full indexed area retains a live off-page interest and retries do not prune newer state', async () => {
   const f = await choiceFixture();
-  await f.choose('unlisted', 0);
+  await f.choose('unlisted', 0); await f.refresh();
   const query = f.store.queryNearbyArea.bind(f.store), read = f.store.read.bind(f.store);
   let peerReads = 0;
   f.store.read = path => { if (path === nearbyProfilePath(f.accounts.unlisted)) peerReads++; return read(path); };
@@ -264,4 +270,74 @@ test('a stale cleanup cannot overwrite a concurrent choice', async t => {
   gate.release();
   await assert.rejects(first, { code: 'NEARBY_CONFLICT' });
   assert.deepEqual((await f.stored()).interests.map(item => item.listingId), [f.cards.unlisted.listingId]);
+});
+
+
+test('nearby choice authorization survives an unrelated unblock but not a delayed pre-block submission', async () => {
+  const f = await choiceFixture(), { viewer, player, unlisted } = f.accounts;
+  const browseCard = async name => (await f.service.browse(name, f.accounts[name], browse)).data.players
+    .find(row => row.listingId === f.cards[name === 'viewer' ? 'player' : 'viewer'].listingId);
+  const choose = (name, card) => f.service.interest(name, f.accounts[name], {
+    target: f.cards[name === 'viewer' ? 'player' : 'viewer'], revision: 1, choiceVersion: card.choice.choiceVersion, interested: true });
+  const before = await browseCard('viewer');
+  await f.blocks.block(viewer, player, 'Other pilot');
+  assert.equal(await browseCard('player'), undefined);
+  await assert.rejects(choose('viewer', before), { code: 'NEARBY_REQUEST_CONFLICT' });
+  await f.blocks.unblock(viewer, (await f.blocks.list(viewer))[0].id);
+  await assert.rejects(choose('viewer', before), { code: 'NEARBY_CONFLICT' });
+  await choose('viewer', await browseCard('viewer'));
+  await choose('player', await browseCard('player'));
+  const match = await browseCard('viewer');
+  assert.equal(match.choice.state, 'matched');
+  await f.blocks.block(viewer, unlisted, 'Unrelated');
+  await f.blocks.unblock(viewer, (await f.blocks.list(viewer))[0].id);
+  assert.deepEqual(await browseCard('viewer'), match);
+  assert.equal((await browseCard('player')).choice.state, 'matched');
+  assert.doesNotMatch(JSON.stringify(match), /peerVersion|blockVersion|acct_/);
+});
+
+test('legacy unblock counters migrate atomically, bounded marker rollover never revives consent, and erasure is terminal', async () => {
+  const f = await fixture(), { viewer, player } = f.accounts, path = 'account-history/meetup-invitation-blocks/' + viewer + '.json';
+  f.store.values.set(path, { state: 'active', blockVersion: 7 });
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 7);
+  async function cycle(peer) {
+    await f.blocks.block(viewer, peer, 'Private label');
+    const [{ id }] = await f.blocks.list(viewer);
+    assert.equal(await f.blocks.matchingVersion(viewer, peer), null);
+    await f.blocks.unblock(viewer, id);
+    await f.blocks.unblock(viewer, id);
+    assert.doesNotMatch(JSON.stringify(f.store.values.get(path)), /Private label|block_|acct_/);
+  }
+  await cycle(player);
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 8);
+  for (let i = 1; i < 64; i++) await cycle('acct_extra_' + i);
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 8);
+  assert.equal(Object.keys(f.store.values.get(path).matchingVersions).length, 65);
+  await cycle('acct_rollover');
+  assert.deepEqual(f.store.values.get(path), { state: 'active', blockVersion: 72 });
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 72);
+  await cycle('acct_later');
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 72);
+  assert.deepEqual(await f.blocks.publicVersion(viewer), { blockVersion: 73 });
+  // Simulate a legacy-only representation retaining the latest global version.
+  // Falling back must never recover pre-block interest.
+  f.store.values.set(path, { state: 'active', blockVersion: 73 });
+  assert.equal(await f.blocks.matchingVersion(viewer, player), 73);
+  await cycle(player);
+  await f.blocks.erase(viewer);
+  assert.deepEqual(f.store.values.get(path), { state: 'closed' });
+  await assert.rejects(f.blocks.block(viewer, player, 'Private label'), { code: 'ACCOUNT_TARGET_CHANGED' });
+  assert.equal(await f.blocks.matchingVersion(viewer, player), null);
+});
+
+
+test('partial or rolled-back matching markers cannot authorize contact', async () => {
+  const { accounts: { viewer, player }, store, blocks } = await fixture();
+  const path = 'account-history/meetup-invitation-blocks/' + viewer + '.json';
+  for (const matchingVersions of [{ base: 0 }, { base: 0, ['a'.repeat(64)]: 2 },
+    { base: 0, ['b'.repeat(64)]: 4 }, { base: 0, label: 3 }, { base: 3, ['c'.repeat(64)]: 3 }]) {
+    store.values.set(path, { state: 'active', blockVersion: 3, matchingVersions });
+    await assert.rejects(blocks.matchingVersion(viewer, player), { code: 'GROUP_CONTENT_STORAGE' });
+    await assert.rejects(blocks.blocks(viewer, player), { code: 'GROUP_CONTENT_STORAGE' });
+  }
 });

@@ -97,6 +97,7 @@
 .competition-order b { min-width: 3rem; }
 .competition-place { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; gap: 16px; align-items: center; padding-block: 8px; }
 .competition-place strong { overflow-wrap: anywhere; }
+.competition-content details.competition-member { margin: 0; padding-block: 4px; }
 .competition-member, .competition-table-card { border: 1px solid color-mix(in srgb, var(--muted) 35%, transparent); padding: 14px; border-radius: 10px; background: var(--surface); }
 .competition-table-card { margin-block: 16px; }
 .competition-table-card h3 { margin-top: 0; }

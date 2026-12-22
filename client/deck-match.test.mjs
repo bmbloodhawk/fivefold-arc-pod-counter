@@ -19,7 +19,7 @@ test('does not infer strength or echo unrecognized lines', () => {
   for (const text of ['', '\0', 'a'.repeat(65537), 'https://example.com']) assert.throws(() => inspectDeckList(text));
 });
 
-function fixture() {
+function fixture(options = {}) {
   const nodes = [];
   const doc = { createElement(tag) {
     const el = { tag, style: {}, children: [], value: '', append(...items) { this.children.push(...items); },
@@ -29,7 +29,7 @@ function fixture() {
     return el;
   } };
   const root = doc.createElement('section');
-  const widget = mountDeckMatch({ doc, root });
+  const widget = mountDeckMatch({ doc, root, ...options });
   const find = tag => nodes.find(node => node.tag === tag);
   return { widget, nodes, paste: find('textarea'), file: find('input'), result: find('div'), panel: find('details') };
 }
@@ -150,5 +150,35 @@ test('opening-hand disclosure is private and clears on edit', async () => {
   assert.equal(disclosure.children[2].children.length, 8);
   assert.equal(disclosure.children[2].children[7].textContent, '7 lands · 100.0%');
   paste.input();
+  assert.equal(result.children.length, 0);
+});
+
+test('private library edits automatically refresh only the latest list and reset cancels late work', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { widget, paste, panel, result, file } = fixture({ library: true });
+  assert.doesNotMatch(panel.children[1].textContent, /listing|player cards/);
+  paste.value = 'Ancient Tomb';
+  paste.input();
+  t.mock.timers.tick(400);
+  paste.value = '99 Forest';
+  paste.input();
+  t.mock.timers.tick(100);
+  assert.equal(result.children.length, 0);
+  t.mock.timers.tick(350);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(result.children.some(row => row.textContent.includes('No Game Changers recognized')));
+  paste.value = 'Ancient Tomb';
+  paste.input();
+  t.mock.timers.tick(450);
+  widget.clear();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panel.open, false);
+  assert.equal(paste.value, '');
+  assert.equal(result.children.length, 0);
+  file.files = [{ size: 10, text: async () => 'Ancient Tomb' }];
+  const pending = file.change();
+  widget.clear();
+  await pending;
+  assert.equal(paste.value, '');
   assert.equal(result.children.length, 0);
 });

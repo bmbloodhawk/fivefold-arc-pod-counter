@@ -4,6 +4,7 @@ import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-histor
 import { Competitions, digest } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupStore } from '../src/pod-group-store.js';
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import { PodGroupService } from '../src/pod-group-service.js';
 import { podGroupRoute } from '../src/pod-group-http.js';
 import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
@@ -48,7 +49,7 @@ function holdOnce(object, method, matches = () => true, after = false) {
   };
   return { entered: entered.promise, release: () => released.resolve(), restore: () => { object[method] = original; } };
 }
-async function fixture() {
+async function fixture({ blocks = false } = {}) {
   const store = new FeedMemoryStore(); let accountSequence = 0, podSequence = 0, time = 1000;
   const history = new AccountHistory({ store, createId: () => `feed_account${++accountSequence}` }), accounts = {};
   for (const subject of ['alice', 'bob', 'carol', 'stranger']) accounts[subject] = await history.ensureAccount(subject);
@@ -58,7 +59,8 @@ async function fixture() {
   const invite = await competitions.invite(accounts.alice, 'pod', pod.id);
   for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject === 'bob' ? 'Bob' : 'Carol' });
   const point = new PodGroupStore({ store, now: () => time });
-  const service = new PodGroupService({ accountHistory: history, competitions, registry });
+  const service = new PodGroupService({ accountHistory: history, competitions, registry,
+    invitationBlocks: blocks ? new MeetupInvitationBlocks(store) : undefined });
   const owned = new PodGroupOwnedExportService({ accountHistory: history, registry });
   const scope = (subject, request, kind = 'post', parentId) => ({ podId: pod.id, ownerId: accounts[subject], createRequestId: request, kind,
     ...(parentId === undefined ? {} : { parentId }) });
@@ -1465,3 +1467,72 @@ for (const parentState of ['removed', 'author-closed', 'unknown', 'foreign-Pod',
     assert.deepEqual(f.store.values, before, 'A known unavailable parent enrolled or persisted a rejected fresh reply.');
   });
 }
+
+for (const blocker of ['alice', 'bob']) test('Pod reads honor either block direction when ' + blocker + ' blocks', async () => {
+  const f = await fixture({ blocks: true }), podId = f.pod.id;
+  const { service, accounts } = f, blocks = service.invitationBlocks;
+  const own = (await f.post('alice')).data.entry;
+  f.tick();
+  const other = (await f.post('bob')).data.entry;
+  const hidden = (await f.comment('bob', own.id)).data.entry;
+  const visible = (await f.comment('carol', own.id)).data.entry;
+  const sibling = (await f.comment('carol', other.id)).data.entry;
+  f.tick();
+  const message = (await service.create('bob', accounts.bob, { podId, kind: 'message', createRequestId: 'blocked_message', content: { text: 'PRIVATE' } })).data.entry;
+  const target = blocker === 'alice' ? 'bob' : 'alice';
+  await blocks.block(accounts[blocker], accounts[target], target);
+  const ids = result => result.data.entries.map(entry => entry.id);
+  const missing = error => error.code === 'GROUP_CONTENT_UNAVAILABLE' && error.status === 404;
+  const open = options => service.openDiscussions('alice', { podId, ...options });
+  const first = await open({ limit: 1 });
+  assert.deepEqual(ids(first), []);
+  assert.ok(first.data.nextCursor);
+  assert.deepEqual(ids(await service.discussions('alice', accounts.alice, { podId, cursor: first.data.nextCursor })), [own.id]);
+  assert.deepEqual(ids(await f.feed('alice')), [own.id]);
+  assert.deepEqual(ids(await f.feed('bob')), [other.id]);
+  assert.deepEqual(ids(await service.open('alice', { podId })), []);
+  assert.deepEqual(ids(await service.open('carol', { podId })), [message.id]);
+  assert.deepEqual(ids(await f.comments('alice', own.id)), [visible.id]);
+  await assert.rejects(f.comments('alice', other.id), missing);
+  await assert.rejects(f.comment('alice', other.id, 'blocked_reply'), missing);
+  const selected = (parentId, replyId) => service.selectedReply('alice', accounts.alice, { podId, parentId, replyId });
+  await assert.rejects(selected(own.id, hidden.id), missing);
+  await assert.rejects(selected(other.id, sibling.id), missing);
+  assert.deepEqual(ids(await selected(own.id, visible.id)), [visible.id]);
+  const live = entry => service.liveEntry('alice', accounts.alice, { podId, surface: 'discussions',
+    kind: entry.kind, id: entry.id, ...(entry.parentId ? { parentId: entry.parentId } : {}) });
+  for (const entry of [other, message, hidden, sibling]) await assert.rejects(live(entry), error => missing(error) && error.hiddenForViewer === true);
+  await assert.rejects(service.authorizeLive('alice', accounts.alice, { podId, surface: 'discussions', parentId: other.id }), missing);
+  assert.equal((await live(visible)).data.entry.id, visible.id);
+  await blocks.unblock(accounts[blocker], (await blocks.list(accounts[blocker]))[0].id);
+  assert.deepEqual(ids(await open()), [message.id, other.id, own.id]);
+});
+
+test('a block while the Pod read is returning an older snapshot invalidates the response', { timeout: 5000 }, async () => {
+  const f = await fixture({ blocks: true }), blocks = f.service.invitationBlocks;
+  await f.post();
+  const held = holdOnce(blocks, 'blockedAmong', () => true, true);
+  const opening = f.service.openDiscussions('bob', { podId: f.pod.id });
+  await held.entered;
+  try { await blocks.block(f.accounts.alice, f.accounts.bob, 'Bob'); }
+  finally { held.release(); }
+  await assert.rejects(opening, error => error.code === 'GROUP_CONTENT_CONFLICT');
+});
+
+test('one Discussions page shares the viewer block read across different authors', async () => {
+  const f = await fixture({ blocks: true });
+  await f.post('bob');
+  f.tick();
+  await f.post('carol');
+  const paths = [], read = f.store.read.bind(f.store);
+  f.store.read = async (path, ...args) => {
+    if (path.includes('meetup-invitation-blocks/')) paths.push(path);
+    return read(path, ...args);
+  };
+  const open = () => f.service.openDiscussions('alice', { podId: f.pod.id });
+  assert.equal((await open()).data.entries.length, 2);
+  assert.equal(paths.length, 3);
+  assert.equal(new Set(paths).size, 3);
+  await f.service.invitationBlocks.block(f.accounts.bob, f.accounts.alice, 'Alice');
+  assert.equal((await open()).data.entries.length, 1);
+});

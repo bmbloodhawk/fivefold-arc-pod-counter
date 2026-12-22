@@ -508,7 +508,7 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
 // Feed and Conversation share transport gates. Their route-specific captures
 // and receipt checks keep their kinds and physical pages separate.
 export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, scopedChallengeAccess, friendlyChallenges, playerToPodChallenges, podToPodChallenges,
-  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service }) {
+  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess }) {
   const path = prefix.exec(url.pathname);
   const personal = url.pathname === '/api/community/feed';
   if (!personal && !path && !prefix.test(req.url ?? '')) return null;
@@ -577,7 +577,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   let value;
   try {
     if (personal) {
-      value = await handler.communityFeed(subject, captured.target, captured.input);
+      value = await handler.communityFeed(subject, captured.target, captured.input, { watchAccess });
     } else if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
       context.includeFollowing = true;
       value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });

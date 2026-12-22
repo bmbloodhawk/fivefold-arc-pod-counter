@@ -10,9 +10,9 @@
   <link rel="manifest" href="manifest.webmanifest?v=2">
   <link rel="icon" href="icons/arc-mark.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/centered40-180.png">
-  <link rel="stylesheet" href="styles.css?v=260">
+  <link rel="stylesheet" href="styles.css?v=261">
   <link rel="stylesheet" href="collection-visual.css?v=6">
-  <link rel="stylesheet" href="competition.css?v=24">
+  <link rel="stylesheet" href="competition.css?v=25">
   <link rel="stylesheet" href="dial-layout.css?v=19">
   <link rel="stylesheet" href="renderer-theme.css?v=1" data-renderer-theme>
   <link rel="stylesheet" href="appearance-fonts.css">
@@ -818,6 +818,7 @@
     <p id="myDecksStatus" role="status" aria-live="polite">Loading your decks…</p>
     <section id="deckLibraryView" aria-label="Your saved decks">
       <div class="deck-library-tools"><button id="addDeckButton" type="button" class="primary-action" disabled>Add deck</button><search><label class="select-field" for="deckSearch">Search decks<input id="deckSearch" type="search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="Deck or commander name" aria-controls="myDecksContent"></label></search></div>
+      <div id="privateDeckCheck"></div>
       <section id="savedDeckList" aria-labelledby="savedDeckListTitle"><h3 id="savedDeckListTitle">Saved decks</h3><div id="myDecksContent" hidden></div></section>
     </section>
     <button id="myDecksSignInButton" type="button" class="secondary-action" hidden>Sign in with Google</button>
@@ -831,6 +832,6 @@
   </dialog>
   <p id="competitionSetupStatus" role="status" hidden></p>
   <script src="vendor/jsqr.js?v=1"></script>
-  <script type="module" src="app.js?v=489"></script>
+  <script type="module" src="app.js?v=490"></script>
 </body>
 </html>

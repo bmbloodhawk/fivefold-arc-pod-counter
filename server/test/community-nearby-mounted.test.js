@@ -296,3 +296,42 @@ test('Nearby browser transport publishes, matches and withdraws without sharing 
   assert.equal((await read(a)).choice.state, 'available');
   a.close(); b.close();
 });
+
+
+test('legacy Nearby builds see only direct cards in the old shape, before paging and counts', async t => {
+  const f = await fixture(t);
+  const app = await f.open({ nearbyTestManifest: { ...f.manifest, accounts: [...f.manifest.accounts,
+    { providerSubject: 'unlisted', accountId: f.accounts.unlisted }] } });
+  const matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const headers = { 'x-nearby-matching': '1' };
+  const save = (subject, direct) => app.call(prefix + '/profile', { method: 'PUT', subject, headers,
+    body: { ...profile, displayName: subject, expectedRevision: 0, matching, acceptChallenges: direct } });
+  const hidden = ok(await save('player', false)).data.profile;
+  const browse = extra => app.call(prefix + '/browse', { method: 'POST',
+    headers: { 'x-nearby-browse-limit': '1', ...extra },
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } });
+  assert.deepEqual(ok(await browse()).data, { players: [], hasMore: false });
+  assert.equal(ok(await browse(headers)).data.players[0].listingId, hidden.listingId);
+  const direct = ok(await save('unlisted', true)).data.profile;
+  assert.deepEqual(ok(await browse()).data, { players: [{ listingId: direct.listingId, publicationRevision: 1,
+    displayName: 'unlisted', introduction: profile.introduction, reasons: [] }], hasMore: false });
+  assert.equal(ok(await browse(headers)).data.hasMore, true);
+  assert.equal((await browse({ 'x-nearby-matching': 'true' })).status, 400);
+});
+
+test('legacy Nearby profile writes cannot opt in, overwrite or falsely hide an active matching listing', async t => {
+  const f = await fixture(t), app = await f.open();
+  const headers = { 'x-nearby-matching': '1' };
+  const path = prefix + '/profile';
+  const body = { ...profile, matching: { bracket: 0, pace: 0, consistency: 'unknown' }, acceptChallenges: false, expectedRevision: 0 };
+  assert.equal((await app.call(path, { method: 'PUT', body })).status, 400);
+  const saved = ok(await app.call(path, { method: 'PUT', headers, body })).data;
+  const before = structuredClone(f.store.values);
+  assert.equal((await app.call(path)).status, 409);
+  assert.equal((await app.call(path, { method: 'PUT', body: { ...profile, expectedRevision: 1 } })).status, 409);
+  assert.equal((await app.call(prefix + '/interest', { method: 'POST', body: {} })).status, 400);
+  assert.deepEqual(ok(await app.call(path, { headers })).data, saved);
+  assert.deepEqual(f.store.values, before);
+  const closed = ok(await app.call(path, { method: 'PUT', headers, body: { ...profile, discoverable: false, expectedRevision: 1 } })).data;
+  assert.deepEqual(ok(await app.call(path)).data, closed);
+});

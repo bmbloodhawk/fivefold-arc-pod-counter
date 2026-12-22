@@ -1743,6 +1743,11 @@ export class PodGroupRegistry {
     });
     return { podId: id, id: batch.placement.id, ...(batch.scope.kind === 'comment' ? { parentId: batch.scope.parentId } : {}), removed: true };
   }
+  // Consult only the registered root owner, never the body or a caller-supplied
+  // author. Erased roots have no owner; their replies retain separate authors.
+  async discussionParentOwner(id, recordId) {
+    return (await this.#knownPost(pod(id), recordId))?.ownerId;
+  }
   async #knownPost(id, recordId) {
     const value = captureGroupId({ podId: id, id: recordId });
     if (!['post', 'message', 'meetup'].includes(value.kind)) throw invalid();

@@ -44,7 +44,8 @@ const validVersion = n => Number.isSafeInteger(n) && n >= 0;
 function privateChoices(raw) {
   const { choiceVersion = 0, interests = [] } = raw;
   if (!validVersion(choiceVersion) || !Array.isArray(interests) || interests.length > 50 || new Set(interests.map(item => item.listingId)).size !== interests.length
-    || interests.some(item => !shape(item, ['listingId', 'revision', 'blockVersion']) || typeof item.listingId !== 'string'
+    || interests.some(item => !shape(item, ['listingId', 'revision', 'blockVersion', 'peerVersion'], ['listingId', 'revision', 'blockVersion'])
+      || Object.hasOwn(item, 'peerVersion') && !validVersion(item.peerVersion) || typeof item.listingId !== 'string'
       || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(item.listingId) || !validVersion(item.revision) || item.revision < 1 || !validVersion(item.blockVersion))) throw failure('NEARBY_STORAGE');
   return { choiceVersion, interests };
 }
@@ -110,7 +111,7 @@ export class NearbyProfiles {
         }
         if (version !== expectedVersion) throw failure('NEARBY_CONFLICT', 409);
         const interests = current.interests.filter(item => item.listingId !== choice.listingId
-          && item.blockVersion === choice.blockVersion && active.get(item.listingId) === item.revision);
+          && active.get(item.listingId) === item.revision);
         if (interested) interests.push(choice);
         if (isDeepStrictEqual(interests, current.interests)) { expected = current; return raw; }
         if (!validVersion(version + 1) || interests.length > 50) throw failure('NEARBY_CONFLICT', 409);
@@ -123,9 +124,10 @@ export class NearbyProfiles {
       throw failure('NEARBY_SAVE_UNKNOWN');
     }
   }
-  async save(accountId, input) {
+  async save(accountId, input, matching = true) {
     if (!shape(input, ['expectedRevision', 'matching', ...fields], ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
     const expectedRevision = input.expectedRevision, desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]])));
+    if (!matching && Object.hasOwn(input, 'matching')) throw failure('NEARBY_INPUT', 400);
     Object.assign(desired, matchingFields(input));
     const listingId = 'nl_' + this.createId();
     if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
@@ -134,6 +136,8 @@ export class NearbyProfiles {
       const result = await updatePublication(this.store, nearbyProfilePath(accountId), raw => {
         const current = decodeNearbyProfile(raw);
         if (current?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
+        // A stale tab cannot disable matching or discard existing choices.
+        if (!matching && current?.matching) throw failure('NEARBY_CONFLICT', 409);
         const revision = current?.revision ?? 0, same = current && isDeepStrictEqual(desiredOf(current), desired);
         if (same && (revision === expectedRevision || revision === expectedRevision + 1)) { expected = current; return raw; }
         if (revision !== expectedRevision || revision === Number.MAX_SAFE_INTEGER) throw failure('NEARBY_CONFLICT', 409);

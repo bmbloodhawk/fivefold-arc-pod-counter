@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { invalidatePendingRead } from './pending-read.js';
+import { invalidatePendingRead, watchPendingRead } from './pending-read.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
 import { cleanText, competitionError, competitionId as requiredId, digest, podRepresentationRevision } from './competition-values.js';
 import { CompetitionDirectoryView } from './competition-directory-view.js';
@@ -35,6 +35,10 @@ function directoryIdentity(identity, closed) {
   return identity;
 }
 const active = member => member?.status === 'active';
+// Removed members need an admin invite issued after this cutoff. No valid
+// invite can exceed this value, so earlier writers also enforce the ban.
+const banCutoff = Number.MAX_SAFE_INTEGER;
+const banned = member => member?.status === 'removed' && member.removedVersion === banCutoff;
 const POD_CONTENT_ERASE_LIMIT = 20;
 const podDeletionUnavailable = () => competitionError('Pod deletion could not be confirmed. Try again.', 503, 'POD_DELETION_UNAVAILABLE');
 const deletionObject = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
@@ -272,17 +276,22 @@ export class Competitions {
   podDto(scope, directory, identityId) {
     const me = this.member(scope, identityId);
     const ownership = this.podOwnershipEnabled ? podOwnership(scope, directory) : null;
+    const moderation = member => member.role === 'member' && member.moderator === true && active(member)
+      && directory.identities[member.identityId] ? { moderator: true } : {};
+    const canReviewBan = member => me.role === 'admin' && member?.kind === 'member' && directory.identities[member.identityId];
     const members = Object.values(scope.members).filter(member => member.kind !== 'guest').map(member => ({
-      id: member.id, name: this.name(directory, scope.id, member), role: member.role,
+      ...(banned(member) && canReviewBan(member) ? { banned: true } : {}),
+      id: member.id, name: this.name(directory, scope.id, member), role: member.role, ...moderation(member),
       status: directory.identities[member.identityId] ? member.status : 'deleted',
       ...(scope.standings?.[member.id] || { rating: 1000, gamesPlayed: 0, ratedGames: 0, wins: 0, provisional: true }),
     })).sort((a, b) => b.rating - a.rating || a.name.localeCompare(b.name));
     return {
       id: scope.id, kind: 'pod', name: scope.name, createdAt: scope.createdAt, version: scope.version,
-      me: me.id, role: me.role, members,
+      me: me.id, role: me.role, ...moderation(me), members,
       ...(ownership ? { ownerId:ownership.ownerId, nextOwnerId:ownership.nextOwnerId,
         ownershipNeedsReview:ownership.needsReview, canManageAdmins:ownership.ownerId===me.id, canDelete:ownership.ownerId===me.id } : {}),
-      audit: scope.audit.slice(-30).map(item => ({ ...item,
+      audit: scope.audit.slice(-30).filter(item => !['member_banned', 'member_unbanned'].includes(item.action)
+        || canReviewBan(scope.members[item.targetId])).map(item => ({ ...item,
         actor: this.name(directory, scope.id, scope.members[item.actorId] || { id: item.actorId }),
       })),
       pendingGames: scope.storageFormat ? scope.pendingGames : Object.values(scope.games).filter(game => !game.revisions.length).length,
@@ -343,9 +352,16 @@ export class Competitions {
   }
   async getPod(accountId, id) {
     const identityId = await this.identity(accountId);
-    const scope = await this.readScope('pod', id); const directory = await this.directory(scope, accountId);
-    if (!directory.identities[identityId]) throw competitionError('Account data was removed.', 403);
-    return this.podDto(scope, directory, identityId);
+    // The directory read can outlast the viewer’s role or membership. Pin the
+    // identity before reading the scope, when we do not yet know its member ID.
+    const finish = watchPendingRead(this.store, [accountId, id, id + '/' + identityId]);
+    try {
+      const scope = await this.readScope('pod', id); const directory = await this.directory(scope, accountId);
+      if (!directory.identities[identityId]) throw competitionError('Account data was removed.', 403);
+      return this.podDto(scope, directory, identityId);
+    } finally {
+      if (finish()) throw competitionError('Pod access changed. Open the Pod again.', 403, 'COMPETITION_ACCESS');
+    }
   }
   async deletePod(accountId, id, input = {}) {
     if (this.identityStore || this.scopeStore) throw competitionError('Pod deletion is not available with this storage format.', 501);
@@ -368,6 +384,7 @@ export class Competitions {
       // Keep only a nonpersonal marker so stale writers cannot restore the Pod.
       return { schemaVersion: 1, id, kind: 'pod', deleted: true, deletedAt: this.now() };
     });
+    invalidatePendingRead(this.store, id);
     await this.#finishPodDeletion(id);
     return { deleted: true };
   }
@@ -504,13 +521,14 @@ export class Competitions {
       if (!directory.identities[state.members[invite.by].identityId]) throw competitionError('That invite is unavailable.', 404);
       if (this.podOwnershipEnabled) applyPodOwnership(state, podOwnership(state, directory));
       const existing = Object.values(state.members).find(member => member.identityId === identityId);
+      if (banned(existing)) throw competitionError('You cannot join this Pod.', 403, 'COMPETITION_ACCESS');
       if (existing?.status === 'removed' && (!invite.adminIssued || state.members[invite.by].role !== 'admin'
-        || invite.issuedVersion <= existing.removedVersion)) {
+        || !Number.isSafeInteger(invite.issuedVersion) || invite.issuedVersion <= existing.removedVersion)) {
         throw competitionError('An admin must send you a new invite to return.', 403, 'ADMIN_READMISSION_REQUIRED');
       }
       if (existing) {
         if (existing.status !== 'active') {
-          existing.role = 'member';
+          existing.role = 'member'; delete existing.moderator;
           existing.membershipRevision = state.version + 1;
         }
         existing.status = 'active';
@@ -537,8 +555,8 @@ export class Competitions {
           scope.ownerId = ownership.nextOwnerId;
           this.audit(scope, 'ownership_transferred', me.id, ownership.nextOwnerId);
         }
-        delete me.adminOrder; delete me.adminSince;
-        revoked = me.id;
+        delete me.adminOrder; delete me.adminSince; delete me.moderator;
+        revoked = me;
         me.status = 'left'; me.role = 'member'; this.audit(scope, 'member_left', me.id); return;
       }
       if (action === 'takeover') {
@@ -546,7 +564,7 @@ export class Competitions {
         if (Object.values(scope.members).some(member => active(member) && member.role === 'admin' && directory.identities[member.identityId])) {
           throw competitionError('This Pod already has an active admin.', 409, 'ADMIN_PRESENT');
         }
-        me.role = 'admin'; this.audit(scope, 'admin_takeover', me.id); return;
+        delete me.moderator; me.role = 'admin'; this.audit(scope, 'admin_takeover', me.id); return;
       }
       this.member(scope, identityId, { admin: true });
       if (action === 'rename') {
@@ -558,14 +576,38 @@ export class Competitions {
         scope.name = title; this.audit(scope, 'pod_renamed', me.id); return;
       }
       const target = scope.members[requiredId(targetId)];
+      if (action === 'unban') {
+        if (target?.kind !== 'member' || !banned(target) || !directory.identities[target.identityId]) {
+          throw competitionError('Choose a banned member.');
+        }
+        // Lifting the ban restores only eligibility for a fresh admin invitation.
+        target.removedVersion = scope.version;
+        this.audit(scope, 'member_unbanned', me.id, target.id);
+        return;
+      }
       if (!active(target)) throw competitionError('Choose an active member.');
-      if (action === 'remove') {
+      if (action === 'remove' || action === 'ban') {
         if (target.id === me.id) throw competitionError('Use Leave Pod for your own membership.');
         if (ownership && (target.role === 'admin' || target.id === ownership.ownerId)) requirePodOwner(ownership, me.id);
-        delete target.adminOrder; delete target.adminSince;
-        revoked = target.id;
-        target.status = 'removed'; target.role = 'member'; target.removedVersion = scope.version;
-        this.audit(scope, 'member_removed', me.id, target.id);
+        if (action === 'ban') {
+          if (target.kind !== 'member' || !directory.identities[target.identityId]) throw competitionError('Choose an active member.');
+          if (!ownership && target.role === 'admin') throw competitionError('Only the Pod owner can do that.', 403, 'POD_OWNER_REQUIRED');
+          // A later readmission must not revive invitations issued by this member.
+          for (const invite of Object.values(scope.invites)) if (invite.by === target.id) invite.revoked = true;
+        }
+        delete target.adminOrder; delete target.adminSince; delete target.moderator;
+        revoked = target;
+        target.status = 'removed'; target.role = 'member'; target.removedVersion = action === 'ban' ? banCutoff : scope.version;
+        this.audit(scope, action === 'ban' ? 'member_banned' : 'member_removed', me.id, target.id);
+      } else if (action === 'moderator' && typeof enabled === 'boolean') {
+        if (ownership) requirePodOwner(ownership, me.id);
+        if (target.kind !== 'member' || target.role !== 'member' || !directory.identities[target.identityId]) {
+          throw competitionError('Choose an active non-admin Pod member.');
+        }
+        if ((target.moderator === true) === enabled) return ownershipChanged ? undefined : false;
+        if (enabled) target.moderator = true;
+        else { delete target.moderator; revoked = target; }
+        this.audit(scope, enabled ? 'moderator_appointed' : 'moderator_removed', me.id, target.id);
       } else if (action === 'admin' && typeof enabled === 'boolean') {
         if (ownership) {
           requirePodOwner(ownership, me.id);
@@ -574,10 +616,15 @@ export class Competitions {
           if (enabled) { target.adminOrder = scope.version + 1; target.adminSince = this.now(); }
           else { delete target.adminOrder; delete target.adminSince; }
         }
+        if (enabled) delete target.moderator;
+        else if (target.role === 'admin') revoked = target;
         target.role = enabled ? 'admin' : 'member'; this.audit(scope, enabled ? 'admin_appointed' : 'admin_removed', me.id, target.id);
       } else throw competitionError('Choose a valid member action.');
     }, { actorIdentityId: identityId }).finally(() => {
-      if (revoked) invalidatePendingRead(this.store, id + '/' + revoked);
+      if (revoked) {
+        invalidatePendingRead(this.store, id + '/' + revoked.id);
+        invalidatePendingRead(this.store, id + '/' + revoked.identityId);
+      }
     });
     return action === 'leave' ? { left: true } : this.getPod(accountId, id);
   }

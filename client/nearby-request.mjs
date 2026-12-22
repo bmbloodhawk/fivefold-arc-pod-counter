@@ -56,7 +56,7 @@ function publicRows(value, limit) {
       if (Object.hasOwn(row, 'choice')) {
         const choice = row.choice;
         if (!exact(choice, ['revision', 'choiceVersion', 'state']) || !integer(choice.revision) || !choice.revision
-          || !integer(choice.choiceVersion) || !['available', 'interested', 'matched'].includes(choice.state)) fail();
+          || typeof choice.choiceVersion !== 'string' || !/^[a-f0-9]{64}$/.test(choice.choiceVersion) || !['available', 'interested', 'matched'].includes(choice.state)) fail();
         optional.push('choice');
       }
     }
@@ -122,6 +122,8 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       sent = true;
       const response = await fetchImpl(call.path, { method: call.method, cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
         headers: { authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
+          ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
+            ? { 'x-nearby-matching': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
       check(state); const raw = await response.text(); check(state); if (raw.length > 1024 * 1024) fail();

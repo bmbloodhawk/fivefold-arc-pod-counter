@@ -146,7 +146,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder,
+    ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
@@ -274,7 +274,7 @@ test('Tournament invite has an explicit guest choice, keeps Back in Tournaments,
     stopInviteScanner() {}, navigationEpoch: 0, currentInvite: null,
     request: async () => ({ name: 'Friday', inviter: 'Host', kind: 'tournament', id: 'event_one' }),
     token: async () => signedIn ? 'account_token' : null,
-    crypto: webcrypto, TextEncoder, joinIds: {}, joinIdsKey: 'unused', sessionStorage: {}, writeLocal() {},
+    crypto: webcrypto, TextEncoder, TextDecoder, joinIds: {}, joinIdsKey: 'unused', sessionStorage: {}, writeLocal() {},
     content: { querySelector(selector) { return selector === '#hubJoinForm' ? { querySelector: selector => selector === '[name=displayName]' ? nameInput : null } : nameInput; } },
     adapter: { getPreferredName: () => 'Default name' }, guests: {}, escape, button, field,
     draw(title, nextHtml, previous) { html = nextHtml; back = previous; }, bind: (id, action) => bindings.set(id, action), submit() {},
@@ -1319,4 +1319,64 @@ test('Community remembers device feed order per account, keeps Latest chronologi
   f.hub.clearFeedPreferences('acct_1');
   account = 'acct_1'; f.setAccess(access()); await open();
   assert.equal(first(), 'Secret New');
+});
+
+test('Community discards a retired stream after sorting and does not let a stale close retire a different feed', async () => {
+  const streams = [];
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_alice' },
+    tokenProvider: async () => 'fixture', currentSession: { code: null },
+    responseFor(url, options) {
+      if (url.endsWith('/config')) return { ok: true, json: async () => ({ enabled: true, podFeedEnabled: true, podConversationEnabled: true }) };
+      assert.equal(url, '/api/community/feed');
+      assert.equal(options.headers.accept, 'text/event-stream');
+      const receipt = { targetAccountId: 'acct_alice', data: { entries: [{ podId: 'pod_x', podName: 'Test Pod',
+        entry: { kind: 'message', author: { label: 'Bob' }, createdAt: 1, content: { text: 'Private post' } } }] } };
+      const body = new ReadableStream({ start(controller) {
+        streams.push({ controller, signal: options.signal });
+        for (const piece of ['data: ', JSON.stringify(receipt), '\n', '\n']) controller.enqueue(new TextEncoder().encode(piece));
+      } });
+      return { ok: true, headers: new Headers({ 'content-type': 'text/event-stream' }), body };
+    } });
+  await f.hub.init(); f.elements.get('#communityButton').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Private post/);
+  f.content.querySelector('#feedRecommended').click();
+  assert.equal(streams[0].signal.aborted, false);
+  f.content.querySelector('#feedRefresh').click(); await f.settle();
+  assert.equal(streams[0].signal.aborted, true);
+  streams[0].controller.close(); await f.settle();
+  assert.match(f.content.innerHTML, /Private post/);
+  streams[1].controller.enqueue(new TextEncoder().encode('data: {"type":"closed"}\n\n'));
+  await f.settle();
+  assert.equal(f.content.innerHTML, '');
+  assert.equal(streams[1].signal.aborted, true);
+});
+test('Pod menu reserves role assignment for the owner and membership controls for admins', () => {
+  const members = ['owner', 'admin', 'moderator', 'member'].map(id => ({
+    id, name: id, status: 'active', role: ['owner', 'admin'].includes(id) ? 'admin' : 'member', moderator: id === 'moderator'
+  }));
+  function render(me) {
+    let html = '';
+    const viewer = members.find(row => row.id === me);
+    const content = { querySelectorAll: () => [], querySelector: () => ({
+      insertAdjacentHTML(_where, fragment) { html += fragment; }
+    }) };
+    const context = createContext({ adapter: {}, content, escape, button, bind() {}, podReportsEnabled: true,
+      podDeletionEnabled: true, draw(_title, fragment) { html = fragment; } });
+    runInContext(extract('  function podMenu(', '  function retireReportScreen('), context);
+    context.podMenu({ me, ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
+      role: viewer.role, moderator: viewer.moderator, audit: [], members: [...members,
+        { id: 'former', name: 'former', status: 'removed', banned: true }] });
+    return html;
+  }
+  const owner = render('owner'), admin = render('admin'), moderator = render('moderator'), member = render('member');
+  assert.match(owner, /data-moderator="moderator" data-enabled="false"/);
+  assert.match(owner, /data-moderator="member" data-enabled="true"/);
+  assert.match(owner, /data-ban="admin"/);
+  assert.doesNotMatch(owner, /data-ban="owner"/);
+  assert.doesNotMatch(admin, /data-(admin|moderator)=|data-ban="(owner|admin)"|podDelete/);
+  assert.match(admin, /data-ban="member"/);
+  assert.match(admin, /data-unban="former"/);
+  for (const html of [owner, admin, moderator]) assert.match(html, /podReviewReports/);
+  assert.doesNotMatch(member, /podReviewReports/);
+  for (const html of [member, moderator]) assert.doesNotMatch(html, /data-(admin|moderator|ban|unban|remove)=|podRename|podDelete|former/);
 });

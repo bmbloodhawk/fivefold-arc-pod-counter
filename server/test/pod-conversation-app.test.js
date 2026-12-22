@@ -90,7 +90,12 @@ test('Discussions reads only the needed directory ranges and still checks closur
     return call.path;
   }).sort(), ['accounts', 'closed'].flatMap(field => [viewer, viewer, viewer, accountDigest(f.alice)]
     .map(key => '/staging/competitions/directory/' + field + '/' + key + '.json')).sort());
-  assert.ok(calls.length <= 50, 'a foreign message must stay within the opening budget');
+  const blocks = calls.filter(call => call.path.startsWith('/staging/account-history/meetup-invitation-blocks/'));
+  assert.deepEqual(blocks.map(call => {
+    assert.equal(call.method, 'GET');
+    return call.path;
+  }).sort(), [f.alice, f.bob].map(id => '/staging/account-history/meetup-invitation-blocks/' + id + '.json').sort());
+  assert.ok(calls.length - blocks.length <= 50, 'preserve the opening budget outside the two required block reads');
   assert.deepEqual(reads.map(call => {
     assert.equal(call.method, 'GET');
     assert.ok(call.responseBytes < Buffer.byteLength(JSON.stringify(whole)));
@@ -1611,7 +1616,7 @@ test('Mounted meetup invitation blocks are private, stop new sends and Updates, 
   assert.deepEqual(await snapshot(), before, 'a blocked send and concurrent cleanup change neither inbox head nor invitation work');
   assert.equal((await challenge(later, 'state', 'bob')).data.data.state, 'available');
   assert.deepEqual((await updates('list')).data.data.items, [oldNotice]);
-  assert.equal((await updates('open', { noticeId: oldNotice.id })).status, 200, 'older invitations still open');
+  assert.equal((await updates('open', { noticeId: oldNotice.id })).status, 404, 'an older invitation cannot reveal a blocked organizer or meetup');
 
   const listed = await request(settings, owner), [block] = listed.data.data.blocks;
   assert.equal(listed.cache, 'no-store');
@@ -1625,6 +1630,7 @@ test('Mounted meetup invitation blocks are private, stop new sends and Updates, 
   assert.equal((await request(conversation(f.pod, 'entries/' + original), { method: 'DELETE', input: { targetAccountId: f.alice } })).status, 200);
   const removed = await recovery(settings + '/' + block.id, { ...owner, method: 'DELETE' });
   assert.deepEqual(removed.data.data.blocks, []);
+  assert.equal((await updates('open', { noticeId: oldNotice.id })).status, 404, 'unblocking cannot restore a deleted meetup');
   assert.deepEqual((await change(later, 'alice', 'invite', 1, member, droppedAttempt)).data, ordinary.data,
     'a retired preparation cannot send without its Update after unblock');
   assert.equal((await challenge(later, 'state', 'bob')).data.data.state, 'available');
@@ -2871,4 +2877,185 @@ test('personal feed fails closed if a block lands after source projection', asyn
   const result = await request('/api/community/feed', { method: 'POST', input: {}, token: 'bob' });
   assert.equal(result.status, 409);
   assert.doesNotMatch(JSON.stringify(result.data), /Private body/);
+});
+
+test('shared Pod block retires both open streams, hides posts and replies on every read and preserves membership', { timeout: 90000 }, async t => {
+  const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
+  const base = '/api/competitions/pods/' + f.pod + '/';
+  const post = (token, path, input = {}) => app(base + path, { method: 'POST', token, input });
+  const create = async (token, path, text) => {
+    const response = await post(token, path, { targetAccountId: f[token], createRequestId: randomUUID(), content: { text } });
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.data.entry.id;
+  };
+  const alicePost = await create('alice', 'feed/posts', 'ALICE_ROOT');
+  const bobPost = await create('bob', 'feed/posts', 'BOB_ROOT');
+  const thread = id => 'feed/posts/' + id + '/comments';
+  await create('bob', thread(alicePost), 'BOB_REPLY');
+  await create('alice', thread(bobPost), 'ALICE_REPLY');
+  for (const token of ['alice', 'bob']) {
+    assert.equal((await post(token, 'conversation/entries', message(f[token], token.toUpperCase() + '_MESSAGE'))).status, 201);
+  }
+  const streams = new AbortController();
+  try {
+    const readers = await Promise.all(['alice', 'bob'].map(async token => {
+      const response = await fetch(app.origin + base + 'discussions/events', {
+        method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+        body: JSON.stringify({ targetAccountId: f[token] }), signal: AbortSignal.any([streams.signal, AbortSignal.timeout(20000)])
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      const ready = await reader.read();
+      assert.match(ready.value, /"ready"/);
+      return reader;
+    }));
+    await new MeetupInvitationBlocks(f.accountHistory.store).block(f.bob, f.alice, 'Player');
+    for (const reader of readers) {
+      let content = '';
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        content += value;
+      }
+      assert.deepEqual(JSON.parse(content.trim().replace(/^data: */, '')), { type: 'closed' });
+    }
+  } finally { streams.abort(); }
+  for (const [token, other, ownRoot, hiddenRoot] of [['bob', 'alice', bobPost, alicePost], ['alice', 'bob', alicePost, bobPost]]) {
+    for (const surface of ['discussions', 'conversation', 'feed']) {
+      const response = await post(token, surface + '/open', { limit: 10 });
+      assert.equal(response.status, 200, JSON.stringify(response.data));
+      const body = JSON.stringify(response.data);
+      assert.ok(body.includes(token.toUpperCase() + '_'));
+      assert.ok(!body.includes(other.toUpperCase() + '_'));
+    }
+    const input = { targetAccountId: f[token] };
+    const replies = await post(token, thread(ownRoot) + '/history', input);
+    assert.equal(replies.status, 200);
+    assert.deepEqual(replies.data.data.entries, []);
+    const hidden = await post(token, thread(hiddenRoot) + '/history', input);
+    assert.ok([403, 404, 409].includes(hidden.status) || hidden.status === 200 && !hidden.data.data.entries.length);
+    assert.doesNotMatch(JSON.stringify(hidden.data), /BOB_REPLY|ALICE_REPLY/);
+  }
+  const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+  await blocks.unblock(f.bob, (await blocks.list(f.bob))[0].id);
+  assert.match(JSON.stringify((await post('bob', 'discussions/open', { limit: 10 })).data), /ALICE_ROOT/);
+  assert.match(JSON.stringify((await post('alice', thread(alicePost) + '/history', { targetAccountId: f.alice })).data), /BOB_REPLY/);
+});
+
+test('personal feed stream carries only its authorized snapshot and retires on a new block', async t => {
+  const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
+  const path = '/api/community/feed', stream = (token, targetAccountId, signal) => fetch(app.origin + path, {
+    method: 'POST', headers: { authorization: 'Bearer ' + token, accept: 'text/event-stream', 'content-type': 'application/json' },
+    body: JSON.stringify({ targetAccountId }), signal
+  });
+  const denied = await stream('alice', f.bob);
+  assert.equal(denied.status, 409);
+  assert.doesNotMatch(denied.headers.get('content-type'), /event-stream/);
+  const publish = text => app(conversation(f.pod, 'entries'), { method: 'POST', input: message(f.alice, text) });
+  assert.equal((await publish('Original message')).status, 201);
+  const controller = new AbortController();
+  try {
+    const response = await stream('bob', f.bob, AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]));
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('content-type'), 'text/event-stream');
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = '';
+    while (!buffer.includes('\n\n')) buffer += (await reader.read()).value;
+    const receipt = JSON.parse(buffer.trim().slice(6));
+    assert.equal(receipt.targetAccountId, f.bob);
+    assert.equal(receipt.data.entries[0].entry.content.text, 'Original message');
+    assert.equal((await publish('Later message')).status, 201);
+    await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
+    buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += value;
+    }
+    assert.deepEqual(JSON.parse(buffer.trim().slice(6)), { type: 'closed' });
+  } finally { controller.abort(); }
+});
+
+test('Pod moderator can handle post reports but cannot change membership or retain review after demotion', async t => {
+  const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
+  const path = '/api/competitions/pod/' + f.pod;
+  const reports = '/api/competitions/pods/' + f.pod + '/discussions/reports';
+  const post = (url, token, input) => app(url, { token, input, method: 'POST' });
+  const bob = (await app(path, { token: 'bob' })).data;
+  const change = (enabled, token = 'alice') => post(path + '/members', token, { action: 'moderator', enabled, targetId: bob.me });
+  const review = { targetAccountId: f.bob };
+  assert.equal((await change(true, 'bob')).status, 403);
+  const published = await post('/api/competitions/pods/' + f.pod + '/feed/posts', 'alice',
+    { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text: 'Synthetic post for review' } });
+  assert.equal(published.status, 201);
+  const submitted = await post(reports, 'alice', { targetAccountId: f.alice, id: published.data.data.entry.id,
+    observedRevision: 1, requestId: randomUUID(), reason: 'privacy' });
+  assert.equal(submitted.status, 200, JSON.stringify(submitted.data));
+  const detail = reports + '/' + submitted.data.data.report.id;
+  assert.equal((await post(reports + '/review', 'bob', review)).status, 403);
+  assert.equal((await change(true)).status, 200);
+  const moderator = (await app(path, { token: 'bob' })).data;
+  assert.equal(moderator.role, 'member');
+  assert.equal(moderator.moderator, true);
+  assert.equal(moderator.canManageAdmins, false);
+  for (const action of [{ action: 'rename', name: 'Forbidden' }, { action: 'admin', targetId: bob.me, enabled: true },
+    { action: 'remove', targetId: moderator.ownerId }]) {
+    assert.equal((await post(path + '/members', 'bob', action)).status, 403);
+  }
+  const queue = await post(reports + '/review', 'bob', review);
+  assert.equal(queue.status, 200);
+  assert.doesNotMatch(JSON.stringify(queue.data), /Synthetic post/);
+  const open = () => post(detail + '/open', 'bob', review);
+  const decision = () => post(detail + '/decision', 'bob', { ...review, decision: 'remove', expectedRevision: 1 });
+  assert.equal((await open()).data.data.report.source.text, 'Synthetic post for review');
+  assert.equal((await change(false)).status, 200);
+  assert.equal((await open()).status, 403);
+  assert.equal((await decision()).status, 403);
+  assert.equal((await change(true)).status, 200);
+  assert.equal((await decision()).data.data.report.state, 'removed');
+});
+
+test('banning a Pod member retires their feed and Discussions and a lift needs a fresh invitation', { timeout: 60000 }, async t => {
+  const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
+  const path = '/api/competitions/pod/' + f.pod, personal = '/api/community/feed';
+  const discussion = '/api/competitions/pods/' + f.pod + '/discussions';
+  const post = (url, token, input) => app(url, { method: 'POST', token, input });
+  const bob = (await app(path, { token: 'bob' })).data;
+  const access = action => post(path + '/members', 'alice', { action, targetId: bob.me, enabled: true });
+  const invite = async () => (await post(path + '/invites', 'alice', {})).data.token;
+  const join = token => post('/api/competitions/join', 'bob', { token, displayName: 'Bob' });
+  assert.equal((await access('moderator')).status, 200);
+  const original = await post(conversation(f.pod, 'entries'), 'bob', message(f.bob, 'Kept contribution'));
+  assert.equal(original.status, 201);
+  const controller = new AbortController();
+  try {
+    const readers = await Promise.all([personal, discussion + '/events'].map(async url => {
+      const response = await fetch(app.origin + url, {
+        method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json' },
+        body: JSON.stringify({ targetAccountId: f.bob }), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+      });
+      assert.equal(response.status, 200);
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      const first = await reader.read();
+      assert.match(first.value, url === personal ? /Kept contribution/ : /"ready"/);
+      return reader;
+    }));
+    assert.equal((await access('ban')).status, 200);
+    for (const reader of readers) {
+      const closed = await reader.read();
+      assert.deepEqual(JSON.parse(closed.value.trim().slice(6)), { type: 'closed' });
+    }
+  } finally { controller.abort(); }
+  assert.equal((await post(discussion + '/open', 'bob', {})).status, 403);
+  assert.deepEqual((await post(personal, 'bob', {})).data.data.entries, []);
+  assert.match(JSON.stringify((await post(personal, 'alice', {})).data), /Kept contribution/);
+  const during = await invite();
+  assert.equal((await join(during)).status, 403);
+  assert.equal((await access('unban')).status, 200);
+  assert.equal((await join(during)).status, 403);
+  const restored = await join(await invite());
+  assert.equal(restored.status, 200);
+  assert.equal(restored.data.me, bob.me);
+  assert.equal(restored.data.moderator, undefined);
 });

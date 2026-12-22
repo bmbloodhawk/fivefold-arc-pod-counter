@@ -662,13 +662,15 @@ for (const surface of ['Profile', 'My Decks']) for (const transition of [
 ]) test(`mounted sign-out acknowledges only the original ${surface}: ${transition}`, async t => {
   const f = await mounted(t); await f.history.ensureAccount('owner'); await f.context.personalAccountLease();
   f.context.myGamesDialog.open = false; f.context.myDecksDialog.open = false;
+  let checkedList = true;
+  f.context.libraryCheck = { clear() { checkedList = false; } };
   f.context.deckEditorOpen = false; f.context.showDeckLibrary = () => {}; f.context.showMyDecks = async () => {};
   runInContext(appFunction('openMyDecks') + '\n' + appFunction('signOut'), f.context);
   runInContext(appStatement("myDecksDialog.addEventListener('close'"), f.context);
   const profile = surface === 'Profile', dialog = profile ? f.context.myGamesDialog : f.context.myDecksDialog;
   function openOrigin() {
     if (profile) dialog.showModal();
-    else f.context.openMyDecks();
+    else { checkedList = true; f.context.openMyDecks(); assert.equal(checkedList, false); }
   }
   if (transition !== 'opened during pending') openOrigin();
   const acknowledgement = Promise.withResolvers();

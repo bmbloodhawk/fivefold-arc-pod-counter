@@ -199,3 +199,38 @@ test('disabled ownership erasure does not write ownership metadata',async()=>{
   await f.domain.eraseAccount('creator');
   assert.equal(Object.hasOwn(await f.domain.directory(),'erasedIdentities'),false);
 });
+
+test('only the owner grants Pod moderation without admin privileges or succession', async () => {
+  const f = fixture(), { pod, early, late, invite } = await group(f);
+  const act = (actor, action, targetId = early.me, enabled = true) =>
+    f.domain.podMemberAction(actor, pod.id, { action, targetId, enabled });
+  const grant = () => act('creator', 'moderator');
+  const initial = await grant();
+  assert.equal(initial.members.find(row => row.id === early.me).moderator, true);
+  assert.equal(initial.audit.at(-1).action, 'moderator_appointed');
+  assert.equal((await grant()).version, initial.version);
+  const me = await f.domain.getPod('early', pod.id);
+  assert.equal(me.moderator, true);
+  assert.equal(me.role, 'member');
+  assert.equal(me.canDelete, false);
+  assert.equal(me.canManageAdmins, false);
+  assert.equal(me.nextOwnerId, null);
+  for (const action of ['admin', 'moderator', 'remove', 'rename', 'takeover']) {
+    await assert.rejects(act('early', action, late.me), { status: 403 });
+  }
+  await assert.rejects(act('creator', 'moderator', pod.me), { status: 400 });
+  await assert.rejects(act('creator', 'moderator', early.me, 'true'), { status: 400 });
+  await assert.rejects(act('creator', 'leave'), { code: 'POD_SUCCESSOR_REQUIRED' });
+  await appoint(f, pod, 'creator', late.me);
+  await assert.rejects(act('late', 'moderator', early.me, false), { code: 'POD_OWNER_REQUIRED' });
+  await act('early', 'leave');
+  assert.equal((await f.domain.joinPod('early', invite.token, { displayName: 'Early' })).moderator, undefined);
+  await grant();
+  await appoint(f, pod, 'creator', early.me);
+  await appoint(f, pod, 'creator', early.me, false);
+  assert.equal((await f.domain.getPod('early', pod.id)).moderator, undefined);
+  await grant();
+  await act('creator', 'remove');
+  const next = await f.domain.invite('creator', 'pod', pod.id);
+  assert.equal((await f.domain.joinPod('early', next.token, { displayName: 'Early' })).moderator, undefined);
+});

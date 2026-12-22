@@ -56,6 +56,10 @@ export function memberGroupRow(entry, accountId, admin) {
 }
 
 const row = memberGroupRow;
+// This permission is deliberately local to Pod discussions. It is never
+// passed to competition, ownership, invitation or game authority checks.
+const canModerate = member => member.role === 'admin'
+  || member.kind === 'member' && member.role === 'member' && member.moderator === true;
 
 // Unused internal boundary. The caller supplies a VERIFIED provider subject.
 // These are finite source observations, not an atomic permission/storage commit.
@@ -80,7 +84,7 @@ export class PodGroupService {
     this.publishRemoval = publishRemoval;
   }
 
-  async #member(accountId, podId, literalOwner, adminOnly = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
+  async #member(accountId, podId, literalOwner, moderationRequired = false, { readOnly, captureDirectory, expectedIdentity } = {}) {
     const identityId = expectedIdentity ?? await this.competitions.identity(accountId);
     let scope, view;
     try {
@@ -94,7 +98,10 @@ export class PodGroupService {
         if ((view ? view.identity(accountId) : await this.competitions.identity(accountId)) !== identityId) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       }
     }
-    const member = this.competitions.member(scope, identityId, { admin: adminOnly || literalOwner !== undefined && literalOwner !== accountId });
+    const member = this.competitions.member(scope, identityId);
+    if ((moderationRequired || literalOwner !== undefined && literalOwner !== accountId) && !canModerate(member)) {
+      throw safeFailure({ code: 'COMPETITION_ACCESS' });
+    }
     return { scope, member, view };
   }
 
@@ -180,6 +187,33 @@ export class PodGroupService {
     return labels;
   }
 
+  // Only share pair checks within this read. Personal feeds hold the same
+  // watches across all sources until the final account check has completed.
+  #visibility(account, guards) {
+    const checks = new Map(), hiddenAuthors = new Set();
+    const checkBlocks = owners => {
+      const peers = [...new Set(owners)].filter(owner => owner !== account);
+      const fresh = peers.filter(owner => !checks.has(owner));
+      if (fresh.length) {
+        for (const owner of fresh) guards.push(this.invitationBlocks.watchBetween(account, owner));
+        const pending = this.invitationBlocks.blockedAmong(account, fresh).then(blocked => {
+          for (const owner of blocked) hiddenAuthors.add(owner);
+        });
+        for (const owner of fresh) checks.set(owner, pending);
+      }
+      return Promise.all(new Set(peers.map(owner => checks.get(owner))));
+    };
+    return { checkBlocks, hiddenAuthors };
+  }
+
+  async #assertReplyAllowed(account, podId, parentId) {
+    if (!this.invitationBlocks) return;
+    const owner = await this.registry.discussionParentOwner(podId, parentId);
+    if (owner && owner !== account && await this.invitationBlocks.between(account, owner)) {
+      throw safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+    }
+  }
+
   async #run(subject, target, podId, capture, purpose, operation, format, controls = {}) {
     const discussions = purpose === 'discussions' || controls.discussions === true;
     let viewerIdentity;
@@ -201,9 +235,12 @@ export class PodGroupService {
       return safe;
     };
     let accountId, result, finalMembership, failure, failed = false, finishAccount, finishMember;
+    const blockGuards = [];
     const finishWatches = () => {
       const accountChanged = finishAccount?.(), memberChanged = finishMember?.();
-      return accountChanged ? 'ACCOUNT_TARGET_CHANGED' : memberChanged ? 'COMPETITION_ACCESS' : null;
+      let changed = false;
+      for (const finish of blockGuards) if (finish()) changed = true;
+      return accountChanged ? 'ACCOUNT_TARGET_CHANGED' : memberChanged ? 'COMPETITION_ACCESS' : changed ? 'GROUP_CONTENT_CONFLICT' : null;
     };
     try {
       const completed = await this.authority.run(subject, target, { capture }, async current => {
@@ -252,14 +289,19 @@ export class PodGroupService {
         throw finalAccessFailure;
       }
     };
-    let revoked;
+    const readContent = ['history', 'feed', 'discussions', 'comments', 'live-entry', 'live-authorize', 'selected-reply'].includes(purpose);
+    const visibility = controls.visibility ?? (readContent && this.invitationBlocks ? this.#visibility(accountId, blockGuards) : null);
+    let revoked, parentOwner;
     // Account and trailing canonical-member observations have finished. Finalize
     // the original response using metadata only; never fetch fresh payload here.
     try { result = controls.finalize
       ? await controls.finalize(accountId, result)
       : await this.registry.finalizeMemberResponse(accountId, podId, purpose, result,
         async witnesses => {
-          if (controls.checkBlocks) await controls.checkBlocks(witnesses.keys());
+          if (visibility) {
+            if (controls.parentId) parentOwner = await this.registry.discussionParentOwner(podId, controls.parentId);
+            await visibility.checkBlocks(parentOwner ? [...witnesses.keys(), parentOwner] : witnesses.keys());
+          }
           return this.#confirmAuthors(witnesses, accountId, finalMembership, denyRequester, discussions ? purpose : null);
         },
         controls.parentId, controls.liveBinding, purpose === 'discussions' ? confirmReader : undefined, controls.guardPage); }
@@ -270,12 +312,26 @@ export class PodGroupService {
       throw purpose === 'remove' && safe.status === 400 ? asFailure({ code: 'GROUP_CONTENT_STORAGE' }) : safe;
     } finally { revoked = finishWatches(); }
     if (revoked) throw asFailure({ code: revoked });
+    if (visibility?.hiddenAuthors.size) {
+      const hidden = entry => visibility.hiddenAuthors.has(entry?.ownerId);
+      if (visibility.hiddenAuthors.has(parentOwner) || purpose === 'live-entry' && hidden(result)
+        || purpose === 'selected-reply' && (hidden(result.root) || hidden(result.entries.find(entry => entry.id === controls.selectedReplyId)))) {
+        const unavailable = safeFailure({ code: 'GROUP_CONTENT_UNAVAILABLE' });
+        if (purpose === 'live-entry') unavailable.hiddenForViewer = true;
+        throw unavailable;
+      }
+      // Filter after all canonical checks, preserving each original cursor
+      // even when every row on that page was hidden.
+      for (const page of [result, result.following]) {
+        if (page?.entries) page.entries = page.entries.filter(entry => !hidden(entry));
+      }
+    }
     // No awaited enrichment after the final gates; raw author/scope data stays internal.
-    return { targetAccountId: accountId, data: format(result, accountId, finalMembership.member.role === 'admin') };
+    return { targetAccountId: accountId, data: format(result, accountId, canModerate(finalMembership.member)) };
   }
 
   // Bounded preview. The full, paginated conversation remains in its Pod.
-  async communityFeed(subject, target, input) {
+  async communityFeed(subject, target, input, { watchAccess } = {}) {
     fields(input, [], ['podId']);
     if (input.podId !== undefined && (typeof input.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId))) throw invalid();
     const guards = [];
@@ -284,20 +340,13 @@ export class PodGroupService {
     try {
       result = await this.authority.run(subject, target, { capture: target === undefined }, async account => {
         guardPage(this.accountHistory.store ?? this.accountHistory, [account]);
+        watchAccess?.(this.accountHistory.store ?? this.accountHistory, [account]);
+        watchAccess?.(this.competitions.store ?? this.competitions, [account]);
         const sources = input.podId ? { pods: [{ id: input.podId }], hasMore: false }
           : await this.competitions.list(account, { previewPods: 4 });
         // Share only request-local checks across Pods. Watch both directions through the final account check.
         if (!this.invitationBlocks) throw safeFailure({ code: 'GROUP_SERVICE_UNAVAILABLE' });
-        const checks = new Map(), hiddenAuthors = new Set();
-        const checkBlocks = owners => Promise.all([...owners].filter(owner => owner !== account).map(owner => {
-          if (!checks.has(owner)) {
-            guards.push(this.invitationBlocks.watchBetween(account, owner));
-            checks.set(owner, this.invitationBlocks.between(account, owner).then(blocked => {
-              if (blocked) hiddenAuthors.add(owner);
-            }));
-          }
-          return checks.get(owner);
-        }));
+        const visibility = this.#visibility(account, guards);
         // Keep the first Pod protected while slower sources and the final
         // account check settle. Wait for all workers before releasing guards.
         const pages = await Promise.allSettled(sources.pods.map(async ({ id }) => {
@@ -305,9 +354,11 @@ export class PodGroupService {
           const onMember = initial => {
             member = initial;
             guardPage(this.competitions.store ?? this.competitions, [account, id + '/' + member.id]);
+            watchAccess?.(this.competitions.store ?? this.competitions, [id + '/' + member.id]);
+            watchAccess?.(this.registry.store ?? this.registry, [id]);
           };
           const page = await this.#discussions(subject, account, { podId: id, limit: 3 }, false, undefined,
-            { readOnly: true, guardPage, onMember, checkBlocks, hiddenAuthors });
+            { readOnly: true, guardPage, onMember, visibility });
           return { id, member, data: page.data };
         }));
         const failed = pages.find(page => page.status === 'rejected');
@@ -317,7 +368,8 @@ export class PodGroupService {
         await Promise.all(pages.map(async ({ value: { id, member, data } }) => {
           const current = await this.#member(account, id, undefined, false, { readOnly: true });
           if (current.member.id !== member.id || current.member.identityId !== member.identityId
-            || current.member.membershipRevision !== member.membershipRevision || current.member.role !== member.role) {
+            || current.member.membershipRevision !== member.membershipRevision || current.member.role !== member.role
+            || canModerate(current.member) !== canModerate(member)) {
             throw safeFailure({ code: 'COMPETITION_ACCESS' });
           }
           if (data.nextCursor) hasMore = true;
@@ -599,11 +651,16 @@ export class PodGroupService {
   async open(subject, input) { return this.#history(subject, undefined, input, true); }
   async history(subject, target, input) { return this.#history(subject, target, input, false); }
 
-  async authorizeLive(subject, target, input) {
+  async authorizeLive(subject, target, input, { watchAccess } = {}) {
     const value = captureMemberLive(input);
     return this.#run(subject, target, value.podId, false, 'live-authorize',
       accountId => this.registry.prepareMemberLiveAuthorization(accountId, value), () => ({ podId: value.podId }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value), discussions: value.surface === 'discussions' });
+      { parentId: value.parentId, liveBinding: JSON.stringify(value), discussions: value.surface === 'discussions',
+        onMember: member => {
+          watchAccess?.(this.accountHistory.store ?? this.accountHistory, [target]);
+          watchAccess?.(this.competitions.store ?? this.competitions, [target, value.podId + '/' + member.id]);
+          watchAccess?.(this.registry.store ?? this.registry, [value.podId]);
+        } });
   }
   async liveEntry(subject, target, input, { readOnly = false, verifyAccess } = {}) {
     const value = captureMemberLive(input, true);
@@ -625,7 +682,7 @@ export class PodGroupService {
       (saved, accountId, admin) => ({ podId: value.podId, parentId: value.parentId, selectedReplyId: value.id,
         root: saved.root.removed ? saved.root : row(saved.root, accountId, admin), parentRemoved: saved.parentRemoved,
         entries: saved.entries.map(entry => row(entry, accountId, admin)), nextCursor: saved.nextCursor }),
-      { parentId: value.parentId, liveBinding: JSON.stringify(value) });
+      { parentId: value.parentId, selectedReplyId: value.id, liveBinding: JSON.stringify(value) });
   }
 
   async #feed(subject, target, input, capture, comments = false) {
@@ -648,7 +705,7 @@ export class PodGroupService {
     const { podId, ...page } = input, options = captureGroupDiscussions(podId, page);
     return this.#run(subject, target, podId, capture, 'discussions', accountId => this.registry.prepareMemberDiscussions(accountId, podId, options, preference),
       (saved, accountId, admin) => {
-        const project = page => ({ entries: page.entries.filter(entry => !controls?.hiddenAuthors?.has(entry.ownerId)).map(entry => entry.removed === true
+        const project = page => ({ entries: page.entries.map(entry => entry.removed === true
           ? { id: entry.id, kind: entry.kind, removed: true } : row(entry, accountId, admin)), nextCursor: page.nextCursor });
         return { podId, ...project(saved), ...(saved.following ? { following: project(saved.following) } : {}) };
       }, controls);
@@ -656,10 +713,11 @@ export class PodGroupService {
   async openDiscussions(subject, input, preference) { return this.#discussions(subject, undefined, input, true, preference); }
   async discussions(subject, target, input, preference) { return this.#discussions(subject, target, input, false, preference); }
 
-  async #runReport(subject, target, podId, adminOnly, operation, prepare = data => data, confirm = data => data) {
-    let viewer;
+  async #runReport(subject, target, podId, moderationRequired, operation, prepare = data => data, confirm = data => data) {
+    let viewer, finish;
     const observe = async account => {
-      const { member } = await this.#member(account, podId, undefined, adminOnly);
+      const { member } = await this.#member(account, podId, undefined, moderationRequired);
+      if (moderationRequired) finish ??= watchPendingRead(this.competitions.store ?? this.competitions, [account, podId + '/' + member.id]);
       const revision = member.membershipRevision ?? 0;
       viewer ??= { identity: member.identityId, id: member.id, revision };
       if (member.identityId !== viewer.identity || member.id !== viewer.id || revision !== viewer.revision) {
@@ -678,6 +736,7 @@ export class PodGroupService {
       const data = await confirm(result.data);
       return { targetAccountId: result.accountId, data: { podId, ...data } };
     } catch (error) { throw safeFailure(error); }
+    finally { if (finish?.()) throw safeFailure({ code: 'COMPETITION_ACCESS' }); }
   }
 
   async submitReport(subject, account, input) {
@@ -762,8 +821,9 @@ export class PodGroupService {
       if (saved.state === 'removed') return { reportId };
       const { id, parentId } = saved.target;
       try {
-        await this.#remove(subject, account, { podId, id, ...(parentId ? { parentId } : {}) }, Boolean(parentId), true, expectedRevision);
-        const { kind } = captureGroupId({ podId, id, ...(parentId ? { parentId } : {}) });
+        const source = { podId, id, ...(parentId ? { parentId } : {}) };
+        const { kind } = captureGroupId(source);
+        await this.#remove(subject, account, source, kind === 'post' || kind === 'comment', true, expectedRevision);
         this.publishRemoval({ podId, id, kind, ...(parentId ? { parentId } : {}) });
       } catch (error) {
         if (error?.code === 'GROUP_CONTENT_CONFLICT') {
@@ -819,6 +879,7 @@ export class PodGroupService {
     const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target, ...(parentId === undefined ? {} : { parentId }) }, content);
     return this.#run(subject, target, podId, false, 'create', async accountId => {
       const scope = { ...captured.scope, ownerId: accountId };
+      if (kind === 'comment') await this.#assertReplyAllowed(accountId, podId, parentId);
       const organizer = kind === 'meetup' ? (await observeOwner(accountId)).member : undefined;
       const staged = story ? await this.registry.stageStory(scope, captured.content, story, selected => sources[resolver](subject, accountId, selected))
         : await this.registry.stage(scope, captured.content, organizer ? { id: organizer.id, epoch: organizer.membershipRevision ?? 0 } : undefined,
@@ -830,6 +891,7 @@ export class PodGroupService {
         }); published = completed.data;
       } else {
         if (observeOwner) await observeOwner(accountId); else await this.#member(accountId, podId);
+        if (kind === 'comment') await this.#assertReplyAllowed(accountId, podId, parentId);
         if (kind === 'meetup' && this.meetupAnnouncementDelivery) {
           published = await this.registry.publish(scope, staged.revision, undefined, true);
           void this.meetupAnnouncementDelivery.deliver(podId, published.id).catch(() => {});
@@ -878,13 +940,13 @@ export class PodGroupService {
   async reviseOwnById(subject, target, input) { return this.#reviseById(subject, target, input, false); }
   async cancelOwnById(subject, target, input) { return this.#reviseById(subject, target, input, true); }
   async editFeed(subject, target, input) { return this.#reviseById(subject, target, input, false, true); }
-  async #remove(subject, target, input, feed, adminOnly = false, expectedRevision) {
+  async #remove(subject, target, input, feed, moderationRequired = false, expectedRevision) {
     fields(input, ['podId', 'id'], feed ? ['parentId'] : []);
     if (target === undefined) throw safeFailure({ code: 'ACCOUNT_TARGET_REQUIRED' });
     const captured = captureGroupId(input);
     if (!(feed ? ['post', 'comment'] : ['message', 'meetup']).includes(captured.kind)) throw invalid();
     let literalScope;
-    const observe = current => this.#member(current, captured.podId, literalScope?.ownerId, adminOnly);
+    const observe = current => this.#member(current, captured.podId, literalScope?.ownerId, moderationRequired);
     return this.#run(subject, target, captured.podId, false, 'remove', async accountId => {
       const found = await this.registry.resolveRemoval(captured.podId, captured.id, async value => {
         try {

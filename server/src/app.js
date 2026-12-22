@@ -2542,7 +2542,7 @@ export function createRealtimeServer(options = {}) {
   const invitationDelivery = communityUpdatesEnabled && (challengeEnabled || communityUpdatesDeliveryPaused)
     ? new CommunityInvitationDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks, now: options.now }) : undefined;
   const meetupAnnouncementDelivery = communityUpdatesEnabled && (conversationEnabled || communityUpdatesDeliveryPaused)
-    ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions }) : undefined;
+    ? new CommunityMeetupAnnouncementDelivery({ registry, inbox: communityInbox, accountHistory, competitions, invitationBlocks }) : undefined;
   const mentionsConfigured = appEnv === 'staging' && options.communityMentionsEnabled === true
     || appEnv === 'test' && options.communityMentionsTestEnabled === true;
   // Read mode can recover committed notices while their posting surfaces are hidden.
@@ -2877,10 +2877,15 @@ export function createRealtimeServer(options = {}) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
-          const handleGroup = () => podGroupRoute({ req, url, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
+          const handleGroup = watchAccess => podGroupRoute({ req, url, watchAccess, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
             friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
+          if (url.pathname === '/api/community/feed' && req.headers.accept === 'text/event-stream') {
+            const result = await podLive.openFeed(req, res, handleGroup);
+            if (result !== true) json(res, result.status, result.data, result.headers);
+            return;
+          }
           const timing = appEnv === 'staging' && req.method === 'POST' && url.pathname.endsWith('/discussions/open')
             ? await measureLedgerReads(handleGroup) : null;
           const conversation = timing ? timing.result : await handleGroup();
@@ -3481,6 +3486,7 @@ export function createRealtimeServer(options = {}) {
       void recover(); deliveryTimer = setInterval(recover, 10000); deliveryTimer.unref();
     }
   });
+  if (invitationBlocks) server.once('close', invitationBlocks.onBlock(podLive.retirePair));
   server.once("close", () => { clearInterval(deliveryTimer); service.clearEliminationTimers(); });
   return { server, service, competitions, competitionTables, tournaments, closePrivateChallengeLive: () => friendlyLive.close(),
     ...(communityPush && !webPush ? { communityPushFixture: { deliver: communityPush.deliver } } : {}) };

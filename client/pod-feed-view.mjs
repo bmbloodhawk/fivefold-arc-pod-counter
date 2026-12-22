@@ -397,7 +397,10 @@ export function mountPodFeedView({ root, handle, onUnavailable, onAuthChange, is
         if (card) { card.row = { id: state.parentId, kind: 'post', removed: true }; feed.entries = feed.entries.map(row => row.id === state.parentId ? card.row : row); if (feed.recent.has(state.parentId)) feed.recent.set(state.parentId, card.row); draw(feed); }
       }
       draw(state); historyNotice('');
-    } catch { if (live()) historyNotice('Could not load this page. Refresh to try again.'); }
+    } catch (error) {
+      if (live() && error?.code === 'GROUP_CONTENT_UNAVAILABLE' && state.alive) close(true);
+      else if (live()) historyNotice('Could not load this page. Refresh to try again.');
+    }
     finally { if (live() && reading === state) { reading = null; if (state.incoming.size) { flushIncoming(state); draw(state); } controls(); queuedRead(); } }
   }
   async function run(job, again = false) {

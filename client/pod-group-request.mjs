@@ -1,7 +1,7 @@
 import { captureGameStory, capturePodStoryIntent, validateGameStorySources, validatePersonalMomentSources } from './pod-game-story.mjs?v=5';
 import { captureDeckNotePage, validateDeckNotePage } from './deck-field-note-values.mjs?v=1';
 import { attendanceFields, captureAttendanceChange, validateAttendanceResult } from './pod-attendance-values.mjs?v=2';
-import { isPodReportReason, validatePodReportResult } from './pod-report-values.mjs?v=1';
+import { isPodReportReason, validatePodReportResult } from './pod-report-values.mjs?v=3';
 
 const messages = {
   POD_GROUP_AUTH: 'Sign in with an existing account to open the conversation.',
@@ -469,7 +469,7 @@ function captureDiscussions(podId, target, operation, identifier, input) {
   if (friendlyReads.has(operation) || friendlyWrites.has(operation)) return captureFriendly(podId, target, operation, identifier, input);
   if (operation === 'report') {
     if (!fields(input, ['observedRevision', 'reason', 'requestId'], ['parentId'])
-      || !(entryKey(identifier) && !Object.hasOwn(input, 'parentId') || feedKey(identifier, 'comment') && rootKey(input.parentId))
+      || !(rootKey(identifier) && !Object.hasOwn(input, 'parentId') || feedKey(identifier, 'comment') && rootKey(input.parentId))
       || !revision(input.observedRevision) || !isPodReportReason(input.reason) || !requestKey(input.requestId)) throw invalid();
     const payload = { id: identifier, ...input };
     return { family: 'report', operation, payload, path: '/api/competitions/pods/' + podId + '/discussions/reports',
@@ -806,7 +806,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
           const raw = await response.text();
           if (!stillHere()) return;
           const error = raw.length <= 4096 && responseError(response.status, JSON.parse(raw));
-          if (error && lostAccess.has(error.code)) { denied(); return; }
+          if (error && (lostAccess.has(error.code) || error.code === 'GROUP_CONTENT_UNAVAILABLE')) { denied(); return; }
           throw invalid();
         }
         if (response.headers.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') throw invalid();

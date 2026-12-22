@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { createServer } from 'node:http';
+import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
+import { invalidatePendingRead, beginReadInvalidation } from '../src/pending-read.js';
 import { createPodGroupLive } from '../src/pod-group-live.js';
 
 class Response extends EventEmitter {
@@ -239,4 +241,196 @@ test('live native localhost POST streams exact SSE frames and abort suppresses l
   assert.deepEqual(await nextFrame(), { type: 'ready' }); f.live.publish({ podId: 'pod_live', kind: 'message', id: entry().id });
   assert.deepEqual(await nextFrame(), { type: 'entry', entry: entry() }); abort.abort(); await streamClosed.promise;
   const count = f.calls.entry.length; f.live.publish({ podId: 'pod_live', kind: 'message', id: entry('message', 'b').id }); await settle(); assert.equal(f.calls.entry.length, count);
+});
+
+test('confirmed block retires both Pod streams, discards in-flight and queued events, and leaves unrelated viewers alone', async () => {
+  const rows = new Map();
+  const store = { async update(path, change) {
+    const row = change(rows.get(path) ?? null);
+    rows.set(path, row);
+    return row;
+  } };
+  const f = fixture(), gate = deferred(), original = f.service.liveEntry;
+  const unsubscribe = new MeetupInvitationBlocks(store).onBlock(f.live.retirePair);
+  const writer = new MeetupInvitationBlocks(store);
+  const a = await f.open('discussions'), b = await f.open('conversation', { targetAccountId: 'acct_bob' }, 'pod_live', 'Bearer bob');
+  const c = await f.open('discussions', { targetAccountId: 'acct_carol' });
+  f.service.liveEntry = async (...args) => { await gate.promise; return original(...args); };
+  f.live.publish({ podId: 'pod_live', kind: 'message', id: entry().id });
+  await settle();
+  f.live.publish({ podId: 'pod_live', kind: 'message', id: entry('message', 'b').id });
+  await assert.rejects(writer.block('acct_bob', 'acct_alice', 'Alice', 7));
+  assert.equal(a.res.writableEnded, false);
+  await writer.block('acct_bob', 'acct_alice', 'Alice');
+  gate.resolve(); await settle();
+  for (const sub of [a, b]) {
+    assert.deepEqual(frames(sub.res), [{ type: 'ready' }, { type: 'closed' }]);
+    assert.equal(sub.res.writableEnded, true);
+  }
+  assert.deepEqual(frames(c.res).map(frame => frame.type), ['ready', 'entry', 'entry']);
+  const again = await f.open();
+  await writer.block('acct_bob', 'acct_alice', 'Alice');
+  assert.equal(again.res.writableEnded, false);
+  unsubscribe();
+  await writer.block('acct_alice', 'acct_carol', 'Carol');
+  assert.equal(c.res.writableEnded, false);
+  again.res.end(); c.res.end();
+});
+
+test('block during pending Pod subscription denies only affected viewers after authorization', async () => {
+  const gate = deferred(), f = fixture(), original = f.service.authorizeLive;
+  f.service.authorizeLive = async (...args) => { await gate.promise; return original(...args); };
+  const a = f.open(), c = f.open('feed', { targetAccountId: 'acct_carol' });
+  await settle();
+  f.live.retirePair('acct_alice', 'acct_bob');
+  gate.resolve();
+  const { res } = await a, other = await c;
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(frames(res), []);
+  assert.doesNotMatch(res.body, /alice|bob|block/i);
+  assert.deepEqual(frames(other.res), [{ type: 'ready' }]);
+  other.res.end();
+});
+
+test('hidden Pod events cause neither a missed hint nor a private entry, subsequent visible traffic is delivered', async () => {
+  const f = fixture(), { res } = await f.open('discussions'), original = f.service.liveEntry;
+  f.service.liveEntry = async () => { throw Object.assign(new Error('PRIVATE'), { code: 'GROUP_CONTENT_UNAVAILABLE', hiddenForViewer: true }); };
+  f.live.publish({ podId: 'pod_live', kind: 'message', id: entry().id }); await settle();
+  assert.deepEqual(frames(res), [{ type: 'ready' }]);
+  f.service.liveEntry = original;
+  f.live.publish({ podId: 'pod_live', kind: 'message', id: entry('message', 'b').id }); await settle();
+  assert.deepEqual(frames(res).map(frame => frame.type), ['ready', 'entry']);
+  res.end();
+});
+
+function openPersonal(f, target = 'acct_alice', res = new Response()) {
+  const req = new EventEmitter();
+  const receipt = { targetAccountId: target, data: { entries: [{ podId: 'pod_live', podName: 'Private', entry: entry() }], hasMore: false } };
+  f.live.watchFeed(req, res, receipt);
+  return { req, res, receipt };
+}
+
+test('personal feed sends a single receipt and closes both affected views without identifying the block', async () => {
+  const f = fixture(), a = openPersonal(f), b = openPersonal(f, 'acct_bob'), c = openPersonal(f, 'acct_carol');
+  assert.equal(a.res.statusCode, 200);
+  assert.equal(a.res.headers['content-type'], 'text/event-stream');
+  assert.equal(a.res.headers['cache-control'], 'no-store');
+  f.live.publish({ podId: 'pod_live', kind: 'message', id: entry().id });
+  await settle();
+  assert.deepEqual(f.calls.entry, []);
+  f.live.retirePair('acct_bob', 'acct_alice');
+  for (const sub of [a, b]) {
+    assert.deepEqual(frames(sub.res), [sub.receipt, { type: 'closed' }]);
+    assert.equal(sub.res.writableEnded, true);
+    assert.equal(sub.req.listenerCount('aborted'), 0);
+    assert.equal(sub.res.listenerCount('close'), 0);
+  }
+  assert.deepEqual(frames(c.res), [c.receipt]);
+  assert.equal(c.res.writableEnded, false);
+  c.res.end();
+});
+
+test('personal watches share connection limits with pending and active Pod streams and release their slots', async () => {
+  const gate = deferred(), f = fixture({ verifySubject: () => gate.promise });
+  const opening = f.open();
+  const active = Array.from({ length: 63 }, () => openPersonal(f));
+  assert.ok(active.every(({ res }) => res.statusCode === 200));
+  const over = openPersonal(f);
+  assert.equal(over.res.statusCode, 503);
+  assert.deepEqual(frames(over.res), []);
+  assert.doesNotMatch(over.res.body, /acct_alice|Private|Canonical/);
+  gate.resolve('alice');
+  const pod = await opening;
+  assert.equal(pod.res.statusCode, 200);
+  assert.equal((await f.open()).res.statusCode, 503);
+  active.pop().req.emit('aborted');
+  active.pop().res.end();
+  const extra = await f.open(), feed = openPersonal(f);
+  assert.equal(extra.res.statusCode, 200);
+  assert.equal(feed.res.statusCode, 200);
+  assert.equal(openPersonal(f).res.statusCode, 503);
+  for (const sub of [...active, extra, feed, pod]) sub.res.end();
+});
+
+test('personal watches reject invalid targets and drop disconnected, failed and backpressured recipients safely', () => {
+  const f = fixture();
+  const invalid = openPersonal(f, 'not_an_account');
+  assert.equal(invalid.res.statusCode, 503);
+  assert.deepEqual(frames(invalid.res), []);
+  for (const prop of ['destroyed', 'writableEnded', 'fail']) {
+    const response = new Response();
+    response[prop] = true;
+    const { req, res } = openPersonal(f, 'acct_alice', response);
+    assert.deepEqual(frames(res), []);
+    assert.equal(req.listenerCount('aborted'), 0);
+    assert.equal(res.listenerCount('close'), 0);
+  }
+  const response = new Response();
+  response.block = true;
+  const blocked = openPersonal(f, 'acct_alice', response);
+  const disconnected = openPersonal(f);
+  disconnected.req.emit('aborted');
+  f.live.retirePair('acct_alice', 'acct_bob');
+  assert.deepEqual(frames(disconnected.res), [disconnected.receipt]);
+  assert.deepEqual(frames(blocked.res), [blocked.receipt, { type: 'closed' }]);
+  assert.equal(blocked.res.listenerCount('drain'), 0);
+});
+
+test('failed personal feed headers free the watcher without writing a private frame', () => {
+  const f = fixture(), response = new Response();
+  response.writeHead = () => { throw new Error('headers failed'); };
+  assert.throws(() => openPersonal(f, 'acct_alice', response), /headers failed/);
+  assert.equal(response.listenerCount('close'), 0);
+  assert.equal(response.listenerCount('error'), 0);
+  f.live.retirePair('acct_alice', 'acct_bob');
+  assert.deepEqual(frames(response), []);
+});
+
+test('membership loss retires only that seat and any personal feed that includes it, without another source event', async () => {
+  const f = fixture(), store = {};
+  const authorize = f.service.authorizeLive;
+  f.service.authorizeLive = async (subject, target, input, { watchAccess } = {}) => {
+    watchAccess?.(store, [target, input.podId + '/' + target]);
+    return authorize(subject, target, input);
+  };
+  const pod = await f.open(), other = await f.open('discussions', undefined, 'pod_other');
+  const req = new EventEmitter(), res = new Response();
+  const receipt = { targetAccountId: 'acct_alice', data: { entries: [], hasMore: false } };
+  await f.live.openFeed(req, res, async watch => {
+    watch(store, ['acct_alice', 'pod_live/acct_alice', 'pod_other/acct_alice']);
+    return { status: 200, data: receipt };
+  });
+  invalidatePendingRead(store, 'pod_live/acct_bob');
+  assert.equal(res.writableEnded, false);
+  invalidatePendingRead(store, 'pod_live/acct_alice');
+  assert.deepEqual(frames(pod.res), [{ type: 'ready' }, { type: 'closed' }]);
+  assert.deepEqual(frames(res), [receipt, { type: 'closed' }]);
+  assert.equal(other.res.writableEnded, false);
+  invalidatePendingRead(store, 'acct_alice');
+  assert.deepEqual(frames(other.res), [{ type: 'ready' }, { type: 'closed' }]);
+  assert.equal(f.calls.authorize.length, 2);
+  assert.equal(f.calls.entry.length, 0);
+});
+
+test('a membership revoked during stream authorization cannot send a ready frame or private snapshot', async () => {
+  const f = fixture(), store = {}, key = 'pod_live/member_alice';
+  f.service.authorizeLive = async (subject, target, input, { watchAccess }) => {
+    watchAccess(store, [key]);
+    invalidatePendingRead(store, key);
+    return { targetAccountId: target, data: { podId: input.podId } };
+  };
+  const pod = await f.open('discussions');
+  assert.equal(pod.res.statusCode, 403);
+  assert.deepEqual(frames(pod.res), []);
+  const end = beginReadInvalidation(store, key);
+  const res = new Response();
+  try {
+    await f.live.openFeed(new EventEmitter(), res, async watch => {
+      watch(store, [key]);
+      return { status: 200, data: { targetAccountId: 'acct_alice', data: { entries: ['PRIVATE'] } } };
+    });
+  } finally { end(); }
+  assert.equal(res.statusCode, 403);
+  assert.deepEqual(frames(res), []);
+  assert.doesNotMatch(res.body, /PRIVATE|acct_alice|member_alice/);
 });

@@ -163,7 +163,7 @@ export function inspectDeckList(text, index) {
   return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening };
 }
 
-export function mountDeckMatch({ doc, root, onMinimum = () => {} }) {
+export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {} }) {
   const node = (tag, text = '') => {
     const el = doc.createElement(tag);
     el.textContent = text;
@@ -187,17 +187,20 @@ export function mountDeckMatch({ doc, root, onMinimum = () => {} }) {
   analyze.type = clear.type = 'button';
   result.setAttribute('role', 'status');
   panel.append(node('summary', 'Check a deck privately'),
-    node('p', 'Optional. This list stays on this device for this view only. Use the results to choose your preferences. Game Changer warnings update the player cards here only. Your listing stays unchanged.'),
+    node('p', library ? 'Paste or open a list to check it on this device. Edits update the results automatically. The list is discarded when you close My decks or open the editor.'
+      : 'Optional. This list stays on this device for this view only. Use the results to choose your preferences. Game Changer warnings update the player cards here only. Your listing stays unchanged.'),
     pasteLabel, fileLabel, analyze, clear, result);
   root.append(panel);
-  let version = 0;
+  let version = 0, timer;
   function reset() {
+    clearTimeout(timer);
     onMinimum(0);
     version++;
     paste.value = file.value = '';
     result.replaceChildren();
   }
   async function inspect() {
+    clearTimeout(timer);
     const current = ++version;
     result.replaceChildren();
     try {
@@ -243,7 +246,11 @@ export function mountDeckMatch({ doc, root, onMinimum = () => {} }) {
       result.textContent = error.message;
     }
   }
-  paste.addEventListener('input', () => { version++; onMinimum(0); file.value = ''; result.replaceChildren(); });
+  paste.addEventListener('input', () => {
+    clearTimeout(timer);
+    version++; onMinimum(0); file.value = ''; result.replaceChildren();
+    if (paste.value.trim()) timer = setTimeout(inspect, 450);
+  });
   file.addEventListener('change', async () => {
     const chosen = file.files?.[0];
     if (!chosen) return;
@@ -262,5 +269,5 @@ export function mountDeckMatch({ doc, root, onMinimum = () => {} }) {
   });
   analyze.addEventListener('click', inspect);
   clear.addEventListener('click', () => { reset(); paste.focus(); });
-  return { close() { reset(); panel.remove(); } };
+  return { clear() { reset(); panel.open = false; }, close() { reset(); panel.remove(); } };
 }

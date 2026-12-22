@@ -3,7 +3,7 @@
 const readers = new WeakMap();
 const writes = new WeakMap();
 
-export function watchPendingRead(store, keys) {
+export function watchPendingRead(store, keys, onInvalidate) {
   let pending = readers.get(store);
   if (!pending) {
     pending = new Set();
@@ -12,15 +12,22 @@ export function watchPendingRead(store, keys) {
   const watched = new Set(keys);
   const active = writes.get(store);
   if (active?.size) for (const key of watched) if (active.has(key)) watched.clear();
-  pending.add(watched);
+  const reader = { watched, onInvalidate };
+  pending.add(reader);
+  if (!watched.size) onInvalidate?.();
   return () => {
-    pending.delete(watched);
+    pending.delete(reader);
     return watched.size === 0;
   };
 }
 
 export function invalidatePendingRead(store, key) {
-  for (const keys of readers.get(store) ?? []) if (keys.has(key)) keys.clear();
+  for (const { watched, onInvalidate } of readers.get(store) ?? []) {
+    if (!watched.has(key)) continue;
+    watched.clear();
+    // A disconnected reader cannot interrupt revocation or another reader.
+    try { onInvalidate?.(); } catch { /* The invalidation remains effective. */ }
+  }
 }
 
 // A reader can start after a conditional write was prepared, sample the old

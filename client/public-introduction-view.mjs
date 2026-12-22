@@ -126,7 +126,7 @@ export function mountPublicIntroduction({ root, handle, introductionId, openRepo
           const actions = node('div'); actions.className = 'nearby-actions';
           actions.append(button('Cancel', () => void loadPublic(id, origin)),
             button('Confirm block', () => void changeContact({ type: 'contact', operation: 'block', input, id })));
-          body.append(node('p', 'Hide each other in discovery and stop direct contact. Shared Pod discussions stay visible.'),
+          body.append(node('p', 'Hide each other in discovery and stop direct contact. You will no longer see each other’s posts, replies or plans in shared Pods.'),
             node('p', 'This player won’t appear in Following while blocked.'), actions);
         }));
       }

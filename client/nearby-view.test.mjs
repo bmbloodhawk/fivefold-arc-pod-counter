@@ -656,7 +656,7 @@ test('matching cards support pass, undo, mutual arrangement and withdrawal by bu
   const row = { displayName: 'Robin', introduction: '', matching, direct: false, reasons: [], listingId: 'nl_card', publicationRevision: 1 };
   const view = mountNearbyView({ root, handle: {
     opened: Promise.resolve({ enabled: true, initial: { profile, controls: { requests: true } } }), isCurrent: () => true, close() {},
-    async browse() { return { players: [{ ...row, choice: { revision: 1, choiceVersion: calls.length, state: calls.at(-1)?.interested ? 'matched' : 'available' } }] }; },
+    async browse() { return { players: [{ ...row, choice: { revision: 1, choiceVersion: String(calls.length).repeat(64), state: calls.at(-1)?.interested ? 'matched' : 'available' } }] }; },
     async interest(input) { calls.push(input); return { saved: true }; }
   } });
   await view.ready;
@@ -674,7 +674,10 @@ test('matching cards support pass, undo, mutual arrangement and withdrawal by bu
   button('Pass').click();
   assert.equal(button('Interested'), undefined);
   button('Show passed players').click(); await flush();
+  assert.equal(calls.length, 0, 'passing and undoing a pass never change interest');
+  assert.equal(button('Arrange a game'), undefined);
   button('Interested').click(); await flush();
+  assert.equal(calls[0].choiceVersion, '0'.repeat(64));
   button('Arrange a game').click();
   assert.ok(button('Set up a game'));
   view.back(); await flush();
@@ -721,5 +724,30 @@ test('ranking keeps matches first and unrated players ahead of a likely power ga
   } });
   await view.ready;
   assert.deepEqual(root.querySelectorAll('article').map(card => card.dataset.listingId), ['nl_3', 'nl_2', 'nl_1', 'nl_0']);
+  view.close();
+});
+
+
+test('blocking a Nearby request clears private content without reopening the blocked conversation', async () => {
+  const root = createRoot(), button = label => root.querySelectorAll('button').find(node => node.textContent === label);
+  const request = { id: 'nearby_request_fixture', role: 'sender', status: 'accepted', mode: 'arrange',
+    recipientLabel: 'Fixture player', revision: 2, replies: [{ text: 'Private reply', isMine: false }], canReply: true, canBlock: true };
+  let reads = 0;
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true }), isCurrent: () => true, close() {},
+    profile: async () => ({ profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] } }),
+    requestCapability: async () => ({ enabled: true }), podCapability: async () => null, browse: async () => ({ players: [] }),
+    pending: async () => ({ requests: [request] }), openRequest: async () => { reads++; return { request }; },
+    block: async () => ({ blocked: true }),
+  } });
+  const settle = () => new Promise(resolve => setImmediate(resolve));
+  await view.ready;
+  button('Requests').click(); await settle();
+  button('Open request').click(); await settle();
+  assert.ok(root.querySelectorAll('p').some(node => node.textContent === 'Private reply'));
+  button('Block').click(); button('Confirm block').click(); await settle();
+  assert.ok(button('Back to requests'));
+  assert.ok(!root.querySelectorAll('p').some(node => node.textContent === 'Private reply'));
+  assert.equal(reads, 1);
   view.close();
 });

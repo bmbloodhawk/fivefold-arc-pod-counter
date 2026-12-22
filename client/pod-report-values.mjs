@@ -5,7 +5,7 @@ export const podReportReasons = Object.freeze({
   other: 'Something else',
 });
 
-export const podReportKinds = Object.freeze({ message: 'message', comment: 'reply', meetup: 'meetup' });
+export const podReportKinds = Object.freeze({ post: 'post', message: 'message', comment: 'reply', meetup: 'meetup' });
 export const isPodReportId = value => typeof value === 'string' && /^report_[a-f0-9]{64}$/.test(value);
 export const isPodReportReason = value => typeof value === 'string' && Object.hasOwn(podReportReasons, value);
 export const isPodReportRevision = value => Number.isInteger(value) && value >= 1 && value <= 128;
@@ -20,7 +20,7 @@ export function captureOwnedPodReport(row) {
   const keys = ['kind', 'id', 'podId', 'sourceId', 'observedRevision', 'reason', 'state', 'createdAt', 'updatedAt', ...(reply ? ['parentId'] : [])];
   if (!exact(row, keys) || row.kind !== 'pod-report' || !isPodReportId(row.id)
     || typeof row.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(row.podId)
-    || typeof row.sourceId !== 'string' || !/^(?:message|plan|comment)_[a-f0-9]{64}$/.test(row.sourceId)
+    || typeof row.sourceId !== 'string' || !/^(?:post|message|plan|comment)_[a-f0-9]{64}$/.test(row.sourceId)
     || reply && (typeof row.parentId !== 'string' || !/^(?:post|message|plan)_[a-f0-9]{64}$/.test(row.parentId))
     || !isPodReportRevision(row.observedRevision) || !isPodReportReason(row.reason) || !['open', 'dismissed', 'removed'].includes(row.state)
     || !time(row.createdAt) || !time(row.updatedAt) || row.updatedAt < row.createdAt) throw new TypeError('Invalid owned Pod report.');

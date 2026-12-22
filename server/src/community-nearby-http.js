@@ -18,6 +18,10 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   const interest = req.method === 'POST' && url.pathname === base + '/interest';
   const browse = req.method === 'POST' && url.pathname === base + '/browse';
   if (req.url !== url.pathname || ![capability, get, save, browse, interest].some(Boolean)) return missing();
+  // Older builds validate exact card shapes and assume every visible player
+  // accepts direct challenges. Never return a mutual-only card to those builds.
+  const matching = req.headers['x-nearby-matching'] === '1';
+  if (!matching && (interest || req.headers['x-nearby-matching'] !== undefined)) return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
   if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if ((save || browse || interest) && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT', 'Use a JSON Nearby request.');
@@ -29,9 +33,11 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (!service.allowsSubject(subject)) return error(403, 'NEARBY_FORBIDDEN');
     if (!admit({ subject, operation: save || interest ? 'saveNearbyProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT', 'Too many requests. Try again later.');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
-    const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192))
+    const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192), matching)
       : interest ? await service.interest(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit));
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching);
+    // A legacy editor could show a matching-only listing as hidden.
+    if (get && !matching && result.data.profile.matching) return error(409, 'NEARBY_CONFLICT');
     const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;
     if (opening && opening.status !== 200) return opening;
     return reply(200, { targetAccountId: result.accountId, data: opening ? { ...result.data, ...opening.data } : result.data });

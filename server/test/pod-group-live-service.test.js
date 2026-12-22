@@ -207,3 +207,22 @@ for (const sourceFailure of [null, undefined, false, 0, 'PRIVATE_SOURCE']) {
     await assert.rejects(f.live(entry), error => error.code === 'ACCOUNT_TARGET_CHANGED' && safe(409)(error));
   });
 }
+
+test('live access watchers use server-observed seat, account and Pod closure keys with no additional reads', async () => {
+  const f = await fixture(), podId = f.pod.id, surface = 'discussions';
+  const seat = (await f.competitions.getPod(f.accounts.bob, podId)).me;
+  f.store.reads = [];
+  const baseline = await f.authorization('bob', surface);
+  const reads = f.store.reads;
+  f.store.reads = [];
+  const observed = new Set();
+  const result = await f.service.authorizeLive('bob', f.accounts.bob, { podId, surface }, {
+    watchAccess(store, keys) {
+      assert.equal(store, keys.includes(podId + '/' + seat) ? f.competitions.store : f.store);
+      for (const key of keys) observed.add(key);
+    },
+  });
+  assert.deepEqual(result, baseline);
+  assert.deepEqual(observed, new Set([f.accounts.bob, podId + '/' + seat, podId]));
+  assert.deepEqual(f.store.reads, reads);
+});

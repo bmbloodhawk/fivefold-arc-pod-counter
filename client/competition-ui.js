@@ -3,7 +3,7 @@ import { createTournamentRefresh } from './tournament-refresh.mjs?v=2';
 import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTableHtml, spectatorTableClockText } from './tournament-spectator.mjs?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
-import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=1';
+import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=3';
 import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=3';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
@@ -147,7 +147,23 @@ export function createCompetitionHub(adapter) {
     if (lease?.status === 'authorized' && !value) throw recoveryBlocked();
     return value;
   }
-  async function request(path, { body, method = body !== undefined ? 'POST' : 'GET', scopeId, guestToken, noAccount = false, connectionId, viewAware = true, isCurrent } = {}) {
+  // One snapshot followed only by invalidation. End-of-stream, malformed
+  // framing or any later data all retire this view without naming a player.
+  async function readFeed(response, watch) {
+    const reader = response.body.getReader(), decoder = new TextDecoder();
+    let frame = '';
+    while (!frame.includes('\n\n')) {
+      const { value, done } = await reader.read();
+      if (done) throw new Error('Feed closed.');
+      frame += decoder.decode(value, { stream: true });
+      if (frame.length > 2_000_000) throw new Error('Feed too large.');
+    }
+    if (!frame.startsWith('data: ') || frame.indexOf('\n') !== frame.length - 2) throw new Error('Feed changed.');
+    const receipt = JSON.parse(frame.slice(6));
+    reader.read().then(watch.retire, watch.retire);
+    return receipt;
+  }
+  async function request(path, { body, watch, method = body !== undefined ? 'POST' : 'GET', scopeId, guestToken, noAccount = false, connectionId, viewAware = true, isCurrent } = {}) {
     const epoch = authEpoch;
     const navigation = navigationEpoch;
     const capability = guestToken || (scopeId && guests[scopeId]?.guestToken);
@@ -158,11 +174,16 @@ export function createCompetitionHub(adapter) {
     check();
     if (isCurrent && !isCurrent()) throw Object.assign(new Error('This Table or group changed. Retry from the current Table.'), { code: 'TABLE_SETUP_CHANGED' });
     let response, data;
-    try { response = await fetch(path === 'community/feed' ? '/api/community/feed' : `/api/competitions/${path}`, { method, cache: 'no-store', headers: {
+    try { response = await fetch(path === 'community/feed' ? '/api/community/feed' : `/api/competitions/${path}`, { method, cache: 'no-store',
+      ...(watch ? { signal: watch.signal } : {}), headers: {
+      ...(watch ? { accept: 'text/event-stream' } : {}),
       ...(accountToken ? { authorization: `Bearer ${accountToken}` } : {}), ...(capability ? { 'x-event-token': capability } : {}),
       ...(connectionId ? { 'x-connection-id': connectionId } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
     }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
-      check(); data = await response.json(); check();
+      check();
+      data = watch && response.ok && response.headers?.get('content-type') === 'text/event-stream'
+        ? await readFeed(response, watch) : await response.json();
+      check();
     } catch (error) { check(); throw error; }
     if (viewAware && navigation !== navigationEpoch) throw Object.assign(new Error('This screen was closed or changed.'), { code: 'HUB_NAVIGATION_CHANGED' });
     if (!noAccount && !capability && epoch !== authEpoch) throw new Error('Account changed. Open this screen again.');
@@ -268,8 +289,14 @@ export function createCompetitionHub(adapter) {
       ${available('comePlayBrowseButton') ? button('feedGames', 'Open games') : ''}
       ${available('privateChallengesButton') ? button('feedChallenges', 'Challenges') : ''}
     </nav>`;
+    const controller = new AbortController();
+    let redrawing = false;
+    const watch = { signal: controller.signal, retire() {
+      if (!controller.signal.aborted && conversation?.watch === watch) retireConversation();
+    } };
     const shell = html => {
-      draw('Community', nav + html);
+      redrawing = true;
+      try { draw('Community', nav + html); } finally { redrawing = false; }
       bind('#feedRefresh', () => communityScreen(sourcePodId));
       bind('#feedPlayers', () => nearbyScreen(communityScreen));
       bind('#feedPods', () => home('pod', communityScreen));
@@ -280,8 +307,9 @@ export function createCompetitionHub(adapter) {
     function privateScreen(label) {
       const stamp = viewStamp;
       const current = () => stamp === viewStamp && dialog.open;
-      conversation = { label, surface: 'feed', back: communityScreen, isScreenCurrent: current,
+      conversation = { label, surface: 'feed', watch, back: communityScreen, isScreenCurrent: current,
         close() {
+          if (!redrawing) controller.abort();
           if (stamp !== viewStamp) return;
           content.innerHTML = '';
           back = communityScreen;
@@ -294,14 +322,18 @@ export function createCompetitionHub(adapter) {
     const scope = sourcePodId ? { podId: sourcePodId } : {};
     let result;
     try {
-      result = await request('community/feed', { body: { targetAccountId: lease.targetAccountId, ...scope } });
+      result = await request('community/feed', { watch, body: { targetAccountId: lease.targetAccountId, ...scope } });
       checkAccountAccess(lease);
     } catch {
-      if (navigation === navigationEpoch && loading() && !document.hidden) shell('<p>Could not check Pod access. Tap Feed to try again.</p>');
+      controller.abort();
+      if (navigation === navigationEpoch && loading() && !document.hidden && conversation?.watch === watch) shell('<p>Could not check Pod access. Tap Feed to try again.</p>');
       return;
     }
     if (navigation !== navigationEpoch || document.hidden || !loading() || conversation?.isScreenCurrent !== loading) return;
-    if (result.targetAccountId !== lease.targetAccountId || !Array.isArray(result.data?.entries)) throw new Error('Refresh your feed to check access.');
+    if (result?.targetAccountId !== lease.targetAccountId || !Array.isArray(result.data?.entries)) {
+      controller.abort();
+      throw new Error('Refresh your feed to check access.');
+    }
     const rows = result.data.entries.filter(({ entry }) => !entry.removed);
     // Only device preferences are retained. Obtain names and content from the authorized response.
     const preferenceKey = feedKey(lease.targetAccountId);
@@ -863,16 +895,40 @@ export function createCompetitionHub(adapter) {
     const canManageAdmins = ownerRules ? pod.canManageAdmins : pod.role === 'admin';
     const owner = pod.members.find(row => row.id === pod.ownerId), successor = pod.members.find(row => row.id === pod.nextOwnerId);
     const noAdmins = !ownerRules && !pod.members.some(row => row.status === 'active' && row.role === 'admin');
-    draw('Pod menu', `${ownerRules ? `<p>${owner ? `Owner: <strong>${escape(owner.name)}</strong>. Only the owner can appoint admins or delete this Pod.` : 'Pod ownership needs review before admin changes or deletion. Your games and results remain available.'}</p>` : ''}
+    function memberCard(row) {
+      const id = escape(row.id), active = row.status === 'active';
+      const role = row.id === pod.ownerId ? 'Owner' : row.role === 'admin' ? 'Admin' : row.moderator ? 'Moderator' : 'Member';
+      const manage = active && row.id !== pod.me && row.id !== pod.ownerId;
+      const controls = [];
+      if (manage && canManageAdmins) {
+        if (row.role === 'member' && (podReportsEnabled || row.moderator)) {
+          controls.push(`<button type="button" class="secondary-action" data-moderator="${id}" data-enabled="${!row.moderator}">${row.moderator ? 'Remove moderator role' : 'Make moderator'}</button>`);
+        }
+        controls.push(`<button type="button" data-admin="${id}" data-enabled="${row.role !== 'admin'}" class="secondary-action">${row.role === 'admin' ? 'Remove admin role' : 'Make admin'}</button>`);
+      }
+      if (manage && (!ownerRules || canManageAdmins || row.role !== 'admin')) {
+        controls.push(`<button type="button" data-remove="${id}" class="text-action">Remove member</button>`);
+        if (row.role !== 'admin' || pod.ownerId === pod.me) controls.push(`<button type="button" data-ban="${id}" class="danger-action">Ban member</button>`);
+      }
+      if (row.banned) controls.push(`<button type="button" data-unban="${id}" class="secondary-action">Lift ban</button>`);
+      const label = `<strong>${escape(row.name)}</strong> · ${row.banned ? 'Banned' : role}`;
+      if (!controls.length) return `<div class="competition-member">${label}</div>`;
+      return `<details class="competition-member"><summary>${label}</summary>
+        <div class="competition-actions">${controls.join('')}</div></details>`;
+    }
+    const banned = pod.role === 'admin' ? pod.members.filter(row => row.status === 'removed' && row.banned) : [];
+    draw('Pod menu', `${ownerRules ? `<p>${owner ? `Owner: <strong>${escape(owner.name)}</strong>. Only the owner can appoint admins or moderators, or delete this Pod.` : 'Pod ownership needs review before admin changes or deletion. Your games and results remain available.'}</p>` : ''}
       <div class="competition-actions">${button('podInvite', 'Invite someone')}${button('podLeave', 'Leave Pod')}${noAdmins ? button('podTakeover', 'Become an admin') : ''}</div>
-      ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(row => `<div class="competition-member"><strong>${escape(row.name)}</strong><small>${row.id === pod.ownerId ? 'Owner' : row.role === 'admin' ? 'Admin' : 'Member'}</small><div class="competition-actions">${canManageAdmins && row.id !== pod.ownerId ? `<button type="button" data-admin="${escape(row.id)}" data-enabled="${row.role !== 'admin'}" class="secondary-action">${row.role === 'admin' ? 'Remove admin role' : 'Make admin'}</button>` : ''}${row.id !== pod.me && (!ownerRules || canManageAdmins || row.role !== 'admin') ? `<button type="button" data-remove="${escape(row.id)}" class="text-action">Remove member</button>` : ""}</div></div>`).join('')}</div>` : ''}
+      ${(canManageAdmins && podReportsEnabled) || pod.moderator ? `<p class="competition-help">${pod.moderator ? 'You are a moderator. ' : ''}Moderators can remove discussion content and review Pod reports. They cannot manage members or Pod settings.</p>` : ''}
+      ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(memberCard).join('')}</div>` : ''}
+      ${banned.length ? `<details><summary>Banned members (${banned.length})</summary>${banned.map(memberCard).join('')}</details>` : ''}
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
+    if (podReportsEnabled && (pod.role === 'admin' || pod.moderator === true)) {
+      content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podReviewReports', 'Review reports'));
+      bind('#podReviewReports', () => podReportQueue(pod));
+    }
     if (pod.role === 'admin') {
       content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podRename', 'Rename Pod'));
-      if (podReportsEnabled) {
-        content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podReviewReports', 'Review reports'));
-        bind('#podReviewReports', () => podReportQueue(pod));
-      }
       bind('#podRename', () => {
         draw('Rename Pod', `<form id="renamePodForm">${field('name', 'Pod name', `required maxlength="80" value="${escape(pod.name)}"`)}<button type="submit" class="primary-action">Save name</button></form>`, () => podMenu(pod));
         submit('#renamePodForm', async form => { await request(route('pod', pod.id, 'members'), { body: { action: 'rename', name: form.get('name') } }); await podScreen(pod.id); });
@@ -906,11 +962,38 @@ export function createCompetitionHub(adapter) {
     bind('#podTakeover', async () => { await request(route('pod', pod.id, 'members'), { body: { action: 'takeover' } }); await podScreen(pod.id); });
     const memberName = id => pod.members.find(row => row.id === id)?.name || 'Member';
     const refreshMembers = async text => { podMenu(await request(route('pod', pod.id))); message(text); };
-    content.querySelectorAll('[data-admin]').forEach(node => node.addEventListener('click', () => void run(async () => {
-      await request(route('pod', pod.id, 'members'), { body: { action: 'admin', targetId: node.dataset.admin, enabled: node.dataset.enabled === 'true' } });
-      await refreshMembers(`${memberName(node.dataset.admin)} ${node.dataset.enabled === 'true' ? 'is now an admin' : 'is now a member'}.`);
-    }, node)));
-    content.querySelectorAll('[data-admin], [data-remove]').forEach(node => node.setAttribute('aria-label', `${node.textContent} · ${memberName(node.dataset.admin || node.dataset.remove)}`));
+    for (const action of ['ban', 'unban']) {
+      content.querySelectorAll('[data-' + action + ']').forEach(node => {
+        const targetId = node.dataset[action], name = memberName(targetId), ban = action === 'ban';
+        node.setAttribute('aria-label', `${node.textContent} · ${name}`);
+        node.addEventListener('click', () => void run(() => confirmScreen(
+          ban ? `Ban ${name} from this Pod?` : `Lift the ban on ${name}?`,
+          ban ? 'This removes Pod access and prevents rejoining until an admin lifts the ban. Posts and game results stay.'
+            : 'This does not restore membership or previous roles. A new admin invite is required to rejoin.',
+          async () => {
+            await request(route('pod', pod.id, 'members'), { body: { action, targetId } });
+            await refreshMembers(ban ? `${name} was banned from this Pod.` : `Ban lifted for ${name}.`);
+          }, () => podMenu(pod)), node));
+      });
+    }
+    for (const role of ['admin', 'moderator']) {
+      content.querySelectorAll('[data-' + role + ']').forEach(node => {
+        const targetId = node.dataset[role], enabled = node.dataset.enabled === 'true', name = memberName(targetId);
+        const title = role === 'admin' ? 'an admin' : 'a moderator';
+        const permissions = role === 'admin'
+          ? 'They can manage members, rename this Pod and review reports. They may inherit ownership if the owner leaves.'
+          : 'They can read reported content and remove posts and replies. They cannot manage members or Pod settings.';
+        node.setAttribute('aria-label', `${node.textContent} · ${name}`);
+        node.addEventListener('click', () => void run(() => confirmScreen(
+          enabled ? `Make ${name} ${title}?` : `Remove ${name}’s ${role} role?`,
+          enabled ? permissions : 'They stay in this Pod as a member and lose access to report review.',
+          async () => {
+            await request(route('pod', pod.id, 'members'), { body: { action: role, targetId, enabled } });
+            await refreshMembers(`${name} is now ${enabled ? title : 'a member'}.`);
+          }, () => podMenu(pod)), node));
+      });
+    }
+    content.querySelectorAll('[data-remove]').forEach(node => node.setAttribute('aria-label', `${node.textContent} · ${memberName(node.dataset.remove)}`));
     content.querySelectorAll('[data-remove]').forEach(node => node.addEventListener('click', () => void run(() => confirmScreen(`Remove ${memberName(node.dataset.remove)}?`, `${memberName(node.dataset.remove)} will lose Pod access and need a new admin invite to return. Recorded results stay.`, async () => {
       await request(route('pod', pod.id, 'members'), { body: { action: 'remove', targetId: node.dataset.remove } }); await refreshMembers(`${memberName(node.dataset.remove)} was removed. Recorded results are kept.`);
     }, () => podMenu(pod)), node)));

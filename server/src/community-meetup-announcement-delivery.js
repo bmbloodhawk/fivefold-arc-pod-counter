@@ -14,7 +14,8 @@ const podBatch = 4;
 export class CommunityMeetupAnnouncementDelivery {
   #running = new Map();
   #sweep = null;
-  constructor({ registry, inbox, accountHistory, competitions } = {}) {
+  constructor({ registry, inbox, accountHistory, competitions, invitationBlocks } = {}) {
+    this.invitationBlocks = invitationBlocks;
     this.registry = registry;
     this.inbox = inbox;
     this.accounts = accountHistory;
@@ -68,7 +69,8 @@ export class CommunityMeetupAnnouncementDelivery {
           const current = await this.#read(podId, planId);
           return current?.status === 'scheduled' && current.scope.ownerId === saved.scope.ownerId
             && current.placement.key === saved.placement.key && current.work.publishedAt === publishedAt
-            && isDeepStrictEqual(member, await this.#member(accountId, podId));
+            && isDeepStrictEqual(member, await this.#member(accountId, podId))
+            && !await this.invitationBlocks.between(accountId, saved.scope.ownerId);
         });
       } catch (error) {
         // A closed account or one at its inbox limit does not block the Pod.

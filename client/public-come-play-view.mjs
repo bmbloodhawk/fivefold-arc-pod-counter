@@ -75,7 +75,7 @@ export function mountPublicComePlay({ root, handle, source, id, reports, mountSe
     const actions = node('div'); actions.className = 'nearby-actions';
     actions.append(button('Cancel', () => void load()),
       button('Confirm block', () => void save({ operation: 'block', body: { id, blockVersion } })));
-    body.append(node('p', 'Hide each other in discovery and stop direct contact. Shared Pod discussions stay visible.'),
+    body.append(node('p', 'Hide each other in discovery and stop direct contact. You will no longer see each other’s posts, replies or plans in shared Pods.'),
       ...(tournament ? [] : [node('p', 'Blocking won’t cancel a seat. Use this link to withdraw it.')]), actions);
     showLink(id);
   }

@@ -28,7 +28,14 @@ function key(owner, organizer) {
 function decode(value) {
   if (value === null) return { state: 'active' };
   if (isDeepStrictEqual(value, terminal)) return terminal;
-  if (!plain(value) || value.state !== 'active' || Object.keys(value).some(field => !['state', 'blocks', ...blockVersionFields(value)].includes(field))) throw corrupt();
+  if (!plain(value) || value.state !== 'active' || Object.keys(value).some(field => !['state', 'blocks', 'matchingVersions', ...blockVersionFields(value)].includes(field))) throw corrupt();
+  if (Object.hasOwn(value, 'matchingVersions')) {
+    const marks = value.matchingVersions;
+    if (!plain(marks) || !Number.isSafeInteger(marks.base) || marks.base < 0 || !(marks.base < value.blockVersion)
+      || Object.keys(marks).length > limit + 1 || !Object.values(marks).includes(value.blockVersion)
+      || Object.entries(marks).some(([id, n]) => id !== 'base' && (!hex(id) || !Number.isSafeInteger(n)
+        || n <= marks.base || n > value.blockVersion))) throw corrupt();
+  }
   if (!Object.hasOwn(value, 'blocks')) return value;
   if (!plain(value.blocks) || Object.keys(value.blocks).length > limit) throw corrupt();
   const ids = new Set();
@@ -40,9 +47,18 @@ function decode(value) {
   return value;
 }
 
+// Nearby and Pod services share the account store, but not the same service instance.
+const blockListeners = new WeakMap();
 export class MeetupInvitationBlocks {
   constructor(store) {
     this.store = store;
+  }
+
+  onBlock(listener) {
+    let listeners = blockListeners.get(this.store);
+    if (!listeners) blockListeners.set(this.store, listeners = new Set());
+    listeners.add(listener);
+    return () => listeners.delete(listener);
   }
 
   async #read(owner) {
@@ -78,9 +94,24 @@ export class MeetupInvitationBlocks {
   async between(a, b) {
     return a !== b && (await this.blocks(a, b) || await this.blocks(b, a));
   }
+  // One page, one viewer read. Callers arm all pair guards before starting
+  // the batch. A later page must observe fresh state even for the same viewer.
+  async blockedAmong(viewer, peers) {
+    const [own, ...reverse] = await Promise.all([this.#read(viewer), ...peers.map(peer => this.blocks(peer, viewer))]);
+    return peers.filter((peer, i) => reverse[i] || own.state === 'closed' || Object.hasOwn(own.blocks ?? {}, key(viewer, peer)));
+  }
+
   watchBetween(a, b) {
     return watchPendingRead(this.store, [key(a, b), key(b, a)]);
   }
+  // Use the same read for contact permission and the last unblock of this
+  // pair. Older rows have only a global version, which remains their baseline.
+  async matchingVersion(owner, organizer) {
+    const id = key(owner, organizer), value = await this.#read(owner);
+    if (value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id)) return null;
+    return value.matchingVersions?.[id] ?? value.matchingVersions?.base ?? value.blockVersion ?? 0;
+  }
+
   async blocks(owner, organizer) {
     const id = key(owner, organizer), value = await this.#read(owner);
     return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);
@@ -89,7 +120,7 @@ export class MeetupInvitationBlocks {
   async block(owner, organizer, organizerAlias, expectedVersion) {
     const id = key(owner, organizer), block = { id: 'block_' + randomUUID(), label: cleanText(organizerAlias, 'Organizer name') };
     let finish;
-    await this.#update(owner, value => {
+    const saved = await this.#update(owner, value => {
       if (value.state === 'closed') throw closed();
       const blocks = value.blocks ?? {};
       if (Object.hasOwn(blocks, id)) return value;
@@ -100,6 +131,10 @@ export class MeetupInvitationBlocks {
       finish ??= beginReadInvalidation(this.store, id);
       return { ...value, blocks: { ...blocks, [id]: block } };
     }).finally(() => finish?.());
+    // A retry of a confirmed block must not repeatedly close the other player's streams.
+    if (saved.blocks[id].id === block.id) {
+      for (const listener of blockListeners.get(this.store) ?? []) listener(owner, organizer);
+    }
   }
 
   async unblock(owner, blockId) {
@@ -113,7 +148,12 @@ export class MeetupInvitationBlocks {
       // Even when the last entry goes away, retain the new version.
       const version = current.blockVersion ?? 0;
       if (version === Number.MAX_SAFE_INTEGER) throw corrupt();
-      return { state: 'active', blockVersion: version + 1, ...(Object.keys(blocks).length ? { blocks } : {}) };
+      // Only opaque pair keys are retained, never the labels or block IDs.
+      // At capacity, advance the baseline for everyone instead of evicting a
+      // marker into an older baseline that could revive pre-block consent.
+      const marks = { ...(current.matchingVersions ?? { base: version }), [selected]: version + 1 };
+      return { state: 'active', blockVersion: version + 1, ...(Object.keys(blocks).length ? { blocks } : {}),
+        ...(Object.keys(marks).length <= limit + 1 ? { matchingVersions: marks } : {}) };
     });
     return Object.values(value.blocks ?? {});
   }

@@ -1,3 +1,4 @@
+import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
@@ -13,16 +14,16 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=55';
+import { createCompetitionHub } from './competition-ui.js?v=56';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
-import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=29';
+import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=13';
-import { mountNearbyView } from './nearby-view.mjs?v=26';
+import { createNearbyRequest } from './nearby-request.mjs?v=14';
+import { mountNearbyView } from './nearby-view.mjs?v=27';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=8';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=13';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=14';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=3';
 import { createPublicReviewRequest, createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
@@ -31,18 +32,18 @@ import { mountIntroductionReport } from './public-introduction-report-view.mjs?v
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=5';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=12';
-import { mountPublicComePlay } from './public-come-play-view.mjs?v=11';
+import { mountPublicComePlay } from './public-come-play-view.mjs?v=12';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
-import { mountPlayingNow } from './playing-now-view.mjs?v=8';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=54';
-import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=30';
-import { mountPodGroupView } from './pod-group-view.mjs?v=61';
+import { mountPlayingNow } from './playing-now-view.mjs?v=9';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=55';
+import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=31';
+import { mountPodGroupView } from './pod-group-view.mjs?v=62';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
-import { mountPodFeedView } from './pod-feed-view.mjs?v=6';
+import { mountPodFeedView } from './pod-feed-view.mjs?v=7';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
 import { capturePodStoryExportEntries } from './pod-game-story.mjs?v=5';
-import { captureOwnedPodReport } from './pod-report-values.mjs?v=2';
+import { captureOwnedPodReport } from './pod-report-values.mjs?v=3';
 import { parseCompetitionFragment } from './competition-model.mjs?v=3';
 import { createAppearanceCatchUp } from './appearance-catch-up.js?v=2';
 import { createDialLayout } from './dial-layout.js?v=10';
@@ -1529,6 +1530,7 @@ async function showMyGames() {
   } catch (error) { if (currentProfile()) myGamesStatus.textContent = error?.message || 'Your games are not available yet.'; }
 }
 let deckEditorOpen = false;
+let libraryCheck;
 let decksDialogOpening = 0;
 let deckLibraryRequest = 0;
 function renderDeckLibrary() {
@@ -1543,6 +1545,7 @@ function showDeckLibrary({ focus = true } = {}) {
   if (focus && myDecksDialog.open) closeMyDecksButton.focus();
 }
 function openDeckEditor() {
+  libraryCheck?.clear();
   deckEditorOpen = true; deckEditor.hidden = false; deckLibraryView.hidden = true;
   myDecksTitle.textContent = editingDeckId ? 'Edit deck' : 'Add deck';
   if (myDecksDialog.open) deckCommanderName.focus();
@@ -1568,6 +1571,7 @@ function closeMyDecks() {
   else myDecksDialog.close();
 }
 function openMyDecks() {
+  libraryCheck?.clear();
   decksDialogOpening++;
   if (deckEditorOpen) resetDeckEditorDraft();
   showDeckLibrary({ focus: false });
@@ -1691,6 +1695,7 @@ function savedDeckCommanderColors(deck, count) { if (Array.isArray(deck?.command
 function beginDeckEdit(deckId) { const deck = savedDecks.find(item => item.deckId === deckId); if (!deck) return; resetDeckEditorDraft(); editingDeckId = deckId; const names = deck.commanderNames || [deck.commanderName]; deckCommanderColors = savedDeckCommanderColors(deck, names.length); $(`input[name="deckCommanderCount"][value="${names.length}"]`).checked = true; deckCommanderName.value = names[0] || ''; deckCommanderNameTwo.value = names[1] || ''; deckCommanderNameTwoField.hidden = names.length !== 2; deckName.value = deck.name || ''; deckNotes.value = deck.notes || ''; deckFavorite.checked = deck.favorite === true; setDeckColors(deck.colors || [], Array.isArray(deck.colors) ? names : null); deckCommanderStatus.textContent = 'Check the commander colors after editing a commander name.'; createDeckButton.textContent = 'Update deck'; myDecksStatus.textContent = `Editing ${deck.commanderName}. Make your correction, then choose Update deck.`; openDeckEditor(); }
 let deckSaveAttempt = 0;
 function clearPrivateDeckState({ signedIn = false } = {}) {
+  libraryCheck?.clear();
   deckSaveAttempt++; invalidateDeckCommanderMatches(); deckLibraryRequest++;
   deckEditorOpen = false; deckEditor.hidden = true; deckLibraryView.hidden = false;
   deckSearch.value = ''; deckSearch.disabled = true; addDeckButton.disabled = true; myDecksTitle.textContent = 'My decks';
@@ -4367,10 +4372,12 @@ $('#comePlayBrowseButton').addEventListener('click', event => { pendingIntroduct
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);
+libraryCheck = mountDeckMatch({ doc: document, root: $('#privateDeckCheck'), library: true });
 myDecksDialog.addEventListener('cancel', event => {
   if (deckEditorOpen) { event.preventDefault(); cancelDeckEditor(); }
 });
 myDecksDialog.addEventListener('close', () => {
+  if (!myDecksDialog.open) libraryCheck?.clear();
   if (!myDecksDialog.open && deckEditorOpen) { resetDeckEditorDraft(); showDeckLibrary({ focus: false }); }
 });
 deckSearch.addEventListener('input', renderDeckLibrary);

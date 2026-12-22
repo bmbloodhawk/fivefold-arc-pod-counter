@@ -1,3 +1,4 @@
+import { watchPendingRead } from './pending-read.js';
 import { memberRow } from './pod-group-http.js';
 import { wantsStoryRepresentation, storyEntryRepresentation } from './pod-game-story.js';
 
@@ -60,6 +61,8 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     if (subscriber.closed) return;
     subscriber.closed = true; subscriber.queue.length = 0;
     subscribers.delete(subscriber);
+    for (const finish of subscriber.guards) finish();
+    subscriber.guards.length = 0;
     subscriber.res.off?.('drain', subscriber.drain);
     subscriber.res.off?.('close', subscriber.drop); subscriber.res.off?.('error', subscriber.drop);
     subscriber.req.off?.('aborted', subscriber.drop); subscriber.req.off?.('error', subscriber.drop);
@@ -67,7 +70,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
   function write(subscriber, frame) {
     if (subscriber.closed || subscriber.res.destroyed || subscriber.res.writableEnded) return false;
     try {
-      if (!subscriber.res.write('data: ' + JSON.stringify(frame) + '\n\n')) {
+      if (!subscriber.res.write('data: ' + JSON.stringify(frame) + '\n\n') && !subscriber.blocked) {
         subscriber.blocked = true; subscriber.res.once('drain', subscriber.drain);
       }
       return true;
@@ -76,6 +79,18 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
   function close(subscriber) {
     write(subscriber, { type: 'closed' }); drop(subscriber);
     try { subscriber.res.end(); } catch { /* No further frame can reach a lost socket. */ }
+  }
+  // A prior snapshot may already be drawn. Retire both viewers without
+  // naming the other party, exposing the reason or publishing a deletion.
+  function retirePair(owner, peer) {
+    for (const subscriber of subscribers) {
+      if (subscriber.target === owner || subscriber.target === peer) close(subscriber);
+    }
+    // Wait for verified ownership before acting on an untrusted target ID.
+    for (const subscriber of pending) {
+      if (subscriber.invalidated?.size >= MAX_CONNECTIONS) subscriber.invalidated = null;
+      subscriber.invalidated?.add(owner).add(peer);
+    }
   }
   function wake() { for (const subscriber of subscribers) if (work < MAX_WORK) void pump(subscriber); }
   async function pump(subscriber) {
@@ -105,11 +120,61 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
           }
         } catch (error) {
           if (subscriber.closed) return;
+          if (!gap && codeOf(error) === 'GROUP_CONTENT_UNAVAILABLE' && error.hiddenForViewer === true) continue;
           if (lostCodes.has(codeOf(error))) { close(subscriber); return; }
           write(subscriber, { type: 'missed' });
         }
       }
     } finally { work--; subscriber.pumping = false; wake(); }
+  }
+  function attach(req, res, options) {
+    const subscriber = { req, res, ...options, queue: [], guards: [], closed: false, blocked: false, pumping: false, gap: false };
+    subscriber.watchAccess = (store, keys) => {
+      if (subscriber.closed || subscriber.revoked) return;
+      subscriber.guards.push(watchPendingRead(store, keys, () => {
+        subscriber.revoked = true;
+        if (subscribers.has(subscriber)) close(subscriber);
+      }));
+    };
+    subscriber.drop = () => drop(subscriber);
+    subscriber.drain = () => { subscriber.blocked = false; void pump(subscriber); };
+    res.on('close', subscriber.drop); res.on('error', subscriber.drop); req.on('aborted', subscriber.drop); req.on('error', subscriber.drop);
+    return subscriber;
+  }
+  // Use the already authorized receipt. No Pod subscription or subsequent
+  // entries, just a generic close if the shared snapshot becomes unsafe.
+  // Register revocation before reading the first private frame. Never trust
+  // client-supplied Pod or account IDs to decide which membership to watch.
+  async function openFeed(req, res, read) {
+    if (subscribers.size + pending.size >= MAX_CONNECTIONS) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+    const subscriber = attach(req, res, { invalidated: new Set() });
+    pending.add(subscriber);
+    try {
+      const result = await read(subscriber.watchAccess);
+      if (subscriber.closed) return true;
+      if (result.status !== 200) return result;
+      if (!subscriber.guards.length || subscriber.revoked || !subscriber.invalidated
+        || subscriber.invalidated.has(result.data.targetAccountId)) return json(res, 403, 'COMPETITION_ACCESS');
+      pending.delete(subscriber);
+      delete subscriber.invalidated;
+      watchFeed(req, res, result.data, subscriber);
+      return true;
+    } finally {
+      pending.delete(subscriber);
+      if (!subscribers.has(subscriber)) drop(subscriber);
+    }
+  }
+  function watchFeed(req, res, receipt, opening) {
+    if (res.destroyed || res.writableEnded) return;
+    if (!account(receipt.targetAccountId) || subscribers.size + pending.size >= MAX_CONNECTIONS)
+      return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+    const subscriber = opening ?? attach(req, res, {});
+    subscriber.target = receipt.targetAccountId;
+    subscribers.add(subscriber);
+    try {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
+      if (!write(subscriber, receipt)) drop(subscriber);
+    } catch (error) { drop(subscriber); throw error; }
   }
   async function route(req, res, url) {
     if (!claimedPath.test(url.pathname)) return false;
@@ -124,11 +189,9 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     if (typeof authorization !== 'string' || !/^Bearer [^\s]+$/i.test(authorization)) return json(res, 401, 'GROUP_AUTH_REQUIRED');
     if ([verifySubject, readJson, admit, service?.authorizeLive, service?.liveEntry].some(fn => typeof fn !== 'function')) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
     if (subscribers.size + pending.size >= MAX_CONNECTIONS || work >= MAX_WORK) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
-    const subscriber = { req, res, podId: path[1], surface, includeStory, queue: [], closed: false, blocked: false, pumping: false, gap: false,
-      authRequest: Object.freeze({ headers: Object.freeze({ authorization }) }) };
-    subscriber.drop = () => drop(subscriber);
-    subscriber.drain = () => { subscriber.blocked = false; void pump(subscriber); };
-    res.on('close', subscriber.drop); res.on('error', subscriber.drop); req.on('aborted', subscriber.drop); req.on('error', subscriber.drop);
+    const subscriber = attach(req, res, { podId: path[1], surface, includeStory,
+      authRequest: Object.freeze({ headers: Object.freeze({ authorization }) }) });
+    subscriber.invalidated = new Set();
     pending.add(subscriber); work++;
     try {
       let subject;
@@ -151,10 +214,12 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
       subscriber.context = { podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) };
       let result;
-      try { result = await service.authorizeLive(subject, subscriber.target, subscriber.context); }
+      try { result = await service.authorizeLive(subject, subscriber.target, subscriber.context, { watchAccess: subscriber.watchAccess }); }
       catch (error) { return sourceFailure(res, error); }
       if (subscriber.closed) return true;
       if (!authorized(structuredClone(result), subscriber)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
+      if (subscriber.revoked || !subscriber.invalidated || subscriber.invalidated.has(subscriber.target)) return json(res, 403, 'COMPETITION_ACCESS');
+      delete subscriber.invalidated;
       pending.delete(subscriber); subscribers.add(subscriber);
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store', connection: 'keep-alive', 'x-accel-buffering': 'no' });
       write(subscriber, { type: 'ready' }); return true;
@@ -176,5 +241,5 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     }
     return true;
   }
-  return { route, publish };
+  return { route, publish, retirePair, watchFeed, openFeed };
 }

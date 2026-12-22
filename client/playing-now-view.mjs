@@ -77,7 +77,7 @@ export function mountPlayingNow({ root, handle, reference, isCurrent = () => tru
     retry.hidden = !pending;
     retry.disabled = busy;
     if (!writing && !pending) discard.hidden = true;
-    status.textContent = notice || (confirming ? 'Block the player who shared this status? This stops direct contact and hides discovery. Shared Pod discussions stay visible.'
+    status.textContent = notice || (confirming ? 'Block the player who shared this status? This stops direct contact and hides discovery. You will no longer see each other’s posts, replies or plans in shared Pods.'
       : timingUnknown() ? 'Refresh status to check when Playing Now ends.'
       : active ? own ? 'You’re playing now.' : 'Playing now.'
       : own && point ? 'Your Playing Now status is off.' : 'This Playing Now status is unavailable.');

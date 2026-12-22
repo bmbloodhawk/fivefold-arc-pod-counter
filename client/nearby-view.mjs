@@ -1,10 +1,10 @@
-import { mountDeckMatch } from './deck-match.mjs?v=2';
+import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { deckFit } from './deck-fit.mjs?v=1';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=8';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
-const blockCopy = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
+const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
 const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
@@ -371,6 +371,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
     const actions = node('div', undefined, 'nearby-actions');
     actions.append(button('Block', () => {
       if (current(view)) void run({ reducing: true, send: () => handle.blockPlayer(target), done: () => {
+        if (selectedCard?.listingId === target.listingId) { compose = null; selectedCard = null; }
         scroller.scrollTop = 0;
         void showList();
         status.textContent = name + ' blocked. You can unblock them in your profile settings.';
@@ -572,7 +573,9 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
         toggle(false);
         void run({ reducing: true, send: () => handle.block(request.id), done: () => {
           replyDrafts.delete(request.id);
-          void Promise.resolve().then(() => { if (current(view)) void run({ send: () => handle.openRequest(request.id), done: data => showRequest(data.request) }); });
+          draw('Player blocked', () => showRequests());
+          content.append(node('p', 'You can unblock this player in your profile settings.'),
+            button('Back to requests', () => showRequests()));
         } });
       });
       warning.setAttribute('role', 'status');

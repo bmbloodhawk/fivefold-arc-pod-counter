@@ -60,9 +60,11 @@ test('Nearby negotiates a bounded expanded prefix without changing the legacy br
   respond({ players: rows.slice(0, 12) });
   assert.deepEqual(await handle.browse('player', request.areaId, request.preferences), { players: rows.slice(0, 12) });
   assert.equal(f.calls.at(-1).init.headers['x-nearby-browse-limit'], '12');
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-matching'], '1');
   respond({ pods: rows, hasMore: false });
   assert.deepEqual(await handle.browse('pod', request.areaId, request.preferences, 24), { pods: rows, hasMore: false });
   assert.equal(f.calls.at(-1).init.headers['x-nearby-browse-limit'], '24');
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-matching'], undefined);
   assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), request);
   respond({ pods: rows, hasMore: true });
   await assert.rejects(handle.browse('pod', request.areaId, request.preferences, 24), { code: 'NEARBY_UNAVAILABLE' });
@@ -137,6 +139,7 @@ test('Nearby visit validates one profile, controls and area contract and refresh
   assert.deepEqual(await handle.opened, { ...discovery, initial: { profile, controls } });
   assert.equal(f.calls.length, 1); assert.equal(f.calls[0].path, '/api/community/nearby/profile');
   assert.equal(f.calls[0].init.headers['x-nearby-visit'], '1');
+  assert.equal(f.calls[0].init.headers['x-nearby-matching'], '1');
   f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile } }));
   assert.deepEqual(await handle.profile(), { profile });
   assert.equal(f.calls[1].init.headers['x-nearby-visit'], undefined);

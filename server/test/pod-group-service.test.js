@@ -2503,3 +2503,78 @@ for (const outcome of ['closed author', 'closed Pod', 'former requester']) {
     assert.equal(locators, 2);
   });
 }
+
+test('Pod moderator may remove content and handle reports but cannot edit other authors or act after revocation', async () => {
+  const f = await fixture(), podId = f.pod.id, { service, competitions, accounts } = f;
+  const targetId = (await competitions.getPod(accounts.carol, podId)).me;
+  const set = enabled => competitions.podMemberAction(accounts.alice, podId, { action: 'moderator', targetId, enabled });
+  const message = (await f.create('bob', 'moderator_message')).data.entry;
+  const post = (await service.createFeed('bob', accounts.bob, { podId, kind: 'post', createRequestId: 'moderator_post', content: { text: 'Post' } })).data.entry;
+  const report = (await service.submitReport('alice', accounts.alice, { podId, id: message.id,
+    requestId: 'moderator_report', observedRevision: 1, reason: 'privacy' })).data.report;
+  const open = () => service.openReport('carol', accounts.carol, { podId, reportId: report.id });
+  await assert.rejects(open(), denied);
+  await set(true);
+  const rows = (await service.openDiscussions('carol', { podId })).data.entries;
+  assert.equal(rows.length, 2);
+  for (const row of rows) assert.deepEqual(row.actions, { edit: false, cancel: false, remove: true });
+  await assert.rejects(service.reviseOwnById('carol', accounts.carol, { podId, id: message.id, expectedRevision: 1,
+    requestId: 'moderator_edit', content: { text: 'Overwritten' } }), { code: 'GROUP_CONTENT_UNAVAILABLE' });
+  assert.equal((await service.reviewReports('carol', accounts.carol, { podId })).data.reports[0].id, report.id);
+  assert.equal((await open()).data.report.source.text, message.content.text);
+  const held = holdOnce(f.registry, 'reportSourceRevision', () => true, true);
+  const pending = assert.rejects(open(), denied);
+  await held.entered;
+  try { assert.equal((await set(false)).audit.at(-1).action, 'moderator_removed'); }
+  finally { held.release(); }
+  await pending;
+  const remove = () => service.removeFeed('carol', accounts.carol, { podId, id: post.id });
+  const decide = () => service.decideReport('carol', accounts.carol, { podId, reportId: report.id, decision: 'remove', expectedRevision: 1 });
+  await assert.rejects(remove(), denied);
+  await assert.rejects(decide(), denied);
+  await set(true);
+  assert.equal((await remove()).data.removed, true);
+  assert.equal((await decide()).data.report.state, 'removed');
+});
+
+test('post reports export only the safe reference and a moderator removes the exact reported revision', async () => {
+  const f = await fixture(), podId = f.pod.id, { service, competitions, accounts } = f;
+  const targetId = (await competitions.getPod(accounts.carol, podId)).me;
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'moderator', targetId, enabled: true });
+  const post = (await service.createFeed('bob', accounts.bob, { podId, kind: 'post', createRequestId: 'report_root_post',
+    content: { text: 'PRIVATE canonical post' } })).data.entry;
+  const input = { podId, id: post.id, observedRevision: 1, reason: 'spam', requestId: 'report_root_post_reason' };
+  const { id: reportId } = (await service.submitReport('alice', accounts.alice, input)).data.report;
+  const { PodGroupOwnedExportService } = await import('../src/pod-group-owned-export-service.js');
+  const owned = new PodGroupOwnedExportService(f);
+  const page = await owned.exportPage('alice', accounts.alice, { includeReports: true });
+  const exported = page.data.entries.find(entry => entry.id === reportId);
+  assert.equal(exported.sourceId, post.id);
+  privateFree(exported);
+  const detail = (await service.openReport('carol', accounts.carol, { podId, reportId })).data.report;
+  assert.equal(detail.kind, 'post');
+  assert.deepEqual(detail.source, { state: 'current', revision: 1, text: post.content.text });
+  await service.editFeed('bob', accounts.bob, { podId, id: post.id, expectedRevision: 1, requestId: 'report_post_change',
+    content: { text: 'Updated text' } });
+  const remove = expectedRevision => service.decideReport('carol', accounts.carol, { podId, reportId, decision: 'remove', expectedRevision });
+  await assert.rejects(remove(1), { code: 'GROUP_CONTENT_CONFLICT' });
+  assert.equal((await remove(2)).data.report.state, 'removed');
+  assert.deepEqual((await service.openFeed('alice', { podId })).data.entries, [{ id: post.id, kind: 'post', removed: true }]);
+});
+
+test('admin demotion during the final report source revision check suppresses private detail', { timeout: 5000 }, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const { id } = (await f.create('bob', 'admin_late_report', 'PRIVATE detail')).data.entry;
+  const { report } = (await f.service.submitReport('alice', f.accounts.alice, {
+    podId, id, observedRevision: 1, reason: 'privacy', requestId: 'report_admin_late',
+  })).data;
+  await removalAdmin(f);
+  const open = () => f.service.openReport('carol', f.accounts.carol, { podId, reportId: report.id });
+  assert.equal((await open()).data.report.source.text, 'PRIVATE detail');
+  const held = holdOnce(f.registry, 'reportSourceRevision', () => true, true);
+  const pending = assert.rejects(open(), denied);
+  await held.entered;
+  try { await removalAdmin(f, 'carol', false); } finally { held.release(); }
+  await pending;
+  await assert.rejects(open(), denied);
+});

@@ -1136,7 +1136,7 @@ test('Discussions preserves a reply and its parent through an offline return and
   f.behavior.history = () => viewDTO([newest], 'more');
   input.getBoundingClientRect = () => ({ top: 120 - f.root.scrollTop, bottom: 170 - f.root.scrollTop });
   viewButton(f.root, 'Try again').click(); await settleView();
-  assert.equal(viewField(f.root, 'Reply'), input); assert.equal(input.value, 'Draft reply'); assert.equal(input.selectionStart, 3);
+  assert.ok(viewField(f.root, 'Reply') === input, f.root.textContent); assert.equal(input.value, 'Draft reply'); assert.equal(input.selectionStart, 3);
   assert.equal(input.getBoundingClientRect().top, 0);
   assert.match(f.root.textContent, /Live updates may be missing/);
   assert.match(f.root.textContent, /Refresh replies to check/);
@@ -1697,7 +1697,7 @@ test('An ambiguous meetup invitation block sends the owner to settings and canno
   const handle = createPodGroupRequest({
     getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'fixture',
     async fetchImpl(path) {
-      if (path.endsWith('/open')) return Response.json(viewDTO([row]));
+      if (path.endsWith('/open') || path.endsWith('/history')) return Response.json(viewDTO([row]));
       if (path.endsWith('/challenge/state')) return envelope(invitation);
       if (path.endsWith('/challenge/change')) return envelope({ ...invitation, state: 'interested', version: 3 });
       assert.ok(path.endsWith('/challenge/block'));
@@ -1711,24 +1711,21 @@ test('An ambiguous meetup invitation block sends the owner to settings and canno
   viewButton(f.root, 'Private invitation').click(); await settleView();
   const block = viewButton(f.root, 'Block this host');
   block.focus(); block.click();
-  assert.match(f.root.textContent, /Shared Pod discussions stay visible/);
+  assert.match(f.root.textContent, /no longer see each other/);
   viewButton(f.root, 'Cancel block').click();
   assert.equal(blocks, 0);
   block.click(); viewButton(f.root, 'Confirm block').click(); await settleView();
   assert.equal(blocked, true);
-  const panel = f.root.querySelector('fieldset');
-  assert.match(panel.textContent, /My profile → Settings → Blocked players and game hosts/);
+  assert.equal(f.root.querySelector('fieldset'), null);
+  assert.match(f.root.textContent, /My profile → Settings → Blocked players and game hosts/);
   assert.match(f.document.activeElement.textContent, /Could not confirm/);
-  assert.equal(viewButton(panel, 'Retry same invitation update').hidden, true);
-  assert.equal(block.hidden, true);
+  assert.ok(!f.root.textContent.includes('Friday plan'));
   blocked = false;
   await assert.rejects(handle.retry(), { code: 'POD_GROUP_BUSY' });
   block.click(); await settleView();
   assert.equal(blocked, false);
   assert.equal(blocks, 1);
-  viewButton(panel, 'Interested').click(); await settleView();
-  assert.match(panel.textContent, /You marked yourself interested/);
-  viewButton(panel, 'Close invitation').click();
+  viewButton(f.root, 'Refresh').click(); await settleView();
   viewButton(f.root, 'Private invitation').click(); await settleView();
   viewButton(f.root, 'Block this host').click();
   viewButton(f.root, 'Confirm block').click(); await settleView();
@@ -3005,4 +3002,84 @@ test('a raced full private thread preserves its own unsent draft with an explici
   assert.equal(f.root.contains(f.doc.activeElement), true);
   assert.match(f.doc.activeElement.textContent, /40-reply limit/);
   assert.equal(f.view.hasDrafts(), true); viewButton(f.root, 'Discard reply draft').click(); assert.equal(f.view.hasDrafts(), false);
+});
+
+
+test('Discussions restores only fresh content around a draft and clears a newly inaccessible reply thread', async () => {
+  const parent = viewEntry('a', 'Private root', { isMine: false }), f = viewFixture([parent]);
+  const reply = { ...viewEntry('b', 'Private reply', { isMine: false }), id: 'comment_' + 'b'.repeat(64),
+    kind: 'comment', parentId: parent.id };
+  let blocked = false;
+  f.handle.comments = async () => {
+    if (blocked) throw { code: 'GROUP_CONTENT_UNAVAILABLE' };
+    return { data: { parentId: parent.id, parentRemoved: false, entries: [reply], nextCursor: null } };
+  };
+  const view = f.mount({ discussions: true }); await view.ready;
+  viewButton(f.root, 'Replies').click(); await settleView();
+  const draft = viewField(f.root, 'Reply'); draft.value = 'Draft to old parent';
+  assert.match(f.root.textContent, /Private reply/);
+  switchDiscussionApp(f, view, true);
+  blocked = true; f.behavior.history = () => viewDTO([viewEntry('c', 'Authorized')]);
+  switchDiscussionApp(f, view, false); await settleView();
+  assert.doesNotMatch(f.root.textContent, /Private root|Private reply/);
+  assert.match(f.root.textContent, /Authorized/);
+  assert.equal(draft.value, '');
+  assert.equal(f.calls.create.length + f.calls.retry.length, 0);
+  view.close();
+});
+
+test('Discussions preserves a new post draft without restoring hidden history after an app switch', async () => {
+  const f = viewFixture([viewEntry('a', 'Previously visible')]);
+  const view = f.mount({ discussions: true }); await view.ready;
+  viewButton(f.root, 'Share a post').click();
+  const input = viewField(f.root, 'Post'); input.value = 'Still typing';
+  switchDiscussionApp(f, view, true);
+  f.behavior.history = () => viewDTO([], 'next-visible-page');
+  switchDiscussionApp(f, view, false); await settleView();
+  assert.doesNotMatch(f.root.textContent, /Previously visible/);
+  assert.equal(input.value, 'Still typing');
+  assert.equal(viewButton(f.root, 'Load older').hidden, false);
+  view.close();
+});
+
+test('Discussions keeps the exact cursor after two fully hidden pages and closes on stream retirement', async () => {
+  const opening = viewDTO([], 'first');
+  opening.data.following = { entries: [], nextCursor: 'second' };
+  const f = viewFixture([], { opened: Promise.resolve(opening) });
+  let stream;
+  f.handle.subscribe = (_, callbacks) => { stream = callbacks; return { close() {} }; };
+  f.behavior.history = ({ cursor }) => {
+    assert.equal(cursor, 'second');
+    return viewDTO([viewEntry('d', 'Readable')]);
+  };
+  const view = f.mount({ discussions: true }); await view.ready;
+  assert.match(f.root.textContent, /Choose Load older/);
+  viewButton(f.root, 'Load older').click(); await settleView();
+  assert.match(f.root.textContent, /Readable/);
+  stream.onClosed(); stream.onEntry(viewEntry('a', 'Stale'));
+  assert.equal(f.root.textContent, '');
+  assert.equal(f.calls.close, 1);
+});
+
+
+test('a post opens the Pod moderator report dialog and submits the observed revision', async () => {
+  const post = { ...viewEntry('a', 'Post under review', { isMine: false, revision: 2 }), id: 'post_' + 'a'.repeat(64), kind: 'post' };
+  const f = viewFixture([post]), calls = [];
+  const create = f.document.createElement.bind(f.document);
+  f.document.createElement = tag => {
+    const el = create(tag);
+    if (tag === 'dialog') { el.showModal = () => { el.open = true; }; el.close = () => { el.open = false; }; }
+    return el;
+  };
+  f.handle.report = async (id, input) => { calls.push({ id, input }); return { data: { report: { state: 'open' } } }; };
+  const view = f.mount({ discussions: true, reportsEnabled: true });
+  await view.ready;
+  viewButton(f.root, 'Report').click();
+  assert.match(f.root.textContent, /Report postPod admins and moderators/);
+  const dialog = f.root.querySelector('dialog');
+  dialog.querySelector('select').value = 'spam';
+  viewButton(dialog, 'Send report').click(); await settleView();
+  assert.deepEqual(calls, [{ id: post.id, input: { requestId: 'view_request_1', reason: 'spam', observedRevision: 2 } }]);
+  assert.match(f.root.textContent, /Report sent to Pod admins and moderators/);
+  view.close();
 });

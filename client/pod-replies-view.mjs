@@ -122,7 +122,7 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
       }
       article.append(actions); item.append(article); cards.set(saved.id, { row: saved, item, buttons: [...actions.children] }); return item;
     });
-    if (!nodes.length) nodes.push(node('li', 'No replies on this page.'));
+    if (!nodes.length) nodes.push(node('li', nextCursor ? 'Choose Newer replies to keep reading.' : 'No replies on this page.'));
     for (const item of [...list.children]) if (!nodes.includes(item)) item.remove();
     const focused = nodes.find(item => item.contains(doc.activeElement));
     for (let index = nodes.length - 1; index >= 0; index--) {
@@ -177,11 +177,27 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
       entries = result.data.entries; trail = position; nextCursor = result.data.nextCursor;
       if (result.data.parentRemoved) { update({ id: parent.id, kind: parent.kind, removed: true }); changed({ parentRemoved: parent.id }); }
       draw(); setNotice(replyNotice());
-    } catch { if (here() && token === generation) setNotice('Could not load replies. Choose Refresh replies to try again.'); }
+    } catch (error) {
+      if (!here() || token !== generation) return;
+      if (error?.code === 'GROUP_CONTENT_UNAVAILABLE') { changed({ unavailable: parent.id }); return; }
+      setNotice('Could not load replies. Choose Refresh replies to try again.');
+    }
     finally { if (here() && token === generation) {
       reading = false; const queued = [...incoming.values()]; incoming.clear(); for (const saved of queued) receive(saved);
       controls(); changed();
     } }
+  }
+  // Recheck the parent and replace cached replies before restoring a detached
+  // draft. An earlier in-flight page cannot restore pre-switch messages.
+  async function recheck(current) {
+    const token = ++generation;
+    incoming.clear(); reading = false;
+    const result = await handle.comments(parent.id, { limit: 5, cursor: trail.at(-1) });
+    if (!current() || closed || token !== generation) return;
+    entries = result.data.entries; nextCursor = result.data.nextCursor;
+    if (result.data.parentRemoved) update({ id: parent.id, kind: parent.kind, removed: true });
+    draw(); markMissed();
+    return parent;
   }
   function update(value) {
     parent = value;
@@ -193,7 +209,7 @@ export function createPodReplies({ row, handle, node, button, live, canRead, can
     for (const model of forms) model.input.value = ''; forms.clear(); rowButtons.clear(); cards.clear(); incoming.clear(); panel.replaceChildren(); panel.remove();
   }
   panel.append(nav, notice, list, editor, composer.form);
-  const owner = { panel, toggle, close, controls, receive, markMissed, update, get parentId() { return parent.id; }, get reading() { return reading; },
+  const owner = { panel, toggle, close, controls, receive, markMissed, update, recheck, get parentId() { return parent.id; }, get reading() { return reading; },
     get hasDrafts() { return [...forms].some(model => model.composing || model.input.value); },
     focusDraft() { [...forms].find(model => model.composing || model.input.value)?.input.focus(); },
     revealSelection() { const article = cards.get(initialSelection?.selectedReplyId)?.item.querySelector('article'); article?.focus({ preventScroll: true }); article?.scrollIntoView({ block: 'nearest' }); },

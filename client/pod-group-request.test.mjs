@@ -520,7 +520,7 @@ for (const phase of ['token', 'body']) {
   });
 }
 
-function liveFixture() {
+function liveFixture({ unavailable = false } = {}) {
   let lease = Object.freeze({ status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {},
     hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 });
   const requests = [], connected = Promise.withResolvers(), received = [], missed = [], denied = [];
@@ -531,6 +531,7 @@ function liveFixture() {
       requests.push({ path, options });
       if (path.endsWith('/open')) return Response.json({ targetAccountId: lease.targetAccountId, data: { podId: 'pod_live', entries: [], nextCursor: null } });
       assert.ok(path.endsWith('/conversation/events'));
+      if (unavailable) return Response.json({ error: { code: 'GROUP_CONTENT_UNAVAILABLE', message: 'Unavailable.' } }, { status: 404 });
       const body = new ReadableStream({ start(controller) { stream = controller; connected.resolve(); } });
       return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
     } });
@@ -675,4 +676,35 @@ test('private challenge stream forwards only exact hint frames and keeps the Pod
   assert.deepEqual(delivered, ['ready', 'refresh', 'closed', 'ready-again']);
   assert.equal(handle.isCurrent(), true);
   handle.close();
+});
+
+
+test('a Pod post report sends only the scoped reason and revision', async () => {
+  const lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {},
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const podId = 'pod_fixture', id = 'post_' + 'c'.repeat(64), reportId = 'report_' + 'b'.repeat(64), calls = [];
+  const handle = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'fixture', fetchImpl: async (url, options) => {
+      const opening = url.endsWith('/open');
+      if (!opening) calls.push({ url, body: JSON.parse(options.body) });
+      return Response.json({ targetAccountId: lease.targetAccountId, data: opening ? { podId, entries: [], nextCursor: null }
+        : { podId, report: { id: reportId, state: 'open' } } });
+    } }).open(podId);
+  await handle.opened;
+  const input = { reason: 'spam', requestId: 'post_report_001', observedRevision: 2 };
+  await assert.rejects(handle.report(id, { ...input, parentId: id }));
+  assert.equal((await handle.report(id, input)).data.report.id, reportId);
+  assert.deepEqual(calls, [{ url: '/api/competitions/pods/' + podId + '/discussions/reports', body: { targetAccountId: lease.targetAccountId, id, ...input } }]);
+  handle.close();
+});
+
+
+test('an unavailable conversation stream retires the view without scheduling a reconnect', async () => {
+  const f = liveFixture({ unavailable: true });
+  await f.opened.opened;
+  f.opened.subscribe({}, f.hooks);
+  await settleStream();
+  assert.deepEqual(f.denied, [true]);
+  assert.equal(f.opened.isCurrent(), false);
+  assert.deepEqual(f.missed, []);
 });

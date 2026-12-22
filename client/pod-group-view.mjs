@@ -1,6 +1,6 @@
 import { watchOlderBoundary, HISTORY_OPEN_SIZE, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=4';
-import { createPodReplies } from './pod-replies-view.mjs?v=5';
-import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=1';
+import { createPodReplies } from './pod-replies-view.mjs?v=6';
+import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=3';
 import { createGameStoryComposer, renderGameStory } from './pod-game-story.mjs?v=5';
 import { createDeckFieldNoteComposer } from './pod-deck-note-composer.mjs?v=2';
 import { createPersonalMomentComposer } from './pod-moment-composer.mjs?v=3';
@@ -211,7 +211,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   function startStream() {
     if (!live() || paused || planChild || streamDisabled || typeof handle.subscribe !== 'function') return;
     stopStream(); const generation = streamGeneration;
-    const current = () => live() && generation === streamGeneration;
+    const current = () => generation === streamGeneration && live();
     const selected = selectedReplies;
     const streamMissed = () => {
       if (!current()) return;
@@ -269,6 +269,33 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     section.remove(); root.append(panel);
     return true;
   }
+  function retireThread(id) {
+    const thread = replies.get(id);
+    if (selectedReplies === thread) selectedReplies = null;
+    if (selectedReply?.parentId === id) selectedReply = undefined;
+    thread?.close(); replies.delete(id); articles.delete(id); order.delete(id); incoming.delete(id);
+  }
+  // A new first page establishes Pod access only. A retained reply editor
+  // also needs current access to its original parent and a fresh reply page.
+  async function recheckDrafts(current, skipId) {
+    const retained = [];
+    for (const [id, thread] of replies) {
+      if (id === skipId || !thread.hasDrafts && thread !== uncertain?.reply && thread !== action?.reply) {
+        retireThread(id); continue;
+      }
+      try {
+        const parent = await thread.recheck(current);
+        if (!current()) return [];
+        if (parent) retained.push(parent);
+      } catch (error) {
+        if (!current()) return [];
+        if (error?.code !== 'GROUP_CONTENT_UNAVAILABLE') throw error;
+        if (thread === uncertain?.reply || thread === action?.reply) { unavailable(); return []; }
+        retireThread(id);
+      }
+    }
+    return retained;
+  }
   async function resumeDraft() {
     if (!paused || paused.check || doc.hidden || !live()) return;
     const saved = paused, check = {};
@@ -281,19 +308,28 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       if (!current()) return;
       const result = await handle.history({ limit: HISTORY_OPEN_SIZE });
       if (!current()) return;
-      // A one-row access check cannot fill a gap in a retained page. Apply
-      // edits/removals in place and signal Refresh for unseen posts or replies.
-      for (const row of result.data.entries) mergeEntry(row, false);
-      selectedReplies?.markMissed();
+      uiEpoch++;
+      const retained = await recheckDrafts(current);
+      if (!current()) return;
+      incoming.clear(); recent = []; trail = [null];
+      const fresh = result.data.entries;
+      // Leave the reader on the draft, even if newer items arrived while away.
+      entries = retainedPage(retained.length ? retained.map(row => fresh.find(item => item.id === row.id) ?? row) : fresh);
+      nextCursor = result.data.nextCursor;
+      physicalPages = [{ cursor: null, ids: entries.map(row => row.id), opening: true }];
+      if (nextCursor || fresh.some(row => !entries.some(item => item.id === row.id))) missed();
     } catch {
       if (!current()) return;
       saved.check = null; saved.retry.hidden = false;
       saved.notice.textContent = 'Couldn’t check Pod access. Your draft is here while you stay on this screen.';
       return;
     }
+    // Scrub the detached DOM before exposing it to the host's restore callback.
+    drawRows();
+    if (!current()) return;
     paused = null;
     saved.panel.remove(); root.append(section); saved.restored?.();
-    drawRows(); controls(); startStream();
+    controls(); startStream();
     if (!live()) return;
     saved.host.scrollTop = saved.top;
     const field = saved.field;
@@ -564,7 +600,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         if (!here() || selected.blockButton.hidden || action || uncertain || reading) return;
         if (cancelBlock.hidden) {
           selected.blockNotice.className = '';
-          selected.blockNotice.textContent = 'Stop direct contact and hide each other in discovery. Shared Pod discussions stay visible. Mentions and replies between you won’t send new alerts.';
+          selected.blockNotice.textContent = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
           selected.blockButton.textContent = 'Confirm block';
           cancelBlock.hidden = false;
           return;
@@ -629,7 +665,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const send = node('button', 'Send report'); send.type = 'submit';
     const cancel = button('Cancel', () => { if (!action) closeReport(true); });
     const actions = node('div', undefined, 'pod-group-actions'); actions.append(cancel, send);
-    form.append(title, node('p', 'Pod admins can review your report.'));
+    form.append(title, node('p', 'Pod admins and moderators can review your report.'));
     field('Reason', reason, form, 'reason'); reason.parentNode.htmlFor = reason.id;
     form.append(actions, notice); dialog.append(form); section.append(dialog);
     const selected = { dialog, reason, send, cancel, notice, trigger, row };
@@ -1002,6 +1038,11 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         initialSelection: selectedReply?.parentId === row.id ? selectedReply : undefined,
         canRead: canUseReplies, canMutate: canUseReplies,
         changed: detail => {
+          if (detail?.unavailable) {
+            uiEpoch++; stopStream(); retireThread(row.id);
+            entries = entries.filter(item => item.id !== row.id); recent = recent.filter(item => item.id !== row.id);
+            drawRows(); status.textContent = 'This discussion is no longer available.'; startStream();
+          }
           if (detail?.parentRemoved) { mergeEntry({ id: row.id, kind: row.kind, removed: true }); drawRows(); }
           controls();
         }, select: value => {
@@ -1105,7 +1146,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
       articles.set(row.id, { row, item, controls: [...actions.children] }); return item;
     });
-    if (!nodes.length) nodes.push(node('p', 'No ' + historyLabel + ' in this window.'));
+    if (!nodes.length) nodes.push(node('p', nextCursor ? 'Choose Load older to keep reading.' : 'No ' + historyLabel + ' in this window.'));
     for (const old of [...list.children]) if (!nodes.includes(old)) old.remove();
     const focusedNode = nodes.find(el => el.contains(doc.activeElement));
     for (let index = nodes.length - 1; index >= 0; index--) {
@@ -1160,6 +1201,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     const keep = new Set([...physicalPages.slice(1).flatMap(page => page.ids), ...additional, ...recent.map(row => row.id)]);
     const current = new Set(entries.map(row => row.id));
     const outgoing = physicalPages[0].ids.filter(id => current.has(id) && !keep.has(id));
+    if (!outgoing.length) return true;
     const scroller = root.closest?.('.competition-content') ?? root, viewport = scroller.getBoundingClientRect?.();
     if (!viewport || !Number.isFinite(viewport.top)) return false;
     return outgoing.every(id => {
@@ -1231,6 +1273,20 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       }
     }
   }
+  async function clearBlockedHistory(job, confirmed) {
+    stopStream(); incoming.clear(); selectedReply = undefined;
+    invitation?.panel.replaceChildren(); invitation = null; closeSeating(); closeReport();
+    entries = []; recent = []; trail = [null]; physicalPages = []; nextCursor = null;
+    list.replaceChildren(); rowControls.length = 0;
+    const current = () => live() && action === job;
+    try { entries = await recheckDrafts(current, job.invitation.row.id); }
+    catch { unavailable(); return; }
+    if (!current()) return;
+    if (!selectedInvitation) { drawRows({ historyNotice: '' }); startStream(); }
+    status.textContent = (confirmed ? 'Host blocked.' : 'Could not confirm the block.') +
+      ' Check My profile → Settings → Blocked players and game hosts.' + (selectedInvitation ? '' : ' Refresh to see current messages.');
+    status.tabIndex = -1; status.focus({ preventScroll: true });
+  }
   async function run(job, again = false) {
     if (!live() || paused || !ready || action || reading || repliesReading() || (uncertain && (!again || job !== uncertain))) return;
     // A reply changes only its thread. Keep a current older page eligible,
@@ -1258,8 +1314,8 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       uncertain = null;
       if (job.report) {
         closeReport(true);
-        status.textContent = ({ dismissed: 'Pod admins have reviewed your report.', removed: 'The reported source was removed.' })[result.data.report.state]
-          ?? 'Report sent to Pod admins.';
+        status.textContent = ({ dismissed: 'A Pod admin or moderator reviewed your report.', removed: 'The reported source was removed.' })[result.data.report.state]
+          ?? 'Report sent to Pod admins and moderators.';
         return;
       }
       if (job.reply) { job.received(result.data); if (live()) status.textContent = 'Reply saved.'; return; }
@@ -1273,8 +1329,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         return;
       }
       if (job.operation === 'blockMeetupInvitations') {
-        if (invitation === job.invitation) invitation.notice.textContent =
-          'Host blocked. You can unblock them in My profile → Settings → Blocked players and game hosts.';
+        await clearBlockedHistory(job, true);
         return;
       }
       if (job.operation === 'remove') {
@@ -1307,12 +1362,14 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
     } catch (error) {
       if (!live() || action !== job) return;
       delivery.textContent = ''; delivery.hidden = true;
-      if (job.operation === 'blockMeetupInvitations' && ['POD_GROUP_UNKNOWN', 'GROUP_CONTENT_LIMIT'].includes(error?.code)) {
+      if (job.operation === 'blockMeetupInvitations' && error?.code === 'POD_GROUP_UNKNOWN') {
+        await clearBlockedHistory(job, false); return;
+      }
+      if (job.operation === 'blockMeetupInvitations' && error?.code === 'GROUP_CONTENT_LIMIT') {
         const { notice, blockNotice, blockButton } = job.invitation;
         notice.textContent = '';
         blockNotice.className = '';
-        blockNotice.textContent = error.code === 'GROUP_CONTENT_LIMIT' ? blockListFullMessage
-          : 'Could not confirm the block. Check My profile → Settings → Blocked players and game hosts. Open this invitation again to start a new block.';
+        blockNotice.textContent = blockListFullMessage;
         if (doc.activeElement === blockButton) blockNotice.focus({ preventScroll: true });
         blockButton.hidden = true;
         return;
