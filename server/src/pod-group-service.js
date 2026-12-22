@@ -1,3 +1,4 @@
+import { podLiveSeat } from './pod-live-audience.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { digest } from './competition-values.js';
 import { watchPendingRead } from './pending-read.js';
@@ -247,8 +248,7 @@ export class PodGroupService {
       const current = { id: member.id, identity: member.identityId, revision: member.membershipRevision ?? 0,
         floor: member.historyFromVersion, restricted: Object.hasOwn(member, 'historyFromVersion') };
       if (monitorSeat) {
-        const observed = digest(['pod-live-seat-v1', account, podId, current.id, current.identity, current.revision,
-          member.role, member.moderator === true, current.restricted, current.floor ?? null]);
+        const observed = podLiveSeat(account, podId, member);
         if (liveSeat === undefined) liveSeat = observed;
         if (liveSeat !== observed) throw safeFailure({ code: 'COMPETITION_ACCESS' });
       }

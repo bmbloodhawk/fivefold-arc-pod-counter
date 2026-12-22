@@ -1,3 +1,4 @@
+import { attachSelectedAudience } from './pod-group-request.mjs?v=35';
 import { exactPublicObject as exact } from './public-card-request.mjs?v=3';
 
 export const storeReferenceRoute = '/api/community/store-references';
@@ -21,14 +22,15 @@ export function parseStoreReference(text) {
   return null;
 }
 
-export async function resolveStoreReference(link, { accountToken, targetAccountId, expectedRevision, fetchImpl = fetch }) {
+export async function resolveStoreReference(link, { accountToken, targetAccountId, expectedRevision, lease, fetchImpl = fetch }) {
   const unavailable = () => new Error(storeReferenceUnavailable);
   const { source } = link, exactMeetup = expectedRevision !== undefined;
   if (exactMeetup && (source.kind !== 'meetup' || !revision(expectedRevision) || expectedRevision > 128)) throw unavailable();
   const response = await fetchImpl(storeReferenceRoute, {
     method: 'POST', cache: 'no-store', credentials: 'omit', mode: 'same-origin', redirect: 'error',
     headers: { authorization: 'Bearer ' + accountToken, 'x-account-target': targetAccountId, 'content-type': 'application/json',
-      ...(exactMeetup ? { 'x-store-reference-representation': meetupEntryRepresentation } : {}) },
+      ...(exactMeetup ? { 'x-store-reference-representation': meetupEntryRepresentation,
+        ...(lease ? { 'x-pod-audience': '1' } : {}) } : {}) },
     body: JSON.stringify(exactMeetup ? { ...link, expectedRevision } : link)
   });
   if (response.status !== 200) throw unavailable();
@@ -42,7 +44,15 @@ export async function resolveStoreReference(link, { accountToken, targetAccountI
     && reference.podId === source.podId && reference.planId === source.planId && revision(reference.revision)) {
     if (!exactMeetup) return reference;
     if (reference.revision === expectedRevision && entry?.id === reference.planId && entry.kind === 'meetup'
-      && entry.revision === expectedRevision && entry.content?.status === 'scheduled') return value;
+      && entry.revision === expectedRevision && entry.content?.status === 'scheduled') {
+      const audience = response.headers?.get?.('x-pod-audience');
+      if (audience != null) {
+        if (lease?.targetAccountId !== targetAccountId) throw unavailable();
+        try { attachSelectedAudience(value, lease, audience); }
+        catch { throw unavailable(); }
+      }
+      return value;
+    }
   }
   if (source.kind === 'tournament' && exact(reference, ['eventId', 'version'])
     && reference.eventId === source.eventId && revision(reference.version)) return reference;

@@ -1,4 +1,4 @@
-import { validateCommunityPodPage } from './pod-group-request.mjs?v=34';
+import { validateCommunityPodPage } from './pod-group-request.mjs?v=35';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
@@ -7,7 +7,7 @@ import { spectatorBoardHtml, spectatorClockText, spectatorFailure, spectatorTabl
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { podInviteFromQr } from './pod-invite-qr.mjs?v=1';
 import { podReportKinds, podReportReasons, validatePodReportResult } from './pod-report-values.mjs?v=3';
-import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=3';
+import { parseStoreReference, resolveStoreReference, storeReferenceRoute, storeReferenceUnavailable } from './store-reference-request.mjs?v=4';
 
 const escape = value => String(value ?? '').replace(/[&<>"']/g, character => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character]);
 const button = (id, label, primary = false) => `<button type="button" id="${id}" class="${primary ? 'primary-action' : 'secondary-action'}">${escape(label)}</button>`;
@@ -263,10 +263,11 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
+  const podRef = id => typeof id === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(id);
   const friendRef = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
   function feedPreferences(key) {
     const saved = readLocal(key);
-    const favorites = new Set(Array.isArray(saved?.pods) ? saved.pods.filter(id => typeof id === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(id)) : []);
+    const favorites = new Set(Array.isArray(saved?.pods) ? saved.pods.filter(podRef) : []);
     const friendFavorites = new Set(Array.isArray(saved?.friends) ? saved.friends.filter(friendRef) : []);
     return { recommended: saved?.recommended === true, favorites, friendFavorites };
   }
@@ -520,6 +521,41 @@ export function createCompetitionHub(adapter) {
     }
     // Only device preferences are retained. Obtain names and content from the authorized response.
     const { favorites, friendFavorites } = saved;
+    async function openPodFilter() {
+      checkAccountAccess(lease);
+      const { pods } = await request('mine');
+      checkAccountAccess(lease);
+      if (!dialog.open || document.hidden) return;
+      const starred = feedPreferences(preferenceKey).favorites;
+      // Order only the current memberships. A saved ID never supplies a Pod or a name.
+      const choices = pods.filter(pod => podRef(pod?.id) && typeof pod.name === 'string' && pod.name.trim())
+        .sort((a, b) => Number(starred.has(b.id)) - Number(starred.has(a.id)));
+      draw('Filter by Pod', choices.length
+        ? '<p class="competition-help">Favorites appear first when you open this list. They also get priority in Recommended when shown. Saved on this device.</p>'
+          + choices.map((pod, i) => `<div class="competition-actions">${button('filterPod' + i, pod.name)}
+            <button type="button" class="text-action" id="filterFavorite${i}" aria-label="Favorite Pod ${escape(pod.name)}"
+              aria-pressed="${starred.has(pod.id)}">${starred.has(pod.id) ? '★ Favorite' : '☆ Favorite Pod'}</button></div>`).join('')
+        : '<p>No Pods to show. Join a Pod or create one to see it here.</p>', communityScreen);
+      const current = privateScreen('Pod list');
+      const active = () => current() && !document.hidden && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease);
+      choices.forEach(({ id }, i) => {
+        content.querySelector('#filterPod' + i).addEventListener('click', event => {
+          if (active()) void run(() => communityScreen(id), event.currentTarget);
+        });
+        const toggle = content.querySelector('#filterFavorite' + i);
+        toggle.addEventListener('click', () => {
+          if (!active()) return;
+          const selected = toggle.getAttribute('aria-pressed') !== 'true';
+          const latest = feedPreferences(preferenceKey);
+          if (selected) latest.favorites.add(id);
+          else latest.favorites.delete(id);
+          if (!storeFeedPreferences(preferenceKey, latest)) return message('Could not save this favorite on this device. Try again.');
+          toggle.setAttribute('aria-pressed', String(selected));
+          toggle.textContent = selected ? '★ Favorite' : '☆ Favorite Pod';
+          message('');
+        });
+      });
+    }
     function render(filter, focus) {
       checkAccountAccess(lease);
       if (navigation !== navigationEpoch || document.hidden || !dialog.open) return;
@@ -560,7 +596,8 @@ export function createCompetitionHub(adapter) {
       const sourceName = sourcePodId && rows[0]?.podName;
       const sourceControl = sourcePodId
         ? button('feedReset', 'All Pods') + (sourceName ? ' · ' + escape(sourceName) : '')
-        : result.data.hasMore || new Set(rows.filter(row => row.podId).map(row => row.podId)).size > 1 ? button('feedFilter', 'Filter by Pod') : '';
+        : !olderPlayers && (filter === 'All' || filter === 'Pods' || result.data.hasMore
+          || new Set(rows.filter(row => row.podId).map(row => row.podId)).size > 1) ? button('feedFilter', 'Filter by Pod') : '';
       const historyControls = older && podPage ? button('feedNewerPod', 'Newer Pod activity')
         : olderPlayers ? button('feedNewerPersonal', 'Show newer posts')
         + '<p>Older player posts only. Open Pods for older Pod activity.</p>' : '';
@@ -578,14 +615,8 @@ export function createCompetitionHub(adapter) {
         ${!podPage && result.data.hasMore ? '<p>Showing a selection. Open Pods for all groups and older activity.</p>' : ''}`
         : sourcePodId ? '<p>No recent conversations in this Pod.</p>' : withSocial ? '<p>No posts yet. Write a post for friends or keep it just for you.</p>' : '<p>No recent conversations here. Join a Pod with an invite or start your own. Your discovery profile stays private until you share it.</p>' + button('feedJoin', 'Use an invite') + button('feedCreate', 'Create a Pod')));
       bind('#feedReset', () => communityScreen());
-      bind('#feedFilter', async () => {
-        checkAccountAccess(lease);
-        const { pods } = await request('mine');
-        checkAccountAccess(lease);
-        if (!dialog.open || document.hidden) return;
-        draw('Filter by Pod', '<div class="competition-list">' + pods.map((pod, i) => button('filterPod' + i, pod.name)).join('') + '</div>', communityScreen);
-        privateScreen('Pod list');
-        pods.forEach((pod, i) => bind('#filterPod' + i, () => communityScreen(pod.id)));
+      content.querySelector('#feedFilter')?.addEventListener('click', event => {
+        if (canRedraw()) void run(openPodFilter, event.currentTarget);
       });
       bind('#feedJoin', () => inviteForm('pod'));
       bind('#feedCreate', () => createForm('pod'));
@@ -821,7 +852,7 @@ export function createCompetitionHub(adapter) {
         const pod = await request(route('pod', reference.podId), { isCurrent });
         check();
         if (pod.id !== reference.podId) throw new Error(storeReferenceUnavailable);
-        const selection = await resolveStoreReference(link, { accountToken, targetAccountId: lease.targetAccountId, expectedRevision: reference.revision });
+        const selection = await resolveStoreReference(link, { accountToken, targetAccountId: lease.targetAccountId, lease, expectedRevision: reference.revision });
         check();
         conversationScreen(pod, undefined, { ...source, lease, selection });
       } catch {

@@ -1,3 +1,4 @@
+import { podAudienceToken } from './pod-live-audience.js';
 const path = '/api/community/store-references';
 const meetupEntryRepresentation = 'meetup-entry-v1';
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -17,7 +18,10 @@ export async function storeReferenceRoute({ req, url, service, verifySubject, re
     if (!service.allowsSubject(subject)) return error(403, 'STORE_REFERENCE_DENIED');
     if (!admit({ subject, operation: 'open' })) return error(429, 'STORE_REFERENCE_RATE_LIMIT');
     const result = await service.resolve(subject, target, await readBody(4096), representation === meetupEntryRepresentation);
-    return reply(200, { targetAccountId: result.accountId, data: result.data });
+    const response = reply(200, { targetAccountId: result.accountId, data: result.data });
+    const token = representation === meetupEntryRepresentation && req.headers['x-pod-audience'] === '1' && podAudienceToken(result);
+    if (token) response.headers['x-pod-audience'] = token;
+    return response;
   } catch (cause) {
     if (cause?.status === 401) return error(401, 'ACCOUNT_AUTH_REQUIRED');
     const statuses = { STORE_REFERENCE_INPUT: 400, INVALID_JSON: 400, BODY_TOO_LARGE: 413, STORE_REFERENCE_DENIED: 403,

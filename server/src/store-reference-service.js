@@ -1,3 +1,4 @@
+import { forwardPodAudience } from './pod-live-audience.js';
 import { isDeepStrictEqual } from 'node:util';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { Competitions } from './competitions.js';
@@ -102,7 +103,7 @@ class StoreReferences {
         || entry.revision !== revision || entry.content?.status !== 'scheduled' || !memberRow(podId, entry, false)) throw denied();
       // A retained locator survives edits. Confirm the captured revision using the current source body.
       if (await this.registry.reportSourceRevision(witness.found) !== revision) throw denied();
-      return entry;
+      return selected;
     } catch (cause) { if (cause?.status === 503) throw unavailable(); throw denied(); }
   }
   async resolve(subject, target, body, exactMeetup = false) {
@@ -118,11 +119,11 @@ class StoreReferences {
       const [currentGrant, currentLink] = await Promise.all([this.#grant(fixed, completed.accountId), this.#link(fixed)]);
       if (!isDeepStrictEqual(currentGrant, grant) || !isDeepStrictEqual(currentLink, link)) throw denied();
     };
-    let entry;
+    let selected;
     if (exactMeetup) {
       // Recheck the captured venue authority before the ordinary member read
       // completes its final account, Pod and retained-source observations.
-      entry = await this.#meetupEntry(subject, completed.accountId, witness, fixed.expectedRevision,
+      selected = await this.#meetupEntry(subject, completed.accountId, witness, fixed.expectedRevision,
         () => confirmLink().then(() => true, cause => {
           if (cause?.status === 403) return false;
           throw cause;
@@ -135,7 +136,9 @@ class StoreReferences {
     let pair;
     try { pair = this.authority.currentPair(grant.id, link.id); } catch { throw unavailable(); }
     if (!isDeepStrictEqual(pair, { grant, link })) throw denied();
-    return { accountId: completed.accountId, data: { reference: witness.reference, ...(exactMeetup ? { entry } : {}) } };
+    const result = { accountId: completed.accountId, data: { reference: witness.reference,
+      ...(exactMeetup ? { entry: selected.data.entry } : {}) } };
+    return exactMeetup ? forwardPodAudience(selected, result) : result;
   }
 }
 

@@ -574,7 +574,7 @@ const selectedAudience = new WeakMap();
 const validAudience = token => typeof token === 'string' && /^[A-Za-z0-9_-]{1,6144}$/.test(token);
 export function attachSelectedAudience(value, lease, token) {
   if (!validAudience(token)) throw invalid();
-  selectedAudience.set(value, { lease, podId: value.data.podId, token });
+  selectedAudience.set(value, { lease, podId: value.data.podId ?? value.data.reference?.podId, token });
 }
 
 export function validateSelectedFriendlyChallenge(value, target) {
@@ -835,11 +835,16 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
     if (!state.ready || !fields(scope, [], feed ? ['parentId'] : [])
       || Object.hasOwn(scope, 'parentId') && !rootKey(scope.parentId)
       || ['onEntry', 'onMissed', 'onClosed'].some(key => typeof hooks?.[key] !== 'function')) throw invalid();
+    const invitation = state.selected === 'invitation';
+    // Older workers may omit receipts. Wait for a receipt, including one
+    // delivered by a later "Check invitation" on another worker.
+    let awaitingReceipt = invitation && !state.audience.size;
     const { parentId } = scope, { onEntry, onMissed, onClosed } = hooks;
     const url = '/api/competitions/pods/' + state.podId + (discussions ? '/discussions/events' : feed ? '/feed/events' : '/conversation/events');
     state.live?.close();
     let controller, reconnect, delay = 1000, sent = false;
     const live = { denied, rebind() {
+      if (awaitingReceipt && stillHere()) { awaitingReceipt = false; void connect(); return; }
       // A pending token lookup or a scheduled reconnect already takes the
       // latest snapshot. Replace only a connection that sent an older body.
       if (!sent || !stillHere()) return;
@@ -904,6 +909,16 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
           if (!ready) throw invalid();
           if (fields(event, ['type']) && event.type === 'missed') { onMissed(); return; }
           if (!fields(event, ['type', 'entry'], ['audience']) || event.type !== 'entry') throw invalid();
+          // Updates shows a single invitation. Never deliver other rows or
+          // carry their authors into a refreshed invitation subscription.
+          if (invitation) {
+            if (event.entry?.id !== state.planId) return;
+            if (!validAudience(event.audience) || event.entry.kind !== 'meetup'
+              || event.entry.revision !== state.planRevision || event.entry.content?.status !== 'scheduled') {
+              denied(); return false;
+            }
+            return;
+          }
           const row = discussions ? event.entry?.kind === 'comment' ? feedRow(event.entry, parentId) : discussionRow(event.entry)
             : feed ? feedRow(event.entry, event.entry?.kind === 'comment' ? parentId : undefined) : memberRow(event.entry);
           if (state.audience.size || Object.hasOwn(event, 'audience')) rememberAudience(state, event.audience);
@@ -919,12 +934,13 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
         reader?.releaseLock();
       }
       if (!connected()) return;
+      if (invitation) { denied(); return; }
       onMissed();
       if (!connected()) return;
       reconnect = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 30_000);
     }
-    void connect();
+    if (!awaitingReceipt) void connect();
     return { close: live.close };
   }
   function subscribeFriendly(state, id, hooks) {
@@ -1005,6 +1021,10 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
                 : state.selected === 'mention' ? validateSelectedMention : validateSelectedReplyWindow;
         const saved = validate(selection, state.target);
         requireCurrent(state); state.podId = saved.data.podId; state.ready = true;
+        if (state.selected === 'invitation') {
+          state.planId = saved.data.planId;
+          state.planRevision = saved.data.planRevision;
+        }
         trackSelection(state, selection);
         const entries = state.selected === 'friendly-challenge' ? [] : [saved.data.entry ?? saved.data.root];
         return { targetAccountId: state.target, data: { podId: state.podId, entries, nextCursor: null } };

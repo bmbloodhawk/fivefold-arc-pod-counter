@@ -1803,6 +1803,89 @@ test('Community older player pages replace each snapshot, preserve cursor order 
   assert.equal(podReads, 2);
 });
 
+test('Community Pod picker favorites include quiet memberships, preserve other preferences and open only the selected Pod', async () => {
+  const targetAccountId = 'acct_alice', key = 'fivefold-arc:feed-order:' + targetAccountId;
+  const pods = [{ id: 'pod_first', name: 'Busy Pod' }, { id: 'pod_quiet', name: 'Friday & friends' }];
+  const friend = 'a'.repeat(64), calls = [];
+  let lists = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {}, async read() { return { posts: [] }; } }),
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      if (url.endsWith('/mine')) { lists++; return ok({ pods }); }
+      assert.equal(url, '/api/community/feed');
+      const body = JSON.parse(options.body);
+      calls.push(body);
+      return ok({ targetAccountId, data: { entries: [], hasMore: false, ...(body.podId ? { nextCursor: null } : {}) } });
+    } });
+  f.stored.set(key, JSON.stringify({ recommended: false, pods: ['pod_departed'] }));
+  await f.hub.init();
+  const find = id => f.content.querySelector('#' + id);
+  const click = async id => { find(id).click(); await f.settle(); };
+  f.elements.get('#communityButton').click(); await f.settle();
+  assert.equal(lists, 0);
+  await click('feedFilter');
+  assert.equal(find('filterPod1').textContent, 'Friday &amp; friends');
+  assert.equal(find('filterFavorite1').getAttribute('aria-pressed'), 'false');
+  assert.doesNotMatch(f.content.innerHTML, /pod_departed|filterPod2/);
+  const current = { recommended: true, pods: ['pod_departed'], friends: [friend] };
+  f.stored.set(key, JSON.stringify(current));
+  const oldButton = find('filterFavorite1');
+  await click('filterFavorite1');
+  assert.equal(find('filterFavorite1').getAttribute('aria-pressed'), 'true');
+  assert.deepEqual(JSON.parse(f.stored.get(key)), { ...current, pods: ['pod_departed', 'pod_quiet'] });
+  assert.equal(lists, 1);
+  assert.deepEqual(calls, [{ targetAccountId }]);
+  await click('filterPod1');
+  assert.deepEqual(calls.at(-1), { targetAccountId, podId: 'pod_quiet', limit: 6 });
+  oldButton.click();
+  assert.equal(find('feedReset').textContent, 'All Pods');
+  await click('feedReset');
+  assert.deepEqual(calls.at(-1), { targetAccountId });
+  await click('feedFilter');
+  assert.equal(find('filterPod0').textContent, 'Friday &amp; friends');
+  assert.equal(find('filterFavorite0').getAttribute('aria-pressed'), 'true');
+  await click('filterFavorite0');
+  assert.deepEqual(JSON.parse(f.stored.get(key)), current);
+});
+
+test('Community Pod picker keeps the prior star on a storage failure and ignores stale account actions', async () => {
+  const targetAccountId = 'acct_reader', key = 'fivefold-arc:feed-order:' + targetAccountId;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId }, currentSession: { code: null },
+    tokenProvider: async () => 'fixture', responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      assert.equal(url, '/api/community/feed');
+      return ok({ targetAccountId, data: { entries: [], hasMore: false } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  f.content.querySelector('#feedFilter').click(); await f.settle();
+  const toggle = f.content.querySelector('#filterFavorite0'), open = f.content.querySelector('#filterPod0');
+  const status = f.elements.get('#competitionStatus');
+  const save = f.stored.set;
+  f.stored.set = () => { throw new Error('Quota exceeded'); };
+  toggle.click();
+  assert.match(status.textContent, /Could not save this favorite/);
+  assert.equal(toggle.getAttribute('aria-pressed'), 'false');
+  assert.equal(f.stored.has(key), false);
+  f.stored.set = save;
+  toggle.click();
+  assert.equal(status.textContent, '');
+  assert.equal(toggle.getAttribute('aria-pressed'), 'true');
+  const count = f.requests.length;
+  f.setAccess({ status: 'authorized', targetAccountId: 'acct_other' });
+  toggle.click(); open.click(); await f.settle();
+  assert.equal(f.requests.length, count);
+  assert.deepEqual(JSON.parse(f.stored.get(key)), { recommended: false, pods: ['pod_conversation'] });
+  assert.equal(f.stored.has('fivefold-arc:feed-order:acct_other'), false);
+  f.hub.retirePodFeed();
+  assert.equal(f.content.innerHTML, '');
+});
+
 test('Community selected Pod pages keep scope, cross an empty window and clear on access loss', async () => {
   const podId = 'pod_conversation', targetAccountId = 'acct_alice', calls = [];
   const cursor = n => 'cp1.' + (n === 9 ? 'a' : 'b').repeat(730) + 'A';

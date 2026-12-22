@@ -1,3 +1,10 @@
+import { digest } from './competition-values.js';
+
+export function podLiveSeat(account, podId, member) {
+  return digest(['pod-live-seat-v1', account, podId, member.id, member.identityId, member.membershipRevision ?? 0,
+    member.role, member.moderator === true, Object.hasOwn(member, 'historyFromVersion'), member.historyFromVersion ?? null]);
+}
+
 // A page is usually served just before its event stream opens. Keep only
 // server-observed author IDs for this viewer and Pod. Never trust client
 // labels or retain messages here. Other workers may serve different pages.

@@ -1474,8 +1474,10 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         const article = articles.get(selectedPost || focusEntryId)?.item;
         if (article) { article.tabIndex = -1; article.focus(); }
       }
-      if (!selectedInvitation) startStream();
-    } catch { if (selectedMeetup || selectedPost) unavailable(); else readError(); }
+      if (selectedInvitation) {
+        subscription = handle.subscribe?.({}, { onEntry() {}, onMissed() {}, onClosed: unavailable });
+      } else startStream();
+    } catch { if (selectedInvitation || selectedMeetup || selectedPost) unavailable(); else readError(); }
     finally { if (live()) { reading = false; if (incoming.size) { flushIncoming(); drawRows(); } controls(); } }
     if (selectedInvitation && live() && ready) rowControls.find(el => el.dataset.entryId === selectedInvitation.planId)?.click();
   }

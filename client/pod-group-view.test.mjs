@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountPodGroupView, resolveMeetupTime } from './pod-group-view.mjs';
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs';
-import { createPodGroupRequest } from './pod-group-request.mjs';
+import { attachSelectedAudience, createPodGroupRequest } from './pod-group-request.mjs';
 import { HISTORY_BATCH_SIZE } from './pod-history-loading.mjs';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs';
 import { mountExternalAttendance } from './external-attendance-view.mjs';
@@ -2225,6 +2225,76 @@ for (const holdWrite of [false, true]) {
       assert.equal(writes, 1); assert.match(f.root.textContent, /Invitation sent|Invited/i);
     }
     view.close();
+  });
+}
+
+for (const ending of ['closed', 'revised', 'disconnect', 'missing receipt', 'later receipt']) {
+  test('selected invitation watches only its original meetup and retires on ' + ending, async t => {
+    const f = viewFixture(), streams = [];
+    const entry = viewEntry('e', 'Original meetup', { kind: 'meetup', isMine: false });
+    const lease = { status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {},
+      hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+    const selection = { targetAccountId: lease.targetAccountId, data: { kind: 'pod-invitation', podId: 'pod_view',
+      planId: entry.id, planRevision: entry.revision, invitationId: 'inv_' + 'a'.repeat(64), entry,
+      participation: { memberId: 'member_viewer', state: 'invited', version: 2 } } };
+    if (ending !== 'later receipt') attachSelectedAudience(selection, lease, 'original_receipt');
+    const requests = createPodGroupRequest({
+      getAccountAccess() { throw Error('Unexpected account recapture'); },
+      isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'fixture',
+      async fetchImpl(url, options) {
+        const stream = { url, options, body: JSON.parse(options.body) };
+        streams.push(stream);
+        return new Response(new ReadableStream({ start(controller) {
+          stream.emit = event => controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
+          stream.end = () => controller.close();
+          stream.emit({ type: 'ready' });
+        } }), { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const handle = requests.fromInvitation(lease, selection);
+    let retired = 0;
+    const view = mountPodGroupView({ root: f.root, handle, selectedInvitation: selection.data,
+      challengeContext: { viewerMemberId: 'member_viewer' }, onUnavailable() { retired++; } });
+    t.after(view.close);
+    await view.ready;
+    await settleView();
+    if (ending === 'later receipt') {
+      assert.equal(streams.length, 0);
+      const signed = structuredClone(selection);
+      attachSelectedAudience(signed, lease, 'original_receipt');
+      handle.trackSelection(signed);
+      await settleView();
+    }
+    const first = streams[0];
+    assert.equal(first.url, '/api/competitions/pods/pod_view/conversation/events');
+    assert.deepEqual(first.body, { targetAccountId: lease.targetAccountId, audience: ['original_receipt'] });
+    const interested = viewButton(f.root, 'Interested');
+    first.emit({ type: 'entry', entry: viewEntry('b', 'Unrelated private row'), audience: 'unrelated' });
+    first.emit({ type: 'entry', entry, audience: 'duplicate' });
+    first.emit({ type: 'missed' });
+    await settleView();
+    assert.equal(viewButton(f.root, 'Interested'), interested);
+    assert.doesNotMatch(f.root.textContent, /Unrelated private row|receipt|Live updates/);
+    const fresh = structuredClone(selection);
+    attachSelectedAudience(fresh, lease, 'fresh_receipt');
+    handle.trackSelection(fresh);
+    await settleView();
+    assert.ok(first.options.signal.aborted);
+    first.emit({ type: 'closed' });
+    await settleView();
+    assert.equal(retired, 0);
+    assert.match(f.root.textContent, /Original meetup/);
+    const last = streams[1];
+    assert.deepEqual(last.body.audience, ['original_receipt', 'fresh_receipt']);
+    if (ending === 'closed' || ending === 'later receipt') last.emit({ type: 'closed' });
+    if (ending === 'revised') last.emit({ type: 'entry', entry: { ...entry, revision: 2 }, audience: 'changed' });
+    if (ending === 'disconnect') last.end();
+    if (ending === 'missing receipt') assert.throws(() => handle.trackSelection(structuredClone(selection)));
+    await settleView();
+    assert.equal(retired, 1);
+    assert.equal(last.options.signal.aborted, true);
+    assert.doesNotMatch(f.root.textContent, /Original meetup|Interested/);
+    assert.equal(handle.isCurrent(), false);
   });
 }
 

@@ -79,7 +79,7 @@ export class CommunityInvitationDelivery {
       if (hostIdentity === recipientIdentity || host.kind !== 'member' || host.status !== 'active' || (host.membershipRevision ?? 0) !== slot.hostEpoch
         || member.kind !== 'member' || member.status !== 'active' || member.id !== slot.memberId || (member.membershipRevision ?? 0) !== slot.memberEpoch) return null;
       if (!await canReadPodRoot(this.registry, member, podId, planId)) return null;
-      return { scope, host };
+      return { scope, host, member };
     } catch (cause) { if (denied(cause)) return false; throw cause; }
   }
   async prepareOpen(recipientAccountId, notice, includeAuthor = false) {
@@ -110,7 +110,8 @@ export class CommunityInvitationDelivery {
     // The meetup and the live Pod roster have separate storage roots. Matching
     // membership epochs on both sides of this source read bound the receipt to
     // an active host and recipient during the canonical lookup.
-    if (!await this.#authorized(route, current, recipientAccountId)) throw unavailable();
+    const membership = await this.#authorized(route, current, recipientAccountId);
+    if (!membership) throw unavailable();
     // Observe the same scheduled revision and exact send marker again after
     // the live-authorization waits. The metadata check is the last source read.
     const organizer = current.found.scope.ownerId;
@@ -124,7 +125,7 @@ export class CommunityInvitationDelivery {
       throw cause;
     } finally { invalidated = finish(); }
     if (invalidated) throw unavailable();
-    return { ...current, author };
+    return { ...current, author, member: membership.member };
   }
   async #awaitingCommit(job, source) {
     const slot = source?.slot;

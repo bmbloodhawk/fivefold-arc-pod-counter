@@ -171,7 +171,7 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
         return result;
       };
       if (includeInvitations && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-invitation')
-        return response(200, invitationReceipt(saved, target, input.noticeId));
+        return selected(invitationReceipt(saved, target, input.noticeId));
       if (includeFriendlyChallenges && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-friendly-challenge')
         return response(200, friendlyChallengeReceipt(saved, target, input.noticeId));
       if (includeAnnouncements && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-meetup-announcement')

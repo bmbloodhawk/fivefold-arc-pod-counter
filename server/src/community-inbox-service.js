@@ -1,4 +1,4 @@
-import { forwardPodAudience } from './pod-live-audience.js';
+import { forwardPodAudience, podLiveSeat } from './pod-live-audience.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { CommunityInboxOwnedExportService } from './community-inbox-owned-export-service.js';
 import { publicInboxPreferences, captureInboxPreferenceChange } from './community-inbox-store.js';
@@ -191,10 +191,13 @@ export class CommunityInboxService {
       const selected = await this.#authority.run(subject, completed.accountId, { capture: false },
         owner => this.#invitations.prepareOpen(owner, completed.data, true));
       // Account authority finishes before the final membership and source proof.
-      const { found, slot, author } = await this.#invitations.finalizeOpen(selected.accountId, selected.data);
+      const { found, slot, author, member } = await this.#invitations.finalizeOpen(selected.accountId, selected.data);
       const entry = memberGroupRow({ ...found.entry, author }, completed.accountId, false);
-      return { targetAccountId: completed.accountId, data: { kind, podId, planId, planRevision, invitationId, entry,
+      const receipt = { targetAccountId: completed.accountId, data: { kind, podId, planId, planRevision, invitationId, entry,
         participation: { memberId: slot.memberId, state: slot.state, version: slot.version } } };
+      this.#groups.liveAudience?.capture(receipt, completed.accountId, podId,
+        podLiveSeat(completed.accountId, podId, member), [found.scope.ownerId]);
+      return receipt;
     }
     // A notice supplies a locator only. Source authority finalizes the private
     // window last; do not wrap its result in another account/source await.

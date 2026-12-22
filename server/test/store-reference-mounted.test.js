@@ -1,3 +1,6 @@
+import { randomBytes } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { resolveStoreReference, storeReferenceUnavailable } from '../../client/store-reference-request.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRealtimeServer, RoomService } from '../src/app.js';
@@ -288,3 +291,50 @@ for (const change of ['grant', 'venue-link', 'tournament-version', 'meetup-revis
     assert.equal(result.status, change === 'account-mapping' ? 409 : 403, result.text);
     assert.ok(!result.text.includes(f.event.id)); assert.ok(!result.text.includes(f.plan.id));
   });
+
+test('only a requested venue meetup carries its audience into the same account session', { timeout: 20000 }, async t => {
+  const f = await fixture(t), { call } = await f.open({ podConversationEnabled: true, podFeedEnabled: true,
+    podAudienceReceiptKey: randomBytes(32),
+    podContentPrivacy: { registry: f.registry, setups: new TrackerSetupStore({ store: f.history.store, authorize: () => false }) } });
+  const targetAccountId = f.accounts.host, expectedRevision = f.plan.revision;
+  const lease = { status: 'authorized', uid: 'host', targetAccountId, sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const body = { ...f.inputs.meetup, expectedRevision };
+  const headers = { 'x-store-reference-representation': 'meetup-entry-v1' };
+  f.grants.get('fixture-grant').accountId = targetAccountId;
+  const start = f.database.calls.length;
+  const legacy = await call(route, { subject: 'host', body, headers });
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.headers.get('x-pod-audience'), null);
+  const reference = await call(route, { subject: 'host', headers: { 'x-pod-audience': '1' } });
+  assert.equal(reference.status, 200);
+  assert.equal(reference.headers.get('x-pod-audience'), null);
+  let token;
+  const options = { targetAccountId, lease, expectedRevision, accountToken: 'host', async fetchImpl(path, request) {
+    assert.equal(request.headers['x-pod-audience'], '1');
+    const result = await call(path, { subject: 'host', body: JSON.parse(request.body), headers: request.headers });
+    token = result.headers.get('x-pod-audience');
+    assert.match(token, /^[A-Za-z0-9_-]+$/);
+    return result.status === 200 ? Response.json(result.data, { headers: result.headers }) : assert.fail(result.text);
+  } };
+  const selected = await resolveStoreReference(f.inputs.meetup, options);
+  assert.deepEqual(selected, legacy.data);
+  assert.ok(f.database.calls.slice(start).every(call => call.method === 'GET'));
+  await assert.rejects(resolveStoreReference(f.inputs.meetup, { ...options, fetchImpl: async () =>
+    Response.json(selected, { headers: { 'x-pod-audience': 'invalid!' } }) }), { message: storeReferenceUnavailable });
+
+  // Load the same module instance as the client adapter. Receipts live only in its WeakMap.
+  const source = await readFile(new URL('../../client/store-reference-request.mjs', import.meta.url), 'utf8');
+  const pin = source.match(/pod-group-request\.mjs\?v=\d+/)[0];
+  const { createPodDiscussionsRequest } = await import('../../client/' + pin);
+  const sent = Promise.withResolvers();
+  const discussions = createPodDiscussionsRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: () => true, getAccountToken: async () => 'host',
+    async fetchImpl(path, request) { sent.resolve(JSON.parse(request.body)); return new Response(null, { status: 403 }); } });
+  await assert.rejects(discussions.fromVenueMeetup({ ...lease }, selected).opened);
+  const view = discussions.fromVenueMeetup(lease, selected);
+  await view.opened;
+  t.after(view.close);
+  const closed = Promise.withResolvers();
+  view.subscribe({}, { onClosed: closed.resolve, onMissed: assert.fail, onEntry: assert.fail });
+  assert.deepEqual((await sent.promise).audience, [token]);
+  await closed.promise;
+});

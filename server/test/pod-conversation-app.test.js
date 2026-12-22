@@ -3257,6 +3257,53 @@ test('multi-worker Updates audience carries a selected reply into an idle Pod su
     }, { podAudienceReceiptKey });
 });
 
+test('multi-worker Updates audience closes an idle invitation after a remote organizer block', { timeout: 60000 }, async t => {
+  const f = await fixture(t), podAudienceReceiptKey = randomBytes(32);
+  const request = await f.open({ podChallengesEnabled: true, communityUpdatesEnabled: true, podFeedEnabled: true, podAudienceReceiptKey });
+  const plan = await request(conversation(f.pod, 'entries'), { method: 'POST', input: {
+    targetAccountId: f.alice, kind: 'meetup', createRequestId: randomUUID(),
+    content: { title: 'Private invitation', startsAt: 1_900_000_000_000, timeZone: 'UTC',
+      place: { kind: 'remote', label: 'Remote meetup' }, status: 'scheduled' },
+  } });
+  assert.equal(plan.status, 201);
+  const planId = plan.data.data.entry.id;
+  const headers = { 'x-community-updates-representation': '2' };
+  const update = (action, input = {}) => request('/api/community/updates/' + action,
+    { token: 'bob', method: 'POST', headers, input: { targetAccountId: f.bob, ...input } });
+  const change = (token, operation, expectedVersion, memberId) => request(conversation(f.pod, 'plans/' + planId + '/challenge/change'),
+    { token, method: 'POST', input: { targetAccountId: f[token], planRevision: 1, operation,
+      requestId: randomUUID(), expectedVersion, ...(memberId ? { memberId } : {}) } });
+  assert.equal((await update('preferences/set', { change: { podId: f.pod, privateInvitations: true } })).status, 204);
+  const allowed = await change('bob', 'allow', 0);
+  assert.equal(allowed.status, 200);
+  assert.equal((await change('alice', 'invite', 1, allowed.data.data.memberId)).status, 200);
+  const [notice] = (await update('list')).data.data.items;
+  assert.equal(notice.planId, planId);
+  const open = async optedIn => fetch(request.origin + '/api/community/updates/open', {
+    method: 'POST', headers: { ...headers, authorization: 'Bearer bob', 'content-type': 'application/json',
+      ...(optedIn ? { 'x-pod-audience': '1' } : {}) },
+    body: JSON.stringify({ targetAccountId: f.bob, noticeId: notice.id }),
+  });
+  const legacy = await open(false);
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.headers.get('x-pod-audience'), null);
+  const current = await open(true), receipt = current.headers.get('x-pod-audience');
+  assert.equal(current.status, 200);
+  assert.ok(receipt);
+  const result = await current.json();
+  assert.deepEqual(result, await legacy.json());
+  assert.equal(result.data.entry.id, planId);
+  assert.ok(!JSON.stringify(result).includes(f.alice));
+  assert.doesNotMatch(JSON.stringify(result), /identityId|membershipRevision|ownerId|audience/);
+  const events = '/api/competitions/pods/' + f.pod + '/discussions/events';
+  await checkRemotePodSnapshot(f, events, { targetAccountId: f.bob, audience: [receipt] }, { type: 'ready' }, async () => {
+    await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
+    return update('list');
+  }, { podAudienceReceiptKey });
+  await deniedPodReceipt(await podReceiptWorker(f, podAudienceReceiptKey), events, f.bob, [receipt]);
+  assert.equal((await update('open', { noticeId: notice.id })).status, 404);
+});
+
 async function checkRemotePodSnapshot(f, path, input, expected, revoke, { beforeOpen, afterReady, podAudienceReceiptKey } = {}) {
   // The local REST fixture is shared, but neither store identity nor the
   // process-local membership watchers are shared between the servers.
