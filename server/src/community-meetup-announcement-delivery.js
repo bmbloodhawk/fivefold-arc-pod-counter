@@ -1,3 +1,4 @@
+import { canReadPodRoot } from './pod-history-policy.js';
 import { isDeepStrictEqual } from 'node:util';
 import { meetupAnnouncementPreference } from './community-inbox-store.js';
 import { advanceMeetupAnnouncementPod, advanceMeetupAnnouncementScan, meetupAnnouncementPods,
@@ -30,7 +31,7 @@ export class CommunityMeetupAnnouncementDelivery {
   isConfirmed(accountId, podId, epoch) {
     return this.registry.meetupAnnouncementPreferenceConfirmed(accountId, podId, epoch);
   }
-  async #member(accountId, podId) {
+  async #member(accountId, podId, planId) {
     if (await this.accounts.isAccountAvailable(accountId) !== true) return null;
     try {
       const identity = await this.competitions.identity(accountId);
@@ -38,6 +39,7 @@ export class CommunityMeetupAnnouncementDelivery {
       const member = this.competitions.member(scope, identity), revision = member.membershipRevision ?? 0;
       if (member.kind !== 'member' || member.status !== 'active' || !Number.isSafeInteger(revision) || revision < 0
         || await this.competitions.identity(accountId) !== identity || await this.accounts.isAccountAvailable(accountId) !== true) return null;
+      if (!await canReadPodRoot(this.registry, member, podId, planId)) return null;
       return { identity, id: member.id, revision };
     } catch (error) {
       if (unavailable.has(error?.code)) return null;
@@ -60,16 +62,16 @@ export class CommunityMeetupAnnouncementDelivery {
     for (const { accountId, requestEpoch, confirmedAt } of page.accounts) {
       if (accountId === saved.scope.ownerId) continue;
       try {
-        const member = await this.#member(accountId, podId);
+        const member = await this.#member(accountId, podId, planId);
         const current = saved.status === 'scheduled' && member && confirmedAt < publishedAt
           ? meetupAnnouncementPreference(await this.inbox.preferences(accountId), podId, member.id, member.revision, publishedAt) : null;
         const preference = current?.announcementEpoch === requestEpoch ? current : null;
         await this.inbox.deliverMeetupAnnouncement(accountId, input, publishedAt, member, preference, async () => {
-          if (!preference || !isDeepStrictEqual(member, await this.#member(accountId, podId))) return false;
+          if (!preference || !isDeepStrictEqual(member, await this.#member(accountId, podId, planId))) return false;
           const current = await this.#read(podId, planId);
           return current?.status === 'scheduled' && current.scope.ownerId === saved.scope.ownerId
             && current.placement.key === saved.placement.key && current.work.publishedAt === publishedAt
-            && isDeepStrictEqual(member, await this.#member(accountId, podId))
+            && isDeepStrictEqual(member, await this.#member(accountId, podId, planId))
             && !await this.invitationBlocks.between(accountId, saved.scope.ownerId);
         });
       } catch (error) {

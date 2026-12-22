@@ -236,3 +236,48 @@ test('a damaged peer-cleanup route blocks completion until its metadata witness 
   memory.values.set(path, original); await drain(registry, 'eraseAuthor', 'acct_A'); await drain(registry, 'erasePod', 'pod_group');
   assert.ok(!JSON.stringify([...memory.values]).includes('acct_A'));
 });
+
+test('registry carries immutable discussion evidence for story posts and ordinary posts through reply admission', async () => {
+  const memory = new MemoryStore(), registry = await make(memory);
+  const story = scope('version_story', { kind: 'post' }), body = { text: 'Story' };
+  const selection = { gameId: 'game_owned', fields: ['durationMs'] };
+  const resolve = async () => ({ kind: 'saved-game', schemaVersion: 1, facts: { durationMs: 42 } });
+  const first = await registry.stageStory(story, body, selection, resolve, 5);
+  await registry.publish(story, 1);
+  assert.deepEqual(await registry.stageStory(story, body, selection, resolve, 13), first);
+  assert.equal(await registry.discussionRootVersion(story.podId, first.id), 5);
+  const parent = scope('version_post', { kind: 'post' });
+  const post = await registry.stage(parent, body, undefined, undefined, 8);
+  await registry.publish(parent, 1);
+  const child = scope('version_reply', { kind: 'comment', parentId: post.id });
+  await registry.stage(child, { text: 'Newer reply' });
+  await registry.publish(child, 1);
+  assert.equal(await registry.discussionRootVersion(parent.podId, post.id), 8);
+  const found = await registry.resolvePublished(parent.podId, post.id);
+  await registry.removePublished(parent, found.placement);
+  assert.equal(await registry.discussionRootVersion(parent.podId, post.id), 8);
+});
+
+test('final member checks receive the original root ID for empty live threads and anonymous removal markers', async () => {
+  const registry = await make(new MemoryStore()), parent = scope('watch_empty_thread', { kind: 'post' });
+  const { podId, ownerId } = parent;
+  const { id } = await registry.stage(parent, { text: 'Root' }, undefined, undefined, 2);
+  await registry.publish(parent, 1);
+  const found = await registry.resolvePublished(podId, id);
+  await registry.removePublished(parent, found.placement);
+  for (const [purpose, input] of [
+    ['live-authorize', { podId, surface: 'discussions', parentId: id }],
+    ['live-entry', { podId, surface: 'discussions', kind: 'post', id }],
+  ]) {
+    const prepared = await registry[purpose === 'live-entry' ? 'prepareMemberLiveEntry' : 'prepareMemberLiveAuthorization'](ownerId, input);
+    const binding = JSON.stringify(input);
+    const handle = await registry.projectMemberAuthors(ownerId, podId, purpose, prepared, async () => new Map(), input.parentId, binding);
+    let seen;
+    await registry.finalizeMemberResponse(ownerId, podId, purpose, handle, async (authors, rootIds) => {
+      assert.equal(authors.size, 0);
+      seen = rootIds;
+      return new Map();
+    }, input.parentId, binding);
+    assert.deepEqual(seen, [id]);
+  }
+});

@@ -141,8 +141,8 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     res.on('close', subscriber.drop); res.on('error', subscriber.drop); req.on('aborted', subscriber.drop); req.on('error', subscriber.drop);
     return subscriber;
   }
-  // Use the already authorized receipt. No Pod subscription or subsequent
-  // entries, just a generic close if the shared snapshot becomes unsafe.
+  // Personal feed and moderator report reads send one authorized receipt.
+  // A lost grant sends only a generic close, never a new source or role.
   // Register revocation before reading the first private frame. Never trust
   // client-supplied Pod or account IDs to decide which membership to watch.
   async function openFeed(req, res, read) {

@@ -46,7 +46,7 @@ export function createCompetitionHub(adapter) {
   let viewerRequestController = null;
   let conversation = null;
   let ownedPodNames = new Map(), ownedPodNamesLease = null;
-  let podReportsEnabled = false, reportScreen = false;
+  let podReportsEnabled = false, reportScreen = false, reportWatch = null;
   const stopConversation = () => {
     const current = conversation; conversation = null;
     try { current?.close(); } catch { /* Retire this owner even if its cleanup fails. */ }
@@ -75,14 +75,14 @@ export function createCompetitionHub(adapter) {
   const close = next => {
     if (blocksDismissal()) return;
     stopInviteScanner(); stopView(); viewer = null; navigationEpoch++;
-    if (reportScreen) { reportScreen = false; content.replaceChildren(); message(''); }
+    if (reportScreen) { stopReportReview(); content.replaceChildren(); message(''); }
     if (!dialog.open) { if (typeof next === 'function') next(); return; }
     afterClose = typeof next === 'function' ? next : null;
     dialog.close();
   };
-  const draw = (title, html, previous = null) => {
+  const draw = (title, html, previous = null, { reviewing = false } = {}) => {
     stopInviteScanner();
-    reportScreen = false;
+    if (!reviewing) stopReportReview();
     if (!refreshDrawing) { stopView(); viewer = null; viewStamp++; }
     const focused = refreshDrawing && content.contains(document.activeElement) ? document.activeElement : null;
     const focusKey = focused && { id: focused.id, dataset: { ...focused.dataset }, tagName: focused.tagName, text: focused.textContent };
@@ -149,7 +149,7 @@ export function createCompetitionHub(adapter) {
   }
   // One snapshot followed only by invalidation. End-of-stream, malformed
   // framing or any later data all retire this view without naming a player.
-  async function readFeed(response, watch) {
+  async function readPrivateSnapshot(response, watch) {
     const reader = response.body.getReader(), decoder = new TextDecoder();
     let frame = '';
     while (!frame.includes('\n\n')) {
@@ -182,7 +182,7 @@ export function createCompetitionHub(adapter) {
     }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) });
       check();
       data = watch && response.ok && response.headers?.get('content-type') === 'text/event-stream'
-        ? await readFeed(response, watch) : await response.json();
+        ? await readPrivateSnapshot(response, watch) : await response.json();
       check();
     } catch (error) { check(); throw error; }
     if (viewAware && navigation !== navigationEpoch) throw Object.assign(new Error('This screen was closed or changed.'), { code: 'HUB_NAVIGATION_CHANGED' });
@@ -746,6 +746,7 @@ export function createCompetitionHub(adapter) {
     const ranked = pod.members.filter(row => row.status === 'active');
     draw(pod.name, `<div class="competition-actions pod-overview-actions">${button('podPlay', 'Play', true)}${(podConversationEnabled && typeof adapter.mountPodConversation === 'function') || (podFeedEnabled && typeof adapter.mountPodFeed === 'function') ? button('podConversation', 'Discussions') : ''}${button('podHistory', 'History')}${button('podManage', 'Pod menu')}</div>
       <div class="competition-actions pod-overview-secondary">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
+      ${pod.historyRestricted ? '<p class="competition-help">You can see discussions started since you last joined this Pod. Your game history is unchanged.</p>' : ''}
       ${ranked.length === 1 ? '<p class="competition-help">Invite your group, then create a Table or join your host’s Table by code. Guests can also play.</p>' : ''}
       <ol class="competition-ranks">${ranked.map((row, i) => `<li><span class="competition-rank">${i + 1}</span><span><strong>${escape(row.name)}${row.id === pod.me ? ' · You' : ''}</strong><small>${row.provisional ? `Provisional · ${row.ratedGames}/10 rated games` : `${row.gamesPlayed} games · ${row.wins} wins`}</small></span><b>${Math.round(row.rating)}</b></li>`).join('')}</ol>
       ${pod.pendingGames ? `<button type="button" id="podPending" class="text-action">${pod.pendingGames} result${pod.pendingGames === 1 ? '' : 's'} awaiting confirmation</button>` : ''}
@@ -916,13 +917,32 @@ export function createCompetitionHub(adapter) {
       return `<details class="competition-member"><summary>${label}</summary>
         <div class="competition-actions">${controls.join('')}</div></details>`;
     }
+    const historyControl = pod.ownerId === pod.me && canManageAdmins && !pod.ownershipNeedsReview
+      && ['full', 'since-joining'].includes(pod.historyPolicy) && (podFeedEnabled || podConversationEnabled);
+    const full = pod.historyPolicy === 'full';
     const banned = pod.role === 'admin' ? pod.members.filter(row => row.status === 'removed' && row.banned) : [];
     draw('Pod menu', `${ownerRules ? `<p>${owner ? `Owner: <strong>${escape(owner.name)}</strong>. Only the owner can appoint admins or moderators, or delete this Pod.` : 'Pod ownership needs review before admin changes or deletion. Your games and results remain available.'}</p>` : ''}
       <div class="competition-actions">${button('podInvite', 'Invite someone')}${button('podLeave', 'Leave Pod')}${noAdmins ? button('podTakeover', 'Become an admin') : ''}</div>
+      ${historyControl ? `<button class="competition-row" id="podHistoryPolicy" type="button"><strong>New members’ discussion history</strong><span>${full ? 'Full history' : 'Since joining'} <b aria-hidden="true">›</b></span></button>` : ''}
       ${(canManageAdmins && podReportsEnabled) || pod.moderator ? `<p class="competition-help">${pod.moderator ? 'You are a moderator. ' : ''}Moderators can remove discussion content and review Pod reports. They cannot manage members or Pod settings.</p>` : ''}
       ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(memberCard).join('')}</div>` : ''}
       ${banned.length ? `<details><summary>Banned members (${banned.length})</summary>${banned.map(memberCard).join('')}</details>` : ''}
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
+    if (historyControl) bind('#podHistoryPolicy', () => {
+      const next = full ? 'since-joining' : 'full';
+      draw('Discussion history', `<p>For people joining or rejoining <strong>${escape(pod.name)}</strong></p>
+        <p><strong>Current setting · ${full ? 'Full history' : 'Since joining'}</strong></p>
+        <p>${full ? 'Members can read earlier Pod discussions when they join.' : 'Members see only discussions started after they join. New replies to earlier discussions stay hidden.'}</p>
+        <p>Changing this setting leaves current members’ access and game records alone. Private messages stay private.</p>
+        ${button('podChangeHistory', full ? 'Show only new discussions' : 'Allow full history', true)}`, () => podMenu(pod));
+      bind('#podChangeHistory', () => confirmScreen(full ? 'Hide earlier discussions?' : 'Share earlier discussions?',
+        full ? 'People who join or rejoin from now on will see only new discussions. Replies to earlier posts stay hidden.'
+          : 'People who join or rejoin from now on can read earlier Pod discussions, including those from before this change.',
+        async () => {
+          await request(route('pod', pod.id, 'members'), { body: { action: 'history', historyPolicy: next } });
+          await refreshMembers('Discussion history for new members updated.');
+        }, () => { podMenu(pod); content.querySelector('#podHistoryPolicy')?.focus(); }));
+    });
     if (podReportsEnabled && (pod.role === 'admin' || pod.moderator === true)) {
       content.querySelector('.competition-actions').insertAdjacentHTML('beforeend', button('podReviewReports', 'Review reports'));
       bind('#podReviewReports', () => podReportQueue(pod));
@@ -998,12 +1018,18 @@ export function createCompetitionHub(adapter) {
       await request(route('pod', pod.id, 'members'), { body: { action: 'remove', targetId: node.dataset.remove } }); await refreshMembers(`${memberName(node.dataset.remove)} was removed. Recorded results are kept.`);
     }, () => podMenu(pod)), node)));
   }
+  function stopReportReview() {
+    reportScreen = false;
+    reportWatch?.abort();
+    reportWatch = null;
+  }
+
   function retireReportScreen() {
     if (!reportScreen) return;
     navigationEpoch++;
     content.replaceChildren();
     content.removeAttribute('aria-busy');
-    reportScreen = false;
+    stopReportReview();
     message('Report review closed. Use Back to open the Pod again.');
   }
 
@@ -1012,15 +1038,23 @@ export function createCompetitionHub(adapter) {
     if (lease?.status !== 'authorized') throw recoveryBlocked();
     const base = 'pods/' + pod.id + '/discussions/reports/';
     const path = base + (operation === 'reportQueue' ? 'review' : reportId + (operation === 'reportOpen' ? '/open' : '/decision'));
-    const current = () => reportScreen && dialog.open && !document.hidden && adapter.isAccountAccessCurrent?.(lease) === true;
+    // Keep one seat watch across the queue, detail and confirmation screens.
+    // Decisions remain ordinary requests so a retry never replays a write.
+    const opening = !reportWatch && operation !== 'reportDecision';
+    if (opening) reportWatch = new AbortController();
+    const controller = reportWatch;
+    const current = () => controller === reportWatch && reportScreen && dialog.open && !document.hidden && adapter.isAccountAccessCurrent?.(lease) === true;
     reportScreen = true;
     try {
       if (!current()) throw recoveryBlocked();
-      const response = await request(path, { body: { targetAccountId: lease.targetAccountId, ...details }, isCurrent: current });
+      const watch = opening ? { signal: controller.signal, retire() {
+        if (controller === reportWatch) retireReportScreen();
+      } } : undefined;
+      const response = await request(path, { watch, body: { targetAccountId: lease.targetAccountId, ...details }, isCurrent: current });
       if (!current()) throw recoveryBlocked();
       return validatePodReportResult(response, { podId: pod.id, accountId: lease.targetAccountId, operation, reportId, cursor: details.cursor }).data;
     } catch (error) {
-      if (reportScreen && (!current() || error.status === 401 || error.status === 403
+      if (controller === reportWatch && reportScreen && (opening || !current() || error.status === 401 || error.status === 403
         || ['ACCOUNT_TARGET_CHANGED', 'POD_DELETED', 'COMPETITION_NOT_FOUND'].includes(error.code))) retireReportScreen();
       throw error;
     }
@@ -1033,8 +1067,7 @@ export function createCompetitionHub(adapter) {
         <small>${escape(podReportReasons[report.reason])} · ${escape(reportStateLabel(report.state))} · ${escape(dateLabel(report.createdAt))}</small>
         ${button(report.id, 'Open report')}</article>`).join('') || '<p>No reports on this page.</p>'}</div>
       <div class="competition-actions">${cursor ? button('podReportsFirst', 'First page') : ''}
-        ${result.nextCursor ? button('podReportsNext', 'More reports') : ''}</div>`, () => podMenu(pod));
-    reportScreen = true;
+        ${result.nextCursor ? button('podReportsNext', 'More reports') : ''}</div>`, () => podMenu(pod), { reviewing: true });
     for (const report of result.reports) bind('#' + report.id, () => podReportDetail(pod, cursor, report.id));
     bind('#podReportsFirst', () => podReportQueue(pod));
     bind('#podReportsNext', () => podReportQueue(pod, result.nextCursor));
@@ -1056,8 +1089,7 @@ export function createCompetitionHub(adapter) {
       <div class="competition-actions">${dismiss ? button('dismissPodReport', 'Dismiss report') : ''}
         ${remove ? button('removePodReportSource', 'Remove source') : ''}
         ${report.state === 'removing' && source.state === 'removed' ? button('finishPodReport', 'Finish removal') : ''}
-        ${button('refreshPodReport', 'Refresh report')}</div>`, () => podReportQueue(pod, cursor));
-    reportScreen = true;
+        ${button('refreshPodReport', 'Refresh report')}</div>`, () => podReportQueue(pod, cursor), { reviewing: true });
     bind('#refreshPodReport', () => podReportDetail(pod, cursor, report.id));
     bind('#dismissPodReport', async () => {
       const result = await podReportRequest(pod, 'reportDecision', report.id, { decision: 'dismiss' });
@@ -1066,8 +1098,7 @@ export function createCompetitionHub(adapter) {
     bind('#removePodReportSource', () => {
       draw('Remove source?', `<p>Remove this ${kind} from Pod Discussions?</p>
         <button type="button" id="confirmPodReportRemoval" class="danger-action">Confirm removal</button>`,
-      () => podReportDetail(pod, cursor, report.id));
-      reportScreen = true;
+      () => podReportDetail(pod, cursor, report.id), { reviewing: true });
       bind('#confirmPodReportRemoval', () => confirmPodReportRemoval(pod, cursor, report.id, source.revision));
     });
     bind('#finishPodReport', () => confirmPodReportRemoval(pod, cursor, report.id, report.pendingRevision));

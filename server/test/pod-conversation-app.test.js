@@ -3009,7 +3009,27 @@ test('Pod moderator can handle post reports but cannot change membership or reta
   const open = () => post(detail + '/open', 'bob', review);
   const decision = () => post(detail + '/decision', 'bob', { ...review, decision: 'remove', expectedRevision: 1 });
   assert.equal((await open()).data.data.report.source.text, 'Synthetic post for review');
-  assert.equal((await change(false)).status, 200);
+  const controller = new AbortController();
+  try {
+    const streams = await Promise.all(['/review', '/' + submitted.data.data.report.id + '/open'].map(async suffix => {
+      const response = await fetch(app.origin + reports + suffix, {
+        method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json' },
+        body: JSON.stringify(review), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)])
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-type'), 'text/event-stream');
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      const initial = JSON.parse((await reader.read()).value.trim().slice(6));
+      if (suffix === '/review') assert.deepEqual(initial, queue.data);
+      else assert.equal(initial.data.report.source.text, 'Synthetic post for review');
+      return reader;
+    }));
+    assert.equal((await change(false)).status, 200);
+    for (const stream of streams) {
+      assert.deepEqual(JSON.parse((await stream.read()).value.trim().slice(6)), { type: 'closed' });
+      assert.equal((await stream.read()).done, true);
+    }
+  } finally { controller.abort(); }
   assert.equal((await open()).status, 403);
   assert.equal((await decision()).status, 403);
   assert.equal((await change(true)).status, 200);
@@ -3058,4 +3078,80 @@ test('banning a Pod member retires their feed and Discussions and a lift needs a
   assert.equal(restored.status, 200);
   assert.equal(restored.data.me, bob.me);
   assert.equal(restored.data.moderator, undefined);
+});
+
+test('new Pod members see only roots since admission across saved links, replies, feeds and rejoin', { timeout: 90000 }, async t => {
+  const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
+  const pod = '/api/competitions/pod/' + f.pod, base = '/api/competitions/pods/' + f.pod + '/';
+  const post = (token, url, input = {}) => app(url, { token, method: 'POST', input });
+  const setting = (policy, token = 'alice') => post(token, pod + '/members', { action: 'history', historyPolicy: policy });
+  const join = async () => {
+    const invite = await post('alice', pod + '/invites');
+    const response = await post('carol', '/api/competitions/join', { token: invite.data.token, displayName: 'Carol' });
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    return response.data;
+  };
+  const carol = await f.accountHistory.ensureAccount('carol');
+  const create = async (text, path = 'feed/posts') => {
+    const response = await post('alice', base + path, { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text } });
+    assert.equal(response.status, 201, JSON.stringify(response.data));
+    return response.data.data.entry.id;
+  };
+  const thread = id => 'feed/posts/' + id + '/comments';
+  const old = await create('BEFORE_ADMISSION');
+  assert.equal((await setting('since-joining', 'bob')).status, 403);
+  assert.equal((await setting('since-joining')).data.historyPolicy, 'since-joining');
+  assert.equal((await join()).historyRestricted, true);
+  const fresh = await create('CURRENT_DISCUSSION');
+  await create('OLD_THREAD_REPLY', thread(old));
+  await create('CURRENT_REPLY', thread(fresh));
+  assert.equal((await setting('full')).data.historyPolicy, 'full');
+  const restarted = await f.open({ podFeedEnabled: true });
+  for (const url of [base + 'discussions/open', base + 'feed/open', '/api/community/feed']) {
+    const response = await restarted(url, { token: 'carol', method: 'POST', input: {} });
+    assert.equal(response.status, 200, JSON.stringify(response.data));
+    assert.match(JSON.stringify(response.data), /CURRENT_DISCUSSION/);
+    assert.doesNotMatch(JSON.stringify(response.data), /BEFORE_ADMISSION|OLD_THREAD_REPLY/);
+  }
+  const replies = id => post('carol', base + thread(id) + '/history', { targetAccountId: carol });
+  assert.equal((await replies(old)).status, 404);
+  assert.match(JSON.stringify((await replies(fresh)).data), /CURRENT_REPLY/);
+  assert.match(JSON.stringify((await post('bob', base + 'discussions/open')).data), /BEFORE_ADMISSION/);
+  assert.equal((await post('carol', pod + '/members', { action: 'leave' })).status, 200);
+  assert.equal((await join()).historyRestricted, false);
+  assert.match(JSON.stringify((await replies(old)).data), /OLD_THREAD_REPLY/);
+});
+
+test('local Community pause and resume retains restricted history, block records and membership', { timeout: 60000 }, async t => {
+  const f = await fixture(t);
+  const pod = '/api/competitions/pod/' + f.pod, base = '/api/competitions/pods/' + f.pod + '/';
+  const post = (server, path, input = {}, token = 'alice') => server(path, { token, method: 'POST', input });
+  const on = await f.open({ podFeedEnabled: true });
+  const publish = text => post(on, base + 'conversation/entries', message(f.alice, text));
+  assert.equal((await publish('BEFORE_PAUSE_OLD')).status, 201);
+  assert.equal((await post(on, pod + '/members', { action: 'history', historyPolicy: 'since-joining' })).status, 200);
+  const carol = await f.accountHistory.ensureAccount('carol');
+  await f.joinMember(carol, 'Carol');
+  assert.equal((await publish('BEFORE_PAUSE_VISIBLE')).status, 201);
+  const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+  await blocks.block(f.bob, f.alice, 'Alice');
+  await blocks.unblock(f.bob, (await blocks.list(f.bob))[0].id);
+  await blocks.block(f.alice, f.bob, 'Bob');
+  const paused = await f.open({ podConversationEnabled: false, podFeedEnabled: false, communityUpdatesEnabled: false });
+  for (const path of ['discussions/open', 'feed/open', 'conversation/open', '/api/community/feed']) {
+    const denied = await post(paused, path.startsWith('/') ? path : base + path, {}, 'carol');
+    assert.ok([403, 404].includes(denied.status), JSON.stringify(denied));
+    assert.doesNotMatch(JSON.stringify(denied), /BEFORE_PAUSE/);
+  }
+  const membership = await paused(pod, { token: 'carol' });
+  assert.equal(membership.status, 200);
+  assert.equal(membership.data.historyRestricted, true);
+  const resumed = await f.open({ podFeedEnabled: true });
+  const read = token => post(resumed, base + 'discussions/open', {}, token);
+  const result = await read('carol');
+  assert.equal(result.status, 200);
+  assert.match(JSON.stringify(result.data), /BEFORE_PAUSE_VISIBLE/);
+  assert.doesNotMatch(JSON.stringify(result.data), /BEFORE_PAUSE_OLD/);
+  assert.deepEqual((await read('bob')).data.data.entries, []);
+  assert.match(JSON.stringify((await read('alice')).data), /BEFORE_PAUSE_OLD/);
 });

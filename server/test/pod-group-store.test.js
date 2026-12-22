@@ -224,3 +224,43 @@ test('valid storage acknowledgements and records accept reordered JSON fields', 
   assert.equal((await store.history('pod_group')).entries[0].id, first.id);
   await store.erase(target); assert.equal(await store.readPublished(target), null);
 });
+
+test('discussion roots freeze the first observed Pod version across publish, replay, edit and removal', async () => {
+  const memory = new MemoryStore(), store = await load(memory);
+  for (const kind of ['message', 'post', 'meetup']) {
+    const target = scope('versioned_' + kind, { kind }), body = kind === 'meetup' ? meetup() : { text: 'First' };
+    const staged = await store.stage(target, body, undefined, undefined, 7);
+    const version = () => store.discussionRootVersion(target.podId, staged.id);
+    assert.equal(await version(), 7);
+    assert.equal(Object.hasOwn(staged, 'rootVersion'), false);
+    await store.publish(target, 1);
+    assert.deepEqual(await store.stage(target, body, undefined, undefined, 40), staged);
+    assert.equal(await version(), 7);
+    await store.revise(target, { requestId: 'revision_1', expectedRevision: 1,
+      content: kind === 'meetup' ? meetup('Saturday') : { text: 'Changed' } });
+    const found = await store.resolvePublished(target.podId, staged.id);
+    assert.equal(Object.hasOwn(found.entry, 'rootVersion'), false);
+    await store.removePublished(target, found.placement);
+    assert.equal(await version(), 7);
+    await store.erase(target);
+    assert.equal(await version(), 7);
+    assert.equal(await store.discussionRootVersion('pod_other', staged.id), null);
+  }
+});
+
+test('legacy and malformed discussion evidence cannot be upgraded by a new retry', async () => {
+  const memory = new MemoryStore(), store = await load(memory), target = scope(), body = { text: 'Legacy' };
+  for (const version of [null, 0, -1, '1', 1.25, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(store.stage(target, body, undefined, undefined, version), { code: 'GROUP_CONTENT_INPUT' });
+  }
+  assert.equal(memory.calls.length, 0);
+  const staged = await store.stage(target, body);
+  await store.stage(target, body, undefined, undefined, 9);
+  assert.equal(await store.discussionRootVersion(target.podId, staged.id), null);
+  const child = scope('child_version', { kind: 'comment', parentId: staged.id });
+  await assert.rejects(store.stage(child, body, undefined, undefined, 9), { code: 'GROUP_CONTENT_INPUT' });
+  const saved = memory.values.get('pod-group-v1/' + target.podId + '/locators/' + staged.id + '.json');
+  saved.rootVersion = '9';
+  await assert.rejects(store.discussionRootVersion(target.podId, staged.id), { code: 'GROUP_CONTENT_STORAGE' });
+  await assert.rejects(store.stage(target, body, undefined, undefined, 9), { code: 'GROUP_CONTENT_STORAGE' });
+});

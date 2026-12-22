@@ -56,9 +56,19 @@ function parsedKey(key) {
   const match = typeof key === 'string' && /^i_(\d{16})_((?:message|plan|post|comment)_[a-f0-9]{64})$/.exec(key);
   return match && time(Number(match[1])) ? { createdAt: Number(match[1]), id: match[2] } : null;
 }
+// The first locator reservation is immutable across edits, retries, and
+// removal. No version on pre-policy roots means no evidence of later creation.
+const validRootVersion = version => Number.isSafeInteger(version) && version > 0;
+export function captureRootVersion(kind, version) {
+  if (version === undefined) return {};
+  if (kind === 'comment' || !validRootVersion(version)) throw invalid();
+  return { rootVersion: version };
+}
 function placement(value, expectedId) {
   const post = expectedId.startsWith('post_');
-  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : [])])
+  const versioned = Object.hasOwn(value ?? {}, 'rootVersion');
+  if (versioned && (!validRootVersion(value.rootVersion) || expectedId.startsWith('comment_') || !value.key)) throw corrupt();
+  if (!exact(value, ['schemaVersion', 'state', 'key', ...(post ? ['published', 'admission'] : []), ...(versioned ? ['rootVersion'] : [])])
     || value.schemaVersion !== (post ? 2 : 1) || !['open', 'erased'].includes(value.state)) throw corrupt();
   if (post && (typeof value.published !== 'boolean' || value.admission !== false && !value.published || value.admission !== false
     && (!exact(value.admission, ['id', 'key']) || !/^comment_[a-f0-9]{64}$/.test(value.admission.id)
@@ -66,7 +76,7 @@ function placement(value, expectedId) {
   if (value.state === 'erased' && value.key === '') {
     if (post && (value.published || value.admission !== false)) throw corrupt();
   } else if (parsedKey(value.key)?.id !== expectedId) throw corrupt();
-  return { schemaVersion: post ? 2 : 1, state: value.state, key: value.key,
+  return { schemaVersion: post ? 2 : 1, state: value.state, key: value.key, ...(versioned ? { rootVersion: value.rootVersion } : {}),
     ...(post ? { published: value.published, admission: value.admission && { ...value.admission } } : {}) };
 }
 function admission(value, parentId, parentKey, id, key) {
@@ -640,8 +650,14 @@ export class PodGroupStore {
     }
     return { candidates, nextCursor: more ? discussionCursor(podId, selected.at(-1).key) : null };
   }
-  async stage(input, body, attendanceHost, selectedMention) {
+  async discussionRootVersion(podId, id) {
+    if (!podKey(podId) || !rootId(id)) throw invalid();
+    const raw = await io(() => this.store.read(postLocatorPath(podId, id)));
+    return raw === null ? null : placement(raw, id).rootVersion ?? null;
+  }
+  async stage(input, body, attendanceHost, selectedMention, rootVersion) {
     const { scope, content: savedContent } = captureGroupStage(input, body), id = idFor(scope), createdAt = this.now();
+    const evidence = captureRootVersion(scope.kind, rootVersion);
     if (attendanceHost !== undefined) {
       if (scope.kind !== 'meetup') throw invalid();
       attendanceHost = attendance.captureHost(attendanceHost);
@@ -650,7 +666,7 @@ export class PodGroupStore {
     if (!time(createdAt)) throw corrupt();
     const reserved = await this.#change(locatorPath(scope), current => {
       if (current !== null) return current;
-      return { schemaVersion: scope.kind === 'post' ? 2 : 1, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`,
+      return { ...evidence, schemaVersion: scope.kind === 'post' ? 2 : 1, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`,
         ...(scope.kind === 'post' ? { published: false, admission: false } : {}) };
     }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
@@ -691,11 +707,12 @@ export class PodGroupStore {
     }
     return view(saved);
   }
-  async stageStory(input, body, selected, resolve) {
+  async stageStory(input, body, selected, resolve, rootVersion) {
     const { scope, content: savedContent } = captureGroupStage(input, body), selection = captureStoryIntent(selected), id = idFor(scope), createdAt = this.now();
     const source = selectedStorySource(selection);
     if (scope.kind !== 'post' || source && typeof resolve !== 'function') throw invalid(); if (!time(createdAt)) throw corrupt();
-    const reserved = await this.#change(locatorPath(scope), current => current ?? { schemaVersion: 2, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`, published: false, admission: false }, value => placement(value, id));
+    const evidence = captureRootVersion(scope.kind, rootVersion);
+    const reserved = await this.#change(locatorPath(scope), current => current ?? { ...evidence, schemaVersion: 2, state: 'open', key: `i_${String(createdAt).padStart(16, '0')}_${id}`, published: false, admission: false }, value => placement(value, id));
     if (reserved.state === 'erased') throw erased();
     const matches = raw => {
       const existing = record(raw, scope.podId, reserved.key);

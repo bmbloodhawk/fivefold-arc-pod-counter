@@ -1,3 +1,4 @@
+import { canReadPodRoot } from './pod-history-policy.js';
 import { isDeepStrictEqual } from 'node:util';
 import { allowsPodReply, podReplyEpoch } from './community-inbox-store.js';
 import { groupIdForScope } from './pod-group-store.js';
@@ -51,6 +52,7 @@ export class CommunityReplyDelivery {
       if (member.kind !== 'member' || member.status !== 'active') return null;
       if (admission && (identityId !== admission.recipientIdentityId || member.id !== admission.recipientMemberId || revision !== admission.recipientMembershipRevision)) return null;
       if (await this.accounts.isAccountAvailable(accountId) !== true) return null;
+      if (!await canReadPodRoot(this.registry, member, route.podId, route.postId)) return null;
       if (await this.blocks.between(senderId, accountId)) return null;
       return { accountId, recipientKey, identityId, memberId: member.id, revision };
     } catch (error) { if (definitive(error)) return null; throw error; }

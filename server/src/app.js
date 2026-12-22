@@ -9,7 +9,7 @@ import { Tournaments } from './tournaments.js';
 import { competitionRoute } from './competition-http.js';
 import { createStoreReferences } from './store-reference-service.js';
 import { storeReferenceRoute } from './store-reference-http.js';
-import { podGroupRoute } from './pod-group-http.js';
+import { podGroupRoute, wantsPodSnapshot } from './pod-group-http.js';
 import { createExternalAttendance, externalAttendanceRoute } from './external-attendance.js';
 import { createFriendlyChallengeLive } from './pod-friendly-challenge-live.js';
 import { communityUpdatesOptions } from '../../client/account-export-contract.mjs';
@@ -2881,7 +2881,7 @@ export function createRealtimeServer(options = {}) {
             friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
-          if (url.pathname === '/api/community/feed' && req.headers.accept === 'text/event-stream') {
+          if (wantsPodSnapshot(req, url)) {
             const result = await podLive.openFeed(req, res, handleGroup);
             if (result !== true) json(res, result.status, result.data, result.headers);
             return;

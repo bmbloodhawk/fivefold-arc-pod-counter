@@ -210,13 +210,13 @@ function holdOnce(object, method, matches = () => true, after = false) {
   };
   return { entered: entered.promise, release: () => released.resolve(), restore: () => { object[method] = original; } };
 }
-async function fixture() {
+async function fixture({ podOwnershipEnabled = false } = {}) {
   const { PodGroupService } = await import('../src/pod-group-service.js');
   const store = new MemoryStore(); let accountSequence = 0, competitionSequence = 0, time = 1000;
   const accountHistory = new AccountHistory({ store, createId: () => `account${++accountSequence}` });
   const accounts = {};
   for (const subject of ['alice', 'bob', 'carol', 'stranger']) accounts[subject] = await accountHistory.ensureAccount(subject);
-  const competitions = new Competitions({ store, now: () => time, createId: () => `group${++competitionSequence}` });
+  const competitions = new Competitions({ store, podOwnershipEnabled, now: () => time, createId: () => `group${++competitionSequence}` });
   const pod = await competitions.createPod(accounts.alice, { name: 'Friday Pod', displayName: 'Alice' });
   const invite = await competitions.invite(accounts.alice, 'pod', pod.id);
   await competitions.joinPod(accounts.bob, invite.token, { displayName: 'Bob' });
@@ -1582,8 +1582,9 @@ test('individual removal author receipt fences and drains one current contributi
   const sameAuthor = await f.create('bob', 'remove_owned_02', 'Independent contribution');
   const plan = await idMeetup(f), rawRefs = new Map([...f.store.values].filter(([path]) => path.startsWith('pod-group-registry-v1/')));
   const paths = removalPaths(f, own.data.entry.id);
+  const rootVersion = await f.registry.discussionRootVersion(f.pod.id, own.data.entry.id);
   assert.deepEqual(await f.service.remove('bob', f.accounts.bob, removalArgs(f, own.data.entry.id)), removedReceipt(f, 'bob', own.data.entry.id));
-  assert.deepEqual(f.store.values.get(paths.locator), { schemaVersion: 1, state: 'erased', key: paths.key });
+  assert.deepEqual(f.store.values.get(paths.locator), { schemaVersion: 1, state: 'erased', key: paths.key, rootVersion });
   assert.deepEqual(f.store.values.get(paths.body), { schemaVersion: 1, state: 'erased' });
   assert.deepEqual(new Map([...f.store.values].filter(([path]) => path.startsWith('pod-group-registry-v1/'))), rawRefs);
   assert.deepEqual((await f.history()).data.entries.map(row => row.id).sort(), [other.data.entry.id, sameAuthor.data.entry.id, plan.id].sort());
@@ -2577,4 +2578,91 @@ test('admin demotion during the final report source revision check suppresses pr
   try { await removalAdmin(f, 'carol', false); } finally { held.release(); }
   await pending;
   await assert.rejects(open(), denied);
+});
+
+test('since-joining filters history and old reports, edits, retries and meetup actions while preserving moderator review', async () => {
+  const f = await fixture({ podOwnershipEnabled: true }), podId = f.pod.id;
+  const { service, competitions, accounts } = f;
+  const old = (await f.create('bob')).data.entry;
+  const plan = (await service.create('alice', accounts.alice, { podId, kind: 'meetup', createRequestId: 'plan_earlier', content: meetup() })).data.entry;
+  const submission = { podId, id: old.id, observedRevision: 1, reason: 'privacy', requestId: 'old_report_1' };
+  const report = (await service.submitReport('alice', accounts.alice, submission)).data.report;
+  await f.leave('bob');
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  const invite = await competitions.invite(accounts.alice, 'pod', podId);
+  await competitions.joinPod(accounts.bob, invite.token, { displayName: 'Bob' });
+  f.tick();
+  const fresh = (await f.create('bob', 'fresh_0001')).data.entry;
+  const deniedRoot = { code: 'GROUP_CONTENT_UNAVAILABLE' };
+  assert.deepEqual((await f.history('bob')).data.entries.map(row => row.id), [fresh.id]);
+  const page = (await f.history('bob', { limit: 1 })).data;
+  assert.ok(page.nextCursor);
+  assert.deepEqual(page.entries, []);
+  await assert.rejects(f.create('bob'), deniedRoot);
+  await assert.rejects(service.reviseOwnById('bob', accounts.bob, { podId, id: old.id,
+    expectedRevision: 1, requestId: 'old_update_1', content: { text: 'New body' } }), deniedRoot);
+  await assert.rejects(service.submitReport('bob', accounts.bob, submission), deniedRoot);
+  const point = { podId, planId: plan.id, planRevision: 1 };
+  await assert.rejects(service.challengeState('bob', accounts.bob, point), deniedRoot);
+  const targetId = (await competitions.getPod(accounts.bob, podId)).me;
+  await assert.rejects(service.changeChallenge('alice', accounts.alice, { ...point, operation: 'invite', memberId: targetId,
+    expectedVersion: 0, requestId: 'invite_older_01' }), deniedRoot);
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'moderator', targetId, enabled: true });
+  assert.deepEqual((await f.history('bob')).data.entries.map(row => row.id), [fresh.id]);
+  const detail = await service.openReport('bob', accounts.bob, { podId, reportId: report.id });
+  assert.equal(detail.data.report.source.text, old.content.text);
+});
+
+for (const method of ['reviseOwnById', 'reviseOwn', 'create', 'reply']) test('replacement membership prevents pending ' + method + ' publication', async () => {
+  const f = await fixture({ podOwnershipEnabled: true }), { competitions, service, registry, accounts } = f;
+  const podId = f.pod.id, old = (await f.create('bob')).data.entry;
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  const edit = { podId, requestId: 'edit_pending', expectedRevision: 1, content: { text: 'Replacement text' } };
+  const gate = method === 'reviseOwnById' ? 'resolvePublished' : method === 'reviseOwn' ? 'readPublished' : 'stage';
+  const held = holdOnce(registry, gate, () => true, true);
+  const operation = {
+    reviseOwnById: () => service.reviseOwnById('bob', accounts.bob, { ...edit, id: old.id }),
+    reviseOwn: () => service.reviseOwn('bob', accounts.bob, { ...edit, createRequestId: 'create_0001', kind: 'message' }),
+    create: () => f.create('bob', 'delayed_message_01'),
+    reply: () => service.createFeed('bob', accounts.bob, { podId, kind: 'comment', parentId: old.id,
+      createRequestId: 'delayed_reply_01', content: { text: 'Replacement reply' } }),
+  }[method];
+  const pending = assert.rejects(operation(), denied);
+  await held.entered;
+  try {
+    await f.leave('bob');
+    const invite = await competitions.invite(accounts.alice, 'pod', podId);
+    await competitions.joinPod(accounts.bob, invite.token, { displayName: 'Bob' });
+  } finally { held.release(); }
+  await pending;
+  assert.deepEqual((await f.history('alice')).data.entries.map(entry => entry.content.text), [old.content.text]);
+  assert.deepEqual((await service.comments('alice', accounts.alice, { podId, parentId: old.id })).data.entries, []);
+});
+
+test('report queue and detail watches retire on role loss without watching decisions or unverified readers', async () => {
+  const f = await fixture(), podId = f.pod.id, account = f.accounts.carol;
+  const { watchPendingRead } = await import('../src/pending-read.js');
+  const message = (await f.create('bob')).data.entry;
+  const reportId = (await f.service.submitReport('alice', f.accounts.alice, { podId, id: message.id,
+    requestId: 'review_snapshot', observedRevision: 1, reason: 'privacy' })).data.report.id;
+  const stopped = new Set(), cleanup = [];
+  const options = label => ({ watchAccess: (store, keys) => {
+    cleanup.push(watchPendingRead(store, keys, () => stopped.add(label)));
+  } });
+  try {
+    await assert.rejects(f.service.openReport('carol', account, { podId, reportId }, options('denied')), denied);
+    assert.equal(cleanup.length, 0);
+    await removalAdmin(f);
+    await f.service.reviewReports('carol', account, { podId }, options('queue'));
+    await f.service.openReport('carol', account, { podId, reportId }, options('detail'));
+    await f.service.openReport('alice', f.accounts.alice, { podId, reportId }, options('owner'));
+    await f.service.decideReport('carol', account, { podId, reportId, decision: 'dismiss' }, options('decision'));
+    assert.equal(stopped.size, 0);
+    await removalAdmin(f, 'carol', false);
+    assert.deepEqual(stopped, new Set(['queue', 'detail']));
+    await f.registry.closePod(podId);
+    assert.ok(stopped.has('owner'));
+  } finally {
+    for (const finish of cleanup) finish();
+  }
 });

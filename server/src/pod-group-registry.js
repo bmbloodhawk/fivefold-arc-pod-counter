@@ -17,7 +17,7 @@ import {
 } from './pod-friendly-challenge-values.js';
 import { captureOwnedChallengePolicy, challengeGrant, challengeMemberId, challengePolicyKind, challengeRevision, eraseChallengePolicy, ownedChallengePolicy,
   challengeGeneration, challengeMembershipEpoch, challengeRestricted } from './pod-scoped-challenge-values.js';
-import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
+import { PodGroupStore, readMemberHistoryPage, readMemberFeedPage, readMemberDiscussionPage, captureGroupDiscussions, captureGroupScope, captureGroupStage, captureRootVersion, captureGroupChange, captureGroupPublication, captureGroupHistory, captureGroupId, captureGroupRemoval, captureGroupFeed, captureGroupComments, groupIdForScope, captureGroupText } from './pod-group-store.js';
 import { createPlanParticipation } from './pod-plan-participation.js';
 import { podToPlayerChallengeKind, challengeLifecyclePod } from './pod-to-player-challenge-values.js';
 import { podToPlayerHandoffKind, capturePodToPlayerHandoff, capturePodToPlayerHandoffAttempt, podToPlayerContactKind,
@@ -1277,8 +1277,13 @@ export class PodGroupRegistry {
     if (failed) throw failure;
     return result;
   }
-  async stage(input, content, attendanceHost, selectedMention) {
+  // Internal evidence only. Membership and publication checks still apply.
+  async discussionRootVersion(podId, id) {
+    return this.#point.discussionRootVersion(podId, id);
+  }
+  async stage(input, content, attendanceHost, selectedMention, rootVersion) {
     const { scope: value, content: body } = captureGroupStage(input, content);
+    captureRootVersion(value.kind, rootVersion);
     if (value.kind === 'comment') {
       await this.#available(author(value.ownerId)); await this.#available(value.podId);
       const observed = await this.#point.assertCommentStage(value, async () => {
@@ -1289,12 +1294,13 @@ export class PodGroupRegistry {
     // #withBoth checks both registrations immediately after enrollment and
     // again after staging, including on failure.
     await this.#enrollRoots(value);
-    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention));
+    return this.#withBoth(value, () => this.#point.stage(value, body, attendanceHost, selectedMention, rootVersion));
   }
-  async stageStory(input, content, selection, resolve) {
+  async stageStory(input, content, selection, resolve, rootVersion) {
     const { scope: value, content: body } = captureGroupStage(input, content), selected = captureStoryIntent(selection);
     if (value.kind !== 'post' || selectedStorySource(selected) && typeof resolve !== 'function') throw invalid();
-    await this.#enrollRoots(value); return this.#withBoth(value, () => this.#point.stageStory(value, body, selected, resolve));
+    captureRootVersion(value.kind, rootVersion);
+    await this.#enrollRoots(value); return this.#withBoth(value, () => this.#point.stageStory(value, body, selected, resolve, rootVersion));
   }
   async prepareReplyDelivery(input, expiresAt) { const value = scope(input); return this.#withBoth(value, () => this.#point.prepareReplyDelivery(value, expiresAt)); }
   async cancelReplyDelivery(input, workId, abort = false) { const value = scope(input); return this.#withBoth(value, () => this.#point.cancelReplyDelivery(value, workId, abort)); }
@@ -2168,15 +2174,19 @@ export class PodGroupRegistry {
       if (batch.authors !== undefined) {
         if (typeof confirmAuthors !== 'function') throw invalid();
         const witnesses = new Map([...batch.authors].map(([owner, value]) => [owner, { ...value }]));
+        // Include empty threads and anonymous removal markers. A reply is
+        // governed by the original root even when its own timestamp is newer.
+        const roots = new Set(batch.parentId ? [batch.parentId] : []);
+        for (const row of batch.candidates) roots.add(row.removed ? row.id : row.scope.parentId ?? row.entry.id);
         const first = batch.candidates.length === 1 && batch.candidates[0].enrollment;
         // Only start the first admitted root's lifetime checks early. Read
         // locators and buckets after identity, including a slow viewer denial.
         if (first?.discussions) {
-          const [authors, heads] = await Promise.allSettled([confirmAuthors(witnesses), this.#discussionHeads(first, podHead)]);
+          const [authors, heads] = await Promise.allSettled([confirmAuthors(witnesses, [...roots]), this.#discussionHeads(first, podHead)]);
           if (authors.status === 'rejected') throw authors.reason;
           labels = confirmedAuthorLabels(batch.authors, authors.value);
           firstHeads = heads;
-        } else labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses));
+        } else labels = confirmedAuthorLabels(batch.authors, await confirmAuthors(witnesses, [...roots]));
       }
       const rootCollection = batch.collection === 'feed' || batch.collection === 'discussions';
       const stateOf = (recordId, candidate, timing) => batch.collection === 'discussions'

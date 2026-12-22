@@ -1,3 +1,4 @@
+import { canReadPodRoot } from './pod-history-policy.js';
 import { isDeepStrictEqual } from 'node:util';
 import { inboxNoticeId, invitationPreference } from './community-inbox-store.js';
 import { deliveryChange, deliveryHash } from './community-reply-state.js';
@@ -66,7 +67,7 @@ export class CommunityInvitationDelivery {
     try { return await this.registry.inspectPlanInvitation(route); }
     catch (cause) { if (denied(cause)) return null; throw cause; }
   }
-  async #authorized(podId, source, recipientAccountId) {
+  async #authorized({ podId, planId }, source, recipientAccountId) {
     const { slot, found } = source, organizer = found.scope.ownerId;
     try {
       if (recipientAccountId === organizer || await this.accounts.isAccountAvailable(organizer) !== true
@@ -77,6 +78,7 @@ export class CommunityInvitationDelivery {
       const host = this.competitions.member(scope, hostIdentity), member = this.competitions.member(scope, recipientIdentity);
       if (hostIdentity === recipientIdentity || host.kind !== 'member' || host.status !== 'active' || (host.membershipRevision ?? 0) !== slot.hostEpoch
         || member.kind !== 'member' || member.status !== 'active' || member.id !== slot.memberId || (member.membershipRevision ?? 0) !== slot.memberEpoch) return null;
+      if (!await canReadPodRoot(this.registry, member, podId, planId)) return null;
       return { scope, host };
     } catch (cause) { if (denied(cause)) return false; throw cause; }
   }
@@ -90,7 +92,7 @@ export class CommunityInvitationDelivery {
     const route = { podId, planId, planRevision, memberKey: keyFor(member.id) };
     const source = await this.#source(route);
     if (source?.slot?.inviteUpdate?.id !== invitationId || source.recipientAccountId !== recipientAccountId) throw unavailable();
-    const membership = await this.#authorized(podId, source, recipientAccountId);
+    const membership = await this.#authorized(route, source, recipientAccountId);
     if (!membership) throw unavailable();
     let author;
     if (includeAuthor) {
@@ -101,14 +103,14 @@ export class CommunityInvitationDelivery {
     return { route, source, invitationId, author };
   }
   async finalizeOpen(recipientAccountId, { route, source, invitationId, author }) {
-    if (!await this.#authorized(route.podId, source, recipientAccountId)) throw unavailable();
+    if (!await this.#authorized(route, source, recipientAccountId)) throw unavailable();
     const current = await this.#source(route);
     if (current?.slot?.inviteUpdate?.id !== invitationId || current.recipientAccountId !== recipientAccountId
       || !isDeepStrictEqual(current.slot, source.slot)) throw unavailable();
     // The meetup and the live Pod roster have separate storage roots. Matching
     // membership epochs on both sides of this source read bound the receipt to
     // an active host and recipient during the canonical lookup.
-    if (!await this.#authorized(route.podId, current, recipientAccountId)) throw unavailable();
+    if (!await this.#authorized(route, current, recipientAccountId)) throw unavailable();
     // Observe the same scheduled revision and exact send marker again after
     // the live-authorization waits. The metadata check is the last source read.
     const organizer = current.found.scope.ownerId;
@@ -129,7 +131,7 @@ export class CommunityInvitationDelivery {
     if (slot?.state !== 'available' || slot.version !== job.sentVersion - 1 || slot.memberEpoch !== job.memberEpoch || slot.hostEpoch !== job.hostEpoch) return false;
     const owner = source.recipientAccountId;
     if (deliveryHash(owner) !== job.recipientKey) throw storage();
-    if (!await this.#authorized(job.podId, source, owner)) return false;
+    if (!await this.#authorized(job, source, owner)) return false;
     if (await this.invitationBlocks.between(owner, source.found.scope.ownerId)) return false;
     try {
       const prefs = await this.inbox.preferences(owner);

@@ -49,12 +49,12 @@ function holdOnce(object, method, matches = () => true, after = false) {
   };
   return { entered: entered.promise, release: () => released.resolve(), restore: () => { object[method] = original; } };
 }
-async function fixture({ blocks = false } = {}) {
+async function fixture({ blocks = false, podOwnershipEnabled = false } = {}) {
   const store = new FeedMemoryStore(); let accountSequence = 0, podSequence = 0, time = 1000;
   const history = new AccountHistory({ store, createId: () => `feed_account${++accountSequence}` }), accounts = {};
   for (const subject of ['alice', 'bob', 'carol', 'stranger']) accounts[subject] = await history.ensureAccount(subject);
   const registry = new PodGroupRegistry({ store, now: () => time });
-  const competitions = new Competitions({ store, now: () => time, createId: () => `feed_pod${++podSequence}`, podContentEraser: registry });
+  const competitions = new Competitions({ store, podOwnershipEnabled, now: () => time, createId: () => `feed_pod${++podSequence}`, podContentEraser: registry });
   const pod = await competitions.createPod(accounts.alice, { name: 'Private feed', displayName: 'Alice' });
   const invite = await competitions.invite(accounts.alice, 'pod', pod.id);
   for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject === 'bob' ? 'Bob' : 'Carol' });
@@ -1535,4 +1535,51 @@ test('one Discussions page shares the viewer block read across different authors
   assert.equal(new Set(paths).size, 3);
   await f.service.invitationBlocks.block(f.accounts.bob, f.accounts.alice, 'Alice');
   assert.equal((await open()).data.entries.length, 1);
+});
+
+test('since-joining applies to whole threads across Feed, Discussions, live, selected replies and personal previews', async () => {
+  const f = await fixture({ blocks: true, podOwnershipEnabled: true });
+  const { service, competitions, accounts, registry } = f, podId = f.pod.id;
+  const old = (await f.post()).data.entry;
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  await competitions.joinPod(accounts.stranger, f.invite.token, { displayName: 'New member' });
+  const fresh = (await f.post('alice', 'fresh_root_0001')).data.entry;
+  const reply = (await f.comment('bob', old.id)).data.entry;
+  const target = accounts.stranger, parentId = old.id;
+  const restricted = { code: 'GROUP_CONTENT_UNAVAILABLE' };
+  const ids = result => result.data.entries.map(row => row.entry?.id ?? row.id);
+  assert.deepEqual(ids(await f.feed('stranger')), [fresh.id]);
+  assert.deepEqual(ids(await service.openDiscussions('stranger', { podId })), [fresh.id]);
+  assert.deepEqual(ids(await service.communityFeed('stranger', target, { podId })), [fresh.id]);
+  await assert.rejects(f.comment('stranger', old.id, 'hidden_reply_01'), restricted);
+  await assert.rejects(f.comments('stranger', old.id), restricted);
+  await assert.rejects(service.selectedReply('stranger', target, { podId, parentId, replyId: reply.id }), restricted);
+  await assert.rejects(service.authorizeLive('stranger', target, { podId, surface: 'feed', parentId }), restricted);
+  await assert.rejects(service.liveEntry('stranger', target, { podId, surface: 'discussions', parentId,
+    kind: 'comment', id: reply.id }), { ...restricted, hiddenForViewer: true });
+  const own = (await f.comment('stranger', fresh.id, 'visible_reply_01')).data.entry;
+  assert.deepEqual(ids(await f.comments('stranger', fresh.id)), [own.id]);
+  assert.deepEqual(ids(await service.selectedReply('stranger', target, { podId, parentId: fresh.id, replyId: own.id })), [own.id]);
+  await service.removeFeed('alice', accounts.alice, { podId, id: old.id });
+  await assert.rejects(service.liveEntry('stranger', target, { podId, surface: 'discussions',
+    kind: 'post', id: old.id }), { ...restricted, hiddenForViewer: true });
+  assert.deepEqual(ids(await f.feed('stranger')), [fresh.id]);
+  registry.discussionRootVersion = async () => null;
+  assert.deepEqual(ids(await f.feed('stranger')), [], 'legacy roots require explicit evidence');
+  await assert.rejects(f.comment('stranger', fresh.id, 'no_proof_reply'), restricted);
+  registry.discussionRootVersion = async () => { throw new Error('PRIVATE proof unavailable'); };
+  await assert.rejects(f.feed('stranger'), safeStatus(503));
+  assert.ok(ids(await f.feed('carol')).includes(fresh.id), 'unrestricted reads do not fetch history evidence');
+});
+
+test('since-joining discards a page if the seat leaves during history evidence lookup', async () => {
+  const f = await fixture({ podOwnershipEnabled: true }), podId = f.pod.id;
+  await f.competitions.podMemberAction(f.accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  await f.competitions.joinPod(f.accounts.stranger, f.invite.token, { displayName: 'New member' });
+  await f.post();
+  const held = holdOnce(f.registry, 'discussionRootVersion', () => true, true);
+  const running = assert.rejects(f.feed('stranger'), denied);
+  await held.entered;
+  try { await f.leave('stranger'); } finally { held.release(); }
+  await running;
 });

@@ -1354,21 +1354,24 @@ test('Pod menu reserves role assignment for the owner and membership controls fo
   const members = ['owner', 'admin', 'moderator', 'member'].map(id => ({
     id, name: id, status: 'active', role: ['owner', 'admin'].includes(id) ? 'admin' : 'member', moderator: id === 'moderator'
   }));
-  function render(me) {
+  function render(me, historyPolicy = 'full') {
     let html = '';
     const viewer = members.find(row => row.id === me);
     const content = { querySelectorAll: () => [], querySelector: () => ({
       insertAdjacentHTML(_where, fragment) { html += fragment; }
     }) };
-    const context = createContext({ adapter: {}, content, escape, button, bind() {}, podReportsEnabled: true,
+    const context = createContext({ adapter: {}, content, escape, button, bind() {}, podReportsEnabled: true, podFeedEnabled: true,
       podDeletionEnabled: true, draw(_title, fragment) { html = fragment; } });
-    runInContext(extract('  function podMenu(', '  function retireReportScreen('), context);
-    context.podMenu({ me, ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
+    runInContext(extract('  function podMenu(', '  function stopReportReview('), context);
+    context.podMenu({ me, historyPolicy, ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
       role: viewer.role, moderator: viewer.moderator, audit: [], members: [...members,
         { id: 'former', name: 'former', status: 'removed', banned: true }] });
     return html;
   }
   const owner = render('owner'), admin = render('admin'), moderator = render('moderator'), member = render('member');
+  assert.match(owner, /podHistoryPolicy.*Full history/);
+  assert.match(render('owner', 'since-joining'), /podHistoryPolicy.*Since joining/);
+  for (const html of [admin, moderator, member, render('owner', null)]) assert.doesNotMatch(html, /podHistoryPolicy/);
   assert.match(owner, /data-moderator="moderator" data-enabled="false"/);
   assert.match(owner, /data-moderator="member" data-enabled="true"/);
   assert.match(owner, /data-ban="admin"/);
@@ -1379,4 +1382,33 @@ test('Pod menu reserves role assignment for the owner and membership controls fo
   for (const html of [owner, admin, moderator]) assert.match(html, /podReviewReports/);
   assert.doesNotMatch(member, /podReviewReports/);
   for (const html of [member, moderator]) assert.doesNotMatch(html, /data-(admin|moderator|ban|unban|remove)=|podRename|podDelete|former/);
+});
+
+test('report review keeps a single seat watch through detail and decision and ignores an older stream', async () => {
+  const calls = [], pod = { id: 'pod_fixture' };
+  let cleared = 0;
+  const context = createContext({
+    reportScreen: false, reportWatch: null, navigationEpoch: 0, AbortController,
+    accountAccess: () => ({ status: 'authorized', targetAccountId: 'acct_fixture' }),
+    dialog: { open: true }, document: { hidden: false }, adapter: { isAccountAccessCurrent: () => true },
+    content: { replaceChildren() { cleared++; }, removeAttribute() {} }, message() {},
+    async request(path, options) { calls.push(options); return { data: {} }; },
+    validatePodReportResult: response => response,
+  });
+  runInContext(extract('  function stopReportReview(', '  async function podReportQueue('), context);
+  await context.podReportRequest(pod, 'reportQueue');
+  await context.podReportRequest(pod, 'reportOpen', 'report');
+  await context.podReportRequest(pod, 'reportDecision', 'report', { decision: 'dismiss' });
+  assert.equal(calls[0].watch.signal.aborted, false);
+  assert.equal(calls[1].watch, undefined);
+  assert.equal(calls[2].watch, undefined);
+  context.stopReportReview();
+  assert.equal(calls[0].watch.signal.aborted, true);
+  await context.podReportRequest(pod, 'reportQueue');
+  calls[0].watch.retire();
+  assert.equal(cleared, 0);
+  calls[3].watch.retire();
+  assert.equal(cleared, 1);
+  assert.equal(context.reportScreen, false);
+  assert.equal(calls[3].watch.signal.aborted, true);
 });

@@ -189,6 +189,15 @@ function matchDiscussions(parts) {
   return null;
 }
 
+// Only read-only receipts can become revocation streams. Keep classification
+// tied to the same route objects as input validation and authorization.
+export function wantsPodSnapshot(req, url) {
+  if (req.method !== 'POST' || req.headers.accept !== 'text/event-stream' || req.url !== url.pathname) return false;
+  if (url.pathname === '/api/community/feed') return true;
+  const path = prefix.exec(url.pathname);
+  return path?.[2] === 'discussions' && [reportQueue, reportOpen].includes(matchDiscussions(url.pathname.slice(path[0].length).split('/')));
+}
+
 function matchFeed(parts, method) {
   const [collection, parent, comments, child] = parts;
   if (parts.length === 1) {
@@ -578,6 +587,8 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   try {
     if (personal) {
       value = await handler.communityFeed(subject, captured.target, captured.input, { watchAccess });
+    } else if (watchAccess && (route === reportQueue || route === reportOpen)) {
+      value = await handler[route.serviceMethod](subject, captured.target, captured.input, { watchAccess });
     } else if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
       context.includeFollowing = true;
       value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });

@@ -1,3 +1,4 @@
+import { canReadPodRoot } from './pod-history-policy.js';
 import { randomBytes } from 'node:crypto';
 import { digest, competitionError } from './competition-values.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
@@ -205,6 +206,8 @@ export class PodScopedChallengeAccess {
         const { bindings } = pair(scope, identity, role === 'sender' ? recipient.id : sender.id, directory, false);
         const grant = challengeGrant(scope, recipient.id, sender.id);
         if (!challengeContactAllowed(recipient, sender, grant)) throw missing();
+        if (!await canReadPodRoot(this.registry, sender, podId, planId)
+          || !await canReadPodRoot(this.registry, recipient, podId, planId)) throw missing();
         const stamp = digest(['scoped-challenge', podId, planId, planRevision, pairStamp(recipient, sender, grant)]);
         if (witness !== undefined && stamp !== witness) throw missing();
         const [senderBinding, recipientBinding] = role === 'sender' ? bindings : [...bindings].reverse();

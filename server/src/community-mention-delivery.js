@@ -1,3 +1,4 @@
+import { canReadPodRoot } from './pod-history-policy.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { inboxNoticeId, mentionPreference } from './community-inbox-store.js';
@@ -92,7 +93,7 @@ export class CommunityMentionDelivery {
     this.accounts = accountHistory; this.competitions = competitions; this.registry = registry; this.store = registry.store; this.inbox = inbox;
   }
   enroll(accountId, podId, memberId) { return this.registry.enrollMentionRecipient(accountId, podId, memberId); }
-  async #member(podId, accountId, memberKey) {
+  async #member(podId, accountId, memberKey, postId) {
     try {
       if (await this.accounts.isAccountAvailable(accountId) !== true) return null;
       const identity = await this.competitions.identity(accountId);
@@ -100,6 +101,7 @@ export class CommunityMentionDelivery {
       const member = this.competitions.member(scope, identity);
       if (member.kind !== 'member' || member.status !== 'active' || mentionMemberKey(member.id) !== memberKey
         || await this.competitions.identity(accountId) !== identity || await this.accounts.isAccountAvailable(accountId) !== true) return null;
+      if (postId && !await canReadPodRoot(this.registry, member, podId, postId)) return null;
       return { id: member.id, revision: member.membershipRevision ?? 0 };
     } catch (cause) {
       if (unavailable.has(cause?.code)) return null;
@@ -135,12 +137,12 @@ export class CommunityMentionDelivery {
         const { recipientKey, membershipRevision, witness } = eligible;
         const enrolled = await this.registry.readMentionRecipient(podId, marker.memberKey), accountId = enrolled?.accountId;
         if (accountId && accountKey(accountId) === recipientKey && accountId !== scope.ownerId) {
-          const member = await this.#member(podId, accountId, marker.memberKey);
+          const member = await this.#member(podId, accountId, marker.memberKey, postId);
           if (member?.revision === membershipRevision) {
             await this.inbox.deliverMention(accountId, notice, createdAt, member, witness, async watchSource => {
               watchSource?.(scope.ownerId, member.id, this.competitions.store);
               const current = await this.#read(podId, postId);
-              return isDeepStrictEqual(current, saved) && isDeepStrictEqual(member, await this.#member(podId, accountId, marker.memberKey))
+              return isDeepStrictEqual(current, saved) && isDeepStrictEqual(member, await this.#member(podId, accountId, marker.memberKey, postId))
                 && !await this.blocks.between(scope.ownerId, accountId);
             });
           }

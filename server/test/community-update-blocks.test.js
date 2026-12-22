@@ -63,3 +63,20 @@ test('an opted-in meetup announcement requires an unblocked organizer and recipi
     assert.deepEqual(visible, pair ? [] : [recipient]);
   }
 });
+
+test('a saved invitation cannot reveal a meetup from before the current admission', async () => {
+  const f = fixture(), delivery = new CommunityInvitationDelivery(f);
+  const notice = { podId, planId, planRevision: 1, invitationId: 'invitation' };
+  const pending = await delivery.prepareOpen(recipient, notice, true);
+  const member = f.competitions.member;
+  f.competitions.member = (scope, id) => ({ ...member(scope, id), ...(id === recipient ? { historyFromVersion: 7 } : {}) });
+  f.registry.discussionRootVersion = async (pod, root) => {
+    assert.equal(pod, podId);
+    assert.equal(root, planId);
+    return 6;
+  };
+  await assert.rejects(delivery.finalizeOpen(recipient, pending), { status: 404 });
+  await assert.rejects(delivery.prepareOpen(recipient, notice, true), { status: 404 });
+  f.registry.discussionRootVersion = async () => 7;
+  assert.equal((await delivery.prepareOpen(recipient, notice, true)).author.label, 'Organizer');
+});

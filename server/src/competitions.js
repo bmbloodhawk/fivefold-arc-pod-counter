@@ -39,6 +39,11 @@ const active = member => member?.status === 'active';
 // invite can exceed this value, so earlier writers also enforce the ban.
 const banCutoff = Number.MAX_SAFE_INTEGER;
 const banned = member => member?.status === 'removed' && member.removedVersion === banCutoff;
+function podHistoryPolicy(scope) {
+  if (scope.historyPolicy === undefined || scope.historyPolicy === 'full') return 'full';
+  if (scope.historyPolicy === 'since-joining') return scope.historyPolicy;
+  throw competitionError('Pod history settings are unavailable.', 503, 'POD_HISTORY_UNAVAILABLE');
+}
 const POD_CONTENT_ERASE_LIMIT = 20;
 const podDeletionUnavailable = () => competitionError('Pod deletion could not be confirmed. Try again.', 503, 'POD_DELETION_UNAVAILABLE');
 const deletionObject = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
@@ -288,6 +293,7 @@ export class Competitions {
     return {
       id: scope.id, kind: 'pod', name: scope.name, createdAt: scope.createdAt, version: scope.version,
       me: me.id, role: me.role, ...moderation(me), members,
+      historyPolicy: podHistoryPolicy(scope), historyRestricted: me.historyFromVersion !== undefined,
       ...(ownership ? { ownerId:ownership.ownerId, nextOwnerId:ownership.nextOwnerId,
         ownershipNeedsReview:ownership.needsReview, canManageAdmins:ownership.ownerId===me.id, canDelete:ownership.ownerId===me.id } : {}),
       audit: scope.audit.slice(-30).filter(item => !['member_banned', 'member_unbanned'].includes(item.action)
@@ -526,20 +532,20 @@ export class Competitions {
         || !Number.isSafeInteger(invite.issuedVersion) || invite.issuedVersion <= existing.removedVersion)) {
         throw competitionError('An admin must send you a new invite to return.', 403, 'ADMIN_READMISSION_REQUIRED');
       }
-      if (existing) {
-        if (existing.status !== 'active') {
-          existing.role = 'member'; delete existing.moderator;
-          existing.membershipRevision = state.version + 1;
-        }
-        existing.status = 'active';
-      }
-      else state.members[candidateId] = { id: candidateId, identityId, kind: 'member', role: 'member', status: 'active', joinedAt: this.now() };
+      // Capture the policy at admission, even for invitations issued before the change.
+      if (active(existing)) return;
+      const admitted = existing || { id: candidateId, identityId, kind: 'member', joinedAt: this.now() };
+      admitted.status = 'active'; admitted.role = 'member'; delete admitted.moderator;
+      if (existing) admitted.membershipRevision = state.version + 1;
+      if (podHistoryPolicy(state) === 'since-joining') admitted.historyFromVersion = state.version + 1;
+      else delete admitted.historyFromVersion;
+      state.members[admitted.id] = admitted;
     }, { actorIdentityId: identityId });
     const member = Object.values(scope.members).find(item => item.identityId === identityId);
     await this.setAlias(identityId, id, member.id, name);
     return this.getPod(accountId, id);
   }
-  async podMemberAction(accountId, id, { action, targetId, enabled, name } = {}) {
+  async podMemberAction(accountId, id, { action, targetId, enabled, name, historyPolicy } = {}) {
     const identityId = await this.identity(accountId);
     const directory = await this.scopeDirectory('pod', id, accountId);
     let revoked;
@@ -567,6 +573,14 @@ export class Competitions {
         delete me.moderator; me.role = 'admin'; this.audit(scope, 'admin_takeover', me.id); return;
       }
       this.member(scope, identityId, { admin: true });
+      if (action === 'history') {
+        if (!ownership) throw competitionError('Only the Pod owner can do that.', 403, 'POD_OWNER_REQUIRED');
+        requirePodOwner(ownership, me.id);
+        if (!['full', 'since-joining'].includes(historyPolicy)) throw competitionError('Choose a valid Pod history setting.');
+        if (podHistoryPolicy(scope) === historyPolicy) return ownershipChanged ? undefined : false;
+        scope.historyPolicy = historyPolicy;
+        this.audit(scope, 'history_policy_changed', me.id); return;
+      }
       if (action === 'rename') {
         const title = cleanText(name, 'Pod name'), revision = podRepresentationRevision(scope);
         if (title !== scope.name) {

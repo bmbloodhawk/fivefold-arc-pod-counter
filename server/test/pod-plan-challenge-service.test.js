@@ -4,6 +4,8 @@ import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { PodScopedChallengeAccess } from '../src/pod-scoped-challenge-access.js';
+import { PodFriendlyChallenges } from '../src/pod-friendly-challenge-service.js';
 import { PodGroupService } from '../src/pod-group-service.js';
 import { PodGroupOwnedExportService } from '../src/pod-group-owned-export-service.js';
 import { CommunityInboxStore } from '../src/community-inbox-store.js';
@@ -39,11 +41,11 @@ class Store extends MemoryAccountHistoryStore {
 }
 const meeting = { title: 'Friday plan', startsAt: 1900000000000, timeZone: 'America/Los_Angeles', place: { kind: 'public-venue', label: 'Shop' }, status: 'scheduled' };
 const denied = error => error?.status === 403 && error.code === 'COMPETITION_ACCESS';
-async function fixture({ store = new Store(), identityStore = null, invitations = false } = {}) {
+async function fixture({ store = new Store(), identityStore = null, invitations = false, podOwnershipEnabled = false } = {}) {
   let ids = 0;
   const history = new AccountHistory({ store, createId: () => `challenge_account${++ids}` }), accounts = {};
   for (const subject of ['alice', 'bob', 'carol', 'outsider']) accounts[subject] = await history.ensureAccount(subject);
-  const competitions = new Competitions({ store, identityStore, now: () => 1000, createId: () => `challenge_group${++ids}` });
+  const competitions = new Competitions({ store, identityStore, podOwnershipEnabled, now: () => 1000, createId: () => `challenge_group${++ids}` });
   const pod = await competitions.createPod(accounts.alice, { name: 'Challenge Pod', displayName: 'Alice' }), invite = await competitions.invite(accounts.alice, 'pod', pod.id);
   for (const subject of ['bob', 'carol']) await competitions.joinPod(accounts[subject], invite.token, { displayName: subject });
   const registry = new PodGroupRegistry({ store, now: () => 1000 });
@@ -59,6 +61,36 @@ async function fixture({ store = new Store(), identityStore = null, invitations 
   const change = (subject, operation, expectedVersion, extra = {}) => service.changeChallenge(subject, accounts[subject], { podId: pod.id, planId: plan.id, planRevision: 1, operation, expectedVersion, requestId: `challenge_${operation}_${expectedVersion}`, ...extra });
   return { store, history, accounts, competitions, pod, invite, registry, service, plan, member, identity, state, change, inbox, updates, invitationBlocks, invitationDelivery };
 }
+
+test('challenge consent does not grant access to a plan before admission for either participant', async () => {
+  const f = await fixture({ podOwnershipEnabled: true });
+  const { competitions, registry, history, accounts, invitationBlocks, plan, service } = f;
+  const podId = f.pod.id;
+  const access = new PodScopedChallengeAccess({ competitions, registry, accountHistory: history });
+  const challenges = new PodFriendlyChallenges({ access, registry, invitationBlocks });
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'history', historyPolicy: 'since-joining' });
+  const admitted = await competitions.joinPod(accounts.outsider, f.invite.token, { displayName: 'New member' });
+  const allow = async (recipient, memberId) => {
+    const input = { podId, memberId };
+    const { data } = await access.contact(recipient, accounts[recipient], input);
+    await access.contact(recipient, accounts[recipient], { ...input, enabled: true, expectedRevision: data.revision });
+  };
+  await allow('outsider', f.pod.me);
+  const send = (memberId, planId, requestId) => challenges.create('alice', accounts.alice, { podId, planId, planRevision: 1, memberId, requestId });
+  const unavailable = { code: 'GROUP_CONTENT_UNAVAILABLE' };
+  await assert.rejects(send(admitted.me, plan.id, 'challenge_before_join'), unavailable);
+  const recent = (await service.create('alice', accounts.alice, { podId, kind: 'meetup', createRequestId: 'challenge_plan_after', content: meeting })).data.entry;
+  const { data } = await send(admitted.me, recent.id, 'challenge_after_join');
+  const open = () => challenges.open('outsider', accounts.outsider, { podId, id: data.id });
+  assert.equal((await open()).data.plan.content.title, meeting.title);
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'admin', targetId: admitted.me, enabled: true });
+  await competitions.podMemberAction(accounts.alice, podId, { action: 'leave' });
+  const newInvite = await competitions.invite(accounts.outsider, 'pod', podId);
+  await competitions.joinPod(accounts.alice, newInvite.token, { displayName: 'Alice' });
+  await assert.rejects(open(), unavailable);
+  await allow('bob', f.pod.me);
+  await assert.rejects(send((await f.member('bob')).id, recent.id, 'challenge_sender_rejoined'), unavailable);
+});
 
 function attendance(f) {
   const base = { podId: f.pod.id, planId: f.plan.id };

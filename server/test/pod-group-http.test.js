@@ -5,7 +5,7 @@ import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-histor
 import { Competitions } from '../src/competitions.js';
 import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { PodGroupService } from '../src/pod-group-service.js';
-import { podGroupRoute } from '../src/pod-group-http.js';
+import { podGroupRoute, wantsPodSnapshot } from '../src/pod-group-http.js';
 
 const prefix = podId => `/api/competitions/pods/${podId}/conversation`;
 const noCall = () => assert.fail('An early HTTP denial reached a dependency.');
@@ -600,5 +600,34 @@ test('Conversation open can capture the newest physical page directly and keeps 
   assert.deepEqual((await f.open('alice', { limit: 1 })).data, (await f.history('alice', { limit: 1, direction: 'asc' })).data);
   for (const input of [{ latest: false }, { latest: 'true' }, { latest: true, cursor }, { latest: true, targetAccountId: f.accounts.alice }]) {
     assert.equal((await f.open('alice', input)).status, 400);
+  }
+});
+
+test('only read-only Pod report queue and detail negotiate snapshot retirement', async () => {
+  const id = 'report_' + 'a'.repeat(64), base = '/api/competitions/pods/pod_test/discussions/reports';
+  const wants = (suffix, method = 'POST', accept = 'text/event-stream') => {
+    const url = base + suffix;
+    return wantsPodSnapshot({ url, method, headers: { accept } }, new URL(url, 'http://fixture'));
+  };
+  assert.equal(wants('/review'), true);
+  assert.equal(wants('/' + id + '/open'), true);
+  for (const suffix of ['', '/', '/' + id + '/decision', '/review?query', '/review/', '/invalid/open']) assert.equal(wants(suffix), false);
+  assert.equal(wants('/review', 'GET'), false);
+  assert.equal(wants('/review', 'POST', 'application/json'), false);
+  const summary = { id, kind: 'message', reason: 'privacy', state: 'open', createdAt: 123, observedRevision: 1 };
+  for (const [suffix, method, data] of [
+    ['/review', 'reviewReports', { reports: [summary], nextCursor: null }],
+    ['/' + id + '/open', 'openReport', { report: { ...summary, source: { state: 'current', revision: 1, text: 'Post' } } }],
+  ]) {
+    const req = { method: 'POST', url: base + suffix, headers: { 'content-type': 'application/json', accept: 'text/event-stream' } };
+    const watchAccess = () => {}, targetAccountId = 'acct_alice';
+    const result = await podGroupRoute({ req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true, watchAccess,
+      verifySubject: async () => 'alice', admit: async () => true, readBody: async () => ({ targetAccountId }),
+      service: { [method]: async (subject, target, input, options) => {
+        assert.equal(options.watchAccess, watchAccess);
+        return { targetAccountId: target, data: { podId: input.podId, ...data } };
+      } } });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.data.data, { podId: 'pod_test', ...data });
   }
 });
