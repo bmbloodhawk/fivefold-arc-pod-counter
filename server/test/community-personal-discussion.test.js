@@ -1,0 +1,116 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { createCommunitySocial } from '../src/community-social-http.js';
+import { watchPendingRead } from '../src/pending-read.js';
+
+async function setup(audience = 'public') {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const ids = {}, accounts = [];
+  for (const providerSubject of ['alice', 'bob', 'carol']) {
+    const accountId = await history.ensureAccount(providerSubject);
+    ids[providerSubject] = accountId;
+    accounts.push({ providerSubject, accountId });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory: history, manifest: { accounts, areas: ['fixture-salem'] } });
+  let tick = 100;
+  const { posts, friends, discussion } = createCommunitySocial(discovery, () => ++tick);
+  const { data: { post } } = await posts.publish('alice', ids.alice, { text: 'Friday', createRequestId: 'publish_01', audience });
+  const source = name => ({ postId: post.postId, authorRef: name === 'alice' ? post.authorRef : friends.friendId(ids[name], ids.alice) });
+  const thread = async (name, watch) => (await discussion.thread(name, ids[name], source(name), watch)).data;
+  const write = async (name, action, requestId, payload) => (await discussion.discuss(name, ids[name], {
+    ...source(name), action, requestId, ...payload,
+  })).data;
+  const remove = () => posts.remove('alice', ids.alice, { postId: post.postId });
+  return { ids, source, store, discovery, discussion, thread, write, remove };
+}
+const conflict = { code: 'COMMUNITY_SOCIAL_CONFLICT' };
+
+test('only the owner can participate on Only me, and neither source nor target can be substituted', async () => {
+  const f = await setup('only-me');
+  await assert.rejects(f.thread('bob'), conflict);
+  await assert.rejects(f.write('bob', 'like', 'like_000'), conflict);
+  await assert.rejects(f.discussion.thread('alice', f.ids.bob, f.source('alice')), { code: 'ACCOUNT_TARGET_CHANGED' });
+  await assert.rejects(f.discussion.thread('alice', f.ids.alice, { ...f.source('alice'), name: 'bob' }), { status: 400 });
+  await f.write('alice', 'like', 'like_000');
+  await f.write('alice', 'reply', 'reply_01', { text: 'Private' });
+  const view = await f.thread('alice');
+  assert.equal(view.likes, 1);
+  assert.equal(view.replies[0].author, 'You');
+  await f.write('alice', 'unlike', 'unlike_0');
+  await assert.rejects(f.write('alice', 'like', 'like_000'), conflict);
+  assert.equal((await f.thread('alice')).likes, 0);
+});
+
+test('third-party blocks hide branches and likes, and author block epochs retire old contributions', async () => {
+  const f = await setup();
+  await f.write('bob', 'reply', 'reply_01', { text: 'Parent' });
+  await f.write('bob', 'like', 'like_001');
+  const parentId = (await f.thread('carol')).replies[0].replyId;
+  await f.write('carol', 'reply', 'reply_02', { text: 'Nested', parentId });
+  const guards = [], watch = (store, keys) => guards.push(watchPendingRead(store, keys));
+  assert.equal((await f.thread('alice', watch)).replies.length, 2);
+  const { blocks } = f.discovery;
+  await blocks.block(f.ids.bob, f.ids.carol, 'Player');
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  const hidden = await f.thread('carol');
+  assert.equal(hidden.likes, 0);
+  assert.deepEqual(hidden.replies, []);
+  await assert.rejects(f.write('carol', 'reply', 'reply_03', { text: 'Retry', parentId }), conflict);
+  const [{ id }] = await blocks.list(f.ids.bob);
+  await blocks.unblock(f.ids.bob, id);
+  assert.deepEqual((await f.thread('alice')).replies.map(row => row.text), ['Parent']);
+  await blocks.block(f.ids.alice, f.ids.bob, 'Player');
+  await assert.rejects(f.thread('bob'), conflict);
+  assert.equal((await f.thread('alice')).likes, 0);
+  await blocks.unblock(f.ids.alice, (await blocks.list(f.ids.alice))[0].id);
+  assert.deepEqual((await f.thread('carol')).replies, []);
+  await assert.rejects(f.write('bob', 'like', 'like_001'), conflict);
+  await f.write('bob', 'like', 'fresh_like');
+  assert.equal((await f.thread('alice')).likes, 1);
+});
+
+test('reply capacity reopens on parent removal, and participant erasure retires without a root copy', async () => {
+  const f = await setup();
+  await f.write('alice', 'reply', 'reply_01', { text: 'Parent' });
+  const parentId = (await f.thread('bob')).replies[0].replyId;
+  for (let i = 0; i < 4; i++) await f.write('bob', 'reply', 'reply_0' + i, { text: 'Nested', parentId });
+  await assert.rejects(f.write('bob', 'reply', 'reply_04', { text: 'New' }), { code: 'COMMUNITY_SOCIAL_LIMIT' });
+  await f.write('alice', 'remove', 'remove_1', { replyId: parentId });
+  await f.write('bob', 'reply', 'reply_04', { text: 'New' });
+  const guards = [], view = await f.thread('alice', (store, keys) => guards.push(watchPendingRead(store, keys)));
+  assert.deepEqual(view.replies.map(row => row.text), ['New']);
+  await f.discussion.erase(f.ids.bob);
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  assert.equal(await f.discussion.pending(f.ids.bob), false);
+  assert.deepEqual(await f.discussion.export(f.ids.bob), []);
+  assert.deepEqual((await f.thread('alice')).replies, []);
+  await assert.rejects(f.write('bob', 'like', 'like_001'), conflict);
+});
+
+test('source retirement before publication or during final authority confirmation fails closed', async () => {
+  for (const phase of ['write', 'read']) {
+    const f = await setup();
+    const authority = f.discovery.authority;
+    if (phase === 'write') {
+      const confirm = authority.confirm.bind(authority);
+      authority.confirm = async (...args) => {
+        authority.confirm = confirm;
+        await f.remove();
+        return confirm(...args);
+      };
+      await assert.rejects(f.write('bob', 'reply', 'reply_01', { text: 'Will not publish' }), conflict);
+      assert.deepEqual(await f.discussion.export(f.ids.bob), []);
+    } else {
+      const run = authority.run.bind(authority);
+      authority.run = async (...args) => {
+        const result = await run(...args);
+        authority.run = run;
+        await f.remove();
+        return result;
+      };
+      await assert.rejects(f.thread('bob'), conflict);
+    }
+  }
+});
