@@ -43,6 +43,46 @@ function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks, watch)
 }
 
 const first = 'Private One / Blue', second = 'Private Two / Green';
+test('select all snapshots the current active decks, keeps prior estimates and permits exclusions', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(second, true);
+  view.select('Commander bracket', 4);
+  const stale = view.get('Select all active decks');
+  stale.click();
+  assert.deepEqual(view.selected().map(row => [row.label, row.matching.bracket]), [[second, 4], [first, 0]]);
+  assert.equal(view.get('Select all active decks'), undefined);
+  view.check(first, false);
+  stale.click();
+  assert.deepEqual(view.selected().map(row => row.label), [second]);
+  view.close();
+  const later = mount(t, win, 'acct_1', [...decks, { ...decks[0], deckId: 'deck_new' }]);
+  assert.deepEqual(later.selected().map(row => row.label), [second]);
+  assert.doesNotMatch(win.localStorage.dump(), /Private|Blue|Green|Secret|Commander list|deck_new|deck_c/);
+});
+
+test('deselecting all tonight pauses every suggestion without clearing saved decks or their estimates', t => {
+  const win = stores(), view = mount(t, win);
+  view.click('Select all active decks');
+  view.select('Usual win threat (turn)', 8);
+  const saved = win.localStorage.dump(), before = view.selected();
+  view.click('Choose for tonight');
+  assert.equal(view.get('Select all active decks'), undefined);
+  assert.equal(view.get('Clear deck choices'), undefined);
+  view.click('Deselect all tonight');
+  assert.equal(view.get('Deselect all tonight').disabled, true);
+  assert.deepEqual(view.selected(), []);
+  assert.deepEqual(view.deckChoices(), []);
+  const planned = () => readPlannedDeckChoices({ accountId: 'acct_1', decks, isCurrent: () => true }, win);
+  assert.deepEqual(planned(), []);
+  view.check(first, true);
+  assert.equal(planned().length, 1);
+  assert.equal(planned()[0].matching.pace, 8);
+  view.click('End tonight');
+  assert.deepEqual(view.selected(), before);
+  assert.equal(win.localStorage.dump(), saved);
+  assert.equal(win.sessionStorage.dump(), '[]');
+});
+
 test('matching uses only opted-in active decks, keeps unknown estimates and never stores labels, notes or lists', t => {
   const win = stores(), view = mount(t, win);
   assert.equal(view.selected(), null);
@@ -182,6 +222,8 @@ test('unavailable device storage keeps explicit choices local to this screen', t
   view.click('Choose for tonight');
   view.check(first, false);
   assert.deepEqual(view.selected(), []);
+  assert.equal(view.get('Clear deck choices'), undefined);
+  view.click('End tonight');
   view.click('Clear deck choices');
   assert.equal(view.selected(), null);
 });

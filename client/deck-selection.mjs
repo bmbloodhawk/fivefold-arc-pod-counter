@@ -265,12 +265,29 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
   }
   function renderControls() {
     controls.replaceChildren();
-    if (tonight) controls.append(button('End tonight', () => { tonight = undefined; persistTonight(); }));
-    else if (choices.size) controls.append(button('Choose for tonight', () => {
-      tonight = { until: Date.now() + duration, ids: new Set(choices.keys()) };
-      persistTonight();
-    }));
-    if (enabled) controls.append(button('Clear deck choices', () => {
+    if (tonight) {
+      if (choices.size > 1) {
+        const deselect = button('Deselect all tonight', () => {
+          tonight.ids.clear();
+          persistTonight();
+        });
+        deselect.disabled = !tonight.ids.size;
+        controls.append(deselect);
+      }
+      controls.append(button('End tonight', () => { tonight = undefined; persistTonight(); }));
+    } else {
+      // Snapshot only the decks in this view. Later additions stay opted out.
+      if (pool.size > 1 && choices.size < pool.size && !paused) controls.append(button('Select all active decks', () => {
+        enabled = true;
+        for (const deckId of pool.keys()) if (!choices.has(deckId)) choices.set(deckId, unknown());
+        persist();
+      }));
+      if (choices.size) controls.append(button('Choose for tonight', () => {
+        tonight = { until: Date.now() + duration, ids: new Set(choices.keys()) };
+        persistTonight();
+      }));
+    }
+    if (enabled && !tonight) controls.append(button('Clear deck choices', () => {
       choices.clear(); enabled = revised = paused = false; tonight = undefined;
       persist(); persistTonight();
     }));
@@ -286,7 +303,7 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
         if (tonight) {
           if (checked) tonight.ids.add(deckId);
           else tonight.ids.delete(deckId);
-          persistTonight();
+          persistTonight(); renderControls();
         } else {
           if (paused) { paused = false; persistTonight(); }
           enabled = true;

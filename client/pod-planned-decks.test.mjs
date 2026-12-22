@@ -289,6 +289,58 @@ test('owner can withdraw a prior declaration using only its saved proof without 
 });
 const listSource = { deckId: 'deck_secret', revision: 7 };
 
+test('same-commander choices identify the exact suggested option and preview it without creating a draft', async t => {
+  const table = { ...snapshot, own: { ...deck, bracket: 5 }, unknown: 0 };
+  const deckChoices = [
+    { commander: 'Blue', matching: { ...deck, bracket: 5, pace: 5, earliest: 3 } },
+    { commander: 'Blue', matching: deck, listSource },
+    { commander: 'Blue', matching: { ...deck, bracket: 5, pace: 0, earliest: 0 } },
+  ];
+  const { root, state, view } = await screen(t, table, { deckChoices });
+  const picker = root.field('Copy a summary');
+  const labels = picker.children.slice(1).map(el => el.textContent);
+  assert.deepEqual(labels, [
+    '1. Blue · Bracket 5 · Usual threat Turn 5 · Earliest Turn 3',
+    '2. Blue · Bracket 3 · Usual threat Turn 8 · Earliest Turn 6',
+    '3. Blue · Bracket 5 · Usual threat Unknown · Earliest Unknown',
+  ]);
+  assert.ok(root.text().includes('Consider ' + labels[1] + ' · Good fit'));
+  assert.equal(picker.value, '');
+  root.button('Preview suggested deck').fire();
+  assert.equal(picker.value, '1');
+  assert.match(root.text(), /Sharing this summary links it.*With this deck · Good fit/);
+  assert.doesNotMatch(root.text(), /deck_secret|Share my plan/);
+  assert.equal(view.hasDrafts(), false);
+  assert.equal(view.canClose(), true);
+  assert.deepEqual(state.receipts, []);
+  root.button('Copy to draft').fire();
+  assert.equal(view.hasDrafts(), true);
+  assert.equal(root.field('Commander bracket').value, '3');
+  assert.deepEqual(state.receipts, []);
+});
+
+test('stale suggestion controls cannot replace manual previews after preference or library changes', async t => {
+  const table = { ...snapshot, own: { ...deck, bracket: 5 }, others: [{ ...deck, disruption: ['control'] }, second], unknown: 0 };
+  let local;
+  const { root, state, view } = await screen(t, table, { loadChoices: async watch => {
+    local = watch;
+    return [{ commander: 'Blue', matching: table.own }, { commander: 'Blue', matching: deck }];
+  } });
+  const first = root.button('Preview suggested deck');
+  root.set('Copy a summary', '0');
+  root.set('Control', 'avoid');
+  first.fire();
+  assert.equal(root.field('Copy a summary').value, '0');
+  const fresh = root.button('Preview suggested deck'), copy = root.button('Copy to draft');
+  fresh.fire();
+  assert.equal(root.field('Copy a summary').value, '1');
+  assert.match(root.text(), /With this deck · Talk first/);
+  local.retire(); fresh.fire(); copy.fire();
+  assert.doesNotMatch(root.text(), /Blue|With this deck|Preview suggested deck/);
+  assert.equal(view.hasDrafts(), false);
+  assert.deepEqual(state.receipts, []);
+});
+
 test('a linked private bracket hint lowers local fit without changing the declaration or exposing the hint', async t => {
   const linked = { ...alternatives[0], minimum: 5, listSource };
   const table = { ...snapshot, own: { ...deck, bracket: 5 }, unknown: 0 };

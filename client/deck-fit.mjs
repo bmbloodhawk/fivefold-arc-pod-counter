@@ -142,7 +142,8 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   const label = gap ? 'Likely power gap' : !comparable && !power ? 'Unrated' : discuss ? 'Talk first' : 'Good fit';
   const widened = prefs.range === 'wide' && (theirPrefs === undefined || theirPrefs.range === 'wide');
   const eligible = !excluded && (!gap || widened);
-  return { fit: { label, reasons, eligible }, rank: [Number(!eligible), gaps.indexOf(label), 2 - comparable, Number(!consistent), distance, missing, -welcomed] };
+  return { fit: { label, reasons, eligible }, distance, missing: 2 - comparable + Number(!consistent) + missing,
+    rank: [Number(!eligible), gaps.indexOf(label), 2 - comparable, Number(!consistent), distance, missing, -welcomed] };
 }
 
 // Keep the original three-field Nearby projection and wording intact.
@@ -176,12 +177,18 @@ export function rankDeckPairs(myDecks, theirDecks, prefs, theirPrefs) {
   return pairs.sort(byRank).map(({ rank, ...pair }) => pair);
 }
 
-function evaluate(seats) {
+function evaluate(seats, changedSeat) {
   const pairs = [];
+  let incomplete = 0, worst = 0, total = 0;
   seats.forEach((left, a) => {
     for (let b = a + 1; b < seats.length; b++) {
       const right = seats[b];
-      const { fit } = assess(left.deck, right.deck, left.preferences, right.preferences ?? {});
+      const { fit, distance, missing } = assess(left.deck, right.deck, left.preferences, right.preferences ?? {});
+      if (a === changedSeat || b === changedSeat) {
+        incomplete += missing;
+        worst = Math.max(worst, distance);
+        total += distance;
+      }
       pairs.push({ a, b, ...fit });
     }
   });
@@ -191,7 +198,7 @@ function evaluate(seats) {
   const rank = [blocked, count('Likely power gap'), count('Unrated'), count('Talk first')];
   const label = !pairs.length ? 'Unrated' : rank[1] ? 'Likely power gap' : blocked ? 'Talk first'
     : rank[2] ? 'Unrated' : rank[3] ? 'Talk first' : 'Good fit';
-  return { rank, pairs, label, eligible: !blocked };
+  return { rank, pairs, label, eligible: !blocked, tie: { rank: [incomplete, worst, total] } };
 }
 
 // Omitting an estimate that exposed a gap does not resolve that gap.
@@ -233,9 +240,12 @@ export function tableFit(seats) {
   seats.forEach((row, seat) => {
     let best = current, choice;
     row.alternatives?.forEach((deck, alternative) => {
-      const next = evaluate(seats.map((entry, i) => i === seat ? { ...entry, deck } : entry));
+      const next = evaluate(seats.map((entry, i) => i === seat ? { ...entry, deck } : entry), seat);
       if (!safeSolo(seats, current, next, seat, deck)) return;
-      if (byRank(next, best) >= 0) return;
+      // Only break ties between actual improvements. Never prompt a swap
+      // solely for a smaller numeric distance. Keep exact ties in list order.
+      const order = byRank(next, best);
+      if (order > 0 || order === 0 && (!choice || byRank(next.tie, best.tie) >= 0)) return;
       best = next;
       choice = { seat, alternative, label: next.label };
     });

@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=9';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { disruptionLevels, disruptionLimits, playstyleLabels, validMatching } from './nearby-matching.mjs?v=7';
-import { compareDecks, missingPreferenceDetails, tableFit } from './deck-fit.mjs?v=10';
+import { compareDecks, missingPreferenceDetails, tableFit } from './deck-fit.mjs?v=11';
 
 const messages = {
   AUTH: 'Sign in to see meetup plans.', STALE: 'Reopen the meetup to check access.',
@@ -86,8 +86,11 @@ function declaration(commander = '', source = {}) {
     ...(Object.hasOwn(source, 'playstyle') ? { playstyle: source.playstyle } : {}),
     consistency: source.consistency ?? 'unknown', combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
 }
+function bracketAndTiming(deck) {
+  return ['Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + turns[deck.pace][1], 'Earliest ' + turns[deck.earliest][1]].join(' · ');
+}
 function description(deck) {
-  return ['Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + turns[deck.pace][1], 'Earliest ' + turns[deck.earliest][1],
+  return [bracketAndTiming(deck),
     'Consistency ' + deck.consistency, 'Combo ' + combo[deck.combo],
     'Playstyle ' + (playstyleLabels[deck.playstyle] ?? 'unspecified'),
     'Overall disruption ' + (disruptionLevels[deck.disruptionLevel] ?? 'unspecified'),
@@ -109,7 +112,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   panel.append(status, body);
   root.append(panel);
   let closed = false, busy = false, pending = false, watch, library, snapshot, draft, page;
-  let choices = [], privatePanel, suggestion, refreshChoice;
+  let choices = [], privatePanel, refreshChoices;
   const preferences = { maxDisruption: 'any', earliest: 4, early: 'warn', combos: 'allow', disruption: {} };
   const current = () => !closed && isCurrent() && handle.isCurrent();
   const hasDrafts = () => busy || pending || !!draft;
@@ -122,7 +125,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   }
   function screen(name, title) {
     page = name;
-    privatePanel = suggestion = refreshChoice = undefined;
+    privatePanel = refreshChoices = undefined;
     status.textContent = '';
     const heading = node('h3', title);
     heading.tabIndex = -1;
@@ -131,7 +134,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   }
   function clear() {
     const old = watch, local = library;
-    watch = library = snapshot = draft = page = privatePanel = suggestion = refreshChoice = undefined;
+    watch = library = snapshot = draft = page = privatePanel = refreshChoices = undefined;
     choices = [];
     body.replaceChildren();
     old?.abort(); local?.abort();
@@ -198,7 +201,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       library = undefined;
       controller.abort();
       choices = [];
-      suggestion = refreshChoice = undefined;
+      refreshChoices = undefined;
       privatePanel?.replaceChildren();
       if (draft?.copied) {
         compare();
@@ -221,44 +224,57 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       if (page === 'table') privateChoices();
     } catch { retire(); }
   }
-  function updateSuggestion() {
-    if (!suggestion || !choices.length) return;
-    const fit = evaluate(choices);
-    const pick = fit.suggestions.find(row => row.seat === 0);
-    suggestion.hidden = !pick;
-    suggestion.textContent = pick ? 'Consider ' + choices[pick.alternative].deck.commander + ' · ' + pick.label +
-      ' for the group. This suggestion is private and optional. ' + privateEstimate(choices[pick.alternative]) : '';
-  }
   function privateChoices() {
     privatePanel.replaceChildren();
     if (!choices.length) return;
     privatePanel.append(node('h4', 'Only you · My Decks'));
-    if (snapshot.others.length) {
-      suggestion = node('p');
-      privatePanel.append(suggestion);
-      updateSuggestion();
+    const suggestion = node('div');
+    const names = choices.map(({ deck }) => deck.commander.normalize().toLowerCase());
+    const duplicates = new Set(names.filter((name, i) => names.indexOf(name) !== i));
+    function choiceLabel(i, numbered) {
+      const { deck } = choices[i];
+      const duplicate = duplicates.has(names[i]);
+      return (numbered || duplicate ? (i + 1) + '. ' : '') + deck.commander + (duplicate ? ' · ' + bracketAndTiming(deck) : '');
     }
     const label = node('label', 'Copy a summary'), select = node('select');
     select.autocomplete = 'off';
     const blank = node('option', 'Choose a deck');
     blank.value = ''; select.append(blank);
-    choices.forEach(({ deck }, i) => {
-      const option = node('option', (i + 1) + '. ' + deck.commander);
+    choices.forEach((_, i) => {
+      const option = node('option', choiceLabel(i, true));
       option.value = String(i); select.append(option);
     });
     select.value = ''; label.append(select);
     const notice = node('small'), preview = node('div');
-    refreshChoice = () => {
+    function previewSelection() {
+      const row = choices[select.value];
       preview.replaceChildren();
-      if (choices[select.value]) preview.append(candidatePreview(choices[select.value]));
-    };
+      if (row) preview.append(candidatePreview(row));
+      notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked, snapshot.ownLinked && !row.listSource)].filter(Boolean).join(' ') : '';
+    }
     notice.setAttribute('aria-live', 'polite');
     select.addEventListener('change', () => {
-      if (!current() || !body.contains(select)) return;
-      const row = choices[select.value];
-      refreshChoice();
-      notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked, snapshot.ownLinked && !row.listSource)].filter(Boolean).join(' ') : '';
+      if (current() && !busy && body.contains(select)) previewSelection();
     });
+    function updateSuggestion() {
+      suggestion.replaceChildren();
+      const pick = snapshot.others.length && evaluate(choices).suggestions.find(row => row.seat === 0);
+      suggestion.hidden = !pick;
+      if (!pick) return;
+      const i = pick.alternative, choice = choices[i];
+      suggestion.append(node('p', 'Consider ' + choiceLabel(i, false) + ' · ' + pick.label +
+        ' for the group. This suggestion is private and optional. ' + privateEstimate(choice)),
+      button('Preview suggested deck', () => {
+        if (!body.contains(select) || choices[i] !== choice) return;
+        select.value = String(i);
+        previewSelection();
+        preview.tabIndex = -1;
+        preview.focus();
+      }));
+    }
+    refreshChoices = () => { updateSuggestion(); previewSelection(); };
+    updateSuggestion();
+    privatePanel.append(suggestion);
     privatePanel.append(label, notice, preview, button('Copy to draft', () => {
       const row = choices[select.value];
       if (!row) { status.textContent = 'Choose a deck first.'; return; }
@@ -351,7 +367,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     body.append(estimate,
       node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
       node('p', 'Plans not shared · ' + missing + (own ? '' : ' (including yours)')),
-      opponentPreferences(() => { update(evaluate([])); updateSuggestion(); refreshChoice?.(); }), conflicts, questions);
+      opponentPreferences(() => { update(evaluate([])); refreshChoices?.(); }), conflicts, questions);
     update(fit);
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
     if (snapshot.ownMinimum) body.append(node('p', 'Only you · Your private list suggests bracket ' + snapshot.ownMinimum

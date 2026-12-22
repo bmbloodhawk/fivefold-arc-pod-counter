@@ -159,6 +159,25 @@ test('only eligible input pairs are ranked, no private fields escape and no list
   assert.doesNotMatch(JSON.stringify(pairs), /private|Hidden combo|actualResults/);
 });
 
+test('table suggestions break improving ties by the closest comparison without overriding no change', () => {
+  const slow = { ...mine, pace: 12 }, near = { ...mine, pace: 9 };
+  const pick = (deck, alternatives) => tableFit([{ deck, alternatives }, { deck: mine }, { deck: {} }]).suggestions;
+  assert.deepEqual(pick(slow, [near, mine]), [{ seat: 0, alternative: 1, label: 'Unrated' }]);
+  assert.equal(pick(slow, [mine, near])[0].alternative, 0);
+  assert.equal(pick(slow, [mine, { ...mine }])[0].alternative, 0);
+  assert.deepEqual(pick(near, [mine]), []);
+});
+
+test('a closer average cannot outrank a smaller worst mismatch or more complete evidence', () => {
+  const deck = pace => ({ ...mine, pace });
+  const pick = (alternatives, opponents) => tableFit([{ deck: deck(15), alternatives },
+    ...opponents.map(pace => ({ deck: deck(pace) }))]).suggestions[0]?.alternative;
+  // Both candidates have four Talk first pairs. Avoid the wider gap at the last seat.
+  const uncertain = pace => ({ ...deck(pace), consistency: 'low' });
+  assert.equal(pick([uncertain(7), uncertain(8)], [7, 7, 7, 9]), 1);
+  assert.equal(pick([{ ...deck(7), consistency: 'unknown' }, uncertain(8)], [7, 7]), 1);
+});
+
 test('all planned seats count and alternatives are independent, optional and never silently applied', () => {
   const slow = { ...mine, pace: 10 }, quick = { ...mine, pace: 7 };
   const seats = [{ deck: slow, alternatives: [{}, quick] }, { deck: quick, alternatives: [slow] },
