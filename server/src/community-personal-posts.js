@@ -319,9 +319,9 @@ export class CommunityPersonalPosts {
     const aliasFor = manifest.accounts.size > 2 && this.friends.feedAliases
       ? this.friends.feedAliases(viewer, track, watchAccess, indexed)
       : peer => this.friends.friendAlias(viewer, peer, track, watchAccess);
-    const collect = async (owner, sources) => {
-      const candidates = live(await load(this.store, owner)).filter(([id, post]) => selected(owner, id)
-        && post.audience !== 'only-me' && (!sources || sources.has(id) && post.audience === 'public'));
+    const candidatesFor = async (owner, sources) => live(await load(this.store, owner)).filter(([id, post]) =>
+      selected(owner, id) && post.audience !== 'only-me' && (!sources || sources.has(id) && post.audience === 'public'));
+    const collect = async (owner, candidates) => {
       if (!candidates.length && peer !== owner) return;
       const alias = await aliasFor(owner);
       const friend = typeof alias === 'string' && alias.length > 0;
@@ -340,19 +340,51 @@ export class CommunityPersonalPosts {
           ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...content(post) });
       }
     };
-    const collectBatch = async (owners, denied, sources) => {
-      const eligible = owners.filter(owner => !denied.has(owner));
-      // Keep all guards alive until a failed batch has finished. No background
-      // task may attach a watcher after the response is retired.
-      const batchSize = 6;
-      for (let i = 0; i < eligible.length; i += batchSize) {
-        const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(owner => collect(owner, sources)));
+    // Keep guards alive until all work in a failed batch has finished.
+    async function batches(items, visit, done) {
+      const size = 6;
+      for (let i = 0; i < items.length; i += size) {
+        const batch = await Promise.allSettled(items.slice(i, i + size).map(visit));
         const failed = batch.find(result => result.status === 'rejected');
         if (failed) throw failed.reason;
-        if (sources && [...sources].every(id => originals.has(id))) break;
+        if (done?.()) break;
       }
-    };
-    await collectBatch(initial, blocked);
+    }
+    const collectBatch = (owners, denied, sources) => batches(owners.filter(owner => !denied.has(owner)),
+      async owner => collect(owner, await candidatesFor(owner, sources)),
+      sources && (() => [...sources].every(id => originals.has(id))));
+    if (preview && !scope) {
+      // Inspect only unblocked timelines. Each newest candidate is an upper
+      // bound, even when friendship checks later rule out a private post.
+      const pending = [];
+      await batches(initial.filter(owner => !blocked.has(owner)), async owner => {
+        const candidates = await candidatesFor(owner);
+        if (!candidates.length) return;
+        const newest = candidates.map(([postId, post]) => ({ postId, createdAt: post.createdAt })).sort(order)[0];
+        pending.push({ owner, candidates, newest });
+      });
+      pending.sort((a, b) => order(a.newest, b.newest));
+      let visited = 0;
+      await batches(pending, ({ owner, candidates }) => {
+        visited++;
+        return collect(owner, candidates);
+      }, () => {
+        if (rows.length <= previewLimit || visited === pending.length) return false;
+        // Only authorized rows can prove that a thirteenth item exists.
+        rows.sort(order);
+        return order(pending[visited].newest, rows[previewLimit]) > 0;
+      });
+      // An older author may still supply a visible share's attribution.
+      // Resolve only those exact public originals with the same checks.
+      if (visited < pending.length) {
+        const sources = new Set(rows.slice(0, previewLimit).map(row => shares.get(row.postId)?.sourceId)
+          .filter(id => id && !originals.has(id)));
+        if (sources.size) await batches(pending.slice(visited), ({ owner, candidates }) => {
+          const matching = candidates.filter(([id, post]) => sources.has(id) && post.audience === 'public');
+          if (matching.length) return collect(owner, matching);
+        });
+      }
+    } else await collectBatch(initial, blocked);
     // Reauthorize the exact rendered page, including every originally saved
     // row. New posts and new saves wait for the viewer's next explicit read.
     rows.sort(order);
