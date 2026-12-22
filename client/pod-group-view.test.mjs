@@ -2267,7 +2267,8 @@ for (const ending of ['closed', 'revised', 'disconnect', 'missing receipt', 'lat
     }
     const first = streams[0];
     assert.equal(first.url, '/api/competitions/pods/pod_view/conversation/events');
-    assert.deepEqual(first.body, { targetAccountId: lease.targetAccountId, audience: ['original_receipt'] });
+    assert.deepEqual(first.body, { targetAccountId: lease.targetAccountId, audience: ['original_receipt'],
+      watchPlan: { id: entry.id, revision: entry.revision } });
     const interested = viewButton(f.root, 'Interested');
     first.emit({ type: 'entry', entry: viewEntry('b', 'Unrelated private row'), audience: 'unrelated' });
     first.emit({ type: 'entry', entry, audience: 'duplicate' });

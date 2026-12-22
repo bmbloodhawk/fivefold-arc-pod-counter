@@ -880,6 +880,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
         if (!connected()) return;
         if (typeof token !== 'string' || !token.trim()) { denied(); return; }
         const body = JSON.stringify({ targetAccountId: state.target, ...(parentId ? { parentId } : {}),
+          ...(invitation ? { watchPlan: { id: state.planId, revision: state.planRevision } } : {}),
           ...(state.audience.size ? { audience: [...state.audience] } : {}) });
         sent = true;
         const response = await fetchImpl(url, { method: 'POST', cache: 'no-store', mode: 'same-origin',

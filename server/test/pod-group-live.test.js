@@ -471,3 +471,51 @@ test('idle seat monitor cannot start without service membership proof', async ()
   assert.equal(res.statusCode, 503);
   assert.deepEqual(frames(res), []);
 });
+
+test('invitation watch skips unrelated rows and emits only ready and closed on a meetup change', async () => {
+  let poll, revision = 1;
+  const f = fixture({ liveAudience: { enabled: true, restore() {}, open: () => ({ close() {}, current: async () => true }) },
+    recheck(check) { poll = check; return () => {}; } });
+  const original = f.service.authorizeLive, read = f.service.liveEntry;
+  f.service.authorizeLive = async (subject, target, input, controls) => {
+    controls.captureSeat('a'.repeat(64));
+    return original(subject, target, input);
+  };
+  f.service.liveEntry = async (subject, target, input, controls) => {
+    assert.deepEqual(controls, { readOnly: true, expectedSeat: 'a'.repeat(64) });
+    const result = await read(subject, target, input);
+    result.data.entry.revision = revision;
+    return result;
+  };
+  const watchPlan = { id: entry('meetup').id, revision: 1 };
+  const open = async (patch = {}, surface = 'conversation') => {
+    const req = f.request(surface, { targetAccountId: 'acct_alice', audience: ['receipt'], watchPlan, ...patch });
+    req.headers['x-pod-audience'] = '1';
+    const res = new Response();
+    await f.live.route(req, res, new URL(req.url, 'http://local'));
+    return res;
+  };
+  for (const invalid of [null, { ...watchPlan, revision: 0 }, { ...watchPlan, id: entry().id }, { ...watchPlan, body: 'private' }]) {
+    assert.equal((await open({ watchPlan: invalid })).statusCode, 400);
+  }
+  assert.equal((await open({}, 'discussions')).statusCode, 400);
+  assert.equal((await open({ audience: [] })).statusCode, 400);
+  assert.equal(f.calls.entry.length, 0);
+  const res = await open();
+  assert.deepEqual(frames(res), [{ type: 'ready' }]);
+  const publish = ({ kind, id }) => f.live.publish({ podId: 'pod_live', kind, id });
+  publish(entry('meetup', 'b'));
+  publish(entry());
+  await settle();
+  assert.equal(f.calls.entry.length, 1);
+  publish(entry('meetup'));
+  await settle();
+  assert.equal(f.calls.entry.length, 2);
+  assert.equal(await poll(), true);
+  revision++;
+  assert.equal(await poll(), false);
+  publish(entry('meetup'));
+  await settle();
+  assert.deepEqual(frames(res), [{ type: 'ready' }, { type: 'closed' }]);
+  assert.equal((await open()).statusCode, 403);
+});

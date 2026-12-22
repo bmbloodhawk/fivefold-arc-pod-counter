@@ -3295,8 +3295,9 @@ test('multi-worker Updates audience closes an idle invitation after a remote org
   assert.equal(result.data.entry.id, planId);
   assert.ok(!JSON.stringify(result).includes(f.alice));
   assert.doesNotMatch(JSON.stringify(result), /identityId|membershipRevision|ownerId|audience/);
-  const events = '/api/competitions/pods/' + f.pod + '/discussions/events';
-  await checkRemotePodSnapshot(f, events, { targetAccountId: f.bob, audience: [receipt] }, { type: 'ready' }, async () => {
+  const events = '/api/competitions/pods/' + f.pod + '/conversation/events';
+  await checkRemotePodSnapshot(f, events, { targetAccountId: f.bob, audience: [receipt],
+    watchPlan: { id: planId, revision: result.data.planRevision } }, { type: 'ready' }, async () => {
     await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
     return update('list');
   }, { podAudienceReceiptKey });

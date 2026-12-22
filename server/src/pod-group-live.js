@@ -94,12 +94,23 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       subscriber.invalidated?.add(owner).add(peer);
     }
   }
+  // An invitation needs only a close signal. Check the original member row
+  // again, including on another worker, without emitting a replacement body.
+  async function currentPlan(subscriber) {
+    const { podId, surface, subject, target, seat, watchPlan } = subscriber;
+    const event = { podId, surface, kind: 'meetup', id: watchPlan.id };
+    const result = await service.liveEntry(subject, target, event, { readOnly: true, expectedSeat: seat });
+    if (subscriber.closed) return false;
+    const row = recipientEntry(result, subscriber, event);
+    return row.revision === watchPlan.revision && row.content.status === 'scheduled' && await subscriber.audience.current();
+  }
   // An idle socket can outlive the membership that opened it. Pin that
   // original seat even when the same account has already rejoined the Pod.
   async function checkAccess(subscriber) {
     if (subscriber.closed) return false;
     const subject = await verifySubject(subscriber.authRequest);
     if (subscriber.closed || subject !== subscriber.subject) return false;
+    if (subscriber.watchPlan) return currentPlan(subscriber);
     const result = await service.authorizeLive(subscriber.subject, subscriber.target, subscriber.context,
       { readOnly: true, expectedSeat: subscriber.seat });
     if (subscriber.closed || !authorized(structuredClone(result), subscriber)) return false;
@@ -115,6 +126,10 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
         const gap = subscriber.gap; subscriber.gap = false;
         const event = gap ? null : subscriber.queue.shift();
         try {
+          if (subscriber.watchPlan) {
+            if (!await checkAccess(subscriber)) close(subscriber);
+            continue;
+          }
           let subject;
           try { subject = await verifySubject(subscriber.authRequest); }
           catch (error) { if (statusOf(error) === 401) { close(subscriber); return; } throw error; }
@@ -137,6 +152,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
           }
         } catch (error) {
           if (subscriber.closed) return;
+          if (subscriber.watchPlan) { close(subscriber); return; }
           if (!gap && codeOf(error) === 'GROUP_CONTENT_UNAVAILABLE' && error.hiddenForViewer === true) continue;
           if (lostCodes.has(codeOf(error))) { close(subscriber); return; }
           write(subscriber, { type: 'missed' });
@@ -236,9 +252,16 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       if (handoff && (!subscriber.useReceipts || !Array.isArray(body.audience) || !body.audience.length
         || body.audience.length > 256 || !body.audience.every(token => typeof token === 'string' && token.length <= 6144)
         || Buffer.byteLength(JSON.stringify(body.audience)) > 30 * 1024)) return json(res, 400, 'GROUP_HTTP_INPUT');
-      if (!exact(body, ['targetAccountId', ...(handoff ? ['audience'] : []), ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
+      const watch = Object.hasOwn(body ?? {}, 'watchPlan');
+      if (watch && (!handoff || surface !== 'conversation' || !exact(body.watchPlan, ['id', 'revision'])
+        || !post(body.watchPlan.id) || !body.watchPlan.id.startsWith('plan_')
+        || !Number.isInteger(body.watchPlan.revision) || body.watchPlan.revision < 1 || body.watchPlan.revision > 128)) {
+        return json(res, 400, 'GROUP_HTTP_INPUT');
+      }
+      if (!exact(body, ['targetAccountId', ...(watch ? ['watchPlan'] : []), ...(handoff ? ['audience'] : []), ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
         || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
       if (surface === 'feed' && body.parentId && !body.parentId.startsWith('post_') && enabled('conversation') !== true) return json(res, 404, 'GROUP_ROUTE_UNAVAILABLE');
+      if (watch) subscriber.watchPlan = Object.freeze({ ...body.watchPlan });
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
       subscriber.context = Object.freeze({ podId: subscriber.podId, surface, ...(body.parentId ? { parentId: body.parentId } : {}) });
       let result, seat;
@@ -260,7 +283,9 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
           subscriber.audience = liveAudience.open(subscriber.target, subscriber.podId);
           subscriber.guards.push(subscriber.audience.close);
           if (handoff) {
-            const allowed = await subscriber.audience.current();
+            let allowed;
+            try { allowed = watch ? await currentPlan(subscriber) : await subscriber.audience.current(); }
+            catch { allowed = false; }
             if (subscriber.closed) return true;
             if (!allowed) return json(res, 403, 'COMPETITION_ACCESS');
           }
@@ -282,9 +307,10 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
     const event = eventValue(value);
     if (!event) return false;
     for (const subscriber of pending) if (!subscriber.closed && subscriber.podId === event.podId
+      && (!subscriber.watchPlan || subscriber.watchPlan.id === event.id)
       && (subscriber.surface === 'discussions' || (subscriber.surface === 'feed' ? ['post', 'comment'].includes(event.kind) : ['message', 'meetup'].includes(event.kind)))) subscriber.gap = true;
     for (const subscriber of subscribers) {
-      if (!matches(subscriber, event)) continue;
+      if (!matches(subscriber, event) || subscriber.watchPlan && subscriber.watchPlan.id !== event.id) continue;
       if (!subscriber.queue.some(queued => queued.id === event.id)) {
         if (subscriber.queue.length >= MAX_QUEUE) { subscriber.queue.length = 0; subscriber.gap = true; }
         subscriber.queue.push(event);
