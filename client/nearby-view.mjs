@@ -1,8 +1,9 @@
-import { mountDeckSelection } from './deck-selection.mjs?v=4';
+import { playerSkillLabels } from './nearby-matching.mjs?v=4';
+import { mountDeckSelection } from './deck-selection.mjs?v=5';
 import { mountDeckMatch } from './deck-match.mjs?v=4';
-import { compareDecks, rankDeckPairs, nearbyPairPriority } from './deck-fit.mjs?v=4';
+import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=5';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=12';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=13';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -20,6 +21,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const passed = new Set();
+  const experience = { level: '' };
   const deckRules = { range: 'close', early: 'warn', combos: 'allow', disruption: {} };
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
@@ -258,7 +260,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       for (const item of visible) item.rank = item.update();
       const hidden = visible.filter(item => item.card.hidden).length;
       if (hidden && selectedDecks?.length === 0) excluded.textContent = 'Choose an available deck in Match preferences to see suggestions.';
-      else if (hidden) excluded.textContent = hidden + ' outside your deck preferences. Adjust Match preferences to include more players.';
+      else if (hidden) excluded.textContent = hidden + ' outside your match preferences. Adjust Match preferences to include more players.';
       visible.sort((a, b) => {
         for (let i = 0; i < a.rank.length; i++) {
           const delta = a.rank[i] - b.rank[i];
@@ -271,6 +273,12 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
     if (kind === 'player' && handle.interest) {
       disclosure.append(deckPanel, node('p', 'Private for this visit. Missing details stay visible. Existing matches and pending interests stay accessible.', 'nearby-help'));
       preference('Deck range', deckRules, 'range', [['close', 'Close fits first'], ['wide', 'Include likely power gaps']]);
+      if (openSocial) {
+        preference('Player experience', experience, 'level', [
+          ['', 'Any experience'], ...playerSkillLabels.map((label, index) => [String(index + 1), 'Similar to me · ' + label]),
+        ]);
+        disclosure.append(node('p', 'Choose your own level to include players within one level. Players who haven’t shared a level stay visible. This choice stays private.', 'nearby-help'));
+      }
       preference('Before turn four', deckRules, 'early', [['warn', 'Warn me'], ['avoid', 'Avoid']]);
       preference('Infinite combos', deckRules, 'combos', [['allow', 'Allow'], ['avoid-easy', 'Avoid combo-focused decks'], ['avoid-all', 'Avoid all infinites']]);
       for (const [key, label] of [['chaos', 'Chaos'], ['control', 'Control'], ['stax', 'Stax'], ['resource-denial', 'Resource denial']]) {
@@ -364,8 +372,14 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
               const fit = !pairs ? compareDecks(profile.matching, row.matching, deckRules)
                 : best ? { ...best, eligible: true } : { eligible: false, label: 'Talk first', reasons: ['No selected deck fits this listing.'] };
               const existing = matched || row.choice?.state === 'interested';
-              card.hidden = Boolean(handle.interest && !existing && !fit.eligible);
+              // Apply the player's private choice once, after ranking decks.
+              const skill = row.matching.skill;
+              const outside = !similarExperience(Number(experience.level), skill);
+              card.hidden = Boolean(handle.interest && !existing && (!fit.eligible || outside));
               details.replaceChildren(...fit.reasons.map(reason => node('p', reason, 'nearby-help')));
+              if (skill) details.append(node('p', 'Self-rated experience · ' + playerSkillLabels[skill - 1], 'nearby-help'));
+              else if (experience.level) details.append(node('p', 'Player experience not shared.', 'nearby-help'));
+              if (outside && existing) details.append(node('p', 'Outside your selected experience range.', 'nearby-help'));
               const opponent = best ? theirs[best.theirs] : row.matching;
               const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
               if (best) details.append(node('p', (mine ? 'Your best fit · ' : 'Their best fit · ') + pairing(best), 'nearby-help'));

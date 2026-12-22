@@ -1135,3 +1135,80 @@ test('closer pairings rank ahead of the same fit label, with server order retain
   assert.deepEqual(root.querySelectorAll('article').map(card => card.dataset.listingId), ['nl_1', 'nl_2', 'nl_0']);
   view.close();
 });
+
+test('public player experience is optional, self-declared and removable without losing deck summaries', async t => {
+  const matching = { bracket: 3, pace: 6, earliest: 3, consistency: 'high', combo: 'supported', disruption: [] };
+  const choices = [{ commander: 'Krenko', matching: { ...matching, skill: 5 }, similarSkill: true }];
+  const { field, text, saved, submit, button, view } = await rosterEditor(t, choices);
+  const skill = () => field('Public player experience');
+  assert.equal(skill().value, '');
+  assert.equal(view.isDirty(), false);
+  const select = field('Copy from My Decks');
+  select.value = '0'; select.change();
+  button('Copy to draft').click();
+  assert.equal(skill().value, '');
+  submit();
+  assert.doesNotMatch(text(), /Player experience|Expert/);
+  button('Back to edit').click();
+  skill().value = '4'; skill().change();
+  submit();
+  assert.match(text(), /Player experience.*Experienced/);
+  assert.equal(saved.length, 0);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved[0].matching.skill, 4);
+  assert.deepEqual(saved[0].matching.roster, [{ commander: 'Krenko', ...matching }]);
+  assert.ok(!JSON.stringify(saved).includes('similarSkill'));
+  assert.equal(skill().value, '4');
+  skill().value = ''; skill().change();
+  submit();
+  assert.match(text(), /Player experience removed/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(Object.hasOwn(saved[1].matching, 'skill'), false);
+  assert.deepEqual(saved[1].matching.roster, saved[0].matching.roster);
+});
+
+test('public player experience uses the pilot gate and validates independent declarations without a roster', async t => {
+  for (const [synthetic, enabled] of [[false, true], [true, false]]) {
+    const { field } = await rosterEditor(t, [], synthetic, enabled);
+    assert.equal(field('Public player experience'), undefined);
+  }
+  const { field, text, submit, button, matching, saved } = await rosterEditor(t);
+  const select = field('Public player experience');
+  assert.deepEqual(select.options.map(row => row.textContent), ['Do not share', 'New', 'Learning', 'Comfortable', 'Experienced', 'Expert']);
+  select.value = '6'; select.change(); submit();
+  assert.equal(button('Publish listing'), undefined);
+  select.value = '1'; select.change(); submit();
+  assert.match(text(), /Player experience.*New/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { ...matching, skill: 1 });
+});
+
+test('private experience choice applies to people after comparing decks and keeps unrated players and existing contacts', async () => {
+  const root = createRoot(), deck = { bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'none', disruption: [] };
+  const matching = { ...deck, roster: [{ ...deck, commander: 'Example' }] };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching: { ...matching, skill: 5 }, discoverable: true };
+  const players = [1, 2, 3, undefined, 5, 4].map((skill, i) => ({ matching: { ...matching, ...(skill ? { skill } : {}) },
+    reasons: [], introduction: '', displayName: 'Player ' + i, listingId: 'nl_' + i,
+    choice: { state: i === 4 ? 'matched' : i === 5 ? 'interested' : 'available' } }));
+  let reads = 0;
+  const view = mountNearbyView({ root, openSocial() {}, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { reads++; return { players }; },
+  } });
+  await view.ready;
+  const visible = () => root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId);
+  const initial = visible();
+  assert.equal(initial.length, 6);
+  const select = root.querySelectorAll('select').find(el => el.getAttribute('aria-label') === 'Player experience');
+  select.value = '1'; select.dispatchEvent({ type: 'change' });
+  assert.deepEqual(visible(), initial.filter(id => id !== 'nl_2'));
+  assert.equal(root.querySelectorAll('p').filter(el => el.textContent === 'Outside your selected experience range.').length, 2);
+  select.value = ''; select.dispatchEvent({ type: 'change' });
+  assert.deepEqual(visible(), initial);
+  assert.equal(reads, 1);
+  assert.equal(profile.matching.skill, 5);
+  view.close();
+});

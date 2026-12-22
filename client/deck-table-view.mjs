@@ -1,4 +1,5 @@
-import { tableFit } from './deck-fit.mjs?v=4';
+import { playerSkillLabels } from './nearby-matching.mjs?v=4';
+import { tableFit } from './deck-fit.mjs?v=5';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);
@@ -151,7 +152,7 @@ export function mountDeckTable({ root, onBack }) {
       choices.append(select(title, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']],
         prefs.disruption[key], value => { prefs.disruption[key] = value; }));
     }
-    choices.append(select('Player skill (1 new, 5 experienced)', [unknown, ...levels], row.skill, value => { row.skill = value; }),
+    choices.append(select('Player experience', [unknown, ...playerSkillLabels.map((label, i) => [i + 1, label])], row.skill, value => { row.skill = value; }),
       preference('similarSkill', 'Opponent skill', [[false, 'Any level'], [true, 'Similar if known']]));
     settings.append(choices);
     const actions = node('div', '', 'competition-actions');

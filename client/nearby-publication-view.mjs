@@ -1,4 +1,4 @@
-import { validMatching, validRosterCommander } from './nearby-matching.mjs?v=3';
+import { playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=4';
 import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
@@ -140,6 +140,24 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     discard.className = 'text-action'; body.append(discard);
     controls();
   }
+  function editExperience(parent) {
+    const label = node('label', 'Public player experience'), field = node('select');
+    label.className = 'select-field';
+    field.autocomplete = 'off';
+    ['Do not share', ...playerSkillLabels].forEach((title, index) => {
+      const option = node('option', title);
+      option.value = index ? String(index) : '';
+      field.append(option);
+    });
+    field.value = String(draft.matching.skill ?? '');
+    field.addEventListener('change', () => {
+      if (!current() || !body.contains(field) || busy || uncertain) return;
+      if (field.value === '') delete draft.matching.skill;
+      else draft.matching.skill = Number(field.value);
+    });
+    label.append(field);
+    parent.append(label, node('p', 'Optional. Choose how you describe your own experience. Anyone who sees your listing can see this choice.'));
+  }
   function editRoster(parent, select, disruption) {
     const section = node('section');
     parent.append(section);
@@ -272,6 +290,8 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         }
         if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
       }
+      if (draft.matching?.skill) body.append(node('p', 'Player experience · ' + playerSkillLabels[draft.matching.skill - 1] + ' (self-declared)'));
+      else if (base.matching?.skill) body.append(node('p', 'Player experience removed from this draft.'));
       if (base.matching && changed()) body.append(node('p', 'Changing your listing clears existing interests and matches. Sent requests remain separate.'));
       if (confirmed && draft.discoverable && !draft.acceptChallenges && !draft.matching) body.append(node('p', 'This listing will stay hidden from Nearby while receiving challenges is off.'));
       const change = { expectedRevision: base.revision, ...structuredClone(draft) };
@@ -407,7 +427,10 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           editDetails();
         });
         editDetails();
-        if (rosterEnabled) editRoster(preferences, select, disruption);
+        if (rosterEnabled) {
+          editExperience(preferences);
+          editRoster(preferences, select, disruption);
+        }
       }
       toggle.addEventListener('change', () => {
         if (!body.contains(toggle)) return;
@@ -436,7 +459,10 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           if (!validRosterCommander(deck.commander)) return showError('Deck ' + (i + 1) + ' needs a plain commander name up to 80 characters, without links.');
           if (deck.pace && deck.earliest > deck.pace) return showError('Deck ' + (i + 1) + ' has an earliest threat later than its usual turn.');
         }
-        if (!rosterEnabled || !validMatching(draft.matching, true, true)) return showError('Check the public deck summaries before continuing.');
+      }
+      if (draft.matching && (draft.matching.roster || Object.hasOwn(draft.matching, 'skill'))
+        && (!rosterEnabled || !validMatching(draft.matching, true, true, true))) {
+        return showError('Check the public experience and deck summaries before continuing.');
       }
       preview = true; locationEpoch++; locationPending = false; render();
     });

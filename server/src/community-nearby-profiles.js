@@ -33,13 +33,14 @@ export function nearbyProfilePath(accountId) {
   if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');
   return 'account-history/nearby-profiles-v1/' + accountId + '.json';
 }
-export function matchingProjection(matching, deckDetails, deckRoster = false) {
+export function matchingProjection(matching, deckDetails, deckRoster = false, playerSkill = false) {
   const { bracket, pace, consistency, earliest, combo, disruption } = matching;
   const summary = { bracket, pace, consistency };
   if (deckDetails && Object.hasOwn(matching, 'earliest')) Object.assign(summary, { earliest, combo, disruption: [...disruption] });
   if (deckDetails && deckRoster && matching.roster) summary.roster = matching.roster.map(entry => ({
     commander: entry.commander, ...matchingProjection(entry, true),
   }));
+  if (deckDetails && deckRoster && playerSkill && Object.hasOwn(matching, 'skill')) summary.skill = matching.skill;
   return summary;
 }
 // RTDB removes empty arrays. Restore only on stored summaries carrying
@@ -48,15 +49,15 @@ function restoreDisruption(row) {
   return plain(row) && Object.hasOwn(row, 'earliest') && Object.hasOwn(row, 'combo')
     && !Object.hasOwn(row, 'disruption') ? { ...row, disruption: [] } : row;
 }
-function matchingFields(input, deckDetails = true, deckRoster = true, stored = false) {
+function matchingFields(input, { deckDetails = true, deckRoster = true, playerSkill = true, stored = false } = {}) {
   if (!Object.hasOwn(input, 'matching')) return {};
   let { matching } = input;
   if (stored) {
     matching = restoreDisruption(matching);
     if (plain(matching) && Array.isArray(matching.roster)) matching = { ...matching, roster: matching.roster.map(restoreDisruption) };
   }
-  if (!validMatching(matching, deckDetails, deckRoster)) throw failure('NEARBY_INPUT', 400);
-  return { matching: matchingProjection(matching, deckDetails, deckRoster) };
+  if (!validMatching(matching, deckDetails, deckRoster, playerSkill)) throw failure('NEARBY_INPUT', 400);
+  return { matching: matchingProjection(matching, deckDetails, deckRoster, playerSkill) };
 }
 const browseArea = profile => profile.discoverable && (profile.acceptChallenges || profile.matching) ? profile.areaId : null;
 const validVersion = n => Number.isSafeInteger(n) && n >= 0;
@@ -80,7 +81,7 @@ export function decodeNearbyProfile(raw, includeChoices = false) {
       || typeof raw.listingId !== 'string' || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(raw.listingId)) throw failure('NEARBY_STORAGE');
     // RTDB removes explicit null fields and empty arrays; absence has these exact meanings.
     const desired = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, Object.hasOwn(raw, key) ? raw[key] : structuredClone(defaults[key])])));
-    Object.assign(desired, matchingFields(raw, true, true, true));
+    Object.assign(desired, matchingFields(raw, { stored: true }));
     const browseAreaId = browseArea(desired);
     const choices = privateChoices(raw);
     if ((raw.browseAreaId ?? null) !== browseAreaId) throw failure('NEARBY_STORAGE');
@@ -148,11 +149,11 @@ export class NearbyProfiles {
       throw failure('NEARBY_SAVE_UNKNOWN');
     }
   }
-  async save(accountId, input, matching = true, deckDetails = false, deckRoster = false) {
+  async save(accountId, input, matching = true, deckDetails = false, deckRoster = false, playerSkill = false) {
     if (!shape(input, ['expectedRevision', 'matching', ...fields], ['expectedRevision', ...fields]) || !Number.isSafeInteger(input.expectedRevision) || input.expectedRevision < 0) throw failure('NEARBY_INPUT', 400);
     const expectedRevision = input.expectedRevision, submitted = nearbyDesiredProfile(Object.fromEntries(fields.map(key => [key, input[key]])));
     if (!matching && Object.hasOwn(input, 'matching')) throw failure('NEARBY_INPUT', 400);
-    Object.assign(submitted, matchingFields(input, deckDetails, deckRoster));
+    Object.assign(submitted, matchingFields(input, { deckDetails, deckRoster, playerSkill }));
     const listingId = 'nl_' + this.createId();
     if (!/^nl_[A-Za-z0-9_-]{1,64}$/.test(listingId)) throw failure('NEARBY_STORAGE');
     let expected;
@@ -162,12 +163,13 @@ export class NearbyProfiles {
         if (current?.state === 'closed') throw failure('ACCOUNT_TARGET_CHANGED', 409);
         // A stale tab cannot disable matching or discard existing choices.
         let desired = submitted;
-        if (current?.matching?.roster && !(deckDetails && deckRoster)) {
+        if (current?.matching?.roster && !(matching && deckDetails && deckRoster)
+          || current?.matching?.skill !== undefined && !(matching && deckDetails && deckRoster && playerSkill)) {
           // Permit an exact withdrawal from an older editor, preserving the
-          // unseen roster privately. A changed listing requires a capable editor.
+          // unseen declarations privately. A changed listing requires a capable editor.
           const visible = desiredOf(current);
           visible.discoverable = false;
-          if (matching) visible.matching = matchingProjection(current.matching, deckDetails);
+          if (matching) visible.matching = matchingProjection(current.matching, deckDetails, deckRoster, playerSkill);
           else delete visible.matching;
           if (!isDeepStrictEqual(visible, submitted)) throw failure('NEARBY_CONFLICT', 409);
           desired = { ...submitted, matching: current.matching };
@@ -185,7 +187,7 @@ export class NearbyProfiles {
       if (!expected || !isDeepStrictEqual(decodeNearbyProfile(result), expected)) throw failure('NEARBY_SAVE_UNKNOWN');
       const response = owned(expected);
       if (!matching) delete response.matching;
-      else if (response.matching) response.matching = matchingProjection(response.matching, deckDetails, deckRoster);
+      else if (response.matching) response.matching = matchingProjection(response.matching, deckDetails, deckRoster, playerSkill);
       return response;
     } catch (cause) {
       if (['NEARBY_CONFLICT', 'ACCOUNT_TARGET_CHANGED', 'NEARBY_STORAGE'].includes(cause?.code)) throw cause;

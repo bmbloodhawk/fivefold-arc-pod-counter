@@ -287,6 +287,7 @@ test('optional matching details require the exact public fields and are negotiat
     assert.equal(headers['x-nearby-matching'], '1');
     assert.equal(headers['x-community-deck-details'], '1');
     assert.equal(headers['x-community-deck-roster'], '1');
+    assert.equal(headers['x-community-player-skill'], '1');
   };
   reply({ profile });
   assert.deepEqual(await handle.profile(), { profile });
@@ -302,6 +303,7 @@ test('optional matching details require the exact public fields and are negotiat
   await assert.rejects(handle.browse('pod', target.areaId, prefs), { code: 'NEARBY_UNAVAILABLE' });
   assert.equal(f.calls.at(-1).init.headers['x-community-deck-details'], undefined);
   assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
+  assert.equal(f.calls.at(-1).init.headers['x-community-player-skill'], undefined);
   const invalid = [{ ...legacy, earliest: 3 }, ...[{ earliest: 9 }, { earliest: 2.5 }, { earliest: -1 }, { pace: 0, earliest: 21 },
     { combo: 'primary' }, { disruption: ['control', 'control'] }, { disruption: ['other'] }, { disruption: 'high' },
     { power: 73 }, { skill: 'low' }, { deckId: 'private' }].map(fields => ({ ...matching, ...fields }))];
@@ -355,6 +357,7 @@ test('Nearby negotiates ordered player rosters, leaving older profiles and Pod c
   reply({ profile });
   await assert.rejects(handle.ownPod('pod_friday'), { code: 'NEARBY_UNAVAILABLE' });
   assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
+  assert.equal(f.calls.at(-1).init.headers['x-community-player-skill'], undefined);
   await assert.rejects(handle.savePodProfile('pod_friday', withRoster(roster)), { code: 'NEARBY_INPUT' });
   const legacy = { ...desired(), matching: general };
   reply({ profile: owned(legacy) });
@@ -364,6 +367,7 @@ test('Nearby negotiates ordered player rosters, leaving older profiles and Pod c
   reply({ saved: true });
   await handle.interest({ target, revision: 1, choiceVersion: 'a'.repeat(64), interested: true });
   assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
+  assert.equal(f.calls.at(-1).init.headers['x-community-player-skill'], undefined);
   reply({ profile });
   await assert.rejects(handle.saveProfile(legacy), { code: 'NEARBY_UNKNOWN' });
   handle.close();
@@ -372,7 +376,7 @@ test('Nearby negotiates ordered player rosters, leaving older profiles and Pod c
 test('Nearby rejects private or malformed roster fields before publishing and on owner and peer reads', async () => {
   const f = fixture(), handle = f.requests.open(); await handle.opened;
   for (const rows of [[], Array(7).fill(selected), ...[{ deckId: 'private' }, { deckName: 'private' }, { cards: [] },
-    { power: 500 }, { skill: 'expert' }, { commander: 'https://example.com' }, { commander: ' ' }, { earliest: 10 }]
+    { power: 500 }, { skill: 3 }, { commander: 'https://example.com' }, { commander: ' ' }, { earliest: 10 }]
     .map(fields => [selected, { ...selected, ...fields }])]) {
     const body = withRoster(rows), before = f.calls.length;
     await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_INPUT' });
@@ -401,5 +405,35 @@ test('Nearby roster receipts ignore object key order but preserve exact selectio
   reply(withRoster(roster.map(deck => Object.fromEntries(Object.entries(deck).reverse()))));
   assert.deepEqual((await handle.retry()).profile.matching.roster, roster);
   assert.equal(handle.hasUncertain(), false);
+  handle.close();
+});
+
+test('Nearby skill is an optional player choice independent of the selected decks', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  for (const matching of [{ ...general, skill: 1 }, { ...general, skill: 5, roster }, { ...general, roster }, general]) {
+    const body = { ...desired(), matching }, profile = owned(body);
+    reply({ profile });
+    assert.deepEqual(await handle.profile(), { profile });
+    assert.deepEqual(await handle.saveProfile(body), { profile });
+    assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), body);
+    reply(peerRows(matching));
+    assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences), peerRows(matching));
+    assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { areaId: target.areaId, preferences: discoveryPreferences });
+  }
+  for (const skill of [null, 0, 2.5, 6, '3', true]) {
+    const matching = { ...general, skill }, body = { ...desired(), matching }, before = f.calls.length;
+    await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_INPUT' });
+    assert.equal(f.calls.length, before);
+    reply({ profile: owned(body) });
+    await assert.rejects(handle.profile(), { code: 'NEARBY_UNAVAILABLE' });
+    reply(peerRows(matching));
+    await assert.rejects(handle.browse('player', target.areaId, discoveryPreferences), { code: 'NEARBY_UNAVAILABLE' });
+  }
+  const privateChoice = { ...desired(), matching: general };
+  reply({ profile: owned({ ...desired(), matching: { ...general, skill: 3 } }) });
+  await assert.rejects(handle.saveProfile(privateChoice), { code: 'NEARBY_UNKNOWN' });
+  reply({ profile: owned(privateChoice) });
+  assert.deepEqual(await handle.retry(), { profile: owned(privateChoice) });
   handle.close();
 });

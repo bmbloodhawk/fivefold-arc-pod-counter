@@ -1,4 +1,6 @@
 const known = (value, max) => Number.isInteger(value) && value >= 1 && value <= max;
+// Optional player filter. An undeclared level never excludes a pairing.
+export const similarExperience = (a, b) => !known(a, 5) || !known(b, 5) || Math.abs(a - b) <= 1;
 const levels = ['low', 'medium', 'high'];
 const categories = ['chaos', 'control', 'stax', 'resource-denial'];
 const gaps = ['Good fit', 'Talk first', 'Unrated', 'Likely power gap'];
@@ -92,8 +94,8 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
     check(theirs, prefs, 'Their deck');
     check(mine, theirPrefs ?? {}, 'Your deck');
     if (prefs.similarSkill === true || theirPrefs?.similarSkill === true) {
-      if (!known(mine?.skill, 5) || !known(theirs?.skill, 5)) caution('Player skill is unknown. New players remain eligible.');
-      else if (Math.abs(mine.skill - theirs.skill) > 1) caution('Player skill is outside the requested range.', true);
+      if (!known(mine?.skill, 5) || !known(theirs?.skill, 5)) reasons.push('Player skill is unknown. New players remain eligible.');
+      else if (!similarExperience(mine.skill, theirs.skill)) caution('Player skill is outside the requested range.', true);
     }
   }
   if (!comparable && !power) reasons.push('No shared bracket or win timing estimates. Ask how each deck usually wins.');

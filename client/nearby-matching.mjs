@@ -1,4 +1,5 @@
-// Zero means no declaration. These are player choices, never inferred from a private deck.
+// Zero means no deck declaration. Player skill is optional and never inferred from a deck.
+export const playerSkillLabels = ['New', 'Learning', 'Comfortable', 'Experienced', 'Expert'];
 const standard = ['bracket', 'pace', 'consistency'];
 const extended = [...standard, 'earliest', 'combo', 'disruption'];
 const categories = ['chaos', 'control', 'stax', 'resource-denial'];
@@ -10,8 +11,13 @@ export function validRosterCommander(value) {
     && !/(?:[a-z][a-z0-9+.-]*:\S|\/\/\S|www\.|[\p{L}\d-]+\.[\p{L}\d-]+)/iu.test(value);
 }
 
-export function validMatching(value, deckDetails = false, deckRoster = false) {
+export function validMatching(value, deckDetails = false, deckRoster = false, playerSkill = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.hasOwn(value, 'skill')) {
+    const { skill, ...summary } = value;
+    return deckDetails && deckRoster && playerSkill && Number.isInteger(skill) && skill >= 1 && skill <= 5
+      && validMatching(summary, deckDetails, deckRoster);
+  }
   if (!Object.hasOwn(value, 'roster')) return validSummary(value, deckDetails);
   if (!deckDetails || !deckRoster) return false;
   const { roster, ...general } = value;

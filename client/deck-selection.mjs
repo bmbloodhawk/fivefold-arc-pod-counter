@@ -1,4 +1,4 @@
-import { validMatching } from './nearby-matching.mjs?v=3';
+import { validMatching } from './nearby-matching.mjs?v=4';
 
 const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
 export function clearDeckSelection(accountId, win = window) {
