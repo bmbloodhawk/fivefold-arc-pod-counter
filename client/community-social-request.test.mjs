@@ -207,3 +207,16 @@ test('discussion actions retry only the original mutation and never accept guess
     assert.throws(() => handle.discuss({ ...source, ...change }), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
 });
+
+test('post topics require a matching receipt and cannot contain private references', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const draft = { ...publish, topic: 'invitation' };
+  const post = { ...row, topic: 'invitation' };
+  replies.publish = { post };
+  await handle.publish(draft);
+  replies.read = { posts: [post] };
+  assert.deepEqual(await handle.read(watch), replies.read);
+  assert.throws(() => handle.publish({ ...draft, roomCode: 'secret' }));
+  assert.throws(() => handle.publish({ ...draft, topic: 'other' }));
+  await assert.rejects(handle.publish({ ...draft, topic: 'advice' }));
+});

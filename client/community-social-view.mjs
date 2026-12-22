@@ -1,4 +1,14 @@
 const audiences = { friends: 'Friends', 'only-me': 'Only me', public: 'Public' };
+const topics = {
+  deck: ['Deck', 'Describe the deck in your own words. No deck list is attached.'],
+  result: ['Game result', 'Share the outcome without naming other players unless they agree.'],
+  moment: ['Game moment', 'Tell the story without revealing another player’s private information.'],
+  achievement: ['Achievement', 'Share your milestone. No game records are attached.'],
+  game: ['Looking for a game', 'Include the format and time. Keep exact locations private.'],
+  invitation: ['Invitation', 'Describe the invitation without sharing private links or access codes.'],
+  advice: ['Advice', 'Describe the question or tip. Leave out private table details.'],
+  event: ['Event', 'Share public event details. Leave out home addresses.'],
+};
 const help = {
   friends: 'Only your friends can see this post.',
   'only-me': 'Only you can see this post.',
@@ -52,14 +62,28 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
     if (isCurrent()) onUnavailable?.();
   }
   function canClose() {
-    if (!writing && !pending) return true;
-    status.textContent = writing ? 'Wait for this action to finish.' : 'Retry this action or leave without checking.';
+    if (writing || pending) {
+      status.textContent = writing ? 'Wait for this action to finish.' : 'Retry this action or leave without checking.';
+      return false;
+    }
+    if (mode !== 'compose' || !draft?.text.trim() || !current()) return true;
+    status.textContent = '';
+    confirmation = compose;
+    const keep = button('Keep editing', compose);
+    body.replaceChildren(make('h3', 'Discard this draft?'), make('p', 'Your post hasn’t been sent.'),
+      actions(keep, button('Discard draft', () => {
+        if (!current()) return;
+        draft = confirmation = undefined;
+        body.replaceChildren();
+        onBack?.();
+      })));
+    keep.focus();
     return false;
   }
   function back() {
-    if (!current() || !canClose()) return true;
+    if (!current()) return true;
     if (confirmation) confirmation();
-    else onBack?.();
+    else if (canClose()) onBack?.();
     return true;
   }
   function actions(...buttons) {
@@ -84,6 +108,7 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
         pending = true;
         body.append(actions(button('Retry same action', () => save(operation, input, true)), button('Leave without checking', () => {
           pending = false;
+          draft = undefined;
           onBack?.();
         }, 'text-action')));
       } else {
@@ -113,11 +138,28 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
     for (const [key, title] of Object.entries(audiences)) {
       const option = make('option', title); option.value = key; select.append(option);
     }
+    select.autocomplete = 'off';
     select.value = draft?.audience ?? 'friends';
     audienceLabel.append(select);
+    const topicLabel = make('label', 'Post type'), topic = make('select');
+    topic.autocomplete = 'off';
+    const ordinary = make('option', 'Text post');
+    ordinary.value = '';
+    topic.append(ordinary);
+    for (const [key, [title]] of Object.entries(topics)) {
+      const option = make('option', title); option.value = key; topic.append(option);
+    }
+    topic.value = draft?.topic ?? '';
+    topicLabel.append(topic);
+    const reminder = make('small');
+    reminder.setAttribute('aria-live', 'polite');
     const hint = make('p', '', 'competition-help');
     const submit = make('button', 'Post', 'primary-action'); submit.type = 'submit';
     function update() {
+      if (!current() || !body.contains(form)) return;
+      draft = { text: field.value, audience: select.value, ...(topic.value ? { topic: topic.value } : {}) };
+      reminder.textContent = topics[topic.value]?.[1] ?? '';
+      reminder.hidden = !topic.value;
       count.textContent = field.value.length + ' / 500';
       hint.textContent = help[select.value];
       submit.textContent = select.value === 'public' ? 'Review public post' : 'Post';
@@ -125,24 +167,26 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
     }
     field.addEventListener('input', update);
     select.addEventListener('change', update);
-    update();
-    form.append(label, count, audienceLabel, hint, actions(submit));
+    topic.addEventListener('change', update);
+    form.append(label, count, audienceLabel, hint, topicLabel, reminder, actions(submit));
     form.addEventListener('submit', event => {
       event.preventDefault();
       if (!current() || !body.contains(form) || writing || !Object.hasOwn(audiences, select.value)
-        || !field.value.trim() || field.value.length > 500) return;
-      draft = { text: field.value, audience: select.value };
+        || topic.value && !Object.hasOwn(topics, topic.value) || !field.value.trim() || field.value.length > 500) return;
+      update();
       const input = { ...draft, text: draft.text.trim(), createRequestId: requestId() };
       if (input.audience !== 'public') return void save('publish', input);
       status.textContent = '';
       confirmation = compose;
       const cancel = button('Keep editing', compose);
       body.replaceChildren(make('h3', 'Post publicly?'), make('p', help.public),
+        ...(input.topic ? [make('strong', topics[input.topic][0]), make('small', topics[input.topic][1])] : []),
         make('blockquote', input.text, 'pod-group-text'),
         actions(cancel, button('Post publicly', () => save('publish', input), 'primary-action')));
       cancel.focus();
     });
     body.replaceChildren(form);
+    update();
   }
   function renderFriends(friendships) {
     confirmation = undefined;
@@ -231,7 +275,8 @@ export function renderPersonalPost({ root, entry, handle, isCurrent = () => true
   const article = make('article', undefined, 'community-card social-post');
   const controls = make('div', undefined, 'social-actions');
   article.append(make('strong', entry.mine ? 'You' : entry.author),
-    make('p', audiences[entry.audience] + ' · ' + new Date(entry.createdAt).toLocaleString(), 'social-post-meta'),
+    make('p', [audiences[entry.audience], topics[entry.topic]?.[0], new Date(entry.createdAt).toLocaleString()]
+      .filter(Boolean).join(' · '), 'social-post-meta'),
     make('p', entry.text, 'pod-group-text'));
   root.append(article);
   const current = () => root.contains(article) && isCurrent() && handle.isCurrent();

@@ -62,6 +62,7 @@ for (const audience of ['friends', 'only-me', 'public']) test('post audience ' +
   assert.equal(state.changes, 1);
   assert.equal(state.writes.length, 1);
   assert.equal(state.writes[0].audience, audience);
+  assert.equal(Object.hasOwn(state.writes[0], 'topic'), false);
   assert.equal(state.writes[0].text, field.value.trim());
   view.close();
   assert.equal(root.text(), '');
@@ -302,4 +303,84 @@ test('a retiring save releases the refresh guard without writing to detached car
   assert.equal(finished, 1);
   assert.equal(state.changes, 0);
   assert.equal(root.text(), '');
+});
+
+const selects = root => root.tree().filter(el => el.tag === 'select');
+test('post types add only the chosen label to manually entered text and show it on the card', async () => {
+  const labels = { deck: 'Deck', result: 'Game result', moment: 'Game moment', achievement: 'Achievement',
+    game: 'Looking for a game', invitation: 'Invitation', advice: 'Advice', event: 'Event' };
+  for (const [key, title] of Object.entries(labels)) {
+    const f = fixture(), { root, options, state } = f;
+    const view = await f.open();
+    const [audience, topic] = selects(root);
+    assert.equal(audience.value, 'friends');
+    assert.equal(topic.value, '');
+    assert.deepEqual(topic.children.map(row => row.value), ['', ...Object.keys(labels)]);
+    topic.value = key;
+    topic.fire('change');
+    assert.equal(root.byTag('textarea').value, '');
+    assert.ok(root.tree().some(node => node.tag === 'small' && node.textContent.length > 20));
+    assert.equal(view.canClose(), true);
+    assert.deepEqual(state.writes, []);
+    const field = root.byTag('textarea');
+    field.value = '  My words  ';
+    field.fire('input');
+    root.byTag('form').fire('submit');
+    await settle();
+    assert.deepEqual(state.writes, [{ topic: key, audience: 'friends', text: 'My words', createRequestId: 'request_1' }]);
+    assert.equal(view.canClose(), true);
+    const card = renderPersonalPost({ ...options, entry: { ...publicPost, topic: key } });
+    assert.ok(card.text().includes('Public · ' + title + ' · '));
+  }
+});
+
+test('back and close require explicit draft discard and preserve the topic, audience and text while editing', async () => {
+  const f = fixture(), { root, state } = f;
+  const view = await f.open();
+  const [audience, topic] = selects(root);
+  audience.value = 'public'; audience.fire('change');
+  topic.value = 'deck'; topic.fire('change');
+  const field = root.byTag('textarea');
+  field.value = '  Draft text  '; field.fire('input');
+  assert.match(root.text(), /No deck list is attached/);
+  root.byTag('form').fire('submit');
+  const stalePost = root.button('Post publicly');
+  assert.ok(stalePost);
+  view.back();
+  assert.equal(root.byTag('textarea').value, field.value);
+  assert.deepEqual(selects(root).map(el => el.value), ['public', 'deck']);
+  view.back();
+  const staleDiscard = root.button('Discard draft');
+  assert.ok(staleDiscard);
+  root.button('Keep editing').fire();
+  stalePost.fire(); staleDiscard.fire();
+  assert.equal(state.back, 0);
+  assert.equal(view.canClose(), false);
+  view.back();
+  assert.deepEqual(selects(root).map(el => el.value), ['public', 'deck']);
+  assert.equal(root.byTag('textarea').value, field.value);
+  root.byTag('form').fire('submit');
+  assert.equal(view.canClose(), false);
+  root.button('Discard draft').fire();
+  assert.equal(view.canClose(), true);
+  assert.equal(state.back, 1);
+  assert.deepEqual(state.writes, []);
+  assert.doesNotMatch(root.text(), /Draft text/);
+});
+
+test('switching back to ordinary text omits the topic and a discarded uncertain publish does not prompt twice', async () => {
+  const f = fixture(), { root, state } = f;
+  const view = await f.open();
+  const topic = selects(root)[1];
+  topic.value = 'event'; topic.fire('change');
+  topic.value = ''; topic.fire('change');
+  state.unknown = true;
+  root.byTag('textarea').value = 'Draft';
+  root.byTag('form').fire('submit');
+  await settle();
+  assert.equal(Object.hasOwn(state.writes[0], 'topic'), false);
+  assert.equal(view.canClose(), false);
+  root.button('Leave without checking').fire();
+  assert.equal(view.canClose(), true);
+  assert.equal(state.back, 1);
 });

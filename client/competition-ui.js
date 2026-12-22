@@ -379,11 +379,13 @@ export function createCompetitionHub(adapter) {
     function render(filter, focus) {
       checkAccountAccess(lease);
       if (navigation !== navigationEpoch || document.hidden || !dialog.open) return;
-      const filters = withSocial ? ['All', 'Friends', 'Following', 'Saved', 'Mine', 'Pods', 'Discussions', 'Meetups'] : ['All', 'Discussions', 'Meetups'];
+      const filters = withSocial ? ['All', 'Friends', 'Following', 'Saved', 'Mine', 'Pods', 'Games', 'Events', 'Discussions'] : ['All', 'Discussions', 'Meetups'];
       const visible = rows.filter(({entry, personal, savedOnly}) => {
         if (filter === 'Saved') return personal?.saved;
         if (savedOnly) return false;
         if (filter === 'All') return true;
+        if (filter === 'Games') return ['game', 'invitation', 'result'].includes(personal?.topic);
+        if (filter === 'Events') return personal?.topic === 'event' || entry?.kind === 'meetup';
         if (personal) return filter === 'Mine' ? personal.mine : filter === 'Following' ? personal.following : filter === 'Friends' && personal.friend;
         return filter === 'Pods' || (filter === 'Discussions' || filter === 'Meetups') && (entry.kind === 'meetup') === (filter === 'Meetups');
       });

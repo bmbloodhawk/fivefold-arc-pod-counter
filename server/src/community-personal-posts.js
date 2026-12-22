@@ -7,6 +7,9 @@ import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 // The synthetic cohort is bounded by Nearby's manifest. One conditional
 // record per author also fences erasure against delayed publish retries.
 const maxLive = 32, maxRequests = 128;
+const topics = new Set(['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']);
+const topicFields = value => Object.hasOwn(value ?? {}, 'topic') ? ['topic'] : [];
+const validTopic = value => !Object.hasOwn(value ?? {}, 'topic') || topics.has(value.topic);
 const audiences = new Set(['friends', 'only-me', 'public']);
 const failure = (reason = 'UNAVAILABLE', status = 503) =>
   Object.assign(new Error('Personal posts are unavailable.'), { code: 'COMMUNITY_SOCIAL_' + reason, status });
@@ -24,11 +27,11 @@ function path(account) {
   return 'account-history/personal-posts-v1/' + binding(account) + '.json';
 }
 function capture(input) {
-  if (!exact(input, ['createRequestId', 'text', ...(Object.hasOwn(input ?? {}, 'audience') ? ['audience'] : [])])) throw invalid();
+  if (!exact(input, ['createRequestId', 'text', ...topicFields(input), ...(Object.hasOwn(input ?? {}, 'audience') ? ['audience'] : [])])) throw invalid();
   const { createRequestId, text, audience = 'friends' } = input;
   if (typeof createRequestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(createRequestId)
-    || typeof text !== 'string' || text.length > 500 || !validText(text.trim()) || !audiences.has(audience)) throw invalid();
-  return { createRequestId, text: text.trim(), audience };
+    || typeof text !== 'string' || text.length > 500 || !validText(text.trim()) || !validTopic(input) || !audiences.has(audience)) throw invalid();
+  return { createRequestId, text: text.trim(), audience, topic: input.topic };
 }
 function decode(raw, account) {
   if (raw === null || isDeepStrictEqual(raw, reservation)) return reservation;
@@ -39,7 +42,7 @@ function decode(raw, account) {
   for (const [id, post] of Object.entries(raw.posts)) {
     if (!validId(id)) throw failure();
     if (post === false) continue; // A deleted retry token retains no text or audience.
-    if (!exact(post, ['text', 'audience', 'createdAt']) || !validText(post.text) || !audiences.has(post.audience)
+    if (!exact(post, ['text', 'audience', 'createdAt', ...topicFields(post)]) || !validTopic(post) || !validText(post.text) || !audiences.has(post.audience)
       || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000 || ++count > maxLive) throw failure();
   }
   return raw;
@@ -126,7 +129,7 @@ export class CommunityPersonalPosts {
   }
 
   async publish(subject, target, input) {
-    const { createRequestId, text, audience } = capture(input);
+    const { createRequestId, text, audience, topic } = capture(input);
     return this.#run(subject, target, async (owner, track) => {
       const id = 'personal_post_' + digest(['personal-post-v1', owner, createRequestId]);
       const createdAt = this.now();
@@ -142,11 +145,11 @@ export class CommunityPersonalPosts {
         const row = current === reservation ? { state: 'active', owner: binding(owner), posts: {} } : current;
         const prior = row.posts[id];
         if (prior !== undefined) {
-          if (!prior || prior.text !== text || prior.audience !== audience) throw conflict();
+          if (!prior || prior.text !== text || prior.audience !== audience || prior.topic !== topic) throw conflict();
           return raw;
         }
         if (Object.keys(row.posts).length >= maxRequests || live(row).length >= maxLive) throw failure('LIMIT', 409);
-        return { ...row, posts: { ...row.posts, [id]: { text, audience, createdAt } } };
+        return { ...row, posts: { ...row.posts, [id]: { text, audience, createdAt, ...(topic ? { topic } : {}) } } };
       }, () => this.discovery.authority.confirm(subject, owner));
       return { post: self(owner, id, saved.posts[id]) };
     });

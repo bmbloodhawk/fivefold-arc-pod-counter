@@ -326,3 +326,48 @@ test('unfriend retires the parent and participant snapshots and withdraws their 
   assert.equal(reopened.likes, 0);
   await reopened.cancel();
 });
+
+test('deleting a participant with social disabled retires the author thread and removes their replies', async t => {
+  const f = await fixture(t), app = await f.open(), off = await f.open(false);
+  const { post } = await app.mutate('alice', 'publish', { ...draft, audience: 'public' });
+  const feed = await app.snapshot('bob', 'read');
+  const [{ postId, authorRef }] = feed.posts;
+  await feed.cancel();
+  await app.mutate('bob', 'discuss', { postId, authorRef, action: 'reply', text: 'Erase this reply', requestId: 'erase_reply' });
+  const source = { postId, authorRef: post.authorRef };
+  const before = await app.snapshot('alice', 'thread', source);
+  assert.equal(before.replies.length, 1);
+  const result = await off.request('bob', '/api/account', {
+    targetAccountId: f.ids.bob, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  await before.retired();
+  const after = await app.snapshot('alice', 'thread', source);
+  assert.deepEqual(after.post, post);
+  assert.deepEqual(after.replies, []);
+  await after.cancel();
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Erase this reply'));
+});
+
+test('voluntary post types survive feed and discussion without accepting linked private records', async t => {
+  const f = await fixture(t), app = await f.open();
+  for (const topic of ['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']) {
+    const body = { ...draft, topic, createRequestId: 'topic_' + topic };
+    const { post } = await app.mutate('alice', 'publish', body);
+    assert.equal(post.topic, topic);
+    assert.equal(post.audience, 'friends');
+    assert.equal((await app.request('alice', social + 'publish', { ...body, topic: 'advice' === topic ? 'event' : 'advice' })).status, 409);
+  }
+  const feed = await app.snapshot('alice', 'read');
+  const { postId, authorRef } = feed.posts.find(post => post.topic === 'game');
+  const discussion = await app.snapshot('alice', 'thread', { postId, authorRef });
+  assert.equal(discussion.post.topic, 'game');
+  await discussion.cancel();
+  await feed.cancel();
+  const peer = await app.snapshot('bob', 'read');
+  assert.deepEqual(peer.posts, []);
+  await peer.cancel();
+  for (const extra of [{ topic: 'match' }, { topic: null }, { topic: 'deck', deckId: 'deck_private' }, { topic: 'game', roomCode: 'private' }]) {
+    assert.equal((await app.request('alice', social + 'publish', { ...draft, ...extra })).status, 400);
+  }
+});

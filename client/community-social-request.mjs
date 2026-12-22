@@ -19,10 +19,13 @@ const text = value => typeof value === 'string' && value.length <= 500 && !!valu
   && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value.replaceAll('\n', ''));
 const audience = value => ['friends', 'only-me', 'public'].includes(value);
 
+const topics = new Set(['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']);
+const topicFields = value => Object.hasOwn(value ?? {}, 'topic') ? ['topic'] : [];
+const validTopic = value => !Object.hasOwn(value ?? {}, 'topic') || topics.has(value.topic);
 function post(row) {
   const friend = Object.hasOwn(row ?? {}, 'friend'), following = Object.hasOwn(row ?? {}, 'following');
   const saved = Object.hasOwn(row ?? {}, 'saved');
-  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : []),
+  return validTopic(row) && exact(row, [...topicFields(row), 'postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : []),
     ...(saved ? ['saved'] : [])]) && (!saved || row.saved === true)
     && postId(row.postId) && label(row.author, 100) && reference(row.authorRef) && typeof row.mine === 'boolean'
     && (!following || row.following === true && !row.mine && row.audience === 'public')
@@ -40,7 +43,7 @@ function thread(data, id, authorRef) {
   if (!exact(data, ['post', 'replies', 'liked', 'likes']) || !Array.isArray(data.replies) || data.replies.length > 200
     || typeof data.liked !== 'boolean' || !Number.isInteger(data.likes) || data.likes < Number(data.liked) || data.likes > 50) return false;
   const root = data.post;
-  if (!exact(root, ['postId', 'authorRef', 'author', 'mine', 'text', 'audience', 'createdAt'])
+  if (!validTopic(root) || !exact(root, [...topicFields(root), 'postId', 'authorRef', 'author', 'mine', 'text', 'audience', 'createdAt'])
     || root.postId !== id || root.authorRef !== authorRef || !contribution(root) || !audience(root.audience)
     || root.audience === 'only-me' && (!root.mine || data.likes !== Number(data.liked))) return false;
   const ids = new Set();
@@ -132,11 +135,11 @@ export function createCommunitySocialRequest(options) {
         }, true);
       },
       publish(body) {
-        if (!exact(body, ['createRequestId', 'text', 'audience']) || !requestId(body.createRequestId)
+        if (!validTopic(body) || !exact(body, ['createRequestId', 'text', 'audience', ...topicFields(body)]) || !requestId(body.createRequestId)
           || !text(body.text) || !audience(body.audience)) throw failure('INPUT');
-        const selected = body.audience, expected = body.text.trim();
+        const selected = body.audience, topic = body.topic, expected = body.text.trim();
         return call('publish', body, data => {
-          if (!exact(data, ['post']) || !post(data.post) || !data.post.mine || data.post.audience !== selected || data.post.text !== expected) throw failure('UNAVAILABLE');
+          if (!exact(data, ['post']) || !post(data.post) || !data.post.mine || data.post.audience !== selected || data.post.topic !== topic || data.post.text !== expected) throw failure('UNAVAILABLE');
         }, true);
       },
       remove(body) {
