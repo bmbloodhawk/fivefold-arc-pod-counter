@@ -52,7 +52,7 @@ test('only selected successful streams register rechecks, preserving lookup and 
     assert.equal(await check(), true);
     content = 'replaced';
     assert.equal(await check(), false);
-    const expected = ['read', 'thread'].includes(operation) ? 5 : 4;
+    const expected = ['read', 'thread', 'messages'].includes(operation) ? 5 : 4;
     assert.equal(calls, expected);
     assert.equal(f.state.verified, expected);
     assert.equal(f.state.admitted, 1);
@@ -98,7 +98,7 @@ test('rechecks fail closed on subject, target, cohort, account receipt or storag
   f.req.headers['x-account-target'] = 'acct_reader';
   discovery.allowsPair = () => false;
   assert.equal(await check(), false);
-  assert.equal(calls, 1);
+  assert.equal(calls, 2, 'first response includes a permission recheck');
   discovery.allowsPair = cohort().allowsPair;
   accountId = 'acct_other';
   assert.equal(await check(), false);

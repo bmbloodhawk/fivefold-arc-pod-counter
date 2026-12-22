@@ -260,6 +260,83 @@ test('cross-instance deck revocation closes the open full list without sending a
   await current.cancel();
 });
 
+for (const operation of ['messages', 'inbox']) {
+  test('initial ' + operation + ' fails closed on a remote block and preserves neutral history', async t => {
+    const { writer, observer, alice, bob } = await fixture(t);
+    const sender = await writer.snapshot('alice', 'messages', alice);
+    const grant = { ...alice, sendToken: sender.data.sendToken };
+    await sender.cancel();
+    const text = 'History kept for reporting';
+    await writer.json('alice', social + 'send', { ...grant, text, requestId: 'prior_contact' });
+    const body = operation === 'messages' ? bob : {};
+    const before = await writer.snapshot('bob', operation, body);
+    const contact = data => operation === 'messages' ? data : data.conversations[0];
+    assert.equal(contact(before.data).displayName, 'alice');
+    if (operation === 'messages') assert.equal(before.data.canSend, true);
+    await before.cancel();
+    let historyRead = false;
+    await expectRetiredFirstRead(observer, operation, body, path => {
+      // The transcript computes access before history. Inbox resolves the
+      // name after history, so pause at the final viewer identity check.
+      if (path.includes('/personal-messages-v1/')) historyRead = true;
+      return historyRead && (operation === 'messages' || path.includes('/subjects/'));
+    }, () => writer.json('alice', social + 'block', grant),
+    ['alice', text, bob.friendId, 'sendToken', 'canSend', 'displayName']);
+    const current = await observer.snapshot('bob', operation, body);
+    assert.equal(contact(current.data).displayName, 'Player ' + bob.friendId.slice(0, 8));
+    if (operation === 'messages') {
+      assert.equal(current.data.canSend, false);
+      assert.notEqual(current.data.sendToken, before.data.sendToken);
+      assert.deepEqual(current.data.messages, before.data.messages);
+    }
+    await current.cancel();
+  });
+}
+
+for (const retained of [false, true]) {
+  test('cross-instance provisional send stays out of the transcript and inbox ' +
+    (retained ? 'with existing history' : 'on first contact'), async t => {
+    const { writer, observer, alice, bob } = await fixture(t);
+    const source = await writer.snapshot('alice', 'messages', alice);
+    const input = { ...alice, sendToken: source.data.sendToken };
+    await source.cancel();
+    if (retained) await writer.json('alice', social + 'send', {
+      ...input, text: 'Confirmed earlier', requestId: 'first_confirmed',
+    });
+    async function readRecipient() {
+      const thread = await observer.snapshot('bob', 'messages', bob);
+      await thread.cancel();
+      const inbox = await observer.snapshot('bob', 'inbox', {});
+      await inbox.cancel();
+      return { messages: thread.data.messages, conversations: inbox.data.conversations };
+    }
+    const previous = await readRecipient();
+    assert.deepEqual(previous.messages.map(row => row.text), retained ? ['Confirmed earlier'] : []);
+    assert.equal(previous.conversations.length, Number(retained));
+    const update = writer.store.update.bind(writer.store);
+    let during, paused = false;
+    writer.store.update = async (path, change, options) => {
+      if (paused || !path.includes('/personal-messages-v1/')) return update(path, change, options);
+      const result = await update(path, change, { ...options, beforeWrite: async () => {
+        await options.beforeWrite();
+        await observer.json('bob', social + 'receive', { revision: 0, receive: 'off' });
+        paused = true;
+      } });
+      // The pair write is visible to the other server. Its acknowledgement
+      // has not reached the sender's final permission check yet.
+      during = await readRecipient();
+      return result;
+    };
+    const result = await writer.request('alice', social + 'send', {
+      ...input, text: 'Unconfirmed send', requestId: 'late_attempt',
+    });
+    assert.equal(paused, true);
+    assert.equal(result.status, 409);
+    assert.deepEqual(await readRecipient(), previous);
+    assert.deepEqual(during, previous);
+  });
+}
+
 test('cross-instance message permission loss closes the peer stream and disconnect stops further rechecks', async t => {
   const { writer, observer, alice } = await fixture(t);
   const thread = await observer.snapshot('alice', 'messages', alice);

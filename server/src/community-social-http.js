@@ -185,7 +185,11 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
         // A different worker can withdraw a post or parent while we assemble
         // the rest of the page. Reconfirm the displayed sources before the
         // first frame. The periodic callback performs only one scoped pass.
-        if ((operation === 'read' || operation === 'thread') && !await check()) return failure(409, 'CONFLICT');
+        // A transcript can retain its history while losing a name or send
+        // permission. Keep an empty settings-only inbox on the cheaper path.
+        const confirm = operation === 'read' || operation === 'thread' || operation === 'messages'
+          || operation === 'inbox' && result.data.conversations?.length;
+        if (confirm && !await check()) return failure(409, 'CONFLICT');
         onRecheck(check);
       }
     }

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { exact, friendId, hex } from './community-friendship-store.js';
@@ -38,11 +39,15 @@ function active(raw) {
 }
 function pair(raw, a, b) {
   if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
-  if (a === b || !exact(raw, ['state', 'pair', 'messages']) || raw.state !== 'active'
-    || raw.pair !== digest([a, b].sort()) || !Array.isArray(raw.messages) || !raw.messages.length || raw.messages.length > 128) throw messageError();
+  const pending = raw?.pending, messages = raw?.messages;
+  if (a === b || !exact(raw, ['state', 'pair', ...(messages ? ['messages'] : []), ...(pending ? ['pending'] : [])])
+    || raw.state !== 'active' || raw.pair !== digest([a, b].sort()) || !messages && !pending
+    || messages && (!Array.isArray(messages) || !messages.length || messages.length > 128)
+    || pending && (!Array.isArray(pending) || !pending.length || pending.length > 8
+      || !pending.every(hex) || new Set(pending).size !== pending.length)) throw messageError();
   let previous = 0;
   const ids = new Set();
-  for (const message of raw.messages) {
+  for (const message of messages ?? []) {
     if (!exact(message, ['messageId', 'from', 'text', 'createdAt']) || !hex(message.messageId) || ids.has(message.messageId)
       || ![a, b].includes(message.from) || !validMessage(message.text) || !revision(message.createdAt)
       || message.createdAt > 8640000000000000 || message.createdAt < previous) throw messageError();
@@ -123,47 +128,60 @@ export class PersonalMessageStore {
   async append(viewer, peer, { text, requestId }, now, confirm) {
     const a = actorKey(viewer), b = actorKey(peer), location = pairPath(a, b);
     const messageId = digest(['personal-message-v1', a, b, requestId]);
-    let expected, inserted;
+    // A local invalidation cannot shield other workers. Reserve a random
+    // marker only. Never put draft text, sender or time into shared history.
+    const marker = randomBytes(32).toString('hex');
     const releases = [];
-    const change = raw => {
-      inserted = false;
-      const row = pair(raw, a, b);
-      if (row?.state === 'closed') throw messageConflict();
-      const messages = row?.messages ?? [];
-      const prior = messages.find(message => message.messageId === messageId);
-      if (prior) {
-        if (prior.from !== a || prior.text !== text) throw messageConflict();
-        expected = row;
-        return raw;
-      }
-      if (messages.length >= 128) throw limit();
-      const createdAt = Math.max(now, messages.at(-1)?.createdAt ?? 0);
-      inserted = true;
-      expected = pair({ state: 'active', pair: digest([a, b].sort()), messages: [...messages, { messageId, from: a, text, createdAt }] }, a, b);
-      return expected;
+    const build = (messages, pending) => messages.length || pending.length
+      ? pair({ state: 'active', pair: digest([a, b].sort()),
+        ...(messages.length ? { messages } : {}), ...(pending.length ? { pending } : {}) }, a, b)
+      : null;
+    const permitted = async () => {
+      if (!await this.retained(viewer, peer)) throw messageConflict();
+      await confirm();
     };
+    const prior = messages => {
+      const sent = messages.find(item => item.messageId === messageId);
+      if (sent && (sent.from !== a || sent.text !== text)) throw messageConflict();
+      return sent;
+    };
+    let expected;
     try {
-      const result = await this.store.update(location, change, { beforeWrite: async () => {
-        if (!await this.retained(viewer, peer)) throw messageConflict();
-        await confirm();
+      const reserved = await this.store.update(location, raw => {
+        const row = pair(raw, a, b);
+        if (row?.state === 'closed') throw messageConflict();
+        const messages = row?.messages ?? [];
+        if (prior(messages)) return expected = raw;
+        if (messages.length >= 128) throw limit();
+        // Bound abandoned attempts even if a worker exits. Evicted attempts
+        // cannot publish. An acknowledged message never occupies a slot.
+        return expected = build(messages, [...(row?.pending ?? []).slice(-7), marker]);
+      }, { beforeWrite: permitted });
+      if (!expected || !isDeepStrictEqual(reserved, expected)) throw messageError();
+      if (!reserved.pending?.includes(marker)) return;
+      const saved = await this.store.update(location, raw => {
+        const row = pair(raw, a, b);
+        if (!row?.pending?.includes(marker)) throw messageConflict();
+        const messages = row.messages ?? [];
+        const pending = row.pending.filter(id => id !== marker);
+        if (prior(messages)) return expected = build(messages, pending);
+        if (messages.length >= 128) throw limit();
+        const createdAt = Math.max(now, messages.at(-1)?.createdAt ?? 0);
+        return expected = build([...messages, { messageId, from: a, text, createdAt }], pending);
+      }, { beforeWrite: async () => {
+        // Revalidate after reservation and on every conditional publish retry.
+        await permitted();
         if (!releases.length) for (const key of notify(a, b)) releases.push(beginReadInvalidation(this.store, key));
       } });
-      if (!expected || !isDeepStrictEqual(result, expected)) throw messageError();
-      // Keep readers fenced through the acknowledgement. If a recipient
-      // paused delivery while the pair write was held, withdraw only this
-      // attempt, preserving concurrent messages and previous acknowledgements.
-      if (inserted) {
-        try { await confirm(); }
-        catch (error) {
-          await this.store.update(location, raw => {
-            const row = pair(raw, a, b);
-            if (!row?.messages) return raw;
-            const messages = row.messages.filter(item => item.messageId !== messageId);
-            return messages.length ? { ...row, messages } : null;
-          });
-          throw error;
-        }
-      }
+      if (!isDeepStrictEqual(saved, expected)) throw messageError();
+    } catch (error) {
+      // Never withdraw a committed send after an ambiguous response.
+      if (expected) await this.store.update(location, raw => {
+        const row = pair(raw, a, b);
+        return row?.pending?.includes(marker)
+          ? build(row.messages ?? [], row.pending.filter(id => id !== marker)) : raw;
+      });
+      throw error;
     } finally { for (const finish of releases) finish(); }
   }
   async request(a, b, watch) {

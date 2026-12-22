@@ -247,3 +247,68 @@ test('a retained conversation cannot reveal former contact preferences or a reve
   await assert.rejects(f.call('alice', 'block', action), conflict);
   assert.equal((await f.open('alice')).canSend, false);
 });
+
+test('reservation holds no content, preserves concurrent replies and collapses a duplicate retry', async () => {
+  const f = await fixture();
+  await f.mutual();
+  const alice = await f.open('alice'), bob = await f.open('bob');
+  const update = f.store.update.bind(f.store);
+  let observed;
+  f.store.update = async (path, change, options) => {
+    const row = await update(path, change, options);
+    if (!path.includes('/personal-messages-v1/') || observed) return row;
+    observed = row;
+    assert.deepEqual(Object.keys(row).sort(), ['pair', 'pending', 'state']);
+    assert.match(row.pending[0], /^[0-9a-f]{64}$/);
+    assert.equal((await f.messages.repository.export(f.ids.alice)).personalMessages, undefined);
+    await f.send('bob', bob, 'Reply first', 'other_message');
+    await f.send('alice', alice, 'First text', 'one_message');
+    return row;
+  };
+  await f.send('alice', alice, 'First text', 'one_message');
+  assert.ok(observed);
+  assert.deepEqual((await f.open('bob')).messages.map(item => item.text), ['Reply first', 'First text']);
+  await assert.rejects(f.send('alice', alice, 'Different text', 'one_message'), conflict);
+  const [, pair] = [...f.store.values].find(([path]) => path.includes('/personal-messages-v1/'));
+  assert.equal(pair.pending, undefined);
+});
+
+test('lost publish acknowledgement leaves one committed message and a retry cannot duplicate it', async () => {
+  const f = await fixture();
+  await f.mutual();
+  const alice = await f.open('alice');
+  const update = f.store.update.bind(f.store);
+  let dropped = false;
+  f.store.update = async (path, change, options) => {
+    const row = await update(path, change, options);
+    if (!dropped && path.includes('/personal-messages-v1/') && row?.messages?.length) {
+      dropped = true;
+      throw new Error('Acknowledgement unavailable');
+    }
+    return row;
+  };
+  await assert.rejects(f.send('alice', alice));
+  assert.ok(dropped);
+  await f.send('alice', alice);
+  assert.deepEqual((await f.open('bob')).messages.map(item => item.text), ['Good game']);
+});
+
+test('erasure between reservation and final send prevents restoring the pair', async () => {
+  const f = await fixture();
+  await f.mutual();
+  const alice = await f.open('alice');
+  const update = f.store.update.bind(f.store);
+  let erased = false;
+  f.store.update = async (path, change, options) => {
+    const row = await update(path, change, options);
+    if (!erased && path.includes('/personal-messages-v1/') && row?.pending) {
+      erased = true;
+      await f.messages.repository.erase(f.ids.bob);
+    }
+    return row;
+  };
+  await assert.rejects(f.send('alice', alice), conflict);
+  assert.ok(erased);
+  const [, pair] = [...f.store.values].find(([path]) => path.includes('/personal-messages-v1/'));
+  assert.deepEqual(pair, { state: 'closed' });
+});
