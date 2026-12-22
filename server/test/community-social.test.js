@@ -1429,3 +1429,33 @@ test('local rehearsal requires fictional areas and explicit scope, retains clean
   assert.ok([...f.backing.values.keys()].every(key => key.startsWith('staging/')));
   assert.ok(!JSON.stringify([...f.backing.values]).includes(draft.text));
 });
+
+test('mounted owner responses withdraw a parent and retire the thread and mentions without authorizing other players', async t => {
+  const { app, ids, open, reply, settings, source } = await personalMentionFixture(t);
+  await settings(true, 0);
+  await app.mutate('bob', 'discuss', reply);
+  const mentions = await app.snapshot('alice', 'mentions');
+  assert.equal(mentions.mentions.length, 1);
+  const { replyId } = mentions.mentions[0];
+  await app.mutate('alice', 'discuss', { ...source, action: 'reply', text: 'Child', parentId: replyId, requestId: 'child_reply' });
+  const thread = await app.snapshot('alice', 'thread', source);
+  assert.equal(thread.replies.length, 2);
+  const list = { offset: 0 }, mine = await app.mutate('bob', 'my-responses', list);
+  const [{ token }] = mine.items;
+  const remove = { token, requestId: 'withdraw_parent' };
+  assert.equal((await app.request('bob', social + 'my-responses', { ...list, postId: source.postId })).status, 400);
+  assert.equal((await app.request('bob', social + 'withdraw-response', { ...remove, replyId })).status, 400);
+  assert.equal((await app.request('bob', social + 'withdraw-response', remove, 'POST', { 'x-account-target': ids.alice })).status, 409);
+  assert.equal((await app.request('alice', social + 'withdraw-response', remove)).status, 409);
+  const off = await open(false);
+  assert.equal((await off.request('bob', social + 'my-responses', list)).status, 404);
+  assert.equal((await off.request('bob', social + 'withdraw-response', remove)).status, 404);
+  assert.deepEqual(await app.mutate('bob', 'withdraw-response', remove), { saved: true });
+  await Promise.all([thread.retired(), mentions.retired()]);
+  const refreshed = await app.snapshot('alice', 'thread', source);
+  assert.deepEqual(refreshed.replies, []);
+  await refreshed.cancel();
+  const [child] = (await app.mutate('alice', 'my-responses', list)).items;
+  assert.equal(child.text, 'Child');
+  assert.deepEqual(await app.mutate('alice', 'withdraw-response', { token: child.token, requestId: 'withdraw_child' }), { saved: true });
+});

@@ -203,3 +203,102 @@ test('themed reactions replace a like, survive replies and respect the viewer’
   assert.equal((await f.thread('alice')).likes, 1);
   assert.equal((await f.discussion.export(f.ids.bob))[0].reaction, undefined);
 });
+
+test('owner responses withdraw after a block or root removal and keep moderation receipts private', async () => {
+  const f = await setup(), actor = f.ids.bob;
+  const { moderatePersonalReply } = await import('../src/community-personal-discussion.js');
+  await f.write('bob', 'reply', 'response_1', { text: 'Mine' });
+  await f.write('bob', 'like', 'response_2');
+  const [{ replyId, createdAt }] = (await f.thread('bob')).replies;
+  const target = { authorId: actor, postId: f.source('bob').postId, sourceBinding: { replyId } };
+  const moderate = mode => moderatePersonalReply(f.store, target, 'test_report', mode);
+  assert.equal(await moderate('hide'), 'committed');
+  await f.discovery.blocks.block(f.ids.alice, actor, 'Player');
+  await assert.rejects(f.thread('bob'), conflict);
+  const list = async () => (await f.discussion['my-responses']('bob', actor, { offset: 0 })).data;
+  const withdraw = async (token, requestId) => (await f.discussion['withdraw-response']('bob', actor, { token, requestId })).data;
+  const page = await list(), [reply, like] = page.items;
+  assert.deepEqual(page, { hasMore: false, items: [
+    { token: reply.token, kind: 'reply', text: 'Mine', createdAt }, { token: like.token, kind: 'reaction', reaction: 'like' },
+  ] });
+  for (const item of page.items) assert.match(item.token, /^[0-9a-f]{64}$/);
+  assert.deepEqual(await withdraw(reply.token, 'withdraw_1'), { saved: true });
+  assert.equal(await moderate('inspect'), 'committed');
+  await f.remove();
+  const [{ token }] = (await list()).items;
+  assert.deepEqual(await withdraw(token, 'withdraw_2'), { saved: true });
+  assert.deepEqual(await list(), { items: [], hasMore: false });
+  assert.deepEqual(await f.discussion.export(actor), []);
+  assert.equal(await moderate('inspect'), 'committed');
+});
+
+test('owner responses fence stale reactions, preserve prior tombstones and acknowledge only exact retries', async () => {
+  const f = await setup(), actor = f.ids.bob;
+  const current = async () => (await f.discussion['my-responses']('bob', actor, { offset: 0 })).data.items[0];
+  const withdraw = (token, requestId) => f.discussion['withdraw-response']('bob', actor, { token, requestId });
+  const react = requestId => f.write('bob', 'react', requestId, { reaction: 'combo' });
+  await react('reaction_a');
+  const first = await current();
+  assert.equal(first.reaction, 'combo');
+  await f.write('bob', 'unlike', 'reaction_b');
+  await react('reaction_c');
+  const second = await current();
+  assert.notEqual(first.token, second.token);
+  await assert.rejects(withdraw(first.token, 'withdraw_a'), conflict);
+  await assert.rejects(withdraw(second.token, 'reaction_c'), conflict);
+  const guards = [];
+  await f.thread('carol', (store, keys) => guards.push(watchPendingRead(store, keys)));
+  await withdraw(second.token, 'withdraw_b');
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  await assert.rejects(react('reaction_c'), conflict);
+  await react('reaction_d');
+  const before = structuredClone(f.store.values);
+  await withdraw(second.token, 'withdraw_b');
+  await assert.rejects(withdraw(second.token, 'withdraw_c'), conflict);
+  await assert.rejects(withdraw((await current()).token, 'withdraw_b'), conflict);
+  assert.deepEqual(f.store.values, before);
+  assert.equal((await f.thread('bob')).reaction, 'combo');
+});
+
+test('owner responses page newest replies before reactions without fetching any posts or other actors', async () => {
+  const f = await setup(), actor = f.ids.bob;
+  const { posts } = createCommunitySocial(f.discovery);
+  for (let i = 0; i < 5; i++) {
+    const { data: { post } } = await posts.publish('bob', actor, { createRequestId: 'response_post_' + i, text: 'Never shown' });
+    const source = { authorRef: post.authorRef, postId: post.postId };
+    for (let j = 0; j < 4; j++) {
+      const n = i * 4 + j;
+      await f.discussion.discuss('bob', actor, { ...source, requestId: 'response_reply_' + n, action: 'reply', text: 'Reply ' + n });
+    }
+    await f.discussion.discuss('bob', actor, { ...source, requestId: 'response_like_' + i, action: 'like' });
+  }
+  const paths = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { paths.push(key); return read(key); };
+  const list = async offset => (await f.discussion['my-responses']('bob', actor, { offset })).data;
+  const first = await list(0), next = await list(20);
+  assert.equal(first.hasMore, true);
+  assert.deepEqual(first.items.map(row => row.text), Array.from({ length: 20 }, (_, i) => 'Reply ' + (19 - i)));
+  assert.equal(next.hasMore, false);
+  assert.deepEqual(next.items.map(row => row.reaction), Array(5).fill('like'));
+  assert.equal(new Set([...first.items, ...next.items].map(row => row.token)).size, 25);
+  assert.equal(paths.filter(key => key.includes('/personal-discussion-v1/')).length, 2);
+  assert.ok(!paths.some(key => key.includes('/personal-posts-v1/')));
+  for (const offset of [-20, 1, '0', 520]) await assert.rejects(list(offset), { status: 400 });
+});
+
+test('owner responses reconfirm identity immediately before withdrawal', async () => {
+  const f = await setup(), actor = f.ids.bob;
+  await f.write('bob', 'reply', 'before_swap', { text: 'Still here' });
+  const [{ token }] = (await f.discussion['my-responses']('bob', actor, { offset: 0 })).data.items;
+  const read = f.store.read.bind(f.store), update = f.store.update.bind(f.store);
+  f.store.update = (key, ...args) => {
+    if (key.includes('/personal-discussion-v1/')) {
+      f.store.read = async path => path.includes('/subjects/') ? { accountId: f.ids.carol } : read(path);
+    }
+    return update(key, ...args);
+  };
+  const before = structuredClone(f.store.values);
+  await assert.rejects(f.discussion['withdraw-response']('bob', actor, { token, requestId: 'swap_attempt' }),
+    { code: 'ACCOUNT_TARGET_CHANGED' });
+  assert.deepEqual(f.store.values, before);
+});

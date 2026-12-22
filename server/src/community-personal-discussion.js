@@ -98,6 +98,27 @@ function decode(raw, actor) {
   return raw;
 }
 
+// Only the actor's record is needed, even if the original post disappeared.
+// Reply IDs are immutable. Reactions occupy a reusable slot, so bind them to
+// the latest actor write to prevent an old token removing a replacement.
+function responses(row) {
+  const replies = [], reactions = [];
+  for (const [postId, entry] of items(row?.threads)) {
+    for (const [replyId, { text, createdAt }] of items(entry.replies)) {
+      const token = digest(['my-reply-v1', row.actor, postId, replyId]);
+      replies.push({ postId, replyId, item: { token, kind: 'reply', text, createdAt } });
+    }
+    if (entry.liked) {
+      const reaction = entry.reaction ?? 'like';
+      const token = digest(['my-reaction-v1', row.actor, postId, row.last, reaction]);
+      reactions.push({ postId, item: { token, kind: 'reaction', reaction } });
+    }
+  }
+  replies.sort((a, b) => b.item.createdAt - a.item.createdAt || a.replyId.localeCompare(b.replyId));
+  reactions.sort((a, b) => a.postId.localeCompare(b.postId));
+  return replies.concat(reactions);
+}
+
 export function moderatePersonalReply(store, { authorId, postId, sourceBinding: { replyId } }, reportId, mode, confirm) {
   return moderateItem(store, { path: path(authorId), decode: raw => decode(raw, authorId), id: replyId,
     exists: row => Boolean(row.threads?.[postId]?.replies?.[replyId]),
@@ -478,6 +499,61 @@ export class CommunityPersonalDiscussion {
       const parent = entries.find(({ entry }) => entry.replies?.[row.parentId]);
       if (!parent || row.parentProof !== await this.#parentProof(scope, scope.viewer, parent.actor, row.parentId)) return id;
     }
+  }
+
+  async ['my-responses'](subject, target, body) {
+    if (!exact(body, ['offset']) || !Number.isInteger(body.offset) || body.offset < 0 || body.offset > 500 || body.offset % 20) throw invalid();
+    const { offset } = body;
+    return this.#run(subject, target, null, undefined, async ({ viewer, watch }) => {
+      watch([path(viewer)]);
+      const row = await this.#read(viewer);
+      if (row?.state === 'closed') throw conflict();
+      const all = responses(row);
+      return { items: all.slice(offset, offset + 20).map(entry => entry.item), hasMore: all.length > offset + 20 };
+    });
+  }
+
+  async ['withdraw-response'](subject, target, body) {
+    if (!exact(body, ['token', 'requestId']) || !hex(body.token)
+      || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.requestId)) throw invalid();
+    const { token, requestId } = body;
+    return this.#run(subject, target, null, undefined, async ({ viewer }) => {
+      const location = path(viewer), request = digest([viewer, requestId]);
+      const witness = digest(['withdraw-response-v1', token]);
+      let expected, keys;
+      const saved = await updateWithInvalidation(this.store, location, () => keys, raw => {
+        const row = decode(raw, viewer);
+        if (row?.state !== 'active') throw conflict();
+        if (row.requests[request]) {
+          if (row.requests[request] !== witness) throw conflict();
+          expected = row;
+          return raw;
+        }
+        const match = responses(row).find(entry => entry.item.token === token);
+        if (!match) throw conflict();
+        const { postId, replyId } = match;
+        keys = [location, threadKey(postId), ...(replyId ? [replyId] : [])];
+        const threads = { ...row.threads }, entry = { ...threads[postId] };
+        if (replyId) {
+          entry.replies = { ...entry.replies };
+          delete entry.replies[replyId];
+          if (!Object.keys(entry.replies).length) delete entry.replies;
+        } else {
+          entry.liked = false;
+          delete entry.reaction;
+        }
+        if (entry.liked || entry.replies) threads[postId] = entry;
+        else delete threads[postId];
+        // A removal consumes the request slot reserved when this item was
+        // added. Keep the original request tombstones and moderation receipts.
+        const next = { ...row, threads, requests: { ...row.requests, [request]: witness }, last: request };
+        if (!Object.keys(threads).length) delete next.threads;
+        expected = decode(next, viewer);
+        return expected;
+      }, { beforeWrite: () => this.discovery.authority.confirm(subject, viewer) });
+      if (!expected || !isDeepStrictEqual(saved, expected)) throw failure();
+      return { saved: true };
+    });
   }
 
   async discuss(subject, target, body) {

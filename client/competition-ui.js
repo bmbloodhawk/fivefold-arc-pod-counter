@@ -350,7 +350,7 @@ export function createCompetitionHub(adapter) {
   }
   function socialScreen(mode, source, previous = communityScreen, podContacts, focusReplyId) {
     if (!socialEnabled()) return;
-    const label = { contributions: 'My Pod contributions', mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
+    const label = { responses: 'My replies and reactions', contributions: 'My Pod contributions', mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -391,6 +391,10 @@ export function createCompetitionHub(adapter) {
     const socialLease = accountAccess();
     const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } };
+    if (mode === 'responses') {
+      mounted = adapter.mountMyResponses(options);
+      return;
+    }
     if (mode === 'contributions') {
       mounted = adapter.mountContributions(options);
       return;
@@ -679,6 +683,8 @@ export function createCompetitionHub(adapter) {
         : filter === 'Events' ? button('feedFilter', 'Pod meetups')
         : !olderPlayers && (filter === 'All' || filter === 'Pods' || filter === 'Discussions' || result.data.hasMore
           || new Set(rows.filter(row => row.podId).map(row => row.podId)).size > 1) ? button('feedFilter', 'Filter by Pod') : '';
+      const responses = withSocial && adapter.mountMyResponses && !authorRef
+        && (filter === 'Mine' || !rows.length && filter === 'All') ? button('myResponses', 'My replies and reactions') : '';
       const historyControls = older && podPage ? button('feedNewerPod', 'Newer Pod activity')
         : olderPlayers ? button('feedNewerPersonal', 'Show newer posts')
         + '<p>Older player posts only. Open Pods for older Pod activity.</p>' : '';
@@ -690,7 +696,7 @@ export function createCompetitionHub(adapter) {
         shell((author ? '<h3>' + escape(author) + '</h3>' : '') +
           historyControls + (cards || '<p>No posts available from this player.</p>') + more + button('postsRefresh', 'Refresh posts'));
       } else shell((withSocial ? button('feedCompose', 'Write a post') +
-        (adapter.mountRequestActivity && !podOnly ? '<div id="requestActivity"></div>' : '') : '') + (rows.length || podPage || older || filtered || podOnly ? order : '') + sourceControl + (rows.length || podPage || older || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
+        responses + (adapter.mountRequestActivity && !podOnly ? '<div id="requestActivity"></div>' : '') : '') + (rows.length || podPage || older || filtered || podOnly ? order : '') + sourceControl + (rows.length || podPage || older || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
         ${historyControls}${cards || (podPage ? '<p>No visible items on this page for this filter.</p>' : older ? '<p>No older posts available.</p>' : '<p>No recent items for this filter.</p>')}
         ${more}
         ${!podPage && result.data.hasMore ? '<p>Showing a selection. Open Pods for all groups and older activity.</p>' : ''}`
@@ -699,6 +705,8 @@ export function createCompetitionHub(adapter) {
       content.querySelector('#feedFilter')?.addEventListener('click', event => {
         if (canRedraw()) void run(() => openPodFilter(filter), event.currentTarget);
       });
+      if (responses) bind('#myResponses', () => socialScreen('responses', undefined, filter === 'Mine'
+        ? () => communityScreen(undefined, false, 'Mine', { id: 'myResponses' }) : reloadPage));
       bind('#feedJoin', () => inviteForm('pod'));
       bind('#feedCreate', () => createForm('pod'));
       const current = privateScreen('Feed');

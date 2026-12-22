@@ -130,6 +130,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
   const messages = ['pending', 'message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
+  const responses = operation === 'my-responses' || operation === 'withdraw-response';
   const contributions = service?.contributions && ['my-contributions', 'withdraw-contribution'].includes(operation);
   const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
@@ -140,7 +141,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
   const stream = isCommunitySocialStream(req.url);
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || contributions || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || contributions || responses || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -148,8 +149,8 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   try {
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
-    if (!admit({ subject, operation: operation === 'withdraw-contribution' ? 'remove'
-      : capability || stream || deckEvidence || ['my-contributions', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
+    if (!admit({ subject, operation: ['withdraw-contribution', 'withdraw-response'].includes(operation) ? 'remove'
+      : capability || stream || deckEvidence || ['my-contributions', 'my-responses', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     const target = req.headers['x-account-target'];
     if (capability) {
       const current = await service.discovery.authority.confirm(subject, target);
@@ -166,7 +167,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
       : availability ? service.availability
       : messages || operation === 'block' && Object.hasOwn(body ?? {}, 'friendId') ? service.messages
       : moderation ? service.moderation
-      : ['mentions', 'set-mentions', 'thread', 'discuss', 'block'].includes(operation) ? service.discussion
+      : responses || ['mentions', 'set-mentions', 'thread', 'discuss', 'block'].includes(operation) ? service.discussion
       : ['follow', 'following'].includes(operation) ? service.follows
       : operation === 'list' || operation === 'change' ? service.friends : service.posts;
     const recheck = stream && typeof onRecheck === 'function' && recheckedReads.has(operation);

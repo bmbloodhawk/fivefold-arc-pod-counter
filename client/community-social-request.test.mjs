@@ -636,3 +636,24 @@ test('owner pair hints require explicit opt-in and carry bounded counts only', a
     await assert.rejects(handle.deckVersions(watch, { pairHints: true }), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
   }
 });
+
+test('own replies and reactions accept only bounded owner data and exact withdrawals', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const reply = { token: ref, kind: 'reply', text: 'My reply', createdAt: 10 };
+  const reaction = { token: 'b'.repeat(64), kind: 'reaction', reaction: 'mana' };
+  const page = { items: [reply, reaction], hasMore: false };
+  replies['my-responses'] = page;
+  assert.deepEqual(await handle.myResponses({ offset: 20 }), page);
+  for (const offset of [-20, 21, 520, '20']) assert.throws(() => handle.myResponses({ offset }));
+  for (const items of [[reply, reply], [{ ...reply, postId }], [{ ...reaction, author: 'Other' }], [{ ...reaction, reaction: 'bad' }]]) {
+    replies['my-responses'] = { items, hasMore: false };
+    await assert.rejects(handle.myResponses({ offset: 0 }), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  const action = { token: ref, requestId: 'withdraw_request' };
+  assert.throws(() => handle.withdrawResponse({ ...action, author: 'Other' }));
+  await assert.rejects(handle.withdrawResponse(action), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  action.token = reaction.token;
+  replies['withdraw-response'] = { saved: true };
+  assert.deepEqual(await handle.retry(), { saved: true });
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { token: ref, requestId: action.requestId });
+});

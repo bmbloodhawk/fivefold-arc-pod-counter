@@ -238,6 +238,26 @@ export function createCommunitySocialRequest(options) {
           });
         } finally { signal.removeEventListener('abort', handle.close); }
       },
+      myResponses(body) {
+        if (!exact(body, ['offset']) || !Number.isInteger(body.offset) || body.offset < 0
+          || body.offset > 500 || body.offset % 20) throw failure('INPUT');
+        const { offset } = body;
+        return call('my-responses', { offset }, data => {
+          if (!exact(data, ['items', 'hasMore']) || typeof data.hasMore !== 'boolean' || !Array.isArray(data.items)
+            || data.items.length > 20 || offset + data.items.length > 512 || data.hasMore && data.items.length !== 20
+            || !data.items.every(item => reference(item?.token) && (item.kind === 'reply'
+              ? exact(item, ['token', 'kind', 'text', 'createdAt']) && text(item.text)
+                && Number.isSafeInteger(item.createdAt) && item.createdAt >= 0 && item.createdAt <= 8640000000000000
+              : item.kind === 'reaction' && exact(item, ['token', 'kind', 'reaction']) && reactionType(item.reaction)))
+            || new Set(data.items.map(item => item.token)).size !== data.items.length) throw failure('UNAVAILABLE');
+        });
+      },
+      withdrawResponse(body) {
+        if (!exact(body, ['token', 'requestId']) || !reference(body.token) || !requestId(body.requestId)) throw failure('INPUT');
+        return call('withdraw-response', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
       contributions(body) {
         if (!exact(body, ['cursor']) || !ownedCursor(body.cursor)) throw failure('INPUT');
         const { cursor } = body;
