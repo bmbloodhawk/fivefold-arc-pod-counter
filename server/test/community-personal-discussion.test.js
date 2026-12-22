@@ -23,7 +23,9 @@ async function setup(audience = 'public') {
     ...source(name), action, requestId, ...payload,
   })).data;
   const remove = () => posts.remove('alice', ids.alice, { postId: post.postId });
-  return { ids, source, store, discovery, discussion, thread, write, remove };
+  const block = async (name, extra) =>
+    (await discussion.block(name, ids[name], { ...source(name), ...extra })).data;
+  return { ids, source, store, discovery, discussion, thread, write, remove, block };
 }
 const conflict = { code: 'COMMUNITY_SOCIAL_CONFLICT' };
 
@@ -113,4 +115,61 @@ test('source retirement before publication or during final authority confirmatio
       await assert.rejects(f.thread('bob'), conflict);
     }
   }
+});
+
+test('blocking a visible reply resolves only its author, retires the viewer thread, rejects self and stale references', async () => {
+  const f = await setup();
+  await f.write('bob', 'reply', 'reply_01', { text: 'Open' });
+  const guards = [];
+  const [{ replyId }] = (await f.thread('carol', (store, keys) => guards.push(watchPendingRead(store, keys)))).replies;
+  await assert.rejects(f.block('bob', { replyId }), conflict);
+  await assert.rejects(f.block('alice'), conflict);
+  await assert.rejects(f.block('carol', { authorRef: f.source('bob').authorRef, replyId }), conflict);
+  await assert.rejects(f.block('carol', { actor: f.ids.bob }), { status: 400 });
+  await assert.rejects(f.block('carol', { replyId: '0'.repeat(64) }), conflict);
+  assert.deepEqual(await f.block('carol', { replyId }), { blocked: true });
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  assert.equal(await f.discovery.blocks.blocks(f.ids.carol, f.ids.bob), true);
+  assert.equal(await f.discovery.blocks.blocks(f.ids.carol, f.ids.alice), false);
+  await assert.rejects(f.block('carol', { replyId }), conflict);
+  assert.deepEqual((await f.thread('carol')).replies, []);
+  assert.deepEqual(await f.block('carol'), { blocked: true });
+  await assert.rejects(f.thread('carol'), conflict);
+});
+
+test('friends-only threads require a current friendship to block and allow the owner to block a reply', async () => {
+  const f = await setup('friends'), { alice, bob } = f.ids;
+  await assert.rejects(f.block('bob'), conflict);
+  await f.discussion.pairs.register(alice, bob);
+  await f.discussion.pairs.save(alice, bob, null, { state: 'friends', from: alice, to: bob, profiles: [1, 1],
+    versions: [0, 0], revision: 2, last: 'a'.repeat(64), offers: ['b'.repeat(64)] });
+  await f.write('bob', 'reply', 'reply_01', { text: 'Friends only' });
+  const [{ replyId }] = (await f.thread('alice')).replies;
+  await assert.rejects(f.block('carol', { replyId }), conflict);
+  assert.deepEqual(await f.block('alice', { replyId }), { blocked: true });
+  await assert.rejects(f.thread('bob'), conflict);
+  assert.deepEqual((await f.thread('alice')).replies, []);
+});
+
+test('reply withdrawal during account confirmation and intervening unblock both prevent a stale block', async () => {
+  const f = await setup();
+  await f.write('bob', 'reply', 'reply_01', { text: 'Withdrawn' });
+  const [{ replyId }] = (await f.thread('carol')).replies;
+  const { authority, blocks } = f.discovery;
+  const run = authority.run.bind(authority);
+  authority.run = async (...args) => {
+    const result = await run(...args);
+    authority.run = run;
+    await f.write('bob', 'remove', 'remove_1', { replyId });
+    return result;
+  };
+  await assert.rejects(f.block('carol', { replyId }), conflict);
+  const block = blocks.block.bind(blocks);
+  blocks.block = async (...args) => {
+    await block(f.ids.carol, f.ids.alice, 'Player');
+    await blocks.unblock(f.ids.carol, (await blocks.list(f.ids.carol))[0].id);
+    return block(...args);
+  };
+  await assert.rejects(f.block('carol'), { status: 409 });
+  assert.deepEqual(await blocks.list(f.ids.carol), []);
 });

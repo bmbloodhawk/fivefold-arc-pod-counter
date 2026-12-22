@@ -49,7 +49,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
   const stream = operation === 'review' || operation === 'thread' || operation === 'following' || operation === 'read' || operation === 'list';
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || moderation || stream || ['follow', 'change', 'publish', 'remove', 'save', 'discuss'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || moderation || stream || ['follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -60,7 +60,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     if (!admit({ subject, operation: capability || stream || ['reviewer', 'queue'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const handler = moderation ? service.moderation
-      : ['thread', 'discuss'].includes(operation) ? service.discussion
+      : ['thread', 'discuss', 'block'].includes(operation) ? service.discussion
       : ['follow', 'following'].includes(operation) ? service.follows
       : operation === 'list' || operation === 'change' ? service.friends : service.posts;
     const result = await handler[operation](subject, req.headers['x-account-target'], await readBody(4096), watchAccess);

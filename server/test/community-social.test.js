@@ -407,3 +407,26 @@ test('personal moderation restricts review to a granted third person and hides o
   });
   assert.ok(captureAccountExportManifest(receipt, f.ids.alice).export.preferences.personalPosts.some(row => row.text === 'Reported content'));
 });
+
+test('a discussion block closes private views on both sides and removes Nearby eligibility without exposing account IDs', async t => {
+  const f = await fixture(t), app = await f.open();
+  await app.connect();
+  const { post } = await app.mutate('alice', 'publish', draft);
+  const alice = await app.snapshot('alice', 'list');
+  const bob = await app.snapshot('bob', 'read');
+  const [{ authorRef, postId }] = bob.posts;
+  const thread = await app.snapshot('bob', 'thread', { authorRef, postId });
+  assert.equal(postId, post.postId);
+  assert.deepEqual(await app.mutate('bob', 'block', { authorRef, postId }), { blocked: true });
+  await Promise.all([alice.retired(), bob.retired(), thread.retired()]);
+  for (const name of ['alice', 'bob']) {
+    const list = await app.snapshot(name, 'list');
+    assert.deepEqual(list.friendships, []);
+    await list.cancel();
+    const results = await app.json(name, nearby + 'browse', { areaId, preferences }, 'POST', { 'x-nearby-matching': '1' });
+    assert.deepEqual(results.data.players, []);
+  }
+  const after = await app.snapshot('bob', 'read');
+  assert.deepEqual(after.posts, []);
+  await after.cancel();
+});

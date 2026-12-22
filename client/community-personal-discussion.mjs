@@ -3,7 +3,7 @@ const audiences = { public: 'Public', friends: 'Friends', 'only-me': 'Only me' }
 export function mountPersonalDiscussion({ root, handle, source, openReport, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument;
   const target = { postId: source.postId, authorRef: source.authorRef };
-  let closed = false, writing = false, report, watch, pending, draft = '', parentId;
+  let closed = false, writing = false, confirmingBlock = false, report, watch, pending, draft = '', parentId;
   const current = () => !closed && isCurrent() && handle.isCurrent();
   function node(tag, text, className) {
     const el = doc.createElement(tag);
@@ -20,7 +20,9 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
     const el = node('button', label, style);
     el.type = 'button';
     el.addEventListener('click', () => {
-      if (!el.disabled && root.contains(el) && current() && !writing) action();
+      if (el.disabled || !root.contains(el) || writing) return;
+      if (!current()) return unavailable();
+      action();
     });
     return el;
   }
@@ -35,6 +37,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
     previous?.abort();
     report?.close();
     report = undefined;
+    confirmingBlock = false;
     body.replaceChildren();
   }
   function resetDraft() { draft = ''; parentId = undefined; }
@@ -65,6 +68,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
   function back() {
     if (!current()) unavailable();
     else if (report) report.back();
+    else if (confirmingBlock) void load();
     else if (canClose()) onBack?.();
     return true;
   }
@@ -100,6 +104,25 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
       if (!current()) return unavailable();
       refresh(error.message || 'The discussion could not be opened.');
     }
+  }
+  async function block(replyId) {
+    if (!current() || !confirmingBlock || !watch || writing || pending) return;
+    writing = true;
+    clear();
+    resetDraft();
+    status.textContent = 'Blocking player…';
+    try {
+      await handle.block({ ...target, ...(replyId ? { replyId } : {}) });
+      if (!current()) return unavailable();
+      status.textContent = 'Player blocked.';
+    } catch (error) {
+      if (!current()) return unavailable();
+      status.textContent = error.code === 'COMMUNITY_SOCIAL_BLOCK_FULL' ? error.message
+        : 'Could not confirm the block. Check My profile → Settings → Blocked players and game hosts.';
+    } finally { writing = false; }
+    body.append(button('Back to feed', back));
+    status.tabIndex = -1;
+    status.focus();
   }
   async function write(change) {
     if (!current() || writing || (pending && change)) return;
@@ -141,8 +164,24 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
         node('p', row.text, 'pod-group-text'));
       return card;
     }
-    function reportAction(bar, reply) {
-      if (!openReport || post.audience !== 'public' || (reply ?? post).mine) return;
+    function safetyActions(bar, reply) {
+      const author = reply ?? post;
+      if (author.mine || !['public', 'friends'].includes(post.audience)) return;
+      const trigger = button('Block player', () => {
+        if (report || !watch || pending) return;
+        confirmingBlock = true;
+        status.textContent = '';
+        const cancel = button('Cancel', back);
+        body.replaceChildren(node('h4', 'Block ' + author.author + '?'),
+          node('p', 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.'),
+          node('p', 'You can still share a Pod or play at the same table.'));
+        if (draft.trim()) body.append(node('p', 'Blocking will discard your unsent reply.'));
+        body.append(actions(cancel, button('Confirm block', () => block(reply?.replyId))));
+        cancel.focus();
+      }, 'text-action');
+      trigger.setAttribute('aria-label', 'Block ' + author.author);
+      bar.append(trigger);
+      if (!openReport || post.audience !== 'public') return;
       bar.append(button(reply ? 'Report reply' : 'Report post', () => {
         if (!canClose() || report || !watch) return;
         const session = watch;
@@ -157,7 +196,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
     const like = button(liked ? 'Unlike' : 'Like', () => write({ action: liked ? 'unlike' : 'like' }));
     like.setAttribute('aria-pressed', String(liked));
     const reactions = actions(like, node('span', likes + (likes === 1 ? ' like' : ' likes')));
-    reportAction(reactions);
+    safetyActions(reactions);
     original.append(reactions);
     body.append(original);
     const editor = node('div'), field = node('textarea');
@@ -222,7 +261,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
           }
           field.focus();
         }));
-        reportAction(bar, reply);
+        safetyActions(bar, reply);
         if (reply.mine) bar.append(button('Delete reply', () => {
           const cancel = button('Cancel', controls);
           bar.replaceChildren(node('p', parent ? 'Delete your reply?' : 'Delete your reply? Replies beneath it will also be hidden.'),

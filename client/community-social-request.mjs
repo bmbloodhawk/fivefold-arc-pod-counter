@@ -93,6 +93,7 @@ export function createCommunitySocialRequest(options) {
     otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
+    let uncertainBlock = false;
     function snapshot(operation, watch, field, key, limit, valid) {
       if (!watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
       return call(operation, {}, data => {
@@ -111,6 +112,22 @@ export function createCommunitySocialRequest(options) {
         return call('thread', body, data => {
           if (!thread(data, id, authorRef)) throw failure('UNAVAILABLE');
         }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
+      block(body) {
+        const reply = Object.hasOwn(body ?? {}, 'replyId');
+        if (!exact(body, ['postId', 'authorRef', ...(reply ? ['replyId'] : [])])
+          || !personalSource(body) || reply && !reference(body.replyId)) throw failure('INPUT');
+        return call('block', body, data => {
+          if (!exact(data, ['blocked']) || data.blocked !== true) throw failure('UNAVAILABLE');
+        }, true).catch(error => {
+          // Replaying an unacknowledged block could undo a later unblock.
+          if (error.code === 'COMMUNITY_SOCIAL_UNKNOWN') uncertainBlock = true;
+          throw error;
+        });
+      },
+      retry() {
+        if (uncertainBlock && handle.isCurrent()) throw failure('CONFLICT');
+        return handle.retry();
       },
       discuss(body) {
         if (!discussionChange(body)) throw failure('INPUT');

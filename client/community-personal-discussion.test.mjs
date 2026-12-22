@@ -161,3 +161,75 @@ test('a report stays bound to another player’s public item and closes on sourc
   assert.doesNotMatch(root.text(), /Friday games|Bring decks/);
   view.close();
 });
+
+for (const audience of ['friends', 'public']) test(audience + ' discussion confirms a block of one post or reply author and retires its watch', async () => {
+  for (const row of [post, parent]) {
+    const { view, root, handle, state } = fixture(() => {});
+    state.snapshot.post = { ...post, audience };
+    handle.block = async body => {
+      assert.equal(state.watches.at(-1).signal.aborted, true);
+      state.writes.push(body);
+    };
+    await view.ready;
+    const controls = root.tree().filter(el => el.textContent === 'Block player');
+    assert.equal(controls.length, 2);
+    assert.equal(!!root.button('Report post'), audience === 'public');
+    controls.find(el => el['aria-label'] === 'Block ' + row.author).fire();
+    assert.match(root.text(), /shared Pods.*same table/);
+    assert.ok(root.text().includes('Block ' + row.author + '?'));
+    assert.deepEqual(state.writes, []);
+    const confirm = root.button('Confirm block');
+    confirm.fire(); confirm.fire();
+    await settle();
+    assert.deepEqual(state.writes, [{ ...source, ...(row === parent ? { replyId: row.replyId } : {}) }]);
+    assert.match(root.text(), /Player blocked/);
+    assert.doesNotMatch(root.text(), /Friday games|Bring decks|abc12345|deadbeef/);
+    assert.equal(state.watches.length, 1);
+    root.button('Back to feed').fire();
+    assert.equal(state.back, 1);
+    view.close();
+  }
+});
+
+test('cancel preserves a draft, while retirement or an account change removes a block confirmation', async () => {
+  const { view, root, state, type } = fixture();
+  await view.ready;
+  type('Keep draft');
+  root.button('Block player').fire();
+  assert.match(root.text(), /discard your unsent reply/);
+  const canceled = root.button('Confirm block');
+  root.button('Cancel').fire();
+  await settle();
+  canceled.fire();
+  assert.equal(root.get('textarea').value, 'Keep draft');
+  root.button('Block player').fire();
+  const stale = root.button('Confirm block');
+  state.watches.at(-1).retire();
+  stale.fire();
+  assert.doesNotMatch(root.text(), /abc12345|deadbeef|Confirm block/);
+  root.button('Refresh discussion').fire();
+  await settle();
+  root.button('Block player').fire();
+  state.current = false;
+  root.button('Confirm block').fire();
+  assert.equal(state.unavailable, 1);
+  assert.equal(root.text(), '');
+  assert.deepEqual(state.writes, []);
+});
+
+test('lost block receipt never restores private text or offers a duplicate block, even in a nested reply', async () => {
+  const { view, root, state, handle } = fixture();
+  state.snapshot.post = { ...post, mine: true, author: 'You' };
+  state.snapshot.replies = [{ ...parent, mine: true, author: 'You' }, { ...child, mine: false, author: 'Player 12345678' }];
+  handle.block = async body => { state.writes.push(body); state.pending = true; throw new Error('private error'); };
+  await view.ready;
+  assert.equal(root.tree().filter(el => el.textContent === 'Block player').length, 1);
+  root.button('Block player').fire(); root.button('Confirm block').fire();
+  await settle();
+  assert.deepEqual(state.writes, [{ ...source, replyId: child.replyId }]);
+  assert.equal(view.canClose(), true);
+  assert.match(root.text(), /Blocked players and game hosts/);
+  assert.doesNotMatch(root.text(), /Retry|private error|Friday games|12345678/);
+  assert.equal(state.retries, 0);
+  view.close();
+});

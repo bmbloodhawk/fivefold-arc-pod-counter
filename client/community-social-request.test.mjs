@@ -220,3 +220,33 @@ test('post topics require a matching receipt and cannot contain private referenc
   assert.throws(() => handle.publish({ ...draft, topic: 'other' }));
   await assert.rejects(handle.publish({ ...draft, topic: 'advice' }));
 });
+
+test('discussion blocks carry only a canonical post and optional reply reference and require a private receipt', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const target = { postId, authorRef: ref }, replyId = 'b'.repeat(64);
+  replies.block = { blocked: true };
+  for (const body of [target, { ...target, replyId }]) {
+    assert.deepEqual(await handle.block(body), replies.block);
+    assert.equal(calls.at(-1).url, '/api/community/social/block');
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), body);
+  }
+  for (const invalid of [{ replyId: null }, { replyId: 'bad' }, { authorRef: 'bad' }, { postId: 'invalid' },
+    { accountId: 'private' }, { text: 'private' }, { reason: 'spam' }]) {
+    assert.throws(() => handle.block({ ...target, ...invalid }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.equal(calls.length, 2);
+  replies.block = { blocked: true, author: 'private' };
+  await assert.rejects(handle.block(target), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  assert.throws(() => handle.retry(), { code: 'COMMUNITY_SOCIAL_CONFLICT' });
+  assert.equal(calls.length, 3);
+});
+
+test('lost block acknowledgement cannot be replayed after unblock or a session change', async t => {
+  const { handle, calls, lease } = fixture(t);
+  const target = { postId, authorRef: ref };
+  await assert.rejects(handle.block(target), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  assert.throws(() => handle.retry(), { code: 'COMMUNITY_SOCIAL_CONFLICT' });
+  lease.viewGeneration++;
+  await assert.rejects(handle.block(target), { code: 'COMMUNITY_SOCIAL_STALE' });
+  assert.equal(calls.length, 1);
+});

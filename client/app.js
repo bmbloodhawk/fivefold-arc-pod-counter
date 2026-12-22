@@ -1,5 +1,5 @@
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
-import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=2';
+import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=3';
 import { clearDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckTable } from './deck-table-view.mjs?v=1';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
@@ -24,7 +24,7 @@ import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30'
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=18';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=5';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=6';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=4';
 import { mountNearbyView } from './nearby-view.mjs?v=34';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';

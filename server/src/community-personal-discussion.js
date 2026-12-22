@@ -192,12 +192,18 @@ export class CommunityPersonalDiscussion {
     try { source = await this.#source(scope); }
     catch (error) { if (error?.code === 'COMMUNITY_SOCIAL_CONFLICT') return null; throw error; }
     if (source.post.audience !== 'public') return null;
+    return this.#visibleItem(scope, source, replyId, selected);
+  }
+
+  async #visibleItem(scope, source, replyId, selected) {
+    const { owner, postId, watch } = scope;
     const item = ({ text, createdAt }) => ({ text, createdAt });
     if (!replyId) return { actor: owner, item: item(source.post) };
     watch([replyId, threadKey(postId)]);
     const entries = await this.#entries(scope, source, selected);
-    const author = entries.find(({ entry }) => entry.replies[replyId]);
-    if (!author) return null;
+    const authors = entries.filter(({ entry }) => entry.replies[replyId]);
+    if (authors.length !== 1) return null;
+    const [author] = authors;
     const reply = author.entry.replies[replyId];
     if (!reply.parentId) return { actor: author.actor, item: item(reply) };
     watch([reply.parentId]);
@@ -205,6 +211,25 @@ export class CommunityPersonalDiscussion {
     if (!parent || parent.entry.replies[reply.parentId].parentId
       || reply.parentProof !== await this.#parentProof(scope, author.actor, parent.actor, reply.parentId)) return null;
     return { actor: author.actor, parent: parent.actor, item: item(reply) };
+  }
+
+  async block(subject, target, body) {
+    const reply = Object.hasOwn(body ?? {}, 'replyId');
+    if (!exact(body, ['postId', 'authorRef', ...(reply ? ['replyId'] : [])])
+      || !hex(body.authorRef) || !validId(body.postId) || reply && !hex(body.replyId)) throw invalid();
+    const input = structuredClone(body);
+    const { blocks, authority } = this.discovery;
+    // Resolve and release the read guards immediately before blocking:
+    // the block itself invalidates the same pair's visible thread.
+    const { accountId, data } = await this.#run(subject, target, input, undefined, async (scope, source) => {
+      const { blockVersion = 0 } = await blocks.publicVersion(scope.viewer);
+      const item = await this.#visibleItem(scope, source, input.replyId);
+      if (!item || item.actor === scope.viewer) throw conflict();
+      return { actor: item.actor, blockVersion };
+    });
+    await blocks.block(accountId, data.actor, author(accountId, data.actor), data.blockVersion);
+    await authority.confirm(subject, accountId);
+    return { accountId, data: { blocked: true } };
   }
 
   async thread(subject, target, body, watchAccess) {
