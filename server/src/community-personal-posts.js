@@ -44,7 +44,8 @@ function decode(raw, account) {
     if (!validId(id)) throw failure();
     if (post === false) continue; // A deleted retry token retains no text or audience.
     if (!exact(post, ['text', 'audience', 'createdAt', ...topicFields(post)]) || !validTopic(post) || !validText(post.text) || !audiences.has(post.audience)
-      || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000 || hidden(raw, id) && post.audience !== 'public' || !hidden(raw, id) && ++count > maxLive) throw failure();
+      || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000
+      || hidden(raw, id) && post.audience !== 'public' || !hidden(raw, id) && ++count > maxLive) throw failure();
   }
   return raw;
 }

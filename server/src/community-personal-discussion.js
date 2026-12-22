@@ -194,7 +194,7 @@ export class CommunityPersonalDiscussion {
     if (source.post.audience !== 'public') return null;
     const item = ({ text, createdAt }) => ({ text, createdAt });
     if (!replyId) return { actor: owner, item: item(source.post) };
-    watch([replyId]);
+    watch([replyId, threadKey(postId)]);
     const entries = await this.#entries(scope, source, selected);
     const author = entries.find(({ entry }) => entry.replies[replyId]);
     if (!author) return null;

@@ -137,7 +137,7 @@ test('lost hide acknowledgement settles without re-exposing the source and canno
   }
 });
 
-test('block after an interrupted hide allows decline only and fences a delayed source write', async () => {
+test('reporter erasure fences a delayed hide after a block', async () => {
   const f = await setup();
   await f.report('bob');
   const [{ reportId }] = await f.queue();
@@ -206,4 +206,49 @@ test('reviewer grant rotation or block during final authority confirmation disca
     };
     await assert.rejects(f.review(reportId), event === 'block' ? conflict : denied);
   }
+});
+
+test('reported nested reply is unavailable when the parent is removed, including an already open review', async () => {
+  const f = await setup();
+  await f.reply('dana', 'Parent');
+  const [{ replyId: parentId }] = (await f.thread('bob')).replies;
+  await f.reply('bob', 'Reported child', parentId);
+  const { replyId } = (await f.thread('alice')).replies[1];
+  await f.report('alice', replyId);
+  const [{ reportId }] = await f.queue();
+  const guards = [];
+  const view = await f.review(reportId, (store, keys) => guards.push(watchPendingRead(store, keys)));
+  assert.equal(view.item.text, 'Reported child');
+  await f.discussion.discuss('dana', f.ids.dana, { ...f.root('dana'), action: 'remove', requestId: 'remove_parent', replyId: parentId });
+  assert.ok(guards.map(finish => finish()).some(Boolean));
+  const stale = await f.review(reportId);
+  assert.ok(!stale.item && !stale.canHide && stale.canDecline);
+  await assert.rejects(f.decide(reportId), conflict);
+  await f.decide(reportId, 'decline');
+});
+
+test('Public moderation archival pages and cleanup survive beyond 24 settled reports without exposing text', async () => {
+  const f = await setup();
+  for (let n = 0; n < 49; n++) {
+    const { data: { post } } = await f.posts.publish('alice', f.ids.alice, { ...f.draft, createRequestId: 'archive_post_' + n });
+    await f.call('bob', 'report', { ...f.root('bob'), postId: post.postId, requestId: 'archive_report_' + n, reason: 'other' });
+    let row;
+    for (let offset = 0; !row && offset < 24; offset += 6) {
+      [row] = (await f.call('carol', 'queue', { offset })).items;
+    }
+    await f.decide(row.reportId, 'decline', 'decline_' + n);
+    await f.posts.remove('alice', f.ids.alice, { postId: post.postId });
+  }
+  const data = socialAccountData(f.store), pages = {};
+  const first = await data.export(f.ids.bob, pages);
+  const last = await data.reports.exportPage(f.ids.bob, pages.personalReports);
+  const rows = [...first.personalReports, ...last.rows];
+  assert.equal(new Set(rows.map(row => row.reportId)).size, 49);
+  assert.equal(last.nextCursor, null);
+  assert.ok(rows.every(row => row.state === 'declined' && !Object.hasOwn(row, 'text')));
+  await assert.rejects(data.reports.erase(f.ids.bob), { code: 'COMMUNITY_SOCIAL_CLEANUP_PENDING' });
+  assert.equal(await data.reports.pending(f.ids.bob), true);
+  await data.reports.erase(f.ids.bob);
+  assert.equal(await data.reports.pending(f.ids.bob), false);
+  assert.deepEqual(await data.reports.export(f.ids.bob), []);
 });
