@@ -1,3 +1,4 @@
+import { meetupTimes } from './meetup-clock.mjs';
 import { validNearbyAreaId } from './nearby-areas.mjs';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import assert from 'node:assert/strict';
@@ -148,7 +149,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    validNearbyAreaId, readPrivateSnapshot, validateCommunityPodPage, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
+    meetupTimes, validNearbyAreaId, readPrivateSnapshot, validateCommunityPodPage, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
@@ -2066,6 +2067,45 @@ test('Community Pod picker keeps the prior star on a storage failure and ignores
   assert.equal(f.content.innerHTML, '');
 });
 
+test('short Community filters survive a post change and backing out of a share', async () => {
+  const targetAccountId = 'acct_alice', reads = [];
+  let card, composer;
+  const posts = [{ topic: 'game', createdAt: 20 }, { topic: 'event', createdAt: 15 }];
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    renderPersonalPost(options) {
+      card = options;
+      card.root.textContent = card.entry.topic;
+      return card.root;
+    },
+    mountCommunitySocial(options) { composer = options; return { close() {} }; },
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { posts, hasMore: false }; },
+      async readPage({ filter }) {
+        reads.push(filter);
+        return { posts: [posts[1]], hasMore: false };
+      } }),
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      return ok({ targetAccountId, data: { entries: [] } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  f.content.querySelector('#filterEvents').click(); await f.settle();
+  assert.equal(card.entry.topic, 'event');
+  card.onChange('save'); await f.settle();
+  assert.deepEqual(reads, ['Events']);
+  assert.equal(f.content.querySelector('#personal1'), null);
+  card.onShare({ postId: 'a'.repeat(64) }); await f.settle();
+  assert.equal(composer.mode, 'compose');
+  composer.onBack(); await f.settle();
+  assert.deepEqual(reads, ['Events', 'Events']);
+  assert.equal(f.content.querySelector('#personal0').textContent, 'event');
+  assert.equal(f.content.querySelector('#personal1'), null);
+});
+
 test('Community Events opens filtered Pod meetups across empty windows and returns to Events without unrelated rows', async () => {
   const targetAccountId = 'acct_alice', podId = 'pod_conversation', calls = [];
   const cursor = 'cp1.' + 'a'.repeat(731);
@@ -2111,6 +2151,7 @@ test('Community Events opens filtered Pod meetups across empty windows and retur
   preview = true;
   await back();
   assert.equal(find('personal0').textContent, 'event');
+  assert.match(f.content.innerHTML, /Meetup .*1970-01-01 00:00:01 UTC/);
   assert.match(f.content.innerHTML, /Cancelled · Friday meetup/);
   assert.doesNotMatch(f.content.innerHTML, /Unrelated message/);
   await click('feedFilter');

@@ -781,8 +781,8 @@ export function createCompetitionHub(adapter) {
       visible.forEach(({podId, entry, personal}, i) => {
         if (personal) {
           const root = content.querySelector('#personal' + i);
-          const returnFeed = filtered || older ? reloadPage : filter === 'Saved'
-            ? () => communityScreen(undefined, false, 'Saved') : communityScreen;
+          const returnFeed = filtered || older ? reloadPage
+            : personalFilters.includes(filter) ? returnToFilter(filter) : communityScreen;
           const openThread = ({ postId, authorRef }) => {
             if (!content.contains(root) || !canRedraw()) return;
             void run(() => socialScreen('thread', { postId, authorRef }, returnFeed));
@@ -797,7 +797,7 @@ export function createCompetitionHub(adapter) {
             }),
             onShare: ({ postId }) => {
               if (!content.contains(root) || !canRedraw()) return;
-              void run(() => socialScreen('compose', { postId }));
+              void run(() => socialScreen('compose', { postId }, returnFeed));
             },
             onOpenOriginal: adapter.mountPersonalDiscussion && openThread,
             isCurrent: () => current() && content.contains(root) && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease),
