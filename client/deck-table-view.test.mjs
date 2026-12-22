@@ -194,3 +194,47 @@ test('private table distinguishes None from unspecified disruption types after e
   assert.match(view.text(), /Seat 2 has no disruption details/);
   view.tool.close();
 });
+
+test('a missing combo plan cannot make a backup look like a fix for an avoided infinite', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(8);
+  view.select('Infinite combos', 'supported');
+  view.click('Add a backup');
+  view.deck(8, 1);
+  view.click('Next seat');
+  view.deck(8);
+  view.select('Infinite combos', 'avoid-all', 1);
+  view.click('Compare all seats');
+  assert.match(view.text(), /Outside preferences/);
+  assert.doesNotMatch(view.text(), /Optional swaps/);
+  view.click('Review seats');
+  view.click('Seat 1');
+  view.select('Infinite combos', 'none', 1);
+  view.click('Done');
+  view.click('Compare all seats');
+  assert.match(view.text(), /Seat 1 could try the backup/);
+});
+
+test('returning to turn four preserves the original comparison and Enjoy explains the preference', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(8);
+  view.select('Chaos', 'enjoy');
+  view.click('Next seat');
+  view.deck(8);
+  const box = view.get('span', 'Chaos').parent.children[0];
+  box.checked = true; box.change();
+  view.click('Compare all seats');
+  const original = view.text();
+  assert.match(original, /Seat 2 uses chaos. The other player enjoys this/);
+  view.click('Review seats');
+  view.click('Seat 1');
+  view.select('Earliest acceptable threat', 5);
+  view.select('Earliest acceptable threat', 4);
+  view.click('Done');
+  view.click('Compare all seats');
+  assert.equal(view.text(), original);
+});

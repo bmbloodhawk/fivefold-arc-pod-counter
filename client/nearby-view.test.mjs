@@ -1138,6 +1138,53 @@ test('multi-deck cards compare both rosters, skip excluded pairs and keep mutual
   view.close();
 });
 
+test('Nearby names unrated decks without claiming a best fit when one or both players share a roster', async t => {
+  const unknown = { bracket: 0, pace: 0, consistency: 'unknown' };
+  const roster = commander => ({ ...unknown, roster: [{ commander, ...unknown, earliest: 0, combo: 'unknown', disruption: [] }] });
+  for (const [mine, theirs, expected] of [
+    [undefined, roster('Tatyova'), 'Their deck · Tatyova'],
+    [roster('Zada'), unknown, 'Your deck · Zada'],
+    [roster('Zada'), roster('Tatyova'), 'Available pairing · Zada vs Tatyova'],
+  ]) {
+    const root = createRoot();
+    const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], ...(mine ? { discoverable: true, matching: mine } : {}) };
+    const player = { matching: theirs, reasons: [], introduction: '', displayName: 'Pilot', listingId: 'nl_a' };
+    const view = mountNearbyView({ root, handle: {
+      opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+      async browse() { return { players: [player] }; },
+    } });
+    t.after(view.close);
+    await view.ready;
+    const card = root.querySelector('article');
+    assert.ok(!card.hidden);
+    assert.equal(card.querySelector('strong').textContent, 'Unrated');
+    const details = card.querySelectorAll('p').map(p => p.textContent);
+    assert.ok(details.includes(expected));
+    assert.doesNotMatch(details.join(' '), /best fit/i);
+  }
+});
+
+test('Nearby keeps compact unrated cards unrated when a pasted list raises a bracket warning', async t => {
+  const root = createRoot(), matching = { bracket: 0, pace: 0, consistency: 'unknown' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], discoverable: true, matching };
+  const player = { matching: { ...matching, bracket: 2 }, reasons: [], introduction: '', displayName: 'Pilot', listingId: 'nl_a' };
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players: [player] }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const card = root.querySelector('article');
+  assert.equal(card.querySelector('strong').textContent, 'Unrated');
+  await import('./deck-match-index.mjs?v=1');
+  root.querySelector('textarea').value = 'Demonic Tutor';
+  root.querySelectorAll('button').find(el => el.textContent === 'Check cards').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(card.querySelectorAll('p').some(p => !p.hidden && p.textContent.includes('Your private list suggests bracket 3')));
+  assert.equal(card.querySelector('strong').textContent, 'Unrated');
+  assert.doesNotMatch(card.querySelectorAll('p').map(p => p.textContent).join(' '), /best fit|Available pairing|Your deck ·|Their deck ·/);
+});
+
 test('closer pairings rank ahead of the same fit label, with server order retained for ties', async () => {
   const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
   const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };

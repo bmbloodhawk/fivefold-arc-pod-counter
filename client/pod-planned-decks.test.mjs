@@ -100,7 +100,7 @@ async function screen(t, response = snapshot, options = {}) {
 test('the full meetup counts every pair, including unknowns, and only suggests a private alternative to its owner', async t => {
   const { root, state } = await screen(t, { ...snapshot, own: { ...deck, bracket: 5 } }, { deckChoices: alternatives });
   assert.match(root.text(), /Likely power gap/);
-  assert.match(root.text(), /Unknown plans · 1/);
+  assert.match(root.text(), /Plans not shared · 1/);
   assert.match(root.text(), /3 pairings need missing plans/);
   assert.match(root.text(), /Deck comparisons · 3/);
   assert.match(root.text(), /Consider Private option/);
@@ -143,7 +143,7 @@ test('private opponent preferences flag known decks without a viewer plan, never
   root.set('Resource denial', 'avoid');
   assert.match(root.text(), /Outside your preferences · Deck 2 · Tatyova/);
   assert.match(root.text(), /Deck comparisons · 1/);
-  assert.match(root.text(), /Unknown plans · 2/);
+  assert.match(root.text(), /Plans not shared · 2/);
   assert.equal(field, root.field('Earlier threats'));
   assert.equal(state.streams.length, 1);
   assert.deepEqual(state.receipts, []);
@@ -154,6 +154,37 @@ test('private opponent preferences flag known decks without a viewer plan, never
   const fresh = await screen(t, { ...snapshot, others });
   assert.equal(fresh.root.field('Resource denial').value, 'tolerate');
   assert.equal(fresh.root.field('Earlier threats').value, 'warn');
+});
+
+test('missing opponent details prompt a question before sharing a plan, without implying a conflict', async t => {
+  const others = [deck, { ...second, disruptionLevel: 'light', disruption: ['control'] }];
+  const { root, state } = await screen(t, { ...snapshot, others });
+  const field = root.field('Stax');
+  assert.doesNotMatch(root.text(), /Ask about missing details/);
+  root.set('Stax', 'avoid');
+  root.set('Maximum disruption', 'light');
+  const notice = root.tree().find(el => el.textContent.startsWith('Ask about missing details'));
+  assert.match(notice.textContent, /Deck 1 · Krenko \(overall disruption, disruption categories\)/);
+  assert.doesNotMatch(notice.textContent, /Deck 2|Tatyova/);
+  assert.doesNotMatch(root.text(), /Outside your preferences/);
+  root.set('Stax', 'tolerate');
+  assert.match(notice.textContent, /Krenko \(overall disruption\)/);
+  root.set('Maximum disruption', 'any');
+  assert.equal(notice.hidden, true);
+  assert.equal(notice.textContent, '');
+  assert.equal(root.field('Stax'), field);
+  assert.equal(state.streams.length, 1);
+  assert.deepEqual(state.receipts, []);
+});
+
+test('unknown timing and combo details remain distinct from confirmed conflicts at a planned table', async t => {
+  const others = [{ ...deck, earliest: 0, combo: 'unknown' }, { ...second, combo: 'supported' }];
+  const { root, state } = await screen(t, { ...snapshot, own: deck, others });
+  assert.match(root.text(), /Ask about missing details · Deck 1 · Krenko \(earliest threat\)/);
+  root.set('Infinite combos', 'avoid-all');
+  assert.match(root.text(), /Deck 1 · Krenko \(earliest threat, infinite combos\)/);
+  assert.match(root.text(), /Outside your preferences · Deck 2 · Tatyova/);
+  assert.deepEqual(state.receipts, []);
 });
 
 test('viewer-only updates preserve expanded comparisons and private selection and distinguish power gaps', async t => {

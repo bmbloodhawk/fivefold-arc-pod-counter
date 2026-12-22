@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { disruptionLevels, disruptionLimits, playstyleLabels, validMatching } from './nearby-matching.mjs?v=7';
-import { compareDecks, tableFit } from './deck-fit.mjs?v=8';
+import { compareDecks, missingPreferenceDetails, tableFit } from './deck-fit.mjs?v=9';
 
 const messages = {
   AUTH: 'Sign in to see meetup plans.', STALE: 'Reopen the meetup to check access.',
@@ -326,27 +326,32 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     screen('table', 'Compare planned decks');
     const { own, others, unknown } = snapshot, fit = evaluate([]);
     const missing = unknown + Number(!own);
-    const estimate = node('strong'), conflicts = node('p'), updates = [];
+    const estimate = node('strong'), conflicts = node('p'), questions = node('p'), updates = [];
     conflicts.setAttribute('role', 'status');
+    questions.setAttribute('role', 'status');
     function update(result) {
       estimate.textContent = 'Table estimate · ' + result.label;
       // An empty viewer deck isolates preference conflicts from power gaps, even before sharing a plan.
-      const outside = [], warnings = [];
+      const outside = [], warnings = [], incomplete = [];
       others.forEach((deck, i) => {
         const name = seat(i + 1) + ' · ' + deck.commander;
         if (!compareDecks({}, deck, preferences).eligible) outside.push(name);
+        const topics = missingPreferenceDetails(deck, preferences);
+        if (topics.length) incomplete.push(name + ' (' + topics.join(', ') + ')');
         const turn = deck.earliest || deck.pace;
         if (preferences.early === 'warn' && turn && turn < preferences.earliest) warnings.push(name + ' (turn ' + turn + ')');
       });
       conflicts.hidden = !outside.length && !warnings.length;
       conflicts.textContent = [outside.length && 'Outside your preferences · ' + outside.join(', '),
         warnings.length && 'Earlier threats · ' + warnings.join(', ')].filter(Boolean).join('. ');
+      questions.hidden = !incomplete.length;
+      questions.textContent = incomplete.length ? 'Ask about missing details · ' + incomplete.join('. ') : '';
       for (const refresh of updates) refresh(result);
     }
     body.append(estimate,
       node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
-      node('p', 'Unknown plans · ' + missing + (own ? '' : ' (including yours)')),
-      opponentPreferences(() => { update(evaluate([])); updateSuggestion(); refreshChoice?.(); }), conflicts);
+      node('p', 'Plans not shared · ' + missing + (own ? '' : ' (including yours)')),
+      opponentPreferences(() => { update(evaluate([])); updateSuggestion(); refreshChoice?.(); }), conflicts, questions);
     update(fit);
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
     if (snapshot.ownMinimum) body.append(node('p', 'Only you · Your private list suggests bracket ' + snapshot.ownMinimum

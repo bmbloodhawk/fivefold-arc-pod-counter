@@ -2,7 +2,7 @@ import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
 import { mountDeckSelection } from './deck-selection.mjs?v=12';
 import { mountDeckMatch } from './deck-match.mjs?v=10';
-import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=8';
+import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=9';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
 import { nearbyFixtureAreas, findPlayingAreas, playingAreasWithinMiles, appendAreaCredit } from './nearby-areas.mjs?v=3';
@@ -555,7 +555,14 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               const opponent = best ? theirs[best.theirs] : row.matching;
               if (opponent.playstyle) details.append(node('p', 'Playstyle · ' + playstyleLabels[opponent.playstyle], 'nearby-help'));
               const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
-              if (best) details.append(node('p', (mine ? 'Your best fit · ' : 'Their best fit · ') + pairing(best), 'nearby-help'));
+              if (best) {
+                let title = mine ? 'Your best fit' : 'Their best fit';
+                if (best.label === 'Unrated') {
+                  title = mine ? 'Your deck' : 'Their deck';
+                  if (mine && row.matching.roster) title = 'Available pairing';
+                }
+                details.append(node('p', title + ' · ' + pairing(best), 'nearby-help'));
+              }
               if (pairs?.length > 1) {
                 const alternatives = pairs.slice(1);
                 const moreFits = node('details');
@@ -593,7 +600,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               const bracket = best && mine ? mine[best.mine].matching.bracket : profile.matching?.bracket;
               const conflict = !mine && bracket && bracket < minimum;
               const caution = lower || conflict;
-              const label = caution && fit.label !== 'Likely power gap' ? 'Talk first' : fit.label;
+              const label = caution && fit.label === 'Good fit' ? 'Talk first' : fit.label;
               summary.textContent = (matched ? 'Mutual match · ' : '') + label;
               warning.hidden = !caution;
               warning.textContent = caution ? 'Your private list suggests bracket ' + minimum + ' or higher. Check ' +

@@ -1,5 +1,5 @@
 import { playstyleLabels, disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { tableFit } from './deck-fit.mjs?v=8';
+import { tableFit } from './deck-fit.mjs?v=9';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);

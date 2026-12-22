@@ -11,11 +11,30 @@ const byRank = (a, b) => {
   return 0;
 };
 
+const earliestTurn = deck => {
+  const earliest = known(deck?.earliest, 20) ? deck.earliest : null;
+  return known(deck?.pace, 20) ? Math.min(earliest ?? deck.pace, deck.pace) : earliest;
+};
+const thresholdFor = rules => known(rules.earliest, 20) ? rules.earliest : 4;
+const avoidsCombo = (plan, rules) => rules.combos === 'avoid-all' && ['supported', 'incidental'].includes(plan)
+  || rules.combos === 'avoid-easy' && plan === 'supported';
+
+const restrictsCombos = rules => ['avoid-easy', 'avoid-all'].includes(rules.combos);
+const comboKnown = plan => ['none', 'incidental', 'supported'].includes(plan);
+export function missingPreferenceDetails(deck, rules = {}) {
+  const topics = [];
+  if (!known(deck?.earliest, 20) && (rules.early === 'avoid' || known(rules.earliest, 20))) topics.push('earliest threat');
+  if (intensity.includes(rules.maxDisruption) && !intensity.includes(deck?.disruptionLevel)) topics.push('overall disruption');
+  if (!deck?.disruption?.length && categories.some(tag => rules.disruption?.[tag] === 'avoid')) topics.push('disruption categories');
+  if (restrictsCombos(rules) && !comboKnown(deck?.combo)) topics.push('infinite combos');
+  return topics;
+}
+
 // Local comparison of pilot estimates only. The cutoffs order suggestions,
 // not win probabilities. No list, line, private score or identifier is copied.
 function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   let gap = false, discuss = false, excluded = false, comparable = 0;
-  let distance = 0, welcomed = 0;
+  let distance = 0, welcomed = 0, missing = 0;
   const reasons = [];
   function caution(text, avoid = false) {
     discuss = true;
@@ -44,14 +63,17 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   // A rare fast line is a warning, never a replacement for typical timing.
   function check(deck, rules, name) {
     const earliest = known(deck?.earliest, 20) ? deck.earliest : null;
-    const threshold = known(rules.earliest, 20) ? rules.earliest : 4;
-    const turn = known(deck?.pace, 20) ? Math.min(earliest ?? deck.pace, deck.pace) : earliest;
+    const threshold = thresholdFor(rules);
+    const turn = earliestTurn(deck);
     if (turn && turn < threshold) {
       const avoid = rules.early === 'avoid';
       caution(name + ' could threaten a win on turn ' + turn + (avoid ? ', earlier than allowed.' : '. Check before playing.'), avoid);
     } else if (earliest) reasons.push(name + ' could threaten a win as early as turn ' + earliest + '.');
-    if (!earliest && (rules.early === 'avoid' || rules.earliest !== undefined || deck?.earliest !== undefined)) {
-      caution(name + ' has no reliable earliest threat estimate.');
+    if (!earliest) {
+      missing++;
+      const message = name + ' has no reliable earliest threat estimate.';
+      if (rules.early === 'avoid' || threshold !== 4) caution(message);
+      else reasons.push(message);
     }
 
     // Frequency is a play preference. It never increases estimated power.
@@ -71,7 +93,7 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
       const label = type.replace('-', ' ');
       if (choice === 'avoid') caution(name + ' uses ' + label + ', which is on the avoid list.', true);
       else {
-        reasons.push(name + ' uses ' + label + '.');
+        reasons.push(name + ' uses ' + label + (choice === 'enjoy' ? '. The other player enjoys this.' : '.'));
         if (choice === 'enjoy') welcomed++;
       }
     }
@@ -82,12 +104,15 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
     }
     const combo = deck?.combo;
     if (combo === 'supported' || combo === 'incidental') {
-      const avoid = rules.combos === 'avoid-all' || rules.combos === 'avoid-easy' && combo === 'supported';
+      const avoid = avoidsCombo(combo, rules);
       const line = combo === 'supported' ? ' is built around an infinite combo' : ' has an incidental infinite combo';
       if (avoid) caution(name + line + ' outside the selected preferences.', true);
       else reasons.push(name + line + '.');
-    } else if (combo !== 'none' && (combo !== undefined || ['avoid-all', 'avoid-easy'].includes(rules.combos))) {
-      caution(name + ' has incomplete combo information. Ask about infinite combos.');
+    } else if (!comboKnown(combo)) {
+      missing++;
+      const message = name + ' has incomplete combo information. Ask about infinite combos.';
+      if (restrictsCombos(rules)) caution(message);
+      else reasons.push(message);
     }
   }
   const power = known(mine?.power, 100) && known(theirs?.power, 100);
@@ -117,7 +142,7 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   const label = gap ? 'Likely power gap' : !comparable && !power ? 'Unrated' : discuss ? 'Talk first' : 'Good fit';
   const widened = prefs.range === 'wide' && (theirPrefs === undefined || theirPrefs.range === 'wide');
   const eligible = !excluded && (!gap || widened);
-  return { fit: { label, reasons, eligible }, rank: [Number(!eligible), gaps.indexOf(label), 2 - comparable, distance, -welcomed] };
+  return { fit: { label, reasons, eligible }, rank: [Number(!eligible), gaps.indexOf(label), 2 - comparable, Number(!consistent), distance, missing, -welcomed] };
 }
 
 // Keep the original three-field Nearby projection and wording intact.
@@ -176,6 +201,18 @@ function hidesGap(before, after, other) {
   return missing('bracket', 5) || missing('pace', 20) || missing('power', 100);
 }
 
+// A deck with incomplete details stays available for discussion, but it
+// cannot resolve a specific conflict by omitting the relevant estimate.
+function hidesAvoidance(before, after, rules = {}) {
+  const turn = earliestTurn(before);
+  if (rules.early === 'avoid' && turn && turn < thresholdFor(rules) && !known(after?.earliest, 20)) return true;
+  if (avoidsCombo(before?.combo, rules) && !comboKnown(after?.combo)) return true;
+  const limit = intensity.indexOf(rules.maxDisruption);
+  if (limit >= 0 && intensity.indexOf(before?.disruptionLevel) > limit && !intensity.includes(after?.disruptionLevel)) return true;
+  return !after?.disruption?.length && categories.some(tag =>
+    rules.disruption?.[tag] === 'avoid' && before?.disruption?.includes(tag));
+}
+
 export function tableFit(seats) {
   const current = evaluate(seats);
   const suggestions = [];
@@ -190,7 +227,9 @@ export function tableFit(seats) {
         const prior = current.pairs[i];
         if (!pair.eligible && prior.eligible) return true;
         if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
-        return prior.label === 'Likely power gap' && hidesGap(row.deck, deck, seats[pair.a === seat ? pair.b : pair.a].deck);
+        const other = seats[pair.a === seat ? pair.b : pair.a];
+        return prior.label === 'Likely power gap' && hidesGap(row.deck, deck, other.deck)
+          || !prior.eligible && hidesAvoidance(row.deck, deck, other.preferences);
       })) return;
       if (byRank(next, best) >= 0) return;
       best = next;

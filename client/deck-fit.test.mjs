@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { deckFit, compareDecks, rankDeckPairs, tableFit } from './deck-fit.mjs';
+import { deckFit, compareDecks, rankDeckPairs, tableFit, missingPreferenceDetails, nearbyPairPriority } from './deck-fit.mjs';
 
 const mine = { bracket: 3, pace: 8, consistency: 'medium' };
 test('similar complete pilot estimates fit within one turn', () => {
@@ -164,4 +164,51 @@ test('an alternative must address a measured gap without hiding that estimate, e
     table[0].alternatives.push(match);
     assert.deepEqual(tableFit(table).suggestions, [{ seat: 0, alternative: 1, label: 'Unrated' }], field);
   }
+});
+
+test('optional swaps require evidence for the exact avoid preference in either seat order', () => {
+  const cases = [
+    [{ early: 'avoid', earliest: 6 }, { earliest: 3 }, { earliest: 0 }, { earliest: 7 }],
+    [{ early: 'avoid', earliest: 6 }, { pace: 5 }, {}, { earliest: 7 }],
+    [{ combos: 'avoid-all' }, { combo: 'incidental' }, {}, { combo: 'none' }],
+    [{ combos: 'avoid-easy' }, { combo: 'supported' }, { combo: 'unknown' }, { combo: 'incidental' }],
+    [{ maxDisruption: 'light' }, { disruptionLevel: 'heavy' }, {}, { disruptionLevel: 'light' }],
+    [{ disruption: { stax: 'avoid' } }, { disruption: ['stax'] }, { disruption: [] }, { disruption: ['none'] }],
+  ];
+  for (const [preferences, conflict, missing, resolved] of cases) {
+    const backup = { ...mine, ...missing };
+    assert.equal(compareDecks(mine, backup, preferences).eligible, true);
+    for (const seat of [0, 1]) {
+      const table = [{ deck: mine, preferences }];
+      table.splice(seat, 0, { deck: { ...mine, ...conflict }, alternatives: [backup] });
+      const before = tableFit(table);
+      assert.equal(before.eligible, false);
+      assert.deepEqual(before.suggestions, []);
+      table[seat].alternatives.push({ ...mine, ...resolved });
+      assert.deepEqual(tableFit(table).suggestions.map(option => [option.seat, option.alternative]), [[seat, 1]]);
+    }
+  }
+});
+
+test('an omitted optional estimate and an explicit unknown carry the same evidence and rank', () => {
+  const rated = { ...mine, combo: 'none', earliest: 5 };
+  const partial = { ...mine, combo: 'unknown', earliest: 0 };
+  for (const rules of [{}, { early: 'warn', earliest: 4 }, { earliest: 5 }, { combos: 'avoid-all' }]) {
+    assert.deepEqual(compareDecks(rated, mine, rules), compareDecks(rated, partial, rules));
+    assert.deepEqual(nearbyPairPriority(rated, mine, rules), nearbyPairPriority(rated, partial, rules));
+  }
+  assert.deepEqual(rankDeckPairs([rated], [mine, rated, partial, {}]).map(pair => pair.theirs), [1, 0, 2, 3]);
+  const inconsistent = { ...rated, consistency: 'low' };
+  const missing = { ...rated, consistency: 'unknown' };
+  assert.deepEqual(rankDeckPairs([rated], [missing, inconsistent]).map(pair => pair.theirs), [1, 0]);
+});
+
+test('requested details stay separate from exclusions and explicit none is an answer', () => {
+  const prefs = { early: 'avoid', maxDisruption: 'light', disruption: { control: 'avoid' }, combos: 'avoid-easy' };
+  assert.deepEqual(missingPreferenceDetails(mine), []);
+  assert.deepEqual(missingPreferenceDetails(mine, prefs),
+    ['earliest threat', 'overall disruption', 'disruption categories', 'infinite combos']);
+  assert.deepEqual(missingPreferenceDetails({ ...mine, earliest: 6, disruptionLevel: 'light',
+    disruption: ['none'], combo: 'none' }, prefs), []);
+  assert.equal(compareDecks(mine, mine, prefs).eligible, true);
 });
