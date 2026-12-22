@@ -150,3 +150,23 @@ test('a pause after selection but before the interest or invite commit still win
     }
   }
 });
+
+test('paused viewers may withdraw outgoing interest without exposing unavailable peers or incoming interests', async () => {
+  const f = await setup();
+  await (await f.select('alice')).interest();
+  await f.set('unavailable', 0, 60, 'alice');
+  const [own] = await f.browse('alice');
+  assert.equal(own.choice.state, 'interested');
+  assert.deepEqual(await f.browse('bob'), []);
+  await f.set('unavailable', 0);
+  assert.deepEqual(await f.browse('alice'), []);
+  assert.deepEqual(await f.browse('bob'), []);
+  await f.set('normal', 1, 0);
+  const current = await f.select('alice');
+  await assert.rejects(current.interest(), conflict);
+  await current.interest(false);
+  assert.deepEqual(await f.browse('alice'), []);
+  await f.set('normal', 1, 0, 'alice');
+  const [visible] = await f.browse('alice');
+  assert.equal(visible.choice.state, 'available');
+});

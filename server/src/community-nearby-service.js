@@ -107,14 +107,16 @@ class NearbyDiscovery {
     const result = await this.#candidate(viewer, { accountId: witness.accountId, captured: witness.point });
     if (!result) throw requestConflict(); return result;
   }
-  async #mutual(viewer, own, recipient, other, version, peerVersion) {
+  async #mutualGenerations(viewer, own, recipient, other, version, peerVersion) {
     if (!own?.matching || !other?.matching || !own.browseAreaId || own.browseAreaId !== other.browseAreaId) return false;
     const sent = own.interests.find(item => item.listingId === other.listingId && item.revision === other.revision);
     const received = other.interests.find(item => item.listingId === own.listingId && item.revision === own.revision);
     if (!sent || !received) return false;
     const [a, b] = await Promise.all([version ?? this.blocks.matchingVersion(viewer, recipient), peerVersion ?? this.blocks.matchingVersion(recipient, viewer)]);
-    return sent.blockVersion === a && (sent.peerVersion ?? 0) === b
-      && received.blockVersion === b && (received.peerVersion ?? 0) === a;
+    if (sent.blockVersion !== a || (sent.peerVersion ?? 0) !== b
+      || received.blockVersion !== b || (received.peerVersion ?? 0) !== a) return false;
+    // Zero belongs only to interests written before pair generations existed.
+    return [sent.generation ?? 0, received.generation ?? 0];
   }
   // Friend requests always require mutual interest, including on cards
   // that also permit direct game challenges.
@@ -134,9 +136,9 @@ class NearbyDiscovery {
     const [a, b, left, right] = await Promise.all([this.blocks.matchingVersion(viewer, peer),
       this.blocks.matchingVersion(peer, viewer), this.profiles.read(viewer, true), this.profiles.read(peer, true)]);
     if (left?.revision !== own.revision || right?.revision !== other.revision || a === null || b === null
-      || token && token !== choiceToken(viewer, peer, a, b, left.choiceVersion)
-      || !await this.#mutual(viewer, left, peer, right, a, b)) return null;
-    return { own: left, other: right, versions: [a, b] };
+      || token && token !== choiceToken(viewer, peer, a, b, left.choiceVersion)) return null;
+    const generations = await this.#mutualGenerations(viewer, left, peer, right, a, b);
+    return generations ? { own: left, other: right, versions: [a, b], generations } : null;
   }
   // Reporting and blocking use the public listing independently of contact permission.
   async authorizeContact(viewer, witness, senderKind) {
@@ -151,7 +153,7 @@ class NearbyDiscovery {
       checks.push(watchChoice(store, peer, own.listingId),
         watchPublication(store, nearbyProfilePath(viewer), own.revision, this.blocks, viewer, peer));
       const other = await this.profiles.read(peer, true);
-      if (other?.revision !== witness.point.revision || !await this.#mutual(viewer, own, peer, other)
+      if (other?.revision !== witness.point.revision || !await this.#mutualGenerations(viewer, own, peer, other)
         || await this.blocks.between(viewer, peer)) throw requestConflict();
     } finally {
       if (checks.map(finish => finish()).some(Boolean)) throw requestConflict();
@@ -213,7 +215,7 @@ class NearbyDiscovery {
     if (sent) {
       candidate.guards.push(watchChoice(this.history.store, row.accountId, own.listingId));
       const latest = await this.profiles.read(row.accountId, true);
-      state = latest?.revision === other.revision && await this.#mutual(viewer, own, row.accountId, latest, version, peerVersion) ? 'matched' : 'interested';
+      state = latest?.revision === other.revision && await this.#mutualGenerations(viewer, own, row.accountId, latest, version, peerVersion) ? 'matched' : 'interested';
     }
     if (state === 'matched' && friends) {
       const status = await friends.matchStatus(viewer, row.accountId, [version, peerVersion], finish => candidate.guards.push(finish));
@@ -227,7 +229,8 @@ class NearbyDiscovery {
       : await this.#candidate(viewer, candidate);
     if (!row || !this.availability) return row;
     const mode = await this.availability.mode(row.accountId, candidate.guards);
-    if ((mode === 'unavailable' || viewerMode === 'unavailable') && row.contact?.choice?.state !== 'matched') return null;
+    const state = row.contact?.choice?.state;
+    if (state !== 'matched' && (mode === 'unavailable' || viewerMode === 'unavailable' && state !== 'interested')) return null;
     if (status && mode !== 'normal') row.contact = { ...row.contact, availabilityMode: mode };
     return row;
   }

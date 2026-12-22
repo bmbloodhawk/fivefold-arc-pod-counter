@@ -47,25 +47,38 @@ export class CommunityPersonalMessages {
   async #access(scope, peer, start) {
     const { viewer, watch, track, watchAccess } = scope;
     const { history, blocks } = this.discovery;
-    watch([peer, preferenceKey(peer), digest(viewer + ':' + peer), digest(peer + ':' + viewer)]);
+    watch([peer, digest(viewer + ':' + peer)]);
+    track(blocks.watchBetween(viewer, peer));
     if (peer === viewer || !this.discovery.manifest.accounts.has(peer) || await history.isAccountAvailable(peer) !== true) throw conflict();
     const id = friendId(viewer, peer);
     const [a, b] = await Promise.all([blocks.matchingVersion(viewer, peer), blocks.matchingVersion(peer, viewer)]);
-    const neutral = { friendId: id, displayName: 'Player ' + id.slice(0, 8), canSend: false, sendToken: null, related: false };
+    // A retained history can authorize a block, never a send. Bind that
+    // action to the viewer's last unblock, independent of peer preferences
+    // and whether the peer blocked them. Only an own block removes it.
+    const neutral = { friendId: id, displayName: 'Player ' + id.slice(0, 8), canSend: false, related: false,
+      sendToken: a === null ? null : digest(['message-history-block-v1', viewer, peer, a]) };
     if (a === null || b === null) {
       if (start) throw conflict();
       return neutral;
     }
-    const [row, settings, match] = await Promise.all([
-      this.friends.read(viewer, peer, track, watchAccess), this.repository.read(peer),
-      this.discovery.currentFriendMatch(viewer, peer, start?.choiceToken, track, watchAccess),
+    // Guard lookup immediately, but only keep live relationship watchers for
+    // an active connection. Former contacts must not observe private edits.
+    const keys = new Set([digest(peer + ':' + viewer)]);
+    const remember = watchAccess && ((_, values) => { for (const key of values) keys.add(key); });
+    const [row, match] = await Promise.all([
+      this.friends.read(viewer, peer, track, remember),
+      this.discovery.currentFriendMatch(viewer, peer, start?.choiceToken, track, remember),
     ]);
     if (start && (!match || match.other.listingId !== start.target.listingId || match.other.revision !== start.target.publicationRevision
       || match.other.browseAreaId !== start.target.areaId)) throw conflict();
     const accepted = row?.state === 'friends' && await this.friends.current(row) && await this.friends.retained(viewer, peer);
+    if (!accepted && !match) return neutral;
+    watchAccess?.(this.store, [...keys]);
+    watch([preferenceKey(peer)]);
+    const settings = await this.repository.read(peer);
     const receive = settings?.receive ?? 'matches';
     const consent = accepted ? ['friend', row.revision] : match
-      ? ['mutual', match.own.revision, match.other.revision, match.own.choiceVersion, match.other.choiceVersion] : null;
+      ? ['mutual-v2', match.own.revision, match.other.revision, ...match.generations] : null;
     const sendToken = digest(['message-access-v1', viewer, peer, a, b, consent, settings?.revision ?? 0]);
     return { ...neutral, displayName: match?.other.displayName ?? neutral.displayName, sendToken,
       related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match)) };

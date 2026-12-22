@@ -54,7 +54,8 @@ const validVersion = n => Number.isSafeInteger(n) && n >= 0;
 function privateChoices(raw) {
   const { choiceVersion = 0, interests = [] } = raw;
   if (!validVersion(choiceVersion) || !Array.isArray(interests) || interests.length > 50 || new Set(interests.map(item => item.listingId)).size !== interests.length
-    || interests.some(item => !shape(item, ['listingId', 'revision', 'blockVersion', 'peerVersion'], ['listingId', 'revision', 'blockVersion'])
+    || interests.some(item => !shape(item, ['listingId', 'revision', 'blockVersion', 'peerVersion', 'generation'], ['listingId', 'revision', 'blockVersion'])
+      || Object.hasOwn(item, 'generation') && (!validVersion(item.generation) || item.generation < 1 || item.generation > choiceVersion)
       || Object.hasOwn(item, 'peerVersion') && !validVersion(item.peerVersion) || typeof item.listingId !== 'string'
       || !/^nl_[A-Za-z0-9_-]{1,64}$/.test(item.listingId) || !validVersion(item.revision) || item.revision < 1 || !validVersion(item.blockVersion))) throw failure('NEARBY_STORAGE');
   return { choiceVersion, interests };
@@ -116,13 +117,17 @@ export class NearbyProfiles {
         // An acknowledgement retry must never reapply maintenance using a
         // later area snapshot. Another listing may have changed since saving.
         const previous = current.interests.find(item => item.listingId === choice.listingId);
-        if (version === expectedVersion + 1 && (interested ? isDeepStrictEqual(previous, choice) : !previous)) {
+        // Stamp only a newly granted interest. Unrelated choices and retries
+        // must never rotate a live pair's consent, including legacy choices.
+        const { generation, ...prior } = previous ?? {};
+        const same = previous && isDeepStrictEqual(prior, choice);
+        if (version === expectedVersion + 1 && (interested ? same : !previous)) {
           expected = current; return raw;
         }
         if (version !== expectedVersion) throw failure('NEARBY_CONFLICT', 409);
         const interests = current.interests.filter(item => item.listingId !== choice.listingId
           && active.get(item.listingId) === item.revision);
-        if (interested) interests.push(choice);
+        if (interested) interests.push(same ? previous : { ...choice, generation: version + 1 });
         if (isDeepStrictEqual(interests, current.interests)) { expected = current; return raw; }
         if (!validVersion(version + 1) || interests.length > 50) throw failure('NEARBY_CONFLICT', 409);
         expected = { ...current, interests, choiceVersion: version + 1 };

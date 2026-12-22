@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { nearbyProfilePath } from '../src/community-nearby-profiles.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { createCommunitySocial, socialAccountData } from '../src/community-social-http.js';
 import { watchPendingRead } from '../src/pending-read.js';
@@ -115,7 +116,8 @@ test('either block direction closes both snapshots, preserves history, and preve
     for (const name of ['alice', 'bob']) {
       const view = await f.open(name);
       assert.equal(view.messages.length, 1);
-      assert.equal(view.sendToken, null);
+      if (name === actor) assert.equal(view.sendToken, null);
+      else assert.match(view.sendToken, /^[a-f0-9]{64}$/);
       assert.equal(view.canSend, false);
     }
     await f.discovery.blocks.unblock(f.ids[actor], (await f.discovery.blocks.list(f.ids[actor]))[0].id);
@@ -171,4 +173,77 @@ test('recipient pause during a delayed pair write withdraws the unconfirmed mess
   };
   await assert.rejects(f.send('alice', alice, 'Too late', 'message_02'), conflict);
   assert.deepEqual((await f.open('bob')).messages.map(row => row.text), ['Good game']);
+});
+
+for (const legacy of [false, true]) test('mutual message consent is pair scoped, including after withdraw and re-add' + (legacy ? ' for legacy choices' : ''), async () => {
+  const f = await fixture();
+  await f.mutual();
+  if (legacy) {
+    for (const owner of ['alice', 'bob']) {
+      const path = nearbyProfilePath(f.ids[owner]), raw = await f.store.read(path);
+      delete raw.interests[0].generation;
+      await f.store.write(path, raw);
+    }
+  }
+  const areaId = 'fixture-salem', preferences = { availability: [], deckExpectations: [] };
+  await f.discovery.save('carol', f.ids.carol, { expectedRevision: 0, areaId, discoverable: true,
+    acceptChallenges: true, matching: { bracket: 0, pace: 0, consistency: 'unknown' }, displayName: 'carol', introduction: '', ...preferences });
+  async function change(viewer, peer, interested) {
+    const { data } = await f.discovery.browse(viewer, f.ids[viewer], { areaId, preferences });
+    const { listingId, publicationRevision, choice } = data.players.find(row => row.displayName === peer);
+    const target = { kind: 'player', areaId, listingId, publicationRevision };
+    const input = { target, revision: choice.revision, choiceVersion: choice.choiceVersion, interested };
+    await f.discovery.interest(viewer, f.ids[viewer], input);
+    return input;
+  }
+  const guards = [];
+  const before = await f.open('alice', (store, keys) => guards.push(watchPendingRead(store, keys)));
+  await change('bob', 'carol', true);
+  await change('alice', 'carol', true);
+  assert.equal((await f.open('alice')).sendToken, before.sendToken);
+  await change('bob', 'carol', false);
+  assert.equal((await f.open('alice')).sendToken, before.sendToken);
+  assert.ok(guards.map(finish => finish()).every(changed => !changed));
+  await f.send('alice', before);
+  await change('bob', 'alice', false);
+  await assert.rejects(f.send('alice', before, 'Not now', 'message_2'), conflict);
+  const replay = await change('bob', 'alice', true);
+  const renewed = await f.open('alice');
+  assert.notEqual(renewed.sendToken, before.sendToken);
+  await f.discovery.interest('bob', f.ids.bob, replay);
+  assert.equal((await f.open('alice')).sendToken, renewed.sendToken);
+  await assert.rejects(f.send('alice', before, 'Old consent', 'message_3'), conflict);
+  await f.send('alice', renewed, 'Current consent', 'message_4');
+  const exported = await f.discovery.profiles.export(f.ids.bob);
+  assert.deepEqual(Object.keys(exported.interests[0]).sort(), ['listingId', 'revision']);
+});
+
+test('a retained conversation cannot reveal former contact preferences or a reverse block and still allows a safety block', async () => {
+  const f = await fixture();
+  await f.mutual();
+  await f.send('alice', await f.open('alice'));
+  await f.choose('bob', false);
+  const guards = [], watch = (store, keys) => guards.push(watchPendingRead(store, keys));
+  const history = await f.open('alice', watch);
+  const inbox = await f.call('alice', 'inbox', {}, watch);
+  assert.equal(history.canSend, false);
+  assert.match(history.sendToken, /^[a-f0-9]{64}$/);
+  await f.call('bob', 'receive', { revision: 0, receive: 'off' });
+  assert.deepEqual(await f.open('alice'), history);
+  assert.deepEqual(await f.call('alice', 'inbox', {}), inbox);
+  assert.ok(guards.map(finish => finish()).every(changed => !changed));
+  const reverse = await f.open('bob');
+  await f.call('bob', 'block', { friendId: reverse.friendId, sendToken: reverse.sendToken });
+  guards.length = 0;
+  assert.deepEqual(await f.open('alice', watch), history);
+  await f.call('bob', 'receive', { revision: 1, receive: 'matches' });
+  assert.ok(guards.map(finish => finish()).every(changed => !changed));
+  assert.deepEqual(await f.open('alice'), history);
+  await assert.rejects(f.send('alice', history, 'No consent', 'message_2'), conflict);
+  const action = { friendId: history.friendId, sendToken: history.sendToken };
+  assert.deepEqual(await f.call('alice', 'block', action), { blocked: true });
+  const [mine] = await f.discovery.blocks.list(f.ids.alice);
+  await f.discovery.blocks.unblock(f.ids.alice, mine.id);
+  await assert.rejects(f.call('alice', 'block', action), conflict);
+  assert.equal((await f.open('alice')).canSend, false);
 });
