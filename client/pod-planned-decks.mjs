@@ -234,7 +234,8 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     privateChoices();
     others.forEach((deck, index) => body.append(node('h4', seat(index + 1) + ' · ' + deck.commander), node('p', description(deck))));
     const known = fit.pairs.filter(pair => (pair.a > 0 || own) && pair.b <= others.length);
-    if (fit.pairs.length > known.length) body.append(node('p', (fit.pairs.length - known.length) + ' pairings need missing plans.'));
+    const missing = fit.pairs.length - known.length;
+    if (missing) body.append(node('p', missing === 1 ? '1 pairing needs a missing plan.' : missing + ' pairings need missing plans.'));
     if (known.length) body.append(node('h4', 'Deck comparisons · ' + known.length));
     for (const pair of known.sort((a, b) => Number(a.eligible) - Number(b.eligible))) {
       const details = node('details'), first = seat(pair.a), second = seat(pair.b);
