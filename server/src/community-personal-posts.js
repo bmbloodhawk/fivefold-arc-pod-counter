@@ -120,6 +120,27 @@ export function moderatePersonalPost(store, { authorId, postId }, reportId, mode
     exists: row => row.posts?.[postId]?.audience === 'public', keys: [path(authorId), postId] }, reportId, mode, confirm);
 }
 
+// Server-only references for one open snapshot. The feed can contain its
+// 32 newest rows plus 32 saved rows. An attributed original may be off-page.
+function feedScope(contributors, accounts) {
+  if (contributors === undefined) return null;
+  if (!Array.isArray(contributors) || contributors.length > maxLive + 32) throw conflict();
+  const displayed = new Map(), owners = new Map(), authors = new Set();
+  function include(id, owner) {
+    if (!validId(id) || !accounts.has(owner) || owners.has(id) && owners.get(id) !== owner) throw conflict();
+    owners.set(id, owner);
+  }
+  for (const ref of contributors) {
+    const linked = Object.hasOwn(ref ?? {}, 'sourceId');
+    if (!exact(ref, ['owner', 'postId', ...(linked ? ['sourceOwner', 'sourceId'] : [])]) || displayed.has(ref.postId)) throw conflict();
+    include(ref.postId, ref.owner);
+    displayed.set(ref.postId, ref);
+    authors.add(ref.owner);
+    if (linked) include(ref.sourceId, ref.sourceOwner);
+  }
+  return { displayed, owners, authors };
+}
+
 export class CommunityPersonalPosts {
   constructor({ discovery, friends, follows, saves, now = Date.now }) {
     this.discovery = discovery;
@@ -218,34 +239,41 @@ export class CommunityPersonalPosts {
       this.saves.save(viewer, fixed, this.discovery, () => this.discovery.authority.confirm(subject, viewer), track));
   }
 
-  async read(subject, target, input, watchAccess) {
+  async read(subject, target, input, watchAccess, { captureContributors, contributors } = {}) {
     if (!exact(input, [])) throw invalid();
-    return this.#run(subject, target, async (viewer, track) => ({ posts: await this.feed(viewer, track, watchAccess, true) }));
+    return this.#run(subject, target, async (viewer, track) => ({
+      posts: await this.feed(viewer, track, watchAccess, true, { captureContributors, contributors }),
+    }));
   }
 
-  async feed(viewer, track, watchAccess, includeSaved = false) {
+  async feed(viewer, track, watchAccess, includeSaved = false, { captureContributors, contributors } = {}) {
     const { manifest, blocks, history } = this.discovery;
     if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
-    const peers = [...manifest.accounts].filter(owner => owner !== viewer);
+    const scope = feedScope(contributors, manifest.accounts);
+    const accounts = scope ? new Set(scope.owners.values()) : manifest.accounts;
+    const peers = [...accounts].filter(owner => owner !== viewer);
+    const selected = (owner, id) => !scope || scope.owners.get(id) === owner;
     track(watchPendingRead(this.store, [viewer, ...peers, path(viewer), ...peers.map(path)]));
     watchAccess?.(this.store, [viewer]);
     for (const peer of peers) track(blocks.watchBetween(viewer, peer));
     const blocked = new Set(await blocks.blockedAmong(viewer, peers));
-    const following = await this.follows?.selected(viewer, track, watchAccess);
+    const following = await this.follows?.selected(viewer, track, watchAccess, scope?.authors);
     const own = await load(this.store, viewer);
     if (own.state === 'closed') throw conflict();
     const rows = [], originals = new Map(), shares = new Map();
+    const authors = captureContributors && new Map();
     const add = (owner, post, row) => {
-      rows.push(row);
+      if (!scope || scope.displayed.has(row.postId)) rows.push(row);
+      authors?.set(row.postId, owner);
       if (post.sharedPostId) shares.set(row.postId, { owner, sourceId: post.sharedPostId });
       else if (post.audience === 'public') originals.set(row.postId, { owner, row });
     };
-    for (const [id, post] of live(own)) add(viewer, post, self(viewer, id, post));
-    const aliasFor = peers.length > 1 && this.friends.feedAliases
+    for (const [id, post] of live(own)) if (selected(viewer, id)) add(viewer, post, self(viewer, id, post));
+    const aliasFor = manifest.accounts.size > 2 && this.friends.feedAliases
       ? this.friends.feedAliases(viewer, track, watchAccess)
       : peer => this.friends.friendAlias(viewer, peer, track, watchAccess);
     const collect = async owner => {
-      const candidates = live(await load(this.store, owner)).filter(([, post]) => post.audience !== 'only-me');
+      const candidates = live(await load(this.store, owner)).filter(([id, post]) => selected(owner, id) && post.audience !== 'only-me');
       if (!candidates.length) return;
       const alias = await aliasFor(owner);
       const friend = typeof alias === 'string' && alias.length > 0;
@@ -269,7 +297,10 @@ export class CommunityPersonalPosts {
       if (failed) throw failed.reason;
     }
     if (includeSaved) await this.saves?.decorate(viewer, rows, track, watchAccess);
-    const posts = rows.sort(order).filter((post, index) => index < maxLive || post.saved);
+    // Reauthorize the exact rendered page, including every originally saved
+    // row. New posts and new saves wait for the viewer's next explicit read.
+    rows.sort(order);
+    const posts = scope ? rows : rows.filter((post, index) => index < maxLive || post.saved);
     // Include eligible originals outside the displayed page without a second
     // content scan. A third-party viewer also needs the source/sharer pair.
     const visibleIds = new Set(posts.map(post => post.postId));
@@ -278,6 +309,9 @@ export class CommunityPersonalPosts {
       const share = shares.get(post.postId);
       if (!share) continue;
       post.sharedFrom = null;
+      // A null original stays unavailable until refresh, even if another
+      // displayed share of that same original was previously authorized.
+      if (scope && scope.displayed.get(post.postId).sourceId !== share.sourceId) continue;
       const source = originals.get(share.sourceId);
       if (!source) continue;
       const a = share.owner, b = source.owner;
@@ -300,6 +334,10 @@ export class CommunityPersonalPosts {
       post.sharedFrom = { postId, authorRef, author };
     }
     if (visibleIds.size) watchAccess?.(this.store, [...visibleIds]);
+    if (captureContributors) captureContributors(Object.freeze(posts.map(({ postId, sharedFrom }) => Object.freeze({
+      owner: authors.get(postId), postId,
+      ...(sharedFrom ? { sourceOwner: authors.get(sharedFrom.postId), sourceId: sharedFrom.postId } : {}),
+    }))));
     return posts;
   }
 }

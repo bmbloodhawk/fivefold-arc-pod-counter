@@ -6,7 +6,7 @@ import { communitySocialRoute, createCommunitySocial } from '../src/community-so
 
 const eligible = { messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
   'planned-decks': 'plannedDecks', 'deck-list': 'deckLists', 'message-review': 'messageReports',
-  thread: 'discussion', review: 'moderation' };
+  thread: 'discussion', review: 'moderation', read: 'posts' };
 function route(operation, body, service, account = 'acct_reader') {
   const url = new URL('http://local/api/community/social/' + operation);
   const req = { url: url.pathname, method: 'POST', headers: {
@@ -66,7 +66,7 @@ test('writes, excluded streams, failed reads and missing watchers cannot install
   for (const [operation, key] of Object.entries({ send: 'messages', receive: 'messages', 'message-reviewed': 'messageReports',
     'set-deck-list': 'deckLists', 'planned-deck': 'plannedDecks', 'share-deck': 'deckShares', decide: 'moderation',
     discuss: 'discussion', 'set-mentions': 'discussion', inbox: 'messages', 'deck-versions': 'deckLists',
-    read: 'posts', mentions: 'discussion', list: 'friends', following: 'follows' })) {
+    mentions: 'discussion', list: 'friends', following: 'follows' })) {
     const f = route(operation, {}, { discovery: cohort(), [key]: {
       async [operation]() { return { accountId: 'acct_reader', data: {} }; },
     } });
@@ -194,4 +194,47 @@ test('thread rechecks read only original contributors, including parent and reac
   await updated.open();
   await act('reactor', 'unlike');
   assert.equal(await updated.state.checks[0](), false);
+});
+
+test('a feed recheck validates displayed follows only and retires changed attribution', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [];
+  for (const providerSubject of ['reader', 'visible', 'former']) {
+    accounts.push({ providerSubject, accountId: await accountHistory.ensureAccount(providerSubject) });
+  }
+  const [reader, visible, former] = accounts.map(entry => entry.accountId);
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
+  const service = createCommunitySocial(discovery);
+  for (const { providerSubject, accountId } of accounts.slice(1)) {
+    const { data: { post } } = await service.posts.publish(providerSubject, accountId, {
+      createRequestId: 'follow_post', audience: 'public', text: 'Public note',
+    });
+    await service.follows.follow('reader', reader, {
+      action: 'follow', authorRef: service.friends.friendId(reader, accountId), postId: post.postId, requestId: 'follow_' + providerSubject,
+    });
+    if (accountId === former) await service.posts.remove(providerSubject, accountId, { postId: post.postId });
+  }
+  const feed = route('read', {}, service, reader);
+  const result = await feed.open();
+  assert.deepEqual(result.data.data.posts.map(post => post.following), [true]);
+  const repository = service.follows.repository, current = repository.current.bind(repository);
+  const lookedUp = [];
+  repository.current = (...args) => { lookedUp.push(args[2].owner); return current(...args); };
+  const [check] = feed.state.checks;
+  assert.equal(await check(), true);
+  assert.deepEqual(lookedUp, [visible]);
+  await service.follows.follow('reader', reader, {
+    action: 'unfollow', authorRef: service.friends.friendId(reader, visible), requestId: 'remove_follow',
+  });
+  assert.equal(await check(), false);
+});
+
+test('an empty feed keeps its original stream guards without recurring storage reads', async () => {
+  const feed = route('read', {}, { discovery: cohort(), posts: { async read(subject, target, input, watch) {
+    watch({}, [target]);
+    return { accountId: target, data: { posts: [] } };
+  } } });
+  assert.equal((await feed.open()).status, 200);
+  assert.equal(feed.state.watches, 1);
+  assert.equal(feed.state.checks.length, 0);
 });

@@ -181,10 +181,11 @@ export class CommunityPersonalFollows {
       return operation(viewer, track);
     }));
   }
-  async selected(viewer, track, watchAccess) {
+  async selected(viewer, track, watchAccess, ownerSet) {
     const row = await this.repository.read(viewer, track, watchAccess);
     const result = new Set();
     for (const [ref, entry] of Object.entries(row?.outgoing ?? {})) {
+      if (ownerSet && !ownerSet.has(entry.owner)) continue;
       if (!this.discovery.manifest.accounts.has(entry.owner)) continue;
       if (await this.repository.current(viewer, ref, entry, track, watchAccess)) result.add(ref);
     }

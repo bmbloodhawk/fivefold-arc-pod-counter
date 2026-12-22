@@ -22,7 +22,7 @@ export const isCommunitySocialStream = path => streamPaths.has(path);
 // Only these snapshot handlers may replay a read. Never redispatch the
 // request through a general route, or include a mutation in this set.
 const recheckedReads = new Set(['messages', 'shared-decks', 'deck-shares', 'planned-decks',
-  'deck-list', 'message-review', 'thread', 'review']);
+  'deck-list', 'message-review', 'thread', 'review', 'read']);
 const noSubscription = () => {};
 function fingerprint(operation, { accountId, data }) {
   // Peers resolve concurrently. Their anonymous summaries are a multiset,
@@ -146,13 +146,17 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     const input = recheck ? structuredClone(body) : undefined;
     const invoke = handler[operation].bind(handler);
     let contributors;
-    const threadCapture = recheck && operation === 'thread'
+    const capture = recheck && (operation === 'thread' || operation === 'read')
       ? { captureContributors: actors => { contributors = Object.freeze([...actors]); } } : undefined;
-    const result = await invoke(subject, target, body, watchAccess, threadCapture);
+    const result = await invoke(subject, target, body, watchAccess, capture);
     if (recheck) {
       if (result.accountId !== target) return failure(409, 'CONFLICT');
-      onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
-        operation, input, contributors, expected: fingerprint(operation, result) }));
+      // An empty page exposes no personal content. Keep its original local
+      // guards but do not poll just to discover newly published posts.
+      if (operation !== 'read' || result.data.posts?.length !== 0) {
+        onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
+          operation, input, contributors, expected: fingerprint(operation, result) }));
+      }
     }
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (error) {

@@ -151,3 +151,19 @@ test('cross-instance message permission loss closes the peer stream and disconne
   await delay(interval * 3);
   assert.equal(observer.reads.length, afterDisconnect, 'disconnected snapshots must not poll storage');
 });
+
+test('cross-instance personal feed loses a removed original without disclosing a replacement', async t => {
+  const { writer, observer } = await fixture(t);
+  const publish = async (text, createRequestId) => (await writer.json('alice', social + 'publish',
+    { text, createRequestId, audience: 'public' })).data.post;
+  const { postId } = await publish('Initial post', 'initial_post');
+  const feed = await observer.snapshot('bob', 'read', {});
+  assert.deepEqual(feed.data.posts.map(post => post.text), ['Initial post']);
+  await publish('Refresh to see this post', 'later_post');
+  await unchangedRecheck(observer, '/personal-posts-v1/');
+  await writer.json('alice', social + 'remove', { postId });
+  await feed.expectClosed();
+  const fresh = await observer.snapshot('bob', 'read', {});
+  assert.deepEqual(fresh.data.posts.map(post => post.text), ['Refresh to see this post']);
+  await fresh.cancel();
+});
