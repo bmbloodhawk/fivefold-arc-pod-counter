@@ -1,3 +1,4 @@
+import { CommunityPlannedDecks, PlannedDeckStore } from './community-planned-decks.js';
 import { CommunityMessageReports } from './community-message-reports.js';
 import { CommunityDeckShares } from './community-private-deck-shares.js';
 import { CommunityPrivateDeckLists } from './community-private-deck-lists.js';
@@ -12,7 +13,7 @@ import { createCommunityFriendships, CommunityFriendshipStore } from './communit
 import { CommunityPersonalPosts, exportPersonalPosts, hasPersonalPosts, erasePersonalPosts } from './community-personal-posts.js';
 
 // The live dispatcher and the route must agree on every guarded snapshot.
-const streamPaths = new Set(['message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
+const streamPaths = new Set(['planned-decks', 'message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
 export const isCommunitySocialStream = path => streamPaths.has(path);
 
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
@@ -29,20 +30,21 @@ export function socialAccountData(store) {
   const availability = new CommunityAvailability(store);
   const deckLists = new CommunityPrivateDeckLists(store);
   const deckShares = new CommunityDeckShares(store);
+  const plans = new PlannedDeckStore(store);
   return {
     reports, deckLists,
-    cleanup: [friends, follows, saves, reports, discussion, messages, availability, deckShares, deckLists, {
+    cleanup: [friends, follows, saves, reports, discussion, messages, availability, plans, deckShares, deckLists, {
       pending: account => hasPersonalPosts(store, account),
       erase: account => erasePersonalPosts(store, account),
     }],
     async export(account, pages) {
       const [friendships, personalFollows, personalSaves, personalDiscussion, personalReports, privateMessages, personalAvailability,
-        personalDeckLists, personalDeckShares, { posts }] = await Promise.all([
+        personalDeckLists, personalDeckShares, plannedDecks, { posts }] = await Promise.all([
         friends.export(account), follows.export(account), saves.export(account), discussion.export(account),
         reports.export(account, pages && (cursor => { pages.personalReports = cursor; })), messages.export(account), availability.export(account),
-        deckLists.export(account), deckShares.export(account), exportPersonalPosts(store, account),
+        deckLists.export(account), deckShares.export(account), plans.export(account), exportPersonalPosts(store, account),
       ]);
-      return { ...privateMessages, ...(personalDeckShares.length ? { personalDeckShares } : {}),
+      return { ...privateMessages, ...(plannedDecks.length ? { plannedDecks } : {}), ...(personalDeckShares.length ? { personalDeckShares } : {}),
         ...(personalDeckLists.length ? { personalDeckLists } : {}), ...(personalAvailability ? { personalAvailability } : {}),
         ...(friendships.length ? { friendships } : {}), ...(personalFollows.length ? { personalFollows } : {}),
         ...(personalReports.length ? { personalReports } : {}), ...(personalDiscussion.length ? { personalDiscussion } : {}),
@@ -51,7 +53,7 @@ export function socialAccountData(store) {
   };
 }
 
-export function createCommunitySocial(discovery, now, competitions = null) {
+export function createCommunitySocial(discovery, now, competitions = null, podConversation = null) {
   const friends = createCommunityFriendships(discovery);
   const follows = new CommunityPersonalFollows({ discovery, friends });
   const saves = new CommunityPersonalSaves(discovery.history.store, discovery.history);
@@ -63,7 +65,8 @@ export function createCommunitySocial(discovery, now, competitions = null) {
   const availability = new CommunityAvailability(discovery.history.store, discovery, now);
   const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
   const deckShares = new CommunityDeckShares(discovery.history.store, discovery, deckLists);
-  return { discovery, friends, follows, saves, posts, discussion, moderation, messageReports, messages, availability, deckLists, deckShares };
+  const plannedDecks = new CommunityPlannedDecks(discovery, podConversation);
+  return { discovery, friends, follows, saves, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, deckLists, deckShares };
 }
 
 export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess }) {
@@ -73,11 +76,12 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const messages = ['message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
+  const planned = ['planned-decks', 'planned-deck'].includes(operation);
   const deckShares = ['deck-shares', 'shared-decks', 'share-deck'].includes(operation);
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
   const stream = isCommunitySocialStream(req.url);
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || messageReports || deckShares || deckLists || availability || moderation || messages || stream || ['follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || planned || messageReports || deckShares || deckLists || availability || moderation || messages || stream || ['follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -88,7 +92,8 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     if (!admit({ subject, operation: capability || stream || ['message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const body = await readBody(operation === 'set-deck-list' ? 35 * 1024 : 4096);
-    const handler = messageReports ? service.messageReports
+    const handler = planned ? service.plannedDecks
+      : messageReports ? service.messageReports
       : deckShares ? service.deckShares
       : deckLists ? service.deckLists
       : availability ? service.availability

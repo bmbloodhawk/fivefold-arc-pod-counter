@@ -1,4 +1,5 @@
 import { ExistingAccountAuthority } from './existing-account-authority.js';
+import { digest } from './competition-values.js';
 import { watchPendingRead } from './pending-read.js';
 import { readExternalAttendanceInvite } from './external-attendance.js';
 import { externalAttendanceInviteId } from './pod-plan-participation.js';
@@ -6,7 +7,7 @@ import { captureMemberLive } from './pod-group-registry.js';
 import { closedInvitationUpdate } from './pod-plan-participation.js';
 import { mentionMemberKey } from './community-mention-delivery.js';
 import { canReadPodRoot } from './pod-history-policy.js';
-import { groupIdForScope, captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
+import { meetupDeckGuard, groupIdForScope, captureGroupHistory, captureGroupStage, captureGroupChange, captureGroupIdChange, captureGroupId, captureGroupScope, captureGroupRemoval, captureGroupFeed, captureGroupComments, captureGroupDiscussions } from './pod-group-store.js';
 import { captureStoryIntent, captureStorySourcePage } from './pod-game-story.js';
 import { captureDeckNotePage } from '../../client/deck-field-note-values.mjs';
 import { attendanceVersion, captureAttendanceChange, validateAttendanceResult } from '../../client/pod-attendance-values.mjs';
@@ -591,6 +592,85 @@ export class PodGroupService {
   async blockMeetupInvitations(subject, target, input) {
     if (!this.invitationBlocks) throw safeFailure({ code: 'GROUP_SERVICE_UNAVAILABLE' });
     return this.#challenge(subject, target, input, false, true);
+  }
+
+  // Internal only. The caller authenticates the viewer and supplies the
+  // eligible pilot cohort. Never return seat bindings or account IDs on HTTP.
+  async meetupDeckEligibility(viewer, podId, planId, { track, watchAccess, accounts } = {}) {
+    const { competitions, registry, accountHistory, invitationBlocks } = this;
+    const cohort = new Set(accounts ?? [viewer]);
+    if (!cohort.has(viewer) || !invitationBlocks) return null;
+    const guards = [], live = [];
+    let changed = false;
+    const watch = (store, keys, owner = viewer) => {
+      guards.push(watchPendingRead(store, keys, () => { changed = true; }));
+      live.push({ store, keys, owner });
+    };
+    try {
+      if (captureGroupId({ podId, id: planId }).kind !== 'meetup') return null;
+      watch(registry.store, [podId, planId, meetupDeckGuard(planId)]);
+      watch(competitions.store, [podId, viewer]);
+      watch(accountHistory.store, [viewer]);
+      const { scope, member } = await this.#member(viewer, podId, undefined, false, { readOnly: true });
+      watch(competitions.store, [podId + '/' + member.id]);
+      await this.#requireRoot(member, podId, planId);
+      const found = await registry.resolvePublished(podId, planId);
+      if (!found || found.entry.content.status !== 'scheduled') return null;
+      const host = found.scope.ownerId;
+      const hostIdentity = await this.#authorIdentity(host);
+      const members = new Map();
+      let hostId;
+      for (const row of Object.values(scope.members)) {
+        if (row.kind !== 'member' || row.status !== 'active') continue;
+        const epoch = row.membershipRevision === undefined ? 0 : row.membershipRevision;
+        if (!attendanceVersion(epoch) || epoch > scope.version) return null;
+        members.set(row.id, epoch);
+        if (row.identityId === hostIdentity) hostId = row.id;
+      }
+      if (!hostId || !hostIdentity || !members.has(member.id)) return null;
+      const authority = { members, version: scope.version, hostId, viewerId: member.id };
+      const observed = await registry.observeDeckAttendance(found, authority, cohort, (owner, id, authorKey) => {
+        watch(registry.store, [authorKey], owner);
+        watch(competitions.store, [owner, podId + '/' + id], owner);
+        watch(accountHistory.store, [owner], owner);
+      });
+      if (!observed) return null;
+      const candidates = [{ accountId: host, memberId: hostId, version: observed.configVersion }, ...observed.seats];
+      const peers = candidates.map(row => row.accountId).filter(account => account !== viewer);
+      // A peer blocked with the organizer cannot see the source plan, so
+      // their previous choice also disappears from third-party comparisons.
+      const pairs = peers.flatMap(peer => host === viewer || peer === host ? [[viewer, peer]] : [[viewer, peer], [host, peer]]);
+      for (const [a, b] of pairs) watch(invitationBlocks.store, [digest(a + ':' + b), digest(b + ':' + a)], b);
+      const decisions = await invitationBlocks.blockedPairs(pairs);
+      const blocked = new Set(pairs.filter((pair, index) => decisions[index]).map(([, peer]) => peer));
+      if (blocked.has(host)) return null;
+      const seats = [], allowed = new Set();
+      for (const { accountId, memberId, version } of candidates) {
+        if (blocked.has(accountId)) continue;
+        const seat = scope.members[memberId];
+        if (await accountHistory.isAccountAvailable(accountId) !== true
+          || await this.#authorIdentity(accountId) !== seat.identityId
+          || !await canReadPodRoot(registry, seat, podId, planId)) {
+          if (accountId === host || accountId === viewer) return null;
+          continue;
+        }
+        allowed.add(accountId);
+        if (cohort.has(accountId)) seats.push({ accountId, token: digest(['meetup-deck-v1', podId, planId,
+          observed.revision, observed.termsRevision, host, hostId, members.get(hostId),
+          accountId, memberId, members.get(memberId), version]) });
+      }
+      const own = seats.find(seat => seat.accountId === viewer);
+      if (!own || !await registry.confirmPlanAttendance(found, observed, async () =>
+        (await competitions.observeScope('pod', podId)).version === scope.version)) return null;
+      if (changed) return null;
+      if (track) for (const finish of guards.splice(0)) track(finish);
+      for (const entry of live) if (allowed.has(entry.owner)) watchAccess?.(entry.store, entry.keys);
+      return { token: own.token, planRevision: observed.revision, termsRevision: observed.termsRevision,
+        occupied: observed.occupied, isHost: viewer === host, ...(accounts ? { seats } : {}) };
+    } catch (error) {
+      if ([400, 403, 404, 409].includes(error?.status)) return null;
+      throw safeFailure(error);
+    } finally { for (const finish of guards) finish(); }
   }
 
   async #attendance(subject, target, input, mutation) {

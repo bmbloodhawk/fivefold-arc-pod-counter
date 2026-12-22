@@ -15,10 +15,16 @@ const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.tes
 
 // The caller supplies a current My Decks snapshot. Never persist or return
 // the original records, private notes or lists. Labels are for local display.
-export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange = () => {} }) {
+export function readDeckChoices(snapshot, win = window) {
+  return selectionSession(snapshot, win, true);
+}
+export function mountDeckSelection(options) {
+  return selectionSession(options, options.root.ownerDocument.defaultView, false);
+}
+function selectionSession({ root, accountId, decks, isCurrent, onChange = () => {} }, win, readOnly) {
   if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)
     || !Array.isArray(decks) || !isCurrent()) throw new TypeError('Open My Decks with the current account.');
-  const doc = root.ownerDocument, win = doc.defaultView;
+  const doc = root?.ownerDocument;
   const key = selectionKey(accountId);
   const pool = new Map();
   for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, minimum = 0 } of decks) {
@@ -39,6 +45,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
     try { return JSON.parse(raw); } catch { return null; }
   }
   function write(storage, value) {
+    if (readOnly) return;
     try {
       if (value === null) win[storage].removeItem(key);
       else win[storage].setItem(key, JSON.stringify(value));
@@ -77,6 +84,8 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
       if (tonight.ids.size !== override.ids.length) persistTonight();
     } else if (override !== undefined) write('sessionStorage', null);
   }
+
+  if (readOnly) return selected(true);
 
   function node(tag, text, style) {
     const el = doc.createElement(tag);

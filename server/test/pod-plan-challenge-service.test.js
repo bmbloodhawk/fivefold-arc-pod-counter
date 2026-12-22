@@ -1,3 +1,4 @@
+import { watchPendingRead } from '../src/pending-read.js';
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -223,6 +224,9 @@ test('invited attendance shares member capacity and deduplicates a later member,
   await f.store.write(invitePath, invitation);
   const approved = (await groups.changeAttendance('alice', f.accounts.alice, approve)).data;
   assert.equal(approved.occupied, 1);
+  // Joining the Pod does not convert an external invitation into a member seat.
+  assert.equal(await tableEligibility(f, 'outsider'), null);
+  assert.equal((await tableEligibility(f, 'alice')).seats.length, 1);
   await assert.rejects(a.change('alice', 'confirm', 1, 1, { memberId: (await f.member('bob')).id }), { code: 'GROUP_CONTENT_ATTENDANCE_FULL' });
   await f.store.write(invitePath, { ...invitation, active: false });
   assert.deepEqual((await groups.changeAttendance('alice', f.accounts.alice, approve)).data, approved);
@@ -722,4 +726,146 @@ for (const change of ['cancel', 'withdraw']) test(`private invitation opener obs
   const retired = await opened;
   assert.equal(retired.status, 404);
   assert.equal(retired.data.error.code, 'INBOX_NOTICE_UNAVAILABLE');
+});
+
+async function tableEligibility(f, subject, batch = true) {
+  return f.service.meetupDeckEligibility(f.accounts[subject], f.pod.id, f.plan.id,
+    batch ? { accounts: new Set(Object.values(f.accounts)) } : {});
+}
+
+async function observeTable(t, f, subject) {
+  const guards = [];
+  let closed = false;
+  const result = await f.service.meetupDeckEligibility(f.accounts[subject], f.pod.id, f.plan.id, {
+    accounts: new Set(Object.values(f.accounts)),
+    track(finish) { guards.push(finish); },
+    watchAccess(store, keys) { t.after(watchPendingRead(store, keys, () => { closed = true; })); },
+  });
+  assert.ok(result);
+  return { result, closed: () => closed, invalidated: () => guards.map(finish => finish()).some(Boolean) };
+}
+
+test('deck comparison checks actual host and confirmed member seats, without writing or exposing private logistics', async t => {
+  const f = await fixture(), a = attendance(f), memberId = (await f.member('bob')).id;
+  assert.equal(await tableEligibility(f, 'alice'), null);
+  await a.change('alice', 'configure', 0, 0, { capacity: 2, logistics: 'Private room' });
+  const waiting = await observeTable(t, f, 'alice');
+  assert.equal(waiting.result.occupied, 0);
+  assert.deepEqual(waiting.result.seats.map(row => row.accountId), [f.accounts.alice]);
+  await a.change('bob', 'request', 1, 0);
+  assert.equal(waiting.closed(), false);
+  assert.equal(await tableEligibility(f, 'bob'), null);
+  assert.equal(await tableEligibility(f, 'outsider'), null);
+  await a.change('alice', 'confirm', 1, 1, { memberId });
+  assert.equal(waiting.closed(), true);
+  assert.equal(waiting.invalidated(), true);
+  const before = structuredClone(f.store.values);
+  const host = await tableEligibility(f, 'alice'), bob = await tableEligibility(f, 'bob', false);
+  assert.match(bob.token, /^[a-f0-9]{64}$/);
+  assert.notEqual(host.token, bob.token);
+  assert.equal(host.token, waiting.result.token);
+  assert.deepEqual(bob, { token: bob.token, planRevision: 1, termsRevision: 1, occupied: 1, isHost: false });
+  assert.deepEqual(host.seats, [{ accountId: f.accounts.alice, token: host.token }, { accountId: f.accounts.bob, token: bob.token }]);
+  assert.deepEqual(f.store.values, before);
+  const open = await observeTable(t, f, 'alice');
+  await a.change('bob', 'withdraw', 1, 2);
+  assert.equal(open.closed(), true);
+  assert.equal(open.invalidated(), true);
+  assert.equal(await tableEligibility(f, 'bob'), null);
+  await a.change('bob', 'request', 1, 3);
+  await a.change('alice', 'confirm', 1, 4, { memberId });
+  assert.notEqual((await tableEligibility(f, 'bob')).token, bob.token);
+});
+
+test('deck comparison retires on revision, changed terms, leave and cancellation without repairing stale attendance', async t => {
+  const f = await fixture(), a = attendance(f), memberId = (await f.member('bob')).id;
+  await a.change('alice', 'configure', 0, 0, { capacity: 2, logistics: '' });
+  await a.change('bob', 'request', 1, 0);
+  await a.change('alice', 'confirm', 1, 1, { memberId });
+  const first = await observeTable(t, f, 'bob');
+  await a.edit(1, { title: 'Different title' });
+  assert.ok(first.closed() && first.invalidated());
+  const second = await observeTable(t, f, 'bob');
+  assert.notEqual(second.result.token, first.result.token);
+  await a.edit(2, { startsAt: meeting.startsAt + 1000 });
+  assert.ok(second.closed() && second.invalidated());
+  assert.equal(await tableEligibility(f, 'bob'), null);
+  await a.change('bob', 'reconfirm', 2, 3);
+  const host = await observeTable(t, f, 'alice');
+  assert.equal(host.result.termsRevision, 2);
+  await f.competitions.podMemberAction(f.accounts.bob, f.pod.id, { action: 'leave' });
+  assert.ok(host.closed() && host.invalidated());
+  await f.competitions.joinPod(f.accounts.bob, f.invite.token, { displayName: 'Returned' });
+  const before = structuredClone(f.store.values);
+  assert.equal(await tableEligibility(f, 'bob'), null);
+  const last = await observeTable(t, f, 'alice');
+  assert.equal(last.result.occupied, 0);
+  assert.deepEqual(f.store.values, before);
+  await a.edit(3, { status: 'cancelled' });
+  assert.ok(last.closed() && last.invalidated());
+  assert.equal(await tableEligibility(f, 'alice'), null);
+});
+
+test('deck comparison respects blocks and rechecks withdrawals during final eligibility checks', async t => {
+  const f = await fixture(), a = attendance(f), memberId = (await f.member('bob')).id;
+  await a.change('alice', 'configure', 0, 0, { capacity: 2, logistics: '' });
+  await a.change('bob', 'request', 1, 0);
+  await a.change('alice', 'confirm', 1, 1, { memberId });
+  const open = await observeTable(t, f, 'bob');
+  await f.invitationBlocks.block(f.accounts.alice, f.accounts.bob, 'Bob');
+  assert.ok(open.closed() && open.invalidated());
+  assert.equal(await tableEligibility(f, 'bob'), null);
+  assert.equal((await tableEligibility(f, 'alice')).seats.length, 1);
+  await f.invitationBlocks.unblock(f.accounts.alice, (await f.invitationBlocks.list(f.accounts.alice))[0].id);
+  const confirm = f.registry.confirmPlanAttendance.bind(f.registry);
+  f.registry.confirmPlanAttendance = async (...args) => {
+    f.registry.confirmPlanAttendance = confirm;
+    await a.change('bob', 'withdraw', 1, 2);
+    return confirm(...args);
+  };
+  assert.equal(await tableEligibility(f, 'bob'), null);
+});
+
+test('deck comparison drops organizer-blocked choices for other seated players without watching later private blocks', async t => {
+  const f = await fixture(), a = attendance(f);
+  await a.change('alice', 'configure', 0, 0, { capacity: 2, logistics: '' });
+  for (const name of ['bob', 'carol']) {
+    await a.change(name, 'request', 1, 0);
+    await a.change('alice', 'confirm', 1, 1, { memberId: (await f.member(name)).id });
+  }
+  const all = await observeTable(t, f, 'carol');
+  assert.equal(all.result.seats.length, 3);
+  await f.invitationBlocks.block(f.accounts.bob, f.accounts.alice, 'Alice');
+  assert.ok(all.closed() && all.invalidated());
+  const visible = await observeTable(t, f, 'carol');
+  assert.deepEqual(visible.result.seats.map(row => row.accountId), [f.accounts.alice, f.accounts.carol]);
+  await f.invitationBlocks.block(f.accounts.bob, f.accounts.carol, 'Carol');
+  assert.equal(visible.closed(), false);
+  visible.invalidated();
+});
+
+test('deck comparison cannot reopen during a prepared withdrawal before storage acknowledgement', { timeout: 5000 }, async t => {
+  const f = await fixture(), a = attendance(f), memberId = (await f.member('bob')).id;
+  await a.change('alice', 'configure', 0, 0, { capacity: 1, logistics: '' });
+  await a.change('bob', 'request', 1, 0);
+  await a.change('alice', 'confirm', 1, 1, { memberId });
+  const before = await observeTable(t, f, 'alice');
+  let release, started;
+  const gate = new Promise(resolve => { release = resolve; });
+  const prepared = new Promise(resolve => { started = resolve; });
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change) => {
+    if (path.includes('/entries/') && path.endsWith(f.plan.id + '.json')) {
+      change(await f.store.read(path));
+      started();
+      await gate;
+    }
+    return update(path, change);
+  };
+  const withdrawing = a.change('bob', 'withdraw', 1, 2);
+  try {
+    await prepared;
+    assert.ok(before.closed() && before.invalidated());
+    assert.equal(await tableEligibility(f, 'bob'), null);
+  } finally { release(); await withdrawing; }
 });

@@ -3083,3 +3083,36 @@ test('a post opens the Pod moderator report dialog and submits the observed revi
   assert.match(f.root.textContent, /Report sent to Pod admins and moderators/);
   view.close();
 });
+
+test('planned deck comparison respects unsaved host settings, clears logistics and rejects stale buttons', async () => {
+  const f = viewFixture([viewEntry('a', 'Seat test', { kind: 'meetup' })]);
+  const state = { isHost: true, status: 'open', planRevision: 1, capacity: 1, occupied: 0,
+    requests: [], termsRevision: 1, configVersion: 1, logistics: 'Secret directions' };
+  f.handle.attendanceState = async () => ({ data: state });
+  f.handle.changeAttendance = async () => assert.fail();
+  let child, opens = 0;
+  const view = f.mount({ discussions: true, openPlannedDecks(options) {
+    child = options;
+    opens++;
+    return { close() {} };
+  } });
+  await view.ready;
+  viewButton(f.root, 'Manage seats').click();
+  await settleView();
+  const field = f.root.querySelector('[name=logistics]');
+  const compare = viewButton(f.root, 'Compare planned decks');
+  field.value = 'Draft';
+  compare.click();
+  assert.equal(opens, 0);
+  field.value = state.logistics;
+  compare.click();
+  assert.equal(opens, 1);
+  assert.ok(child.isCurrent());
+  assert.ok(!f.root.contains(field));
+  child.onBack();
+  await settleView();
+  assert.equal(child.isCurrent(), false);
+  compare.click();
+  assert.equal(opens, 1);
+  view.close();
+});

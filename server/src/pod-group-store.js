@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { watchPendingRead, invalidatePendingRead } from './pending-read.js';
+import { watchPendingRead, invalidatePendingRead, beginReadInvalidation } from './pending-read.js';
 import { isDeepStrictEqual } from 'node:util';
 import { createPlanParticipation } from './pod-plan-participation.js';
 import { createPlanAttendance } from './pod-plan-attendance.js';
@@ -47,6 +47,7 @@ const idFor = scope => `${scope.kind === 'meetup' ? 'plan' : scope.kind}_${hash(
 const root = podId => `pod-group-v1/${podId}`;
 const locatorPath = scope => `${root(scope.podId)}/locators/${idFor(scope)}.json`;
 const feedRoot = podId => `pod-feed-v1/${podId}`;
+export const meetupDeckGuard = planId => 'meetup-decks/' + planId;
 const bodyPath = (podId, key) => /_(?:post|comment)_/.test(key) ? `${feedRoot(podId)}/bodies/${key}.json` : `${root(podId)}/entries/${key}.json`;
 const postLocatorPath = (podId, id) => `${root(podId)}/locators/${id}.json`;
 const intentPath = (podId, id) => `${feedRoot(podId)}/admissions/${id}.json`;
@@ -331,6 +332,23 @@ export class PodGroupStore {
     const saved = check(raw);
     if (expected === undefined || JSON.stringify(saved) !== expected) throw corrupt();
     return saved;
+  }
+  // Never signal a private request or a pending request withdrawal. Only
+  // changes to the plan, settings or already reserved seats affect the table.
+  async #changePlan(planId, path, change, check, beforeWrite) {
+    if (!planId) return this.#change(path, change, check, beforeWrite);
+    const reserved = row => Object.fromEntries(Object.entries(row?.attendance?.slots ?? {})
+      .filter(([, slot]) => ['confirmed', 'held'].includes(slot.state)));
+    let finish;
+    try {
+      return await this.#change(path, current => {
+        const next = change(current);
+        if (next !== current && (next.revision !== current.revision
+          || !isDeepStrictEqual(next.attendance?.settings, current.attendance?.settings)
+          || !isDeepStrictEqual(reserved(next), reserved(current)))) finish ??= beginReadInvalidation(this.store, meetupDeckGuard(planId));
+        return next;
+      }, check, beforeWrite);
+    } finally { finish?.(); }
   }
   async #open(scope) {
     const raw = await io(() => this.store.read(locatorPath(scope)));
@@ -955,7 +973,7 @@ export class PodGroupStore {
     if (!time(updatedAt)) throw corrupt();
     const found = await this.#open(scope);
     if (originalPlacement && found.key !== originalPlacement.key) throw corrupt();
-    const raw = await this.#change(bodyPath(scope.podId, found.key), current => {
+    const raw = await this.#changePlan(scope.kind === 'meetup' ? idFor(scope) : null, bodyPath(scope.podId, found.key), current => {
       if (current === null) throw unavailable();
       const saved = record(current, scope.podId, found.key);
       if (saved.state === 'erased') throw erased();
@@ -1011,7 +1029,7 @@ export class PodGroupStore {
   async changePlanAttendance(input, original, authority, change, binding, beforeWrite) {
     const fixed = this.#planPlacement(input, original);
     await this.#planLocator(input, fixed);
-    const saved = await this.#change(bodyPath(input.podId, fixed.key), current => {
+    const saved = await this.#changePlan(input.planId, bodyPath(input.podId, fixed.key), current => {
       const plan = this.#publishedPlan(current, input, fixed.key);
       const stored = plan.attendance ?? attendance.empty(), reconciled = attendance.reconcile(stored, authority);
       if (change && (plan.content.status !== 'scheduled' || input.planRevision !== undefined && plan.revision !== input.planRevision)) throw conflict();
@@ -1122,7 +1140,7 @@ export class PodGroupStore {
     const value = participants.owned(input), token = participants.ownerBinding(value);
     let found; try { found = await this.#planLocator(value); } catch (error) { if (['GROUP_CONTENT_UNAVAILABLE', 'GROUP_CONTENT_ERASED'].includes(error.code)) return { erased: true }; throw error; }
     if (await io(() => this.store.read(bodyPath(value.podId, found.key))) === null) return { erased: true };
-    await this.#change(bodyPath(value.podId, found.key), current => {
+    await this.#changePlan(value.planId, bodyPath(value.podId, found.key), current => {
       if (current === null) return null;
       const saved = record(current, value.podId, found.key); if (saved.state === 'erased') return current;
       const person = value.externalId ?? value.memberId, slots = saved.participation ?? {}, id = participants.key(person), selected = slots[id];

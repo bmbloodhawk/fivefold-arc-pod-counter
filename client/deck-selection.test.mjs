@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clearDeckSelection, mountDeckSelection } from './deck-selection.mjs';
+import { clearDeckSelection, mountDeckSelection, readDeckChoices } from './deck-selection.mjs';
 
 const decks = [
   { deckId: 'deck_a', updatedAt: 100, name: 'Private One', commanderName: 'Blue', notes: 'Secret' },
@@ -232,4 +232,21 @@ test('private list changes clear stale estimates while preserving selected decks
   const cleared = mount(t, win);
   assert.equal(cleared.selected()[0].matching.bracket, 0);
   assert.equal(cleared.selected()[0].matching.minimum, undefined);
+});
+
+test('planned deck choices respect Tonight and never persist a stale snapshot or share private fields', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.check(second, true);
+  view.click('Choose for tonight');
+  view.check(first, false);
+  const read = (accountId, snapshot = decks) => readDeckChoices({ accountId, decks: snapshot, isCurrent: () => true }, win);
+  const before = [win.localStorage.dump(), win.sessionStorage.dump()];
+  assert.deepEqual(read('acct_1'), view.deckChoices());
+  assert.deepEqual(read('acct_2'), []);
+  assert.doesNotMatch(JSON.stringify(read('acct_1')), /Private|deck_|Secret|list|Blue/);
+  const changed = read('acct_1', decks.map(deck => ({ ...deck, updatedAt: 300 })));
+  assert.ok(changed.every(deck => deck.matching.bracket === 0));
+  assert.deepEqual([win.localStorage.dump(), win.sessionStorage.dump()], before);
+  view.close();
 });

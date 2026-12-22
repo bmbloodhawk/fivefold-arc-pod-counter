@@ -100,7 +100,7 @@ async function fixture(t, extras = []) {
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'planned-deck', 'planned-decks', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -786,4 +786,73 @@ test('mounted personal shares remove the link for third parties on a source-auth
   const { personalPosts } = captureAccountExportManifest(receipt, f.ids.bob).export.preferences;
   assert.deepEqual(personalPosts, [post]);
   assert.ok(!JSON.stringify(receipt).includes(original.postId));
+});
+
+test('mounted planned decks require a confirmed seat, retire on withdrawal and allow clearing the retained owner declaration', async t => {
+  const { open, ids, competitions } = await fixture(t), app = await open();
+  const pod = await competitions.createPod(ids.alice, { name: 'Private table', displayName: 'Organizer' });
+  const invite = await competitions.invite(ids.alice, 'pod', pod.id);
+  const joined = await competitions.joinPod(ids.bob, invite.token, { displayName: 'Member' });
+  const base = '/api/competitions/pods/' + pod.id + '/conversation/';
+  const created = await app.request('alice', base + 'entries', {
+    targetAccountId: ids.alice, kind: 'meetup', createRequestId: 'planned_decks_fixture',
+    content: { title: 'Friday', startsAt: 1900000000000, timeZone: 'America/Los_Angeles',
+      place: { kind: 'public-venue', label: 'Shop' }, status: 'scheduled' },
+  });
+  const payload = await created.json();
+  assert.equal(created.status, 201, JSON.stringify(payload));
+  const plan = { podId: pod.id, postId: payload.data.entry.id };
+  const attendance = base + 'plans/' + plan.postId + '/attendance/';
+  const seat = (subject, operation, termsRevision, expectedVersion, extra = {}) =>
+    app.json(subject, attendance + 'change', { targetAccountId: ids[subject], operation, termsRevision, expectedVersion,
+      requestId: 'planned_seat_' + operation, ...extra });
+  const unavailable = async () => {
+    const response = await app.request('bob', social + 'planned-decks', plan, 'POST', { accept: 'text/event-stream' });
+    assert.equal(response.status, 409);
+    assert.doesNotMatch(await response.text(), /Private table|Organizer|Logistics|Member|Veyran/);
+  };
+  await seat('alice', 'configure', 0, 0, { capacity: 8, logistics: 'Logistics' });
+  await seat('bob', 'request', 1, 0);
+  await unavailable();
+  await seat('alice', 'confirm', 1, 1, { memberId: joined.me });
+  const host = await app.snapshot('alice', 'planned-decks', plan);
+  assert.deepEqual(host.others, []);
+  assert.equal(host.unknown, 1);
+  assert.equal(host.own, null);
+  const guest = await app.snapshot('bob', 'planned-decks', plan);
+  assert.equal(guest.revision, 0);
+  const deck = { commander: 'Veyran', bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'incidental', disruption: [] };
+  const input = { ...plan, deck, revision: 0, token: guest.token };
+  assert.deepEqual(await app.mutate('bob', 'planned-deck', input), { saved: true });
+  await Promise.all([host.retired(), guest.retired()]);
+  const visible = await app.snapshot('alice', 'planned-decks', plan);
+  const own = await app.snapshot('bob', 'planned-decks', plan);
+  assert.deepEqual(own.own, deck);
+  assert.equal(visible.unknown, 0);
+  assert.deepEqual(visible.others, [deck]);
+  assert.deepEqual(Object.keys(visible).sort(), ['cancel', 'others', 'own', 'retired', 'revision', 'token', 'unknown']);
+  assert.doesNotMatch(JSON.stringify(visible), /acct_|member_|Logistics|Organizer|Member/);
+  assert.notEqual(visible.token, guest.token);
+  await seat('bob', 'withdraw', 1, 2);
+  await Promise.all([visible.retired(), own.retired()]);
+  await unavailable();
+  const after = await app.snapshot('alice', 'planned-decks', plan);
+  assert.deepEqual(after.others, []);
+  assert.equal(after.unknown, 0);
+  await after.cancel();
+  assert.equal((await app.request('bob', social + 'planned-deck', input)).status, 409);
+  const mine = await app.snapshot('bob', 'planned-decks', { mine: true });
+  assert.deepEqual(mine.declarations, [{ ...input, revision: 1 }]);
+  const off = await open(false);
+  const exported = await off.json('bob', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  assert.deepEqual(captureAccountExportManifest(exported, ids.bob).export.preferences.plannedDecks,
+    [{ ...plan, revision: 1, deck }]);
+  const clear = { ...mine.declarations[0], deck: null };
+  assert.deepEqual(await app.mutate('bob', 'planned-deck', clear), { saved: true });
+  await mine.retired();
+  const cleared = await app.snapshot('bob', 'planned-decks', { mine: true });
+  assert.deepEqual(cleared.declarations, []);
+  await cleared.cancel();
 });

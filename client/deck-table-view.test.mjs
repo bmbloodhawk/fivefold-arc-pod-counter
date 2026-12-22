@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mountDeckTable } from './deck-table-view.mjs';
 
-function mount() {
+function mount(options = {}) {
   const doc = { createElement(tag) {
     return { tag, ownerDocument: doc, children: [], textContent: '',
       append(...nodes) { for (const child of nodes) { child.parent = this; this.children.push(child); } },
@@ -13,7 +13,7 @@ function mount() {
   } };
   const root = doc.createElement('section');
   let exits = 0;
-  const tool = mountDeckTable({ root, onBack: () => { exits++; } });
+  const tool = mountDeckTable({ root, ...options, onBack: () => { exits++; } });
   const all = (node = root) => [node, ...node.children.flatMap(all)];
   const get = (tag, text, index = 0) => {
     const result = all().filter(node => node.tag === tag && node.textContent === text)[index];
@@ -111,4 +111,25 @@ test('optional limits distinguish warnings from exclusions, with no private powe
   assert.match(view.text(), /Outside preferences/);
   assert.match(view.text(), /Seat 2 uses stax, which is on the avoid list/);
   assert.match(view.text(), /earlier than allowed/);
+});
+
+test('planned deck management preserves the local table and retires the previous child', () => {
+  let child, closes = 0;
+  const view = mount({ openDeclarations(options) {
+    child = options;
+    return { close() { closes++; } };
+  } });
+  view.select('Players', 3);
+  view.click('Manage planned decks');
+  assert.ok(child.isCurrent());
+  child.onBack();
+  assert.equal(child.isCurrent(), false);
+  assert.equal(view.get('label', 'Players').children[0].value, '3');
+  const first = child;
+  view.click('Manage planned decks');
+  first.onUnavailable();
+  assert.ok(child.isCurrent());
+  view.tool.close();
+  assert.equal(closes, 2);
+  assert.equal(child.isCurrent(), false);
 });

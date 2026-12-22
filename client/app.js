@@ -3,8 +3,9 @@ import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCo
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=4';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=4';
-import { clearDeckSelection } from './deck-selection.mjs?v=5';
-import { mountDeckTable } from './deck-table-view.mjs?v=4';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=1';
+import { clearDeckSelection, readDeckChoices } from './deck-selection.mjs?v=6';
+import { mountDeckTable } from './deck-table-view.mjs?v=5';
 import { mountDeckMatch } from './deck-match.mjs?v=4';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
@@ -21,7 +22,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=70';
+import { createCompetitionHub } from './competition-ui.js?v=71';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -29,7 +30,7 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=21';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=11';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=6';
-import { mountNearbyView } from './nearby-view.mjs?v=40';
+import { mountNearbyView } from './nearby-view.mjs?v=41';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=13';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -45,9 +46,9 @@ import { mountPublicComePlay } from './public-come-play-view.mjs?v=12';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=5';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=9';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=55';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=56';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=31';
-import { mountPodGroupView } from './pod-group-view.mjs?v=62';
+import { mountPodGroupView } from './pod-group-view.mjs?v=63';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=7';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';
@@ -167,7 +168,10 @@ let comePlayBrowseHomeProbe;
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 const competitionHub = createCompetitionHub({
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
-  mountDeckTable, mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
+  mountDeckTable: options => mountDeckTable({ ...options,
+    openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
+      handle: createPlannedDecksRequest(privateChallengeOptions).open() }) }),
+  mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), false)(),
   openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
     handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
@@ -244,9 +248,14 @@ const competitionHub = createCompetitionHub({
   mountPodFeed: ({ root, podId, onUnavailable, isForeground }) => mountPodFeedView({
     root, handle: podFeedRequests.open(podId, { limit: HISTORY_OPEN_SIZE }), onUnavailable, isForeground,
   }),
-  mountPodDiscussions: ({ root, podId, podName, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup, focusEntryId }) => mountPodGroupView({
+  mountPodDiscussions: ({ root, podId, podName, plannedDecksEnabled, gameStoriesEnabled, onBack, onUnavailable, isForeground, showBack, challengeContext, attendanceMembers, mentionMembers, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup, venueMeetup, focusEntryId }) => mountPodGroupView({
     root, handle: venueMeetup ? podDiscussionsRequests.fromVenueMeetup(venueMeetup.lease, venueMeetup.selection)
       : focusEntryId ? podDiscussionsRequests.open(podId, { limit: 20 }) : podDiscussionsRequests.open(podId, { limit: HISTORY_OPEN_SIZE, firstReadable: true }), onBack, onUnavailable, isForeground, showBack,
+    openPlannedDecks: plannedDecksEnabled ? options => {
+      const read = matchingDeckReader(currentPersonalAccess());
+      return mountPlannedDecks({ ...options, podId, handle: createPlannedDecksRequest(privateChallengeOptions).open(),
+        loadChoices: async watch => readDeckChoices(await read(watch)) });
+    } : undefined,
     challengeContext, attendanceMembers, mentionMembers, discussions: true, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
       sourcePodId: podId,

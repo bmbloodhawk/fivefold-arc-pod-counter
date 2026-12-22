@@ -1,0 +1,360 @@
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
+import { validMatching } from './nearby-matching.mjs?v=4';
+import { tableFit } from './deck-fit.mjs?v=5';
+
+const messages = {
+  AUTH: 'Sign in to see meetup plans.', STALE: 'Reopen the meetup to check access.',
+  BUSY: 'Finish the current change first.', INPUT: 'Check your deck summary.',
+  CONFLICT: 'The meetup changed. Refresh and review the plans again.',
+  UNKNOWN: 'This change may have been saved. Retry the same change to check.',
+  UNAVAILABLE: 'Deck plans are unavailable. Check the meetup and your seat.',
+};
+const fail = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
+const version = value => Number.isSafeInteger(value) && value >= 0;
+const scoped = body => typeof body.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(body.podId)
+  && typeof body.postId === 'string' && /^plan_[a-f0-9]{64}$/.test(body.postId);
+const watched = body => typeof body.token === 'string' && /^[a-f0-9]{64}$/.test(body.token) && version(body.revision);
+const summary = row => validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [row] }, true, true);
+
+export function createPlannedDecksRequest(options) {
+  const transport = createPublicCardRequest(options, {
+    route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
+    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true,
+  });
+  return { close: transport.close, open() {
+    const { call, ...handle } = transport.open();
+    return { ...handle,
+      read(body, watch) {
+        const owner = exact(body, ['mine']) && body.mine === true;
+        if (!(owner || exact(body, ['podId', 'postId']) && scoped(body)) || !watch?.signal || typeof watch.retire !== 'function') throw fail('INPUT');
+        return call('planned-decks', body, data => {
+          if (owner) {
+            if (!exact(data, ['declarations']) || !Array.isArray(data.declarations) || data.declarations.length > 32
+              || !data.declarations.every(row => exact(row, ['podId', 'postId', 'token', 'revision', 'deck'])
+                && scoped(row) && watched(row) && row.revision > 0 && summary(row.deck))
+              || new Set(data.declarations.map(row => row.podId + ':' + row.postId)).size !== data.declarations.length) throw fail('UNAVAILABLE');
+            return;
+          }
+          if (!exact(data, ['token', 'revision', 'own', 'others', 'unknown']) || !watched(data)
+            || data.own !== null && !summary(data.own) || !Array.isArray(data.others) || !version(data.unknown)
+            || data.others.length + data.unknown > 32 || !data.others.every(summary)) throw fail('UNAVAILABLE');
+        }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
+      update(body) {
+        if (!exact(body, ['podId', 'postId', 'token', 'revision', 'deck']) || !scoped(body)
+          || !watched(body) || body.deck !== null && !summary(body.deck)) throw fail('INPUT');
+        return call('planned-deck', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw fail('UNAVAILABLE');
+        }, true);
+      },
+    };
+  } };
+}
+
+const combo = { unknown: 'Unknown', none: 'None', incidental: 'Incidental', supported: 'Built to find it' };
+const types = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-denial': 'Resource denial' };
+const numbers = (count, prefix = '') => Array.from({ length: count + 1 }, (_, n) => [n, n ? prefix + n : 'Unknown']);
+const turns = numbers(20, 'Turn ');
+const audience = 'The host and confirmed Pod members can see your commander and estimates. Guests cannot. Your card list stays private.';
+const seat = n => n ? 'Deck ' + n : 'Your deck';
+function declaration(commander = '', source = {}) {
+  return { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0, earliest: source.earliest ?? 0,
+    consistency: source.consistency ?? 'unknown', combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
+}
+function description(deck) {
+  return ['Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + turns[deck.pace][1], 'Earliest ' + turns[deck.earliest][1],
+    'Consistency ' + deck.consistency, 'Combo ' + combo[deck.combo],
+    'Disruption ' + (deck.disruption.map(key => types[key]).join(', ') || 'unspecified')].join(' · ');
+}
+
+export function mountPlannedDecks({ root, handle, podId, postId, mine = false, deckChoices = [], loadChoices,
+  isCurrent = () => true, onBack, onUnavailable }) {
+  const doc = root.ownerDocument;
+  const node = (tag, text, style) => {
+    const el = doc.createElement(tag);
+    if (text) el.textContent = text;
+    if (style) el.className = style;
+    return el;
+  };
+  const panel = node('section', '', 'community-social'), status = node('p', '', 'social-status');
+  const body = node('div', '', 'community-social');
+  status.setAttribute('role', 'status'); status.tabIndex = -1;
+  panel.append(status, body);
+  root.append(panel);
+  let closed = false, busy = false, pending = false, watch, library, snapshot, draft, page;
+  let choices = [], privatePanel;
+  const current = () => !closed && isCurrent() && handle.isCurrent();
+  const hasDrafts = () => busy || pending || !!draft;
+  const focusDraft = () => { if (!closed) status.focus(); };
+  function button(label, run, primary = false) {
+    const el = node('button', label, primary ? 'primary-action' : 'secondary-action');
+    el.type = 'button';
+    el.addEventListener('click', () => { if (current() && !busy && body.contains(el)) run(); });
+    return el;
+  }
+  function screen(name, title) {
+    page = name;
+    privatePanel = undefined;
+    status.textContent = '';
+    const heading = node('h3', title);
+    heading.tabIndex = -1;
+    body.replaceChildren(heading);
+    if (!doc.hidden) heading.focus();
+  }
+  function clear() {
+    const old = watch, local = library;
+    watch = library = snapshot = draft = page = privatePanel = undefined;
+    choices = [];
+    body.replaceChildren();
+    old?.abort(); local?.abort();
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    clear(); handle.close(); panel.remove();
+  }
+  function unavailable() {
+    if (closed) return;
+    close();
+    queueMicrotask(() => { if (isCurrent()) onUnavailable?.(); });
+  }
+  function canClose() {
+    if (!hasDrafts()) return true;
+    status.textContent = busy ? 'Wait for this change to finish.' : pending ? messages.UNKNOWN : 'Finish or discard your deck summary first.';
+    focusDraft();
+    return false;
+  }
+  function back() {
+    if (!current()) unavailable();
+    else if (page === 'preview' || page === 'discard') editor();
+    else if (page === 'withdraw') mine ? manage() : compare();
+    else if (page === 'editor') {
+      screen('discard', 'Discard this draft?');
+      body.append(button('Keep editing', editor), button('Discard draft', compare));
+    } else if (canClose()) onBack?.();
+    return true;
+  }
+  function disconnected(text) {
+    clear();
+    status.textContent = text;
+    body.append(button('Refresh plans', () => load()));
+  }
+  async function load(notice = '') {
+    clear();
+    status.textContent = 'Checking planned decks…';
+    const controller = watch = new AbortController();
+    const retire = () => {
+      if (watch !== controller) return;
+      disconnected('Meetup plans changed or disconnected. Refresh to check access.');
+    };
+    try {
+      if (!await handle.opened || !current()) return unavailable();
+      if (watch !== controller) return;
+      const data = await handle.read(mine ? { mine: true } : { podId, postId }, { signal: controller.signal, retire });
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      snapshot = data;
+      if (mine) manage();
+      else { compare(); void loadLibrary(); }
+      status.textContent = notice;
+    } catch (error) {
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      disconnected(error.message || messages.UNAVAILABLE);
+    }
+  }
+  async function loadLibrary() {
+    const controller = library = new AbortController();
+    const retire = () => {
+      if (library !== controller) return;
+      library = undefined;
+      controller.abort();
+      choices = [];
+      privatePanel?.replaceChildren();
+      if (draft?.copied) {
+        compare();
+        status.textContent = 'My Decks changed. Choose a fresh plan or enter a summary manually.';
+      }
+    };
+    try {
+      const rows = loadChoices ? await loadChoices({ signal: controller.signal, retire }) : deckChoices;
+      if (library !== controller || !current()) return;
+      choices = rows.map(row => declaration(row.commander, row.matching)).filter(summary);
+      if (page === 'table') privateChoices();
+    } catch { retire(); }
+  }
+  function privateChoices() {
+    privatePanel.replaceChildren();
+    if (!choices.length) return;
+    privatePanel.append(node('h4', 'Only you · My Decks'));
+    if (snapshot.others.length) {
+      const fit = evaluate(choices);
+      const pick = fit.suggestions.find(row => row.seat === 0);
+      if (pick) privatePanel.append(node('p', 'Consider ' + choices[pick.alternative].commander + ' · ' + pick.label +
+        ' for the group. This suggestion is private and optional.'));
+    }
+    const label = node('label', 'Copy a summary'), select = node('select');
+    select.autocomplete = 'off';
+    const blank = node('option', 'Choose a deck');
+    blank.value = ''; select.append(blank);
+    choices.forEach((row, i) => {
+      const option = node('option', (i + 1) + '. ' + row.commander);
+      option.value = String(i); select.append(option);
+    });
+    select.value = ''; label.append(select);
+    privatePanel.append(label, button('Copy to draft', () => {
+      const row = choices[select.value];
+      if (!row) { status.textContent = 'Choose a deck first.'; return; }
+      draft = { deck: structuredClone(row), copied: true };
+      editor();
+    }));
+  }
+  function evaluate(alternatives) {
+    const { own, others, unknown } = snapshot;
+    return tableFit([{ deck: own ?? {}, alternatives }, ...others.map(deck => ({ deck })),
+      ...Array.from({ length: unknown }, () => ({ deck: {} }))]);
+  }
+  function compare() {
+    draft = undefined;
+    screen('table', 'Compare planned decks');
+    const { own, others, unknown } = snapshot, fit = evaluate([]);
+    const missing = unknown + Number(!own);
+    body.append(node('strong', 'Table estimate · ' + fit.label),
+      node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
+      node('p', 'Unknown plans · ' + missing + (own ? '' : ' (including yours)')));
+    if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
+    body.append(button(own ? 'Edit my plan' : 'Add my plan', () => {
+      draft = { deck: own ? structuredClone(own) : declaration() };
+      editor();
+    }, true));
+    if (own) body.append(button('Withdraw my plan', withdraw));
+    privatePanel = node('div', '', 'social-compose');
+    body.append(privatePanel);
+    privateChoices();
+    others.forEach((deck, index) => body.append(node('h4', seat(index + 1) + ' · ' + deck.commander), node('p', description(deck))));
+    const known = fit.pairs.filter(pair => (pair.a > 0 || own) && pair.b <= others.length);
+    if (fit.pairs.length > known.length) body.append(node('p', (fit.pairs.length - known.length) + ' pairings need missing plans.'));
+    if (known.length) body.append(node('h4', 'Deck comparisons · ' + known.length));
+    for (const pair of known.sort((a, b) => Number(a.eligible) - Number(b.eligible))) {
+      const details = node('details'), first = seat(pair.a), second = seat(pair.b);
+      details.append(node('summary', first + ' and ' + second + ' · ' + pair.label));
+      details.addEventListener('toggle', () => {
+        if (!details.open || !body.contains(details) || details.children.length > 1) return;
+        for (const reason of pair.reasons) details.append(node('p', reason.replace('Your deck', first)
+          .replace('Their deck', second).replace('you ', first + ' ').replace('them ', second + ' ')));
+      });
+      body.append(details);
+    }
+    body.append(button('Refresh plans', () => load()));
+  }
+  function manage() {
+    screen('mine', 'My planned decks');
+    body.append(node('p', 'Only you can see this list. Earlier plans may no longer be visible at the meetup. You can still withdraw them.'));
+    if (!snapshot.declarations.length) body.append(node('p', 'You have no saved plans.'));
+    for (const row of snapshot.declarations) {
+      const card = node('article', '', 'social-post');
+      card.append(node('strong', row.deck.commander), node('small', reference(row)),
+        node('p', description(row.deck)), button('Withdraw plan', () => withdraw(row)));
+      body.append(card);
+    }
+    body.append(button('Refresh plans', () => load()));
+  }
+  function reference(row) {
+    return 'Plan ' + row.postId.slice(-12).toUpperCase().match(/.{4}/g).join('-');
+  }
+  function editor() {
+    screen('editor', 'Your planned deck');
+    const { deck } = draft;
+    const form = node('form', '', 'social-compose');
+    const label = node('label', 'Commander'), input = node('input');
+    input.value = deck.commander;
+    input.autocomplete = 'off'; input.maxLength = 160; input.required = true;
+    input.addEventListener('input', () => { if (body.contains(form)) deck.commander = input.value; });
+    label.append(input);
+    form.append(node('p', 'Give your own estimates. Leave any uncertain details unknown.'), label);
+    function select(title, key, options) {
+      const group = node('label', title), field = node('select');
+      field.autocomplete = 'off';
+      for (const [value, name] of options) {
+        const option = node('option', name); option.value = String(value); field.append(option);
+      }
+      field.value = String(deck[key]);
+      field.addEventListener('change', () => {
+        if (!body.contains(form)) return;
+        deck[key] = typeof deck[key] === 'number' ? Number(field.value) : field.value;
+      });
+      group.append(field); form.append(group);
+    }
+    select('Commander bracket', 'bracket', numbers(5));
+    select('Usual win threat', 'pace', turns);
+    select('Earliest possible threat', 'earliest', turns);
+    select('Consistency', 'consistency', Object.entries({ unknown: 'Unknown', low: 'Low', medium: 'Medium', high: 'High' }));
+    select('Infinite combo plan', 'combo', Object.entries(combo));
+    const group = node('fieldset');
+    group.append(node('legend', 'Disruption · optional'));
+    for (const [key, name] of Object.entries(types)) {
+      const label = node('label', name, 'nearby-check'), field = node('input');
+      field.type = 'checkbox'; field.checked = deck.disruption.includes(key);
+      field.addEventListener('change', () => {
+        if (!body.contains(form)) return;
+        deck.disruption = Object.keys(types).filter(tag => tag === key ? field.checked : deck.disruption.includes(tag));
+      });
+      label.append(field); group.append(label);
+    }
+    const review = node('button', 'Review plan', 'primary-action');
+    review.type = 'submit';
+    form.append(group, review, button('Cancel', back));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (!current() || busy || !body.contains(form)) return;
+      deck.commander = input.value.normalize('NFC').trim();
+      if (!summary(deck)) {
+        status.textContent = deck.pace && deck.earliest > deck.pace ? 'Earliest threat cannot follow your usual turn.'
+          : 'Use a plain commander name up to 80 characters without links. Check the estimates.';
+        focusDraft();
+        return;
+      }
+      screen('preview', 'Review your plan');
+      body.append(node('h4', deck.commander), node('p', description(deck)), node('p', audience),
+        node('p', 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
+        button('Keep editing', editor), button('Share my plan', () => save(deck), true));
+    });
+    body.append(form);
+  }
+  function withdraw(row) {
+    const deck = mine ? row.deck : snapshot.own;
+    screen('withdraw', 'Withdraw this plan?');
+    body.append(node('strong', deck.commander));
+    if (mine) body.append(node('small', reference(row)));
+    body.append(node('p', description(deck)), node('p', 'Your deck summary will be removed. This won’t change attendance or My Decks.'),
+      button('Keep plan', back), button('Confirm withdrawal', () => save(null, row)));
+  }
+  async function save(deck, row, retry = false) {
+    if (!current() || busy || !!pending !== retry) return;
+    const source = row ?? snapshot;
+    const change = retry ? undefined : { podId: row?.podId ?? podId, postId: row?.postId ?? postId,
+      revision: source.revision, token: source.token, deck };
+    busy = true;
+    clear();
+    status.textContent = 'Saving…';
+    try {
+      if (retry) await handle.retry();
+      else await handle.update(change);
+    } catch (error) {
+      busy = false;
+      if (!current()) return unavailable();
+      pending = handle.hasUncertain();
+      if (pending) {
+        status.textContent = messages.UNKNOWN;
+        body.append(button('Retry same change', () => save(undefined, undefined, true)),
+          button('Leave without checking', () => { pending = false; onBack?.(); }));
+      } else disconnected(error.message || messages.UNAVAILABLE);
+      return;
+    }
+    busy = pending = false;
+    if (!current()) return unavailable();
+    await load('Plan updated.');
+  }
+  return { ready: load(), close, canClose, back, hasDrafts, focusDraft };
+}

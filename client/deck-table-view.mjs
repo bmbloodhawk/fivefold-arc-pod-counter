@@ -15,9 +15,10 @@ function summary(deck) {
 
 // A scratchpad for a conversation at the table. No profile, saved deck,
 // game session or storage handle is needed to mount it.
-export function mountDeckTable({ root, onBack }) {
+export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () => true }) {
   const doc = root.ownerDocument;
   const seats = Array.from({ length: 6 }, () => ({ deck: {}, alternatives: [], preferences: { disruption: {} } }));
+  let declarations;
   let count = 4, closed = false, atHome = true;
   function node(tag, text, className) {
     const el = doc.createElement(tag);
@@ -60,6 +61,27 @@ export function mountDeckTable({ root, onBack }) {
     heading.focus();
     panel.scrollIntoView?.({ block: 'start' });
   }
+  function manage() {
+    if (closed || declarations || !atHome || !isCurrent()) return;
+    const owner = {};
+    declarations = owner;
+    panel.hidden = true;
+    const current = () => !closed && declarations === owner && isCurrent();
+    const restore = () => {
+      if (!current()) return;
+      declarations = undefined;
+      owner.view?.close();
+      panel.hidden = false;
+      overview();
+    };
+    const unavailable = () => {
+      if (!current()) return;
+      restore();
+      panel.append(help('Your planned decks are unavailable. Try again later.'));
+    };
+    try { owner.view = openDeclarations({ root, isCurrent: current, onBack: restore, onUnavailable: unavailable }); }
+    catch { unavailable(); }
+  }
   function overview() {
     show('Compare decks at the table', true);
     panel.append(help('Use the players’ estimates. Nothing is sent or saved. Leaving this tool clears the table.'),
@@ -71,6 +93,9 @@ export function mountDeckTable({ root, onBack }) {
       list.append(edit);
     });
     panel.append(list, button('Compare all seats', result, true), help('Leave a seat unknown if the player hasn’t decided.'));
+    if (openDeclarations) panel.append(node('h4', 'Pod meetups'),
+      help('To share a deck summary, open seats for your meetup in Discussions.'),
+      button('Manage planned decks', manage));
   }
   function deckFields(deck) {
     const fields = node('div', '', 'competition-list');
@@ -196,6 +221,7 @@ export function mountDeckTable({ root, onBack }) {
   }
   function back() {
     if (closed) return false;
+    if (declarations) return declarations.view.back();
     if (atHome) { close(); onBack(); }
     else overview();
     return true;
@@ -203,10 +229,11 @@ export function mountDeckTable({ root, onBack }) {
   function close() {
     if (closed) return;
     closed = true;
+    declarations?.view?.close(); declarations = undefined;
     seats.length = 0;
     panel.replaceChildren();
     panel.remove();
   }
   overview();
-  return { back, close };
+  return { back, close, canClose: () => declarations?.view?.canClose?.() !== false };
 }

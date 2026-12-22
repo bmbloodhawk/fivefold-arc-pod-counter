@@ -68,7 +68,7 @@ export function resolveMeetupTime(date, time, timeZone, fold = '') {
 }
 
 export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBack = true, createId = () => globalThis.crypto.randomUUID(),
-  onAuthChange, isForeground = () => true, challengeContext, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, focusEntryId, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
+  onAuthChange, isForeground = () => true, challengeContext, openPlannedDecks, attendanceMembers = [], discussions = false, selectedReply, selectedInvitation, selectedMeetup, selectedPost, focusEntryId, updatesRootId, mentionMembers, gameStoriesEnabled = false, podName = 'this Pod', reportsEnabled = false, friendlyChallengeMembers, playerToPodContext, podToPodContext, privateChallenges, comePlay } = {}) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const historyLabel = discussions ? 'posts' : 'messages';
   let closed = false, ready = false, reading = false, action = null, uncertain = null, edit = null;
@@ -726,6 +726,32 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
       } else if (data.status === 'closed') {
         output.append(node('p', 'Attendance is closed for this meetup.'));
       } else {
+        if (openPlannedDecks && data.status === 'open' && (data.isHost || data.mySeat?.state === 'confirmed')) {
+          const compare = button('Compare planned decks', () => {
+            if (!section.contains(compare) || !readyToAct() || planChild || repliesReading() || postOpen || friendlyView?.active()) return;
+            const pending = settingsDraft();
+            if (pending && (pending.capacity !== String(data.capacity) || pending.logistics !== (data.logistics ?? ''))) {
+              notice.textContent = 'Save your seat settings or restore the previous values first.';
+              return;
+            }
+            closeSeating();
+            const scroller = root.closest?.('.competition-content') ?? root;
+            const child = { kind: 'planned-decks', row, trigger, scrollTop: scroller.scrollTop };
+            planChild = child;
+            stopStream();
+            section.hidden = true;
+            try {
+              child.view = openPlannedDecks({ root, postId: row.id, isCurrent: () => planChild === child && live(),
+                onBack: () => { if (planChild === child) returnFromPlanChild(); },
+                onUnavailable: () => { if (planChild === child) returnFromPlanChild('Deck comparison is unavailable.'); } });
+            } catch {
+              section.hidden = false; planChild = undefined;
+              if (live()) startStream();
+              status.textContent = 'Deck comparison is unavailable.';
+            }
+          });
+          output.append(compare);
+        }
         if (data.status === 'open') output.append(node('p', data.occupied + ' of ' + data.capacity + ' seats reserved'));
         if (data.isHost) {
           const form = node('form'), capacity = node('input'), logistics = node('input');
@@ -1634,7 +1660,7 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
   if (closed && typeof unsubscribe === 'function') release(unsubscribe);
   const hasRootDraft = model => model.hasDrafts || model.composing || (model.inputs.text?.value || model.inputs.title?.value || model.inputs.mentionMemberId?.value);
   const hasDrafts = () => planChild?.view.hasDrafts() || [...forms].some(hasRootDraft) || [...replies.values()].some(thread => thread.hasDrafts);
-  return { close, ready: start(), pauseDraft, hasDrafts, hasPrivateChallenge: () => Boolean(planChild && planChild.kind !== 'come-play'), hasComePlay: () => planChild?.kind === 'come-play',
+  return { close, ready: start(), pauseDraft, hasDrafts, hasPrivateChallenge: () => Boolean(planChild && !planChild.kind), hasComePlay: () => planChild?.kind === 'come-play',
     canClose: () => planChild?.view?.canClose?.() !== false, blocksBack() {
     if (paused) return false;
     if (planChild) return planChild.view.back() === true;

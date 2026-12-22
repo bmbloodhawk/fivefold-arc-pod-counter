@@ -2607,7 +2607,7 @@ export function createRealtimeServer(options = {}) {
   const friendlyLive = createFriendlyChallengeLive({ service: friendlyChallenges, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation });
   const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
-    ? createCommunitySocial(nearbyDiscovery, options.now, competitions) : null;
+    ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
   if (communitySocial) {
     nearbyDiscovery.availability = communitySocial.availability;
     if (nearbyRequests) nearbyRequests.players.availability = communitySocial.availability;

@@ -292,7 +292,7 @@ export function createCompetitionHub(adapter) {
       return;
     }
     if (mode === 'table') {
-      mounted = adapter.mountDeckTable({ root, onBack: returnToFeed });
+      mounted = adapter.mountDeckTable({ root, isCurrent: current, onBack: returnToFeed });
       return;
     }
     if (mode === 'review') {
@@ -1025,6 +1025,7 @@ export function createCompetitionHub(adapter) {
       if (selected !== 'feed' && podChallengesEnabled) options.challengeContext = { viewerMemberId: pod.me, members: otherMembers };
       if (selected === 'discussions') {
         options.attendanceMembers = otherMembers;
+        options.plannedDecksEnabled = socialEnabled && !venueSource;
         if (podMentionsEnabled) options.mentionMembers = otherMembers;
         options.reportsEnabled = podReportsEnabled;
         if (venueSource) {

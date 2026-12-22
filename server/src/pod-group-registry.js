@@ -1658,6 +1658,30 @@ export class PodGroupRegistry {
       });
     });
   }
+  // Read-only authority for voluntary comparisons. Project reconciled seats
+  // in memory, never run the attendance repair write or return logistics.
+  async observeDeckAttendance(found, authority, accounts, guard) {
+    return this.#withAttendance(found, async (input, placement) => {
+      const point = await this.#point.inspectPlanAttendance(input, placement);
+      const projection = this.#point.projectPlanAttendance(point, input.podId, authority);
+      if (projection.status !== 'open' || point.revision !== found.entry.revision
+        || !projection.isHost && projection.mySeat?.state !== 'confirmed') return null;
+      guard(found.scope.ownerId, authority.hostId, author(found.scope.ownerId));
+      const eligible = new Map([...accounts].map(account => [participation.actorKey(account), account]));
+      const seats = [];
+      for (const slot of Object.values(point.attendance.slots)) {
+        if (!slot.memberId || slot.state !== 'confirmed' || authority.members.get(slot.memberId) !== slot.epoch) continue;
+        const accountId = eligible.get(slot.binding.actorKey);
+        if (!accountId) continue;
+        guard(accountId, slot.memberId, author(accountId));
+        const scope = await this.#participantScope({ ...input, memberId: slot.memberId }, slot.binding);
+        if (scope.ownerId !== accountId) throw corrupt();
+        seats.push({ accountId, memberId: slot.memberId, version: slot.version });
+      }
+      return { seats, occupied: projection.occupied, termsRevision: projection.termsRevision,
+        configVersion: projection.configVersion, revision: point.revision, digest: hash(point.attendance) };
+    });
+  }
   async readPlanAttendance(found, authority, requester) {
     authority = { ...authority, viewerActorKey: participation.actorKey(requester) };
     return this.#withAttendance(found, async (input, placement) => {

@@ -1,0 +1,191 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs';
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const target = { podId: 'pod_local', postId: 'plan_' + 'a'.repeat(64) };
+const proof = { token: 'b'.repeat(64), revision: 4 };
+const deck = { commander: 'Krenko', bracket: 3, pace: 8, earliest: 6, consistency: 'medium', combo: 'none', disruption: [] };
+const second = { ...deck, commander: 'Tatyova' };
+const snapshot = { ...proof, own: null, others: [deck, second], unknown: 1 };
+const saved = { ...target, ...proof, deck };
+const alternatives = [{ commander: 'Private option', deckId: 'deck_hidden', matching: { ...deck, minimum: 1, skill: 5, text: 'private' } }];
+
+function harness(t) {
+  const state = { receipts: [], streams: [], response: snapshot };
+  const lease = { status: 'authorized', targetAccountId: 'acct_owner', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const handle = createPlannedDecksRequest({
+    getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'test',
+    async fetchImpl(url, options) {
+      assert.equal(options.cache, 'no-store');
+      assert.equal(options.headers['x-account-target'], lease.targetAccountId);
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      const request = JSON.parse(options.body);
+      const envelope = data => ({ targetAccountId: lease.targetAccountId, data });
+      if (url.endsWith('/planned-decks')) {
+        state.read = request;
+        assert.equal(options.headers.accept, 'text/event-stream');
+        if (state.plain) return Response.json(envelope(state.response));
+        const stream = new ReadableStream({ start(controller) {
+          state.streams.push({ controller, signal: options.signal });
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(envelope(state.response)) + '\n\n'));
+        } });
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      assert.ok(url.endsWith('/planned-deck'));
+      state.receipts.push(request);
+      if (state.lost) throw new Error('Lost acknowledgement');
+      return Response.json(envelope({ saved: true }));
+    },
+  }).open();
+  t.after(handle.close);
+  return { state, handle, watch: { signal: new AbortController().signal, retire() {} } };
+}
+
+test('guarded planned deck responses and submissions reject unscoped, oversized or private data', async t => {
+  const { state, handle, watch } = harness(t);
+  assert.throws(() => handle.read(target));
+  assert.throws(() => handle.read({ ...target, mine: true }, watch));
+  assert.throws(() => handle.read({ ...target, postId: 'plan_bad' }, watch));
+  assert.deepEqual(await handle.read(target, watch), snapshot);
+  for (const patch of [{ unknown: 31 }, { revision: -1 }, { own: { ...deck, skill: 4 } },
+    { others: [{ ...deck, cardList: 'private' }] }, { author: 'private' }, { token: null }]) {
+    state.response = { ...snapshot, ...patch };
+    await assert.rejects(handle.read(target, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  for (const declarations of [[saved, saved], [{ ...saved, revision: 0 }], [{ ...saved, memberId: 'hidden' }]]) {
+    state.response = { declarations };
+    await assert.rejects(handle.read({ mine: true }, watch));
+  }
+  state.plain = true;
+  state.response = snapshot;
+  await assert.rejects(handle.read(target, watch));
+  for (const patch of [{ deck: { ...deck, name: 'bad' } }, { deck: { ...deck, earliest: 12 } },
+    { token: null }, { memberId: 'member_other' }]) assert.throws(() => handle.update({ ...saved, ...patch }));
+  assert.deepEqual(state.receipts, []);
+});
+
+async function screen(t, response = snapshot, options = {}) {
+  const { handle, state } = harness(t);
+  state.response = response;
+  const doc = { createElement(tag) {
+    const listeners = {};
+    return { ownerDocument: doc, tag, children: [], value: '', textContent: '', focus() {}, setAttribute() {},
+      append(...rows) { for (const row of rows) { row.parent = this; this.children.push(row); } },
+      replaceChildren(...rows) { this.children = []; this.append(...rows); },
+      remove() { this.parent.children = this.parent.children.filter(el => el !== this); },
+      addEventListener(type, fn) { listeners[type] = fn; },
+      fire(type = 'click') { listeners[type]({ preventDefault() {} }); },
+      tree() { return [this, ...this.children.flatMap(el => el.tree())]; },
+      contains(el) { return this.tree().includes(el); },
+      text() { return this.tree().map(el => el.textContent).join(' '); },
+      button(name) { return this.tree().find(el => el.tag === 'button' && el.textContent === name); },
+      field(name) { return this.tree().find(el => el.tag === 'label' && el.textContent === name).children[0]; },
+      set(name, value) { const input = this.field(name); input.value = value; input.fire(input.tag === 'input' ? 'input' : 'change'); },
+      submit() { this.tree().find(el => el.tag === 'form').fire('submit'); },
+    };
+  } };
+  const root = doc.createElement('div');
+  root.append(doc.createElement('aside'));
+  const view = mountPlannedDecks({ root, handle, ...target, ...options });
+  t.after(view.close);
+  await view.ready;
+  return { state, view, root };
+}
+
+test('the full meetup counts every pair, including unknowns, and only suggests a private alternative to its owner', async t => {
+  const { root, state } = await screen(t, { ...snapshot, own: { ...deck, bracket: 5 } }, { deckChoices: alternatives });
+  assert.match(root.text(), /Likely power gap/);
+  assert.match(root.text(), /Unknown plans · 1/);
+  assert.match(root.text(), /3 pairings need missing plans/);
+  assert.match(root.text(), /Deck comparisons · 3/);
+  assert.match(root.text(), /Consider Private option/);
+  assert.doesNotMatch(root.text(), /deck_hidden|skill|minimum/);
+  const pairs = root.tree().filter(el => el.tag === 'details');
+  assert.equal(pairs.length, 3);
+  pairs[2].open = true; pairs[2].fire('toggle');
+  assert.match(pairs[2].text(), /Deck 1 3, Deck 2 3/);
+  assert.deepEqual(state.receipts, []);
+  root.field('Copy a summary').value = '0'; root.button('Copy to draft').fire();
+  root.submit();
+  assert.match(root.text(), /confirmed Pod members/);
+  assert.equal(state.receipts.length, 0);
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, commander: 'Private option' } }]);
+  assert.equal(state.streams[0].signal.aborted, true);
+});
+
+test('manual plan validates timing, keeps editing separate from consent, retries exactly and confirms withdrawal', async t => {
+  const { root, state, view } = await screen(t, snapshot, { loadChoices: async () => { throw new Error('unavailable'); } });
+  root.button('Add my plan').fire();
+  assert.equal(view.canClose(), false);
+  root.set('Commander', ' Krenko ');
+  root.set('Usual win threat', '8');
+  root.set('Earliest possible threat', '9');
+  root.submit();
+  assert.match(root.text(), /cannot follow/);
+  root.set('Earliest possible threat', '6');
+  root.set('Commander bracket', '3');
+  root.set('Consistency', 'medium'); root.set('Infinite combo plan', 'none');
+  root.submit();
+  const stale = root.button('Share my plan');
+  view.back();
+  stale.fire();
+  assert.equal(root.field('Commander').value, 'Krenko');
+  assert.deepEqual(state.receipts, []);
+  root.submit();
+  state.lost = true;
+  root.button('Share my plan').fire(); await settle();
+  assert.equal(view.canClose(), false);
+  state.lost = false;
+  state.response = { ...snapshot, own: deck, revision: 5 };
+  root.button('Retry same change').fire(); await settle();
+  assert.deepEqual(state.receipts, [saved, saved]);
+  root.button('Withdraw my plan').fire();
+  assert.equal(state.receipts.length, 2);
+  root.button('Confirm withdrawal').fire(); await settle();
+  assert.deepEqual(state.receipts[2], { ...saved, revision: 5, deck: null });
+});
+
+test('library retirement removes copied suggestions independently, meetup retirement removes the entire private panel', async t => {
+  let local;
+  const { root, view, state } = await screen(t, snapshot, { loadChoices: async watch => { local = watch; return alternatives; } });
+  await settle();
+  root.field('Copy a summary').value = '0'; root.button('Copy to draft').fire();
+  root.submit();
+  const stale = root.button('Share my plan');
+  local.retire();
+  assert.doesNotMatch(root.text(), /Private option/);
+  assert.match(root.text(), /Tatyova/);
+  stale.fire();
+  root.button('Add my plan').fire();
+  root.set('Commander', 'Draft');
+  view.back(); root.button('Keep editing').fire();
+  assert.equal(root.field('Commander').value, 'Draft');
+  root.submit();
+  const confirm = root.button('Share my plan');
+  state.streams.at(-1).controller.close(); await settle();
+  confirm.fire();
+  assert.deepEqual(state.receipts, []);
+  assert.doesNotMatch(root.text(), /Draft|Krenko|Tatyova/);
+  assert.equal(view.hasDrafts(), false);
+  view.close();
+  assert.equal(root.children.length, 1);
+});
+
+test('owner can withdraw a prior declaration using only its saved proof without loading the meetup or library', async t => {
+  let loaded = false;
+  const { root, state, view } = await screen(t, { declarations: [saved] }, { mine: true, loadChoices: () => { loaded = true; } });
+  assert.deepEqual(state.read, { mine: true });
+  assert.equal(loaded, false);
+  assert.match(root.text(), /Krenko.*AAAA-AAAA-AAAA/);
+  assert.doesNotMatch(root.text(), /pod_local|plan_|Share my plan/);
+  root.button('Withdraw plan').fire();
+  view.back();
+  assert.equal(state.receipts.length, 0);
+  root.button('Withdraw plan').fire();
+  state.response = { declarations: [] };
+  root.button('Confirm withdrawal').fire(); await settle();
+  assert.deepEqual(state.receipts, [{ ...saved, deck: null }]);
+  assert.match(root.text(), /no saved plans/);
+});
