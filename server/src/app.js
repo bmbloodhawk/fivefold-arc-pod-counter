@@ -2433,13 +2433,18 @@ export function createRealtimeServer(options = {}) {
   const accountVerifier = options.accountVerifier ?? null;
   // Retention cleanup stays mounted independently of posting/inbox exposure.
   const communityInbox = validRegistry ? new CommunityInboxStore({ store: registry.store, now: options.now }) : null;
-  const nearbyPodDependenciesReady = compatiblePodDeletion(competitions) && compatiblePodDeletion(competitionEraser)
-    && competitions.store === coordinateCompetitionWrites(registry.store) && competitionEraser.store === competitions.store
+  // Account cleanup uses its own domain even while live competitions are disabled.
+  const registryCleanupReady = compatiblePodDeletion(competitionEraser)
+    && competitionEraser.store === coordinateCompetitionWrites(registry.store)
     && typeof accountVerifier?.verify === 'function' && typeof accountHistory?.existingAccount === 'function'
     && typeof accountHistory?.isAccountAvailable === 'function' && typeof accountHistory?.store?.read === 'function'
     && typeof accountHistory?.store?.update === 'function';
+  const nearbyPodDependenciesReady = registryCleanupReady && compatiblePodDeletion(competitions)
+    && competitionEraser.store === competitions.store;
+  const privacyDependenciesReady = pilotRetention && !nearbyPrivacyConfigured && !privateFollowConfigured
+    ? registryCleanupReady : nearbyPodDependenciesReady;
   const podPrivacyReady = validRegistry && setups instanceof TrackerSetupStore && communityInbox instanceof CommunityInboxStore
-    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!registryPrivacyConfigured || nearbyPodDependenciesReady);
+    && Boolean(competitionEraser && accountHistory && accountVerifier) && (!registryPrivacyConfigured || privacyDependenciesReady);
   const stagingNearby = appEnv === 'staging' && options.podConversationEnabled === true && options.podFeedEnabled === true
     && podPrivacyReady && nearbyPodDependenciesReady && competitions.podOwnershipEnabled
     ? captureNearbyStagingCohort(options.nearbyStagingCohort) : null;
