@@ -453,3 +453,34 @@ test('filtered reads reject incompatible scopes, page shapes, unrelated rows and
   replies.read = { posts };
   await assert.rejects(handle.readFiltered(input, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
 });
+
+test('pending activity is a one-shot count read restricted to the requested kinds', async t => {
+  const { handle, replies, calls, streams, watch } = fixture(t);
+  for (const kinds of [[], ['requests', 'requests'], ['other'], Array(1), ['friends', 'requests', 'permissions', 'extra']]) {
+    await assert.rejects(handle.pending({ kinds }, watch.signal), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.equal(calls.length, 0);
+  const kinds = ['permissions', 'friends'];
+  replies.pending = { counts: { permissions: 0, friends: 49 } };
+  assert.deepEqual(await handle.pending({ kinds }, watch.signal), replies.pending);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0].options.body), { kinds });
+  assert.equal(calls[0].options.headers.accept, undefined);
+  assert.equal(streams.length, 0);
+  for (const counts of [{ friends: 1 }, { permissions: 2, friends: 1, requests: 1 },
+    ...[-1, '1', 50, 1.5].map(friends => ({ permissions: 1, friends }))]) {
+    replies.pending = { counts };
+    await assert.rejects(handle.pending({ kinds }, watch.signal), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+});
+
+test('pending activity cancellation retires its dedicated handle before sending the count request', async t => {
+  const { handle, calls } = fixture(t);
+  await handle.opened;
+  const controller = new AbortController();
+  const read = handle.pending({ kinds: ['friends'] }, controller.signal);
+  controller.abort();
+  await assert.rejects(read);
+  assert.equal(handle.isCurrent(), false);
+  assert.equal(calls.length, 0);
+});

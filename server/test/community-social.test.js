@@ -67,7 +67,7 @@ async function fixture(t, extras = []) {
       } };
     }
     const mutate = async (subject, operation, input) => (await json(subject, social + operation, input)).data;
-    async function connect() {
+    async function offer() {
       const headers = { 'x-nearby-matching': '1' };
       for (const subject of ['alice', 'bob']) await json(subject, nearby + 'profile', { ...preferences, displayName: subject, areaId,
         expectedRevision: 0, introduction: '', discoverable: true, acceptChallenges: true,
@@ -82,6 +82,9 @@ async function fixture(t, extras = []) {
       }
       const { target, choice } = await card('alice');
       await mutate('alice', 'change', { action: 'offer', target, choiceToken: choice.choiceVersion, requestId: 'offer_friends' });
+    }
+    async function connect() {
+      await offer();
       const incoming = await snapshot('bob', 'list');
       const [{ friendId, revision, status }] = incoming.friendships;
       assert.equal(status, 'incoming');
@@ -92,7 +95,7 @@ async function fixture(t, extras = []) {
       await incoming.retired();
       return friendId;
     }
-    return { request, json, mutate, snapshot, connect, verified: () => verified };
+    return { request, json, mutate, snapshot, offer, connect, verified: () => verified };
   }
   return { ids, store, open, competitions };
 }
@@ -1211,4 +1214,100 @@ test('mounted weekly schedule rejects malformed input, exports only owner choice
   }, 'DELETE');
   assert.equal(erased.status, 204, await erased.text());
   assert.doesNotMatch(JSON.stringify([...f.store.values]), /tue-afternoon|sun-evening/);
+});
+
+async function pendingCountsFixture(t) {
+  const { MeetupInvitationBlocks } = await import('../src/meetup-invitation-blocks.js');
+  const { ids, store, open, competitions } = await fixture(t, ['carol', 'dave']);
+  const app = await open();
+  await app.offer();
+  const pod = await competitions.createPod(ids.dave, { name: 'Private Pod', displayName: 'Dave' });
+  const invite = await competitions.invite(ids.dave, 'pod', pod.id);
+  const joined = await competitions.joinPod(ids.bob, invite.token, { displayName: 'Bob' });
+  await app.mutate('dave', 'message-request', { action: 'request', podId: pod.id, memberId: joined.me,
+    version: joined.version, requestId: 'pending_request' });
+  await app.mutate('bob', 'publish', { createRequestId: 'pending_post', text: 'Public post', audience: 'public' });
+  const feed = await app.snapshot('carol', 'read');
+  const [{ authorRef, postId }] = feed.posts;
+  await feed.cancel();
+  await app.mutate('carol', 'message-permission', { action: 'invite', friendId: authorRef, postId, requestId: 'pending_permission' });
+  const kinds = ['friends', 'requests', 'permissions'];
+  const summary = async (subject = 'bob', selected = kinds) => {
+    const receipt = await app.json(subject, social + 'pending', { kinds: selected });
+    assert.deepEqual(Object.keys(receipt).sort(), ['data', 'targetAccountId']);
+    assert.equal(receipt.targetAccountId, ids[subject]);
+    return receipt.data;
+  };
+  return { app, ids, store, kinds, summary, competitions, pod, postId, blocks: new MeetupInvitationBlocks(store) };
+}
+
+test('mounted pending counts return only selected incoming totals without subscriptions, transcript reads or writes', async t => {
+  const { store, summary, app, kinds } = await pendingCountsFixture(t);
+  const before = structuredClone(store.values), read = store.read.bind(store), paths = [];
+  store.read = key => { paths.push(key); return read(key); };
+  assert.deepEqual(await summary(), { counts: { friends: 1, requests: 1, permissions: 1 } });
+  for (const sender of ['alice', 'carol', 'dave']) {
+    assert.deepEqual(await summary(sender), { counts: { friends: 0, requests: 0, permissions: 0 } });
+  }
+  const folders = { friends: '/friend-pairs-v1/', requests: '/pod-message-requests-v1/', permissions: '/message-permissions-v1/' };
+  for (const kind of kinds) {
+    paths.length = 0;
+    assert.deepEqual(await summary('bob', [kind]), { counts: { [kind]: 1 } });
+    for (const other of kinds) assert.equal(paths.some(key => key.includes(folders[other])), kind === other);
+    assert.ok(paths.every(key => !key.includes('/personal-messages-v1/') && !key.includes('nearby-profiles')));
+  }
+  const response = await app.request('bob', social + 'pending', { kinds }, 'POST', { accept: 'text/event-stream' });
+  assert.match(response.headers.get('content-type'), /application\/json/);
+  assert.deepEqual((await response.json()).data, { counts: { friends: 1, requests: 1, permissions: 1 } });
+  assert.deepEqual(store.values, before);
+  for (const [operation, list, key] of [['change', 'list', 'friendships'], ['message-request', 'message-requests', 'requests'],
+    ['message-permission', 'message-permissions', 'permissions']]) {
+    const snapshot = await app.snapshot('bob', list);
+    const [{ friendId, revision }] = snapshot[key];
+    await snapshot.cancel();
+    await app.mutate('bob', operation, { action: 'accept', friendId, revision, requestId: 'pending_accept_' + key });
+  }
+  assert.deepEqual(await summary(), { counts: { friends: 0, requests: 0, permissions: 0 } });
+});
+
+test('mounted pending counts drop stale permissions, departed Pod seats and blocked offers', async t => {
+  const { summary, app, ids, competitions, pod, postId, blocks } = await pendingCountsFixture(t);
+  await app.mutate('bob', 'remove', { postId });
+  assert.deepEqual(await summary(), { counts: { friends: 1, requests: 1, permissions: 0 } });
+  await competitions.podMemberAction(ids.bob, pod.id, { action: 'leave' });
+  assert.deepEqual(await summary(), { counts: { friends: 1, requests: 0, permissions: 0 } });
+  await blocks.block(ids.alice, ids.bob, 'Bob');
+  assert.deepEqual(await summary(), { counts: { friends: 0, requests: 0, permissions: 0 } });
+});
+
+test('mounted pending counts guard earlier categories until final account confirmation and honor receive policy', async t => {
+  const { store, app, ids, blocks, summary, kinds } = await pendingCountsFixture(t);
+  const read = store.read.bind(store);
+  let blocked = false;
+  store.read = async key => {
+    if (!blocked && key.includes('/pod-message-requests-v1/')) {
+      blocked = true;
+      await blocks.block(ids.bob, ids.alice, 'Alice');
+    }
+    return read(key);
+  };
+  const response = await app.request('bob', social + 'pending', { kinds });
+  assert.equal(blocked, true);
+  assert.equal(response.status, 409);
+  assert.doesNotMatch(await response.text(), /counts|acct_|Dave/);
+  await app.mutate('bob', 'receive', { receive: 'off', revision: 0 });
+  assert.deepEqual(await summary(), { counts: { friends: 0, requests: 0, permissions: 0 } });
+});
+
+test('mounted pending counts require the social pilot, current target and exact requested categories', async t => {
+  const { ids, open } = await fixture(t), off = await open(false), app = await open();
+  const route = social + 'pending', body = { kinds: ['friends'] };
+  assert.equal((await off.request('alice', route, body)).status, 404);
+  assert.equal(off.verified(), 0);
+  assert.equal((await app.request('outsider', route, body)).status, 403);
+  assert.equal((await app.request('alice', route, body, 'POST', { 'x-account-target': ids.bob })).status, 409);
+  for (const bad of [{}, { kinds: [] }, { kinds: 'friends' }, { kinds: ['friends', 'friends'] },
+    { kinds: ['inbox'] }, { kinds: ['__proto__'] }, { ...body, target: ids.bob }]) {
+    assert.equal((await app.request('alice', route, bad)).status, 400);
+  }
 });

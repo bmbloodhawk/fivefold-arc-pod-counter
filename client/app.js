@@ -3,7 +3,7 @@ import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=1
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=2';
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=7';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=2';
-import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=7';
+import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=8';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=6';
 import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=11';
@@ -25,13 +25,14 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=78';
+import { createCompetitionHub } from './competition-ui.js?v=79';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=25';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=17';
+import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=1';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=18';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=9';
 import { mountNearbyView } from './nearby-view.mjs?v=57';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=19';
@@ -169,7 +170,11 @@ let homeEntryProbe;
 let comePlayBrowseHomeProbe;
 // The single pending public link follows the most recent deliberate open.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
+let requestActivityReady = false;
 const competitionHub = createCompetitionHub({
+  mountRequestActivity: options => mountRequestActivity({ ...options,
+    canShow: () => requestActivityReady && activeTableRecoveryEpoch === null && !awaitingConfirmedResync
+      && !(state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing') }),
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
   mountDeckTable: options => mountDeckTable({ ...options,
     openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
@@ -2105,6 +2110,7 @@ function applyAccountDeletionResult(view, result) {
     clearDeckSelection(view.targetAccountId);
     clearDeckReviewReceipts(view.targetAccountId);
     clearCommunityAvailability(view.targetAccountId);
+    forgetRequestActivity(window, view.targetAccountId);
   }
   if (!result.appliesToView) {
     if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {
@@ -2294,6 +2300,7 @@ function tableViewForState() { if (state?.lifecycle?.status === 'intermission' |
 function syncGameWakeLock() {
   const active = Boolean(!appearancePreviewMode && !dom.game.hidden && state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing');
   gameAlerts.update(active);
+  if (active) competitionHub.clearRequestActivity();
   const supported = gameWakeLock.supported;
   const label = keepScreenAwake ? ': on' : ': off';
   dom.toggleScreenAwakeButton.hidden = !active;
@@ -4095,6 +4102,7 @@ function renderConnection(status = transport.status) {
     // Initial setup is not a reconnect: a false Synced notice would take
     // space from the dial, then resize it again when the notice disappears.
     awaitingConfirmedResync = presentation.showOffline && Boolean(state && !state.localSimulation);
+    if (awaitingConfirmedResync) competitionHub.clearRequestActivity();
     clearTimeout(syncBannerTimer); dom.syncBanner.hidden = true;
   }
   dom.connectionButton.dataset.state = status; dom.connectionText.textContent = presentation.label; dom.disconnectBanner.hidden = !presentation.showOffline;
@@ -4596,7 +4604,7 @@ if (!appearancePreviewMode) {
   if (/^[A-Z0-9]{6}$/i.test(deepJoinCode || '')) void openJoinCode(deepJoinCode);
   else if (deepCompetitionFragment) { if (!deepCompetitionFragment.viewerToken) clearActiveTable(); }
   else restoringTable = recoverActiveTable();
-  void Promise.resolve(restoringTable).finally(() => gameAlerts.tableReady());
+  void Promise.resolve(restoringTable).finally(() => { gameAlerts.tableReady(); requestActivityReady = true; });
   window.addEventListener('online', recoverActiveTable);
   window.addEventListener('hashchange', () => {
     const introduction = parsePublicLink(location.hash);

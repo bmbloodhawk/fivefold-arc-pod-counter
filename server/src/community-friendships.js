@@ -95,6 +95,18 @@ export function createCommunityFriendships(discovery) {
       || !await repository.retained(viewer, peer)) return null;
     return relationship(row, viewer).status;
   }
+  // The pending summary shares its caller's guards across all requested
+  // categories. No match or display alias is needed to count an offer.
+  async function incomingCount({ viewer, track }) {
+    let count = 0;
+    for (const row of await repository.rows(viewer, track)) {
+      if (row.state !== 'pending' || row.to !== viewer || !enrolled(viewer, row.from)) continue;
+      watch(viewer, row.from, track);
+      if (await allowed(viewer, row.from, row)) count++;
+    }
+    return count;
+  }
+
   async function list(subject, target, input, subscribe, { captureContributors, contributors } = {}) {
     const watchAccess = contributors === undefined ? subscribe : undefined;
     if (!exact(input, [])) throw friendFailure(400);
@@ -177,5 +189,5 @@ export function createCommunityFriendships(discovery) {
       return { saved: true };
     });
   }
-  return { allowsSubject: subject => discovery.allowsSubject(subject), friendId, accepted, friendAlias, feedAliases, feedCandidates, matchStatus, list, change };
+  return { allowsSubject: subject => discovery.allowsSubject(subject), friendId, accepted, friendAlias, feedAliases, feedCandidates, matchStatus, incomingCount, list, change };
 }

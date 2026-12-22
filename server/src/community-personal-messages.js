@@ -1,6 +1,7 @@
 import { capturePermission, MessagePermissions } from './community-message-permissions.js';
 import { captureRequest, PodMessageRequests } from './community-pod-message-requests.js';
 import { digest } from './competition-values.js';
+import { createCommunityFriendships } from './community-friendships.js';
 import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
 import { captureNearbyTarget } from './community-nearby-request-values.js';
 import { watchPendingRead } from './pending-read.js';
@@ -18,7 +19,8 @@ function capture(body) {
 }
 
 export class CommunityPersonalMessages {
-  constructor(discovery, now = Date.now, competitions = null) {
+  constructor(discovery, now = Date.now, competitions = null, friendships = createCommunityFriendships(discovery)) {
+    this.friendships = friendships;
     this.discovery = discovery;
     this.store = discovery.history.store;
     this.repository = new PersonalMessageStore(this.store);
@@ -104,6 +106,20 @@ export class CommunityPersonalMessages {
       const data = await operation(scope, peers, visible);
       captureContributors?.(Object.freeze(visible));
       return data;
+    });
+  }
+
+  async pending(subject, target, body) {
+    if (!exact(body, ['kinds']) || !Array.isArray(body.kinds) || !body.kinds.length || body.kinds.length > 3) throw invalid();
+    const kinds = [...body.kinds];
+    const groups = { friends: this.friendships, requests: this.requests, permissions: this.permissions };
+    if (new Set(kinds).size !== kinds.length || kinds.some(kind => typeof kind !== 'string' || !Object.hasOwn(groups, kind))) throw invalid();
+    // Keep every temporary guard alive through the same final account check.
+    // Pending counts are current decisions, with no read or seen state.
+    return this.#run(subject, target, undefined, async scope => {
+      const counts = {};
+      for (const kind of kinds) counts[kind] = await groups[kind].incomingCount(scope);
+      return { counts };
     });
   }
 

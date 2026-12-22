@@ -204,7 +204,7 @@ export function createPersonalMessagesRequest(options) {
   } };
 }
 
-export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source, loadDecks, podContacts }) {
+export function mountPersonalMessages({ root, handle, isCurrent = () => true, onBack, onUnavailable, source, loadDecks, podContacts, initialPage }) {
   const doc = root.ownerDocument;
   const panel = node('section', '', 'community-social');
   const status = node('p', '', 'social-status'), body = node('div', '', 'community-social');
@@ -213,7 +213,8 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
   root.append(panel);
   const invitation = exact(source, ['authorRef', 'postId']) && hex(source.authorRef) && personalPostId(source.postId)
     ? { friendId: source.authorRef, postId: source.postId } : null;
-  let page = invitation ? 'invite' : podContacts && !source ? 'picker' : 'inbox';
+  let page = invitation ? 'invite' : podContacts && !source ? 'picker'
+    : !source && ['requests', 'permissions'].includes(initialPage) ? initialPage : 'inbox';
   let selected = source && !invitation ? structuredClone(source) : null;
   let closed = false, writing = false, pending, watch, reconnectTimer, confirmation, draft = '', lastReconnect = 0;
   const current = () => !closed && isCurrent() && handle.isCurrent();

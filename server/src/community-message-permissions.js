@@ -177,7 +177,10 @@ export class MessagePermissions {
     scope.watchAccess?.(this.store, [key]);
     return ['explicit-permission', row.revision, row.proof];
   }
-  async list(scope, peers = this.discovery.manifest.accounts, visible) {
+  incomingCount(scope) { return this.#list(scope, this.discovery.manifest.accounts, undefined, true); }
+  list(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, false); }
+  async #list(scope, peers, visible, incomingOnly) {
+    let count = 0;
     const { viewer, watch } = scope, a = actorKey(viewer);
     const index = await this.records.index(viewer, watch);
     const permissions = [];
@@ -185,14 +188,16 @@ export class MessagePermissions {
       const b = actorKey(peer);
       if (peer === viewer || !index?.peers?.[b]) continue;
       const row = await this.records.read(a, b);
+      if (incomingOnly && (row?.action !== 'invite' || row.actor !== b)) continue;
       const proof = await this.#current(scope, peer, row);
       if (!proof) continue;
+      if (incomingOnly) { count++; continue; }
       proof.observe();
       visible?.push(peer);
       permissions.push({ friendId: friendId(viewer, peer), revision: row.revision,
         status: row.action === 'accept' ? 'accepted' : row.actor === a ? 'outgoing' : 'incoming' });
     }
-    return { permissions };
+    return incomingOnly ? count : { permissions };
   }
   async change(scope, peer, input, alreadyRelated) {
     const { viewer, confirm } = scope, actor = actorKey(viewer);

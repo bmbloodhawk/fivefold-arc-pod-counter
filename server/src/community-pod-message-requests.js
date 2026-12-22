@@ -72,7 +72,10 @@ export class PodMessageRequests {
     if (confirmed?.revision !== row.revision) throw conflict();
     return { displayName: current.displayName, consent: ['pod', row.token, row.revision] };
   }
-  async list(scope, peers = this.discovery.manifest.accounts, visible) {
+  incomingCount(scope) { return this.#list(scope, this.discovery.manifest.accounts, undefined, true); }
+  list(scope, peers = this.discovery.manifest.accounts, visible) { return this.#list(scope, peers, visible, false); }
+  async #list(scope, peers, visible, incomingOnly) {
+    let count = 0;
     const { viewer, watch } = scope, owner = actorKey(viewer);
     watch([requestListKey(owner)]);
     const index = await this.repository.read(viewer);
@@ -81,14 +84,16 @@ export class PodMessageRequests {
       if (peer === viewer || !index?.peers?.[actorKey(peer)]) continue;
       const row = await this.repository.request(owner, actorKey(peer));
       if (!['pending', 'accepted'].includes(row?.state)) continue;
+      if (incomingOnly && (row.state !== 'pending' || row.from === owner)) continue;
       const member = await this.#current(scope, peer, row);
       if (!member) continue;
+      if (incomingOnly) { count++; continue; }
       member.observe();
       visible?.push(peer);
       requests.push({ friendId: friendId(viewer, peer), displayName: member.displayName, podName: member.podName,
         status: status(row, owner), revision: row.revision });
     }
-    return { requests };
+    return incomingOnly ? count : { requests };
   }
   async start(scope, input) {
     const { viewer, confirm } = scope, from = actorKey(viewer);

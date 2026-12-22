@@ -83,9 +83,10 @@ test('mutations reject unauthorized fields, replay only the frozen request and s
   await assert.rejects(handle.send(send), { code: 'COMMUNITY_SOCIAL_STALE' });
 });
 
-async function screen(t, source, loadDecks, podContacts, receive = 'matches') {
+async function screen(t, source, loadDecks, podContacts, receive = 'matches', initialPage) {
   const f = fixture(t);
   f.replies.inbox.receive = receive;
+  if (initialPage === 'requests') f.replies['message-requests'] = { requests: [] };
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_id' } }, createElement(tag) {
     const listeners = {};
     return { ownerDocument: doc, tag, textContent: '', children: [], value: '',
@@ -103,7 +104,7 @@ async function screen(t, source, loadDecks, podContacts, receive = 'matches') {
     };
   } };
   const root = doc.createElement('div'), state = { back: 0, retired: 0 };
-  const view = mountPersonalMessages({ root, handle: f.handle, source, loadDecks, podContacts, onBack: () => state.back++, onUnavailable: () => state.retired++ });
+  const view = mountPersonalMessages({ root, handle: f.handle, source, loadDecks, podContacts, initialPage, onBack: () => state.back++, onUnavailable: () => state.retired++ });
   await view.ready;
   t.after(view.close);
   const type = text => { const field = root.find('textarea'); field.value = text; field.fire('input'); };
@@ -659,4 +660,12 @@ test('receive settings reject conversation metadata and leave the full inbox sep
   assert.deepEqual(calls[0].body, { settingsOnly: true });
   assert.deepEqual(await handle.inbox(watch), replies.inbox);
   assert.deepEqual(calls[1].body, {});
+});
+
+test('pending activity links recheck each request category without opening an inbox or a transcript', async t => {
+  for (const page of ['requests', 'permissions']) {
+    const { calls, root } = await screen(t, undefined, undefined, undefined, 'matches', page);
+    assert.deepEqual(calls.map(item => item.operation), ['message-' + page]);
+    assert.ok(root.button('Back to messages'));
+  }
 });

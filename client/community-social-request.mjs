@@ -152,6 +152,23 @@ export function createCommunitySocialRequest(options) {
             || new Set(data.posts.map(row => row.postId)).size !== data.posts.length) throw failure('UNAVAILABLE');
         }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
       },
+      // Use a dedicated handle for this one-shot read. Closing it also
+      // cancels an in-flight capability check when the panel is dismissed.
+      async pending(body, signal) {
+        if (!exact(body, ['kinds']) || !Array.isArray(body.kinds) || !body.kinds.length || body.kinds.length > 3
+          || ![...body.kinds].every(kind => ['friends', 'requests', 'permissions'].includes(kind))
+          || new Set(body.kinds).size !== body.kinds.length || !signal) throw failure('INPUT');
+        const kinds = [...body.kinds];
+        if (signal.aborted) { handle.close(); throw failure('STALE'); }
+        signal.addEventListener('abort', handle.close, { once: true });
+        try {
+          return await call('pending', { kinds }, data => {
+            if (!exact(data, ['counts']) || !exact(data.counts, kinds)
+              || !kinds.every(key => Number.isInteger(data.counts[key]) && data.counts[key] >= 0 && data.counts[key] <= 49))
+              throw failure('UNAVAILABLE');
+          });
+        } finally { signal.removeEventListener('abort', handle.close); }
+      },
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
       mentions(body, watch) {

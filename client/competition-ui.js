@@ -317,7 +317,8 @@ export function createCompetitionHub(adapter) {
       return;
     }
     if (mode === 'messages') {
-      mounted = adapter.openPersonalMessages({ root, source, podContacts, isCurrent: current, onBack: returnToFeed,
+      const initialPage = ['requests', 'permissions'].includes(source) ? source : undefined;
+      mounted = adapter.openPersonalMessages({ root, initialPage, source: initialPage ? undefined : source, podContacts, isCurrent: current, onBack: returnToFeed,
         onUnavailable: () => { if (current()) retireConversation(); } });
       return;
     }
@@ -358,6 +359,7 @@ export function createCompetitionHub(adapter) {
     if (lease?.status === 'guest') return signInThen(communityScreen);
     checkAccountAccess(lease);
     const available = id => document.querySelector('#' + id)?.hidden === false;
+    let activity;
     let withSocial = socialEnabled && !sourcePodId, partialFeed = false;
     let social, reviewer = false, changingPost = false, retiredDuringChange = false;
     const personalFilters = ['Friends', 'Following', 'Mine', 'Games', 'Events', 'Saved'];
@@ -430,6 +432,7 @@ export function createCompetitionHub(adapter) {
       const current = () => stamp === viewStamp && dialog.open;
       conversation = { label, surface: 'feed', watch, back: previous ?? communityScreen, isScreenCurrent: current,
         close() {
+          activity?.close(); activity = undefined;
           if (!redrawing) { controller.abort(); social?.close(); }
           if (stamp !== viewStamp) return;
           content.innerHTML = '';
@@ -537,7 +540,8 @@ export function createCompetitionHub(adapter) {
         const author = visible[0]?.personal?.author;
         shell((author ? '<h3>' + escape(author) + '</h3>' : '') +
           (cards || '<p>No posts available from this player.</p>') + button('postsRefresh', 'Refresh posts'));
-      } else shell((withSocial ? button('feedCompose', 'Write a post') : '') + (rows.length || filtered || podOnly ? order : '') + sourceControl + (rows.length || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
+      } else shell((withSocial ? button('feedCompose', 'Write a post') +
+        (adapter.mountRequestActivity && !podOnly ? '<div id="requestActivity"></div>' : '') : '') + (rows.length || filtered || podOnly ? order : '') + sourceControl + (rows.length || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
         ${cards || '<p>No recent items for this filter.</p>'}
         ${morePersonal && filter === 'All' ? button('feedMorePersonal', 'Show older posts') : ''}
         ${result.data.hasMore ? '<p>Showing a selection. Open Pods for all groups and older activity.</p>' : ''}`
@@ -555,6 +559,16 @@ export function createCompetitionHub(adapter) {
       bind('#feedJoin', () => inviteForm('pod'));
       bind('#feedCreate', () => createForm('pod'));
       const current = privateScreen('Feed');
+      const activityRoot = content.querySelector('#requestActivity');
+      if (activityRoot && withSocial && !authorRef && !podOnly && adapter.mountRequestActivity) {
+        activity = adapter.mountRequestActivity({ root: activityRoot, accountId: lease.targetAccountId,
+          openSocial: adapter.openCommunitySocial,
+          isCurrent: () => current() && conversation?.watch === watch && !controller.signal.aborted && adapter.isAccountAccessCurrent(lease),
+          onOpen: kind => {
+            if (canRedraw()) socialScreen(kind === 'friends' ? 'friends' : 'messages', kind === 'friends' ? undefined : kind);
+          } });
+        conversation.clearActivity = activity.clear;
+      }
       function canRedraw() {
         if (!current() || conversation?.isScreenCurrent !== current || !adapter.isAccountAccessCurrent(lease)) return false;
         if (!changingPost && !social?.hasUncertain?.()) return true;
@@ -2204,6 +2218,7 @@ export function createCompetitionHub(adapter) {
     retireNearby: () => { if (['nearby', 'nearby-publication', 'nearby-player-report', 'nearby-pod-report'].includes(conversation?.surface)) retireConversation(); },
     retirePrivateChallenges: () => { if (conversation?.surface === 'private-challenges') retireConversation(); },
     retirePodConversation: () => { if (['messages', 'discussions'].includes(conversation?.surface)) retireConversation(); },
+    clearRequestActivity: () => conversation?.clearActivity?.(),
     clearFeedPreferences: account => writeLocal(feedKey(account), null),
     retirePodFeed: () => { if (['feed', 'discussions'].includes(conversation?.surface)) retireConversation(); },
     retirePodReports: retireReportScreen,

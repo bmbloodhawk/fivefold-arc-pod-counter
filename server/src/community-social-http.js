@@ -113,7 +113,7 @@ export function createCommunitySocial(discovery, now, competitions = null, podCo
   const discussion = new CommunityPersonalDiscussion(discovery.history.store, discovery, now);
   const moderation = new PersonalReportService(discovery, discussion, now);
   const messageReports = new CommunityMessageReports(discovery, now);
-  const messages = new CommunityPersonalMessages(discovery, now, competitions);
+  const messages = new CommunityPersonalMessages(discovery, now, competitions, friends);
   const availability = new CommunityAvailability(discovery.history.store, discovery, now);
   const weekly = new CommunityWeeklySchedule(discovery.history.store, discovery);
   const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
@@ -126,7 +126,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const operation = url.pathname.slice('/api/community/social/'.length);
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
-  const messages = ['message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
+  const messages = ['pending', 'message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
   const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
@@ -143,7 +143,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   try {
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
-    if (!admit({ subject, operation: capability || stream || ['message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
+    if (!admit({ subject, operation: capability || stream || ['pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const body = await readBody(operation === 'set-deck-list' ? 35 * 1024 : 4096);
     const handler = planned ? service.plannedDecks
