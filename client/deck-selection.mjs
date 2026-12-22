@@ -13,6 +13,27 @@ const turns = Array.from({ length: 21 }, (_, i) => i);
 const categories = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-denial': 'Resource denial' };
 const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.test(value);
 
+// Keep list evidence out of matching estimates and every copied declaration.
+function privateComboReview(hints) {
+  if (!hints || typeof hints !== 'object' || Array.isArray(hints) || Object.keys(hints).length !== 3) return;
+  const { loops, finishes, tutors } = hints;
+  if (![loops, finishes, tutors].every(n => Number.isInteger(n) && n >= 0)
+    || loops > 4 || finishes > 2 || tutors > 4 || !loops && !finishes) return;
+  const facts = [
+    loops && loops + ' possible infinite ' + (loops === 1 ? 'loop' : 'loops'),
+    finishes && finishes + (loops ? ' other' : '') + ' possible win ' + (finishes === 1 ? 'pair' : 'pairs') + ' (may be finite)',
+    tutors && tutors + ' flexible ' + (tutors === 1 ? 'tutor' : 'tutors'),
+  ].filter(Boolean).join(' · ');
+  return combo => {
+    const review = !loops ? 'A win pair alone doesn’t establish an infinite combo.'
+      : combo === 'none' ? 'Review “none” if the loop works in your deck.'
+      : combo === 'incidental' ? 'Incidental fits a loop you happen to draw. If you actively search for it, review “Built to find it”.'
+      : combo === 'supported' ? 'If the loop only happens by chance, review “incidental”.'
+      : 'Choose “incidental” for a chance loop or “Built to find it” if you actively search for it.';
+    return 'Private list check · ' + facts + '. ' + review + ' No plan or speed is inferred.';
+  };
+}
+
 // Browsing owns this signal until the listing editor takes over. A change
 // in another tab must also retire a copied draft or meetup suggestion.
 function observeChoices(win, key, watch, until) {
@@ -47,10 +68,11 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
   const doc = root?.ownerDocument;
   const key = selectionKey(accountId);
   const pool = new Map();
-  for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, hasList = false, minimum = 0 } of decks) {
+  for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, hasList = false, minimum = 0, pairHints } of decks) {
     if (archived || !id(deckId) || !Number.isSafeInteger(updatedAt) || updatedAt < 0) continue;
     const label = [name, commanderName].filter(value => typeof value === 'string' && value.trim()).join(' / ');
-    if (label) pool.set(deckId, { label, commanderName, updatedAt, listRevision, hasList, minimum });
+    if (label) pool.set(deckId, { label, commanderName, updatedAt, listRevision, hasList, minimum,
+      reviewCombo: readOnly ? undefined : privateComboReview(pairHints) });
   }
   let closed = false, temporary = false, timer, tonight, enabled = false, revised = false;
   const choices = new Map();
@@ -190,8 +212,9 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
     holder.append(input, doc.createTextNode(label));
     return holder;
   }
-  function estimates(matching) {
+  function estimates(matching, reviewCombo) {
     const details = node('details');
+    const guidance = reviewCombo && node('p', reviewCombo(matching.combo), 'nearby-help');
     details.append(node('summary', 'Deck estimates'));
     function select(key, title, options, labels = {}) {
       const field = node('select'), label = node('label', title, 'select-field');
@@ -214,6 +237,7 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
           return;
         }
         matching[key] = value;
+        if (key === 'combo' && guidance) guidance.textContent = reviewCombo(value);
         persist(); describe(); onChange();
       });
       label.append(field); details.append(label);
@@ -223,6 +247,10 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
     select('consistency', 'Consistency', ['unknown', 'low', 'medium', 'high']);
     select('earliest', 'Earliest win threat (turn)', turns);
     select('combo', 'Infinite combo plan', ['unknown', 'none', 'incidental', 'supported'], { supported: 'Built to find it' });
+    if (guidance) {
+      guidance.setAttribute('role', 'status');
+      details.append(guidance);
+    }
     select('playstyle', 'Playstyle', ['', ...Object.keys(playstyleLabels)], playstyleLabels);
     select('disruptionLevel', 'Overall disruption', ['', ...Object.keys(disruptionLevels)], disruptionLevels);
     details.append(node('p', 'How often this deck interrupts opponents. This does not change its power estimate.', 'nearby-help'));
@@ -265,13 +293,13 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
           if (checked) choices.set(deckId, unknown());
           else choices.delete(deckId);
           editor.replaceChildren();
-          if (checked) editor.append(estimates(choices.get(deckId)));
+          if (checked) editor.append(estimates(choices.get(deckId), deck.reviewCombo));
           persist(); renderControls();
         }
         describe(); onChange();
       }), editor);
       if (deck.minimum) row.append(node('p', 'Private list check · Game Changers suggest bracket ' + deck.minimum + ' or higher. Confirm the estimate.', 'nearby-help'));
-      if (checkedNow && !tonight) editor.append(estimates(choices.get(deckId)));
+      if (checkedNow && !tonight) editor.append(estimates(choices.get(deckId), deck.reviewCombo));
       rows.append(row);
     }
   }

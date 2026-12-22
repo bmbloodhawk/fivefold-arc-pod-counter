@@ -80,8 +80,10 @@ const examples = [
   ['Board disruption', ['Cyclonic Rift', 'Wrath of God', 'Farewell', 'Blasphemous Act', 'Toxic Deluge', 'Damnation', 'Vandalblast']],
   ['Possible finishers', ['Craterhoof Behemoth', 'Torment of Hailfire', 'Thassa’s Oracle', 'Approach of the Second Sun', 'Exsanguinate']],
 ];
-const pairs = [
+const finishPairs = [
   ['Thassa’s Oracle', 'Demonic Consultation'], ['Thassa’s Oracle', 'Tainted Pact'],
+];
+const pairs = [...finishPairs,
   ['Sanguine Bond', 'Exquisite Blood'], ['Walking Ballista', 'Heliod, Sun-Crowned'],
   ['Dualcaster Mage', 'Twinflame'], ['Kiki-Jiki, Mirror Breaker', 'Zealous Conscripts'],
 ];
@@ -257,6 +259,11 @@ export function inspectDeckList(text, index, catalog) {
       ' more than once in the starting library. Exiling a second card with the same name can leave cards in the library when Thassa’s Oracle resolves.';
   }
   if (!index) return { count, skipped, hits, ...(pactWarning ? { pactWarning } : {}) };
+  // Spell pairs that can finish the game need not contain an infinite loop.
+  // Count distinct supported searches in the library without inferring intent.
+  const finishes = foundPairs.filter(pair => finishPairs.includes(pair)).length;
+  const pairHints = foundPairs.length ? { finishes, loops: foundPairs.length - finishes,
+    tutors: flexibleTutors.filter(name => libraryNames.has(key(name))).length } : undefined;
   const average = matched > lands ? (mana / (matched - lands)).toFixed(2) : null;
   const opening = count === 100 && matched === count && !skipped && !ambiguous && [1, 2].includes(commanders)
     ? openingHand(count - commanders, lands) : null;
@@ -272,7 +279,7 @@ export function inspectDeckList(text, index, catalog) {
   const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
   const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
   const references = referencePairs(catalog, recognized);
-  return { count, skipped, hits, ...(pactWarning ? { pactWarning } : {}), matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+  return { count, skipped, hits, ...(pairHints ? { pairHints } : {}), ...(pactWarning ? { pactWarning } : {}), matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
     ...(pairDraws.length && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))))
       ? { pairLandDraws: pairLandDraws(opening, requirements) } : {}),
     ...(tutorDraws ? { tutorDraws } : {}),

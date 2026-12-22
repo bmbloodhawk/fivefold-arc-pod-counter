@@ -325,3 +325,32 @@ test('deck evidence rejects a list revision changed on another worker during res
   };
   await assert.rejects(f.call('alice', 'deck-results', point), conflict);
 });
+
+test('private deck versions expose curated pair counts only by exact owner opt-in and preserve the stream witness', async () => {
+  const f = await setup(), input = { pairHints: true }, op = 'deck-versions';
+  for (const bad of [{ pairHints: false }, { pairHints: 1 }, { ...input, deckId: f.deckId }]) {
+    await assert.rejects(f.call('alice', op, bad), invalid);
+  }
+  await f.save(0, "1 Thassa's Oracle\n1 Demonic Consultation\n1 Walking Ballista\n1 Heliod, Sun-Crowned\n1 Demonic Tutor");
+  const legacy = await f.versions();
+  assert.equal(Object.hasOwn(legacy.versions[0], 'pairHints'), false);
+  const before = structuredClone(f.store.values);
+  assert.deepEqual(await f.call('bob', op, input), { versions: [] });
+  await assert.rejects(f.service.deckLists[op]('bob', f.ids.alice, input), conflict);
+  const url = new URL('http://local/api/community/social/deck-versions');
+  const req = { method: 'POST', url: url.pathname, headers: { 'x-account-target': f.ids.alice, 'content-type': 'application/json' } };
+  let check;
+  const response = await communitySocialRoute({ req, url, service: f.service, verifySubject: async () => 'alice',
+    admit: () => true, readBody: async () => input, watchAccess: () => {}, onRecheck: handler => { check = handler; } });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.data, { targetAccountId: f.ids.alice, data: {
+    versions: [{ ...legacy.versions[0], pairHints: { loops: 1, finishes: 1, tutors: 1 } }],
+  } });
+  assert.equal(await check(), true);
+  assert.deepEqual(f.store.values, before);
+  await f.save(1, '1 Demonic Tutor');
+  assert.equal(await check(), false);
+  assert.deepEqual(await f.call('alice', op, input), await f.versions());
+  await f.clear(2);
+  assert.deepEqual(await f.call('alice', op, input), await f.versions());
+});

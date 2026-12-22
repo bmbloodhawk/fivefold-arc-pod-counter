@@ -356,3 +356,12 @@ test('Tainted Pact warning counts repeated library names without changing draw o
   assert.match(report.pactWarning, /can stop early/);
   assert.equal(report.pairDraws[0].chances[0].probability, 90 / (99 * 98));
 });
+
+test('private pair hints separate wins from loops and count distinct library tutors only', () => {
+  const list = "Commander\n1 Heliod, Sun-Crowned\nDeck\n1 Walking Ballista\n1 Demonic Tutor\n1 Grim Tutor\n1 Grim Tutor";
+  const oracle = "1 Thassa's Oracle\n1 Demonic Consultation\n1 Tainted Pact";
+  assert.deepEqual(inspectDeckList(list + '\nSideboard\n1 Dark Petition', {}).pairHints, { finishes: 0, loops: 1, tutors: 2 });
+  assert.deepEqual(inspectDeckList(oracle, {}).pairHints, { finishes: 2, loops: 0, tutors: 0 });
+  assert.deepEqual(inspectDeckList(list + '\n' + oracle, {}).pairHints, { finishes: 2, loops: 1, tutors: 2 });
+  assert.equal(inspectDeckList('1 Demonic Tutor\n1 Walking Ballista', {}).pairHints, undefined);
+});

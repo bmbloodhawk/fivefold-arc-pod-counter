@@ -621,3 +621,18 @@ test('comment mentions require a single parent target and a separate enabled pre
     assert.throws(() => handle.discuss({ ...nested, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
 });
+
+test('owner pair hints require explicit opt-in and carry bounded counts only', async t => {
+  const { handle, replies, watch, calls } = fixture(t);
+  const row = { deckId: 'deck_A', revision: 1, hasList: true, minimum: 4 };
+  const pairHints = { loops: 1, finishes: 0, tutors: 2 };
+  const data = { versions: [{ ...row, pairHints }] };
+  replies['deck-versions'] = data;
+  assert.deepEqual(await handle.deckVersions(watch, { pairHints: true }), data);
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), { pairHints: true });
+  await assert.rejects(handle.deckVersions(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  for (const patch of [{ loops: 0 }, { finishes: 3 }, { tutors: 5 }, { tutors: 1.5 }, { commander: 'Private' }]) {
+    replies['deck-versions'] = { versions: [{ ...row, pairHints: { ...pairHints, ...patch } }] };
+    await assert.rejects(handle.deckVersions(watch, { pairHints: true }), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+});

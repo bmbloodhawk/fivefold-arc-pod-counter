@@ -77,6 +77,53 @@ test('matching uses only opted-in active decks, keeps unknown estimates and neve
   assert.equal(win.localStorage.dump(), '[]');
 });
 
+test('private combo guidance updates with declared intent without setting intent or speed or copying evidence', t => {
+  const win = stores(), deck = { ...decks[0], listRevision: 8, hasList: true,
+    pairHints: { loops: 2, finishes: 1, tutors: 3 } };
+  const view = mount(t, win, 'acct_1', [deck]);
+  assert.doesNotMatch(view.text(), /possible infinite/);
+  view.check(first, true);
+  assert.match(view.text(), /2 possible infinite loops · 1 other possible win pair \(may be finite\) · 3 flexible tutors/);
+  assert.match(view.text(), /No plan or speed is inferred/);
+  assert.equal(view.selected()[0].matching.combo, 'unknown');
+  view.select('Infinite combo plan', 'none');
+  assert.match(view.text(), /Review “none”/);
+  assert.equal(view.selected()[0].matching.combo, 'none');
+  view.select('Infinite combo plan', 'incidental');
+  assert.doesNotMatch(view.text(), /Review “none”/);
+  assert.match(view.text(), /Incidental fits/);
+  view.select('Infinite combo plan', 'supported');
+  assert.match(view.text(), /review “incidental”/);
+  const expected = { bracket: 0, pace: 0, earliest: 0, consistency: 'unknown', combo: 'supported', disruption: [] };
+  assert.deepEqual(view.selected(), [{ label: first, matching: expected }]);
+  const copy = [{ commander: 'Blue', matching: expected }];
+  assert.deepEqual(view.deckChoices(), copy);
+  const publication = view.publicationChoices();
+  assert.deepEqual(publication.deckChoices, copy);
+  assert.deepEqual(publication.sources.get(publication.deckChoices[0]), { deckId: 'deck_a', updatedAt: 100, listRevision: 8 });
+  assert.deepEqual(readPlannedDeckChoices({ accountId: 'acct_1', decks: [deck], isCurrent: () => true }, win),
+    [{ ...copy[0], listSource: { deckId: 'deck_a', revision: 8 } }]);
+  view.click('Choose for tonight');
+  assert.doesNotMatch(view.text(), /possible infinite/);
+  assert.doesNotMatch(win.localStorage.dump() + win.sessionStorage.dump(), /pairHints|loops|finishes|tutors|reviewCombo|Private list check/);
+});
+
+test('private combo guidance separates possible finishes from loops and ignores unsupported evidence', t => {
+  const hints = { loops: 0, finishes: 2, tutors: 1 };
+  const view = mount(t, stores(), 'acct_1', [{ ...decks[0], pairHints: hints }]);
+  view.check(first, true);
+  view.select('Infinite combo plan', 'none');
+  assert.match(view.text(), /2 possible win pairs \(may be finite\) · 1 flexible tutor/);
+  assert.doesNotMatch(view.text(), /Review “none”|possible infinite/);
+  for (const pairHints of [undefined, { ...hints, finishes: 0 }, { ...hints, loops: 5 },
+    { ...hints, finishes: 3 }, { ...hints, tutors: 5 }, { ...hints, loops: -1 }, { ...hints, tutors: '1' },
+    { ...hints, tutors: 1.5 }, { ...hints, notes: 'Private text' }]) {
+    const other = mount(t, stores(), 'acct_1', [{ ...decks[0], pairHints }]);
+    other.check(first, true);
+    assert.doesNotMatch(other.text(), /Private list check|Private text/);
+  }
+});
+
 test('Tonight narrows the eligible pool in this tab and expires while mounted', t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
   const win = stores(), view = mount(t, win);

@@ -168,7 +168,8 @@ export class CommunityPrivateDeckLists {
   }
 
   async ['deck-versions'](subject, target, input, watchAccess, { captureWitness, rechecking = false } = {}) {
-    if (!exact(input, [])) throw invalid();
+    const includePairs = input?.pairHints === true;
+    if (!exact(input, includePairs ? ['pairHints'] : [])) throw invalid();
     if (!this.discovery.allowsSubject(subject)) throw failure('FORBIDDEN', 403);
     let finish;
     try {
@@ -192,8 +193,9 @@ export class CommunityPrivateDeckLists {
         for (const [deckId, list] of entries(row)) {
           if (!active.has(deckId)) continue;
           // Keep the revision after clearing so an earlier estimate cannot revive.
-          const minimum = list.text ? inspectDeckList(list.text, {}).signals?.minimum ?? 0 : 0;
-          versions.push({ deckId, revision: list.revision, hasList: !!list.text, minimum });
+          const report = list.text ? inspectDeckList(list.text, {}) : undefined;
+          versions.push({ deckId, revision: list.revision, hasList: !!list.text, minimum: report?.signals?.minimum ?? 0,
+            ...(includePairs && report?.pairHints ? { pairHints: report.pairHints } : {}) });
         }
         return { versions };
       });

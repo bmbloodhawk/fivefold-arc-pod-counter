@@ -2,15 +2,15 @@ import { createDeckGameNotes, clearDeckGameNotes } from './deck-game-notes.mjs?v
 import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=2';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=3';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=15';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=16';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=5';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=9';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=2';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=7';
 import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=13';
-import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=12';
+import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=13';
 import { mountDeckTable } from './deck-table-view.mjs?v=11';
-import { mountDeckMatch } from './deck-match.mjs?v=12';
+import { mountDeckMatch } from './deck-match.mjs?v=13';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
 import { captureLocalElimination, rememberLocalElimination, advanceLocalElimination, undoLocalElimination } from './local-elimination-undo.js?v=1';
@@ -34,9 +34,9 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=25';
 import { mountContributions } from './community-contributions.mjs?v=1';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=2';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=22';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=23';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=9';
-import { mountNearbyView } from './nearby-view.mjs?v=64';
+import { mountNearbyView } from './nearby-view.mjs?v=65';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=19';
@@ -183,7 +183,7 @@ const competitionHub = createCompetitionHub({
     openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
       handle: createPlannedDecksRequest(privateChallengeOptions).open() }) }),
   mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion, mountPersonalMentions, mountContributions,
-  readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), false)(),
+  readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), { includeVersions: false })(),
   openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
     gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
     handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
@@ -213,7 +213,7 @@ const competitionHub = createCompetitionHub({
         scheduleHandle: createWeeklyScheduleRequest(privateChallengeOptions).open(),
         handle: createCommunityAvailabilityRequest(privateChallengeOptions).open() });
     } : undefined,
-    loadMatchingDecks: options.openSocial ? matchingDeckReader(currentPersonalAccess()) : undefined,
+    loadMatchingDecks: options.openSocial ? matchingDeckReader(currentPersonalAccess(), { pairHints: true }) : undefined,
     mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
     mountPlayerReport: mountNearbyPlayerReport, probePlayerReport: () => createNearbyPlayerReportRequest(privateChallengeOptions).open(),
     mountPodReport: mountNearbyPodReport, probePodReport: () => createNearbyPodReportRequest(privateChallengeOptions).open(),
@@ -1595,14 +1595,14 @@ let deckEditorOpen = false;
 let libraryCheck;
 let decksDialogOpening = 0;
 let deckLibraryRequest = 0;
-function matchingDeckReader(lease, includeVersions = true) {
+function matchingDeckReader(lease, { includeVersions = true, pairHints = false } = {}) {
   return async watch => {
     requirePersonalLease(lease);
     const lists = new Map();
     if (includeVersions) {
       const social = createCommunitySocialRequest(privateChallengeOptions).open();
       watch.signal.addEventListener('abort', social.close, { once: true });
-      const { versions } = await social.deckVersions(watch);
+      const { versions } = await social.deckVersions(watch, { pairHints });
       requirePersonalLease(lease);
       for (const row of versions) lists.set(row.deckId, row);
     }
@@ -1619,6 +1619,7 @@ function matchingDeckReader(lease, includeVersions = true) {
       decks: decks.map(({ deckId, name, commanderName, archived, updatedAt }) => ({
         deckId, name, commanderName, archived, updatedAt,
         hasList: lists.get(deckId)?.hasList === true,
+        ...(pairHints && lists.get(deckId)?.pairHints ? { pairHints: lists.get(deckId).pairHints } : {}),
         listRevision: lists.get(deckId)?.revision ?? 0, minimum: lists.get(deckId)?.minimum ?? 0,
       })) };
   };

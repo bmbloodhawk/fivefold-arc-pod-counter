@@ -185,9 +185,15 @@ export function createCommunitySocialRequest(options) {
       }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
     }
     return { ...handle,
-      deckVersions: watch => snapshot('deck-versions', watch, 'versions', 'deckId', 128,
-        row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
-          && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
+      deckVersions: (watch, { pairHints = false } = {}) => snapshot('deck-versions', watch, 'versions', 'deckId', 128, row => {
+        const hints = row?.pairHints;
+        if (hints !== undefined && (pairHints !== true || !row.hasList || !exact(hints, ['loops', 'finishes', 'tutors'])
+          || ![0, 1, 2, 3, 4].includes(hints.loops) || ![0, 1, 2].includes(hints.finishes)
+          || ![0, 1, 2, 3, 4].includes(hints.tutors) || !(hints.loops + hints.finishes))) return false;
+        return exact(row, ['deckId', 'revision', 'hasList', 'minimum', ...(hints ? ['pairHints'] : [])])
+          && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/) && positive(row.revision) && typeof row.hasList === 'boolean'
+          && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum);
+      }, pairHints === true ? { pairHints: true } : {}),
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
       readPage(body, watch) {
         const { signal, retire } = watch ?? {};
