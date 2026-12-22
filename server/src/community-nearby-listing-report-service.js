@@ -1,3 +1,4 @@
+import { digest } from './competition-values.js';
 import { isDeepStrictEqual } from 'node:util';
 import { watchPendingRead } from './pending-read.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
@@ -284,7 +285,7 @@ class NearbyListingReportService {
     });
   }
 
-  context(subject, target, value, { watchAccess } = {}) {
+  context(subject, target, value, { watchAccess, captureGrant } = {}) {
     const { reportId } = captureReview(value, false, this.type);
     return this.#run(subject, target, async account => {
       const grant = await this.#grant(account), point = await this.#point(reportId);
@@ -300,6 +301,7 @@ class NearbyListingReportService {
           await this.#grant(account, grant);
           await this.#visible(account, point, source);
         }
+        captureGrant?.(digest(['nearby-report-grant-v1', account, grant, reportId]));
       } };
     });
   }

@@ -457,6 +457,57 @@ test('Reviewer post snapshot closes on a Pod visibility change without revealing
   assert.equal((await reader.read()).done, true);
 });
 
+test('Reviewer post context survives unchanged remote checks then closes on independent grant revocation', { timeout: 20000 }, async t => {
+  const { f, posts, file } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  // Independent connections share the fixture database but no access watchers.
+  const store = f.connect(), personal = f.connect(), now = () => 1000;
+  const registry = new PodGroupRegistry({ store, now });
+  const competitions = new Competitions({ store, now, podContentEraser: registry, podOwnershipEnabled: true });
+  const observer = await f.mount({
+    accountHistory: new AccountHistory({ store: personal, now }), competitions, competitionEraser: competitions,
+    podContentPrivacy: { registry, setups: new TrackerSetupStore({ store: personal, authorize: () => false }) },
+    podConversationEnabled: true, podFeedEnabled: true, nearbyPodRecheckMs: 60,
+  });
+  const response = await fetch(observer.origin + reports + '/context', {
+    method: 'POST', signal: AbortSignal.timeout(12000),
+    headers: { authorization: 'Bearer reviewer', 'x-account-target': f.accounts.reviewer,
+      'content-type': 'application/json', accept: 'text/event-stream' },
+    body: JSON.stringify({ reportId }),
+  });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let initial = '';
+  while (!initial.includes('\n\n')) {
+    const { value, done } = await reader.read();
+    assert.equal(done, false);
+    initial += value;
+  }
+  const receipt = JSON.parse(initial.slice(6));
+  assert.equal(receipt.targetAccountId, f.accounts.reviewer);
+  assert.deepEqual(receipt.data.post, posts[0]);
+
+  // Reaching a second fresh authorization proves the first check kept the
+  // same subscription open. Several grant lookups can occur within one check.
+  const start = f.db.calls.length, verified = observer.verifications();
+  for (let i = 0; i < 200 && observer.verifications() < verified + 2; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  assert.ok(observer.verifications() >= verified + 2);
+  const checks = f.db.calls.slice(start), path = grantPath(f.accounts.reviewer);
+  assert.ok(checks.some(call => call.path.endsWith('/' + path)));
+  assert.ok(checks.every(call => call.method === 'GET'));
+  await f.store.update(path, () => ({ ...activeGrant, revision: 2, active: false }));
+  let tail = '';
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    tail += value;
+  }
+  assert.equal(tail, 'data: {"type":"closed"}\n\n');
+});
+
 test('single post hide recovers a lost acknowledgement without withdrawing the listing or another post', async t => {
   const { f, app, posts, file, target } = await publishedPostFixture(t);
   const [first, second] = posts;

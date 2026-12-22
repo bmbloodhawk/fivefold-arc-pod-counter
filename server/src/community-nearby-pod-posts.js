@@ -1,3 +1,4 @@
+import { digest } from './competition-values.js';
 import { isDeepStrictEqual } from 'node:util';
 import { watchPendingRead } from './pending-read.js';
 import { watchPublication } from './pending-publication.js';
@@ -73,7 +74,7 @@ export function createNearbyPodPosts(discovery, groups, notify) {
     return result;
   }
 
-  async function read(subject, target, input, watchAccess, references = false) {
+  async function read(subject, target, input, watchAccess, references = false, captureAudience) {
     const selected = captureNearbyTarget(input);
     return guarded(subject, target, async (viewer, track) => {
       const witness = await discovery.resolveForRequest(viewer, selected);
@@ -82,10 +83,11 @@ export function createNearbyPodPosts(discovery, groups, notify) {
       const current = await discovery.ownerWitness(owner, id);
       if (!isDeepStrictEqual(current.binding, point.ownerBinding)) throw conflict();
       const posts = current.publicFromVersion === undefined ? []
-        : await discovery.registry.publicPodTexts(id, owner, audience(point, current.publicFromVersion), track, watchAccess, { references });
+        : await discovery.registry.publicPodTexts(id, owner, audience(point, current.publicFromVersion), track, watchAccess, { references: references || !!captureAudience });
       await discovery.confirmForRequest(viewer, witness);
       const final = await discovery.ownerWitness(owner, id);
       if (!isDeepStrictEqual(final.binding, point.ownerBinding) || current.publicFromVersion !== final.publicFromVersion) throw conflict();
+      captureAudience?.(digest([id, owner, audience(point, current.publicFromVersion), posts.slice(0, 3).map(row => row.postRef)]));
       return { posts: posts.slice(0, 3).map(({ text, createdAt, postRef }) => ({ text, createdAt, ...(references ? { postRef } : {}) })) };
     });
   }

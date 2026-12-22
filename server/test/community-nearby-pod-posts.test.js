@@ -97,6 +97,64 @@ test('visibility restriction retires the open snapshot and reopening cannot revi
   assert.deepEqual(await f.read(), { posts: [] });
 });
 
+for (const reopen of [false, true]) {
+  test('cross-instance idle Nearby Pod posts retire after ' + (reopen ? 'private then public between checks' : 'going private'),
+    { timeout: 20000 }, async t => {
+      let checks = 0, reads = 0, resume;
+      const interval = 75, held = new Promise(resolve => { resume = resolve; });
+      const f = await fixture(t, {
+        nearbyPodRecheckMs: interval,
+        accountVerifier: { async verify(token) {
+          // Pause the second check before any lookup, so even a quick return
+          // to public cannot be detected by observing the intermediate state.
+          if (token === 'viewer' && ++checks === 3) await held;
+          return { providerSubject: token };
+        } },
+      });
+      const observed = f.accountHistory.store, read = observed.read.bind(observed);
+      observed.read = key => { reads++; return read(key); };
+      assert.equal((await f.request('post', f.post)).status, 200);
+
+      // A separate store instance shares only the loopback REST database.
+      const store = new FirebasePlaytestLedger({ databaseUrl: observed.databaseUrl, clientEmail: 'fixture', privateKey: 'fixture' });
+      store.accessToken = async () => 'local-fixture-only';
+      const registry = new PodGroupRegistry({ store });
+      const competitions = new Competitions({ store, podOwnershipEnabled: true, podContentEraser: registry });
+      const writer = createRealtimeServer({
+        appEnv: 'test', autoRecoverRooms: false, accountHistory: new AccountHistory({ store }),
+        accountVerifier: { verify: async token => ({ providerSubject: token }) }, competitions, competitionEraser: competitions,
+        podContentPrivacy: { registry, setups: new TrackerSetupStore({ store, authorize: () => false }) },
+      });
+      await new Promise(resolve => writer.server.listen(0, '127.0.0.1', resolve));
+      t.after(async () => {
+        writer.closePrivateChallengeLive();
+        writer.server.closeAllConnections();
+        await new Promise(resolve => writer.server.close(resolve));
+      });
+      const url = 'http://127.0.0.1:' + writer.server.address().port + '/api/competitions/pod/' + f.post.podId + '/members';
+      async function set(visibility) {
+        const response = await fetch(url, { method: 'POST', signal: AbortSignal.timeout(3000),
+          headers: { 'content-type': 'application/json', authorization: 'Bearer owner' },
+          body: JSON.stringify({ action: 'visibility', visibility }) });
+        assert.equal(response.status, 200);
+        assert.equal((await response.json()).visibility, visibility);
+      }
+      const retired = await watch(f);
+      try {
+        const initial = reads, deadline = Date.now() + 3500;
+        while (checks < 3 && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 15));
+        assert.ok(checks === 3 && reads > initial, 'unchanged posts must survive an authenticated storage recheck');
+        await set('private');
+        if (reopen) await set('public');
+      } finally { resume(); }
+      await retired();
+      const final = [checks, reads];
+      await new Promise(resolve => setTimeout(resolve, interval * 3));
+      assert.deepEqual([checks, reads], final);
+      assert.deepEqual(await f.read(), { posts: [] });
+    });
+}
+
 test('withdrawal closes open listing posts and relisting cannot revive the prior audience', async t => {
   const f = await fixture(t);
   assert.equal((await f.request('post', f.post)).status, 200);

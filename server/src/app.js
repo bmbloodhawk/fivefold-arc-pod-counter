@@ -2609,6 +2609,7 @@ export function createRealtimeServer(options = {}) {
     readJson, admit: admitPodConversation });
   const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
     ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
+  const recheckNearbyPod = createSocialRechecks({ interval: options.nearbyPodRecheckMs });
   const recheckPodFeed = createSocialRechecks({ interval: options.podFeedRecheckMs });
   const recheckPodReport = createSocialRechecks({ interval: options.podReportRecheckMs });
   const recheckSocial = communitySocial && createSocialRechecks({ interval: options.communitySocialRecheckMs });
@@ -2841,11 +2842,12 @@ export function createRealtimeServer(options = {}) {
         return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/nearby/pod-reports') || req.url.startsWith('/api/community/nearby/pod-reports')) {
-        const handleReport = watchAccess => nearbyPodReportRoute({ req, url, service: nearbyPodReports, watchAccess,
+        let check;
+        const handleReport = watchAccess => nearbyPodReportRoute({ req, url, service: nearbyPodReports, watchAccess, onRecheck: read => { check = read; },
           verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitNearbyPodReports });
         if (nearbyPodPosts && req.method === 'POST' && req.url === '/api/community/nearby/pod-reports/context'
           && req.headers.accept === 'text/event-stream') {
-          const result = await podLive.openFeed(req, res, handleReport);
+          const result = await podLive.openFeed(req, res, handleReport, retire => check && recheckNearbyPod(check, retire));
           if (result !== true) sendPublicResponse(result);
           return;
         }
@@ -2860,11 +2862,12 @@ export function createRealtimeServer(options = {}) {
         }
       }
       if (url.pathname.startsWith('/api/community/nearby/pods') || req.url.startsWith('/api/community/nearby/pods')) {
+        let check;
         const handlePods = watchAccess => nearbyPodRoute({ req, url, service: nearbyPodDiscovery, posts: nearbyPodPosts,
-          watchAccess, verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitNearby });
+          watchAccess, onRecheck: read => { check = read; }, verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitNearby });
         if (nearbyPodPosts && req.method === 'POST' && req.url === '/api/community/nearby/pods/posts'
           && req.headers.accept === 'text/event-stream') {
-          const result = await podLive.openFeed(req, res, handlePods);
+          const result = await podLive.openFeed(req, res, handlePods, retire => check && recheckNearbyPod(check, retire));
           if (result !== true) json(res, result.status, result.data, result.headers);
           return;
         }

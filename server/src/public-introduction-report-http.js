@@ -1,3 +1,4 @@
+import { monitorNearbyPod } from './community-nearby-pod-snapshot.js';
 const media = /^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i;
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
 const statuses = {
@@ -6,7 +7,7 @@ const statuses = {
   INTRODUCTION_REPORT_TARGET_CHANGED: 409, INTRODUCTION_REPORT_LIMIT: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_TARGET_REQUIRED: 409,
   ACCOUNT_UNAVAILABLE: 503, INTRODUCTION_REPORT_STORAGE: 503, INTRODUCTION_REPORT_SAVE_UNKNOWN: 503,
 };
-async function reportRoute({ req, url, service, verifySubject, readBody, admit, watchAccess }, { base, prefix, message, recoveryHeader, pendingRepresentation, context = false }) {
+async function reportRoute({ req, url, service, verifySubject, readBody, admit, watchAccess, onRecheck }, { base, prefix, message, recoveryHeader, pendingRepresentation, context = false }) {
   const error = (status, code) => reply(status, { error: { code, message } });
   if (!service) return error(404, prefix + '_DISABLED');
   const operation = url.pathname.slice(base.length + 1), capability = req.method === 'GET' && operation === 'capability';
@@ -24,9 +25,17 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit, 
     if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return error(403, prefix + '_FORBIDDEN');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const body = await readBody(1024);
-    const result = operation === 'context' && prefix === 'NEARBY_POD_REPORT' && watchAccess
-      ? await service.context(subject, req.headers['x-account-target'], body, { watchAccess })
-      : await service[operation](subject, req.headers['x-account-target'], body);
+    const target = req.headers['x-account-target'];
+    const podContext = operation === 'context' && prefix === 'NEARBY_POD_REPORT' && watchAccess;
+    const monitor = podContext && onRecheck;
+    const captured = monitor && structuredClone(body);
+    let proof;
+    const result = podContext
+      ? await service.context(subject, target, body, { watchAccess,
+          ...(monitor ? { captureGrant: value => { proof = value; } } : {}) })
+      : await service[operation](subject, target, body);
+    if (monitor) monitorNearbyPod(onRecheck, { authorization: req.headers.authorization, verifySubject,
+      subject, target, service, input: captured }, result, proof);
     if (pendingRepresentation && operation === 'detail' && result.data.report?.hidePending === true
       && req.headers[pendingRepresentation] !== '2') return error(409, prefix + '_CONFLICT');
     const response = reply(200, { targetAccountId: result.accountId, data: result.data });
