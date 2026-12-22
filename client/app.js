@@ -1,16 +1,11 @@
-import { mountMyResponses } from './community-my-responses.mjs?v=1';
+import { communityScreenLoader } from './community-screen-loader.mjs?v=1';
 import { createDeckGameNotes, clearDeckGameNotes } from './deck-game-notes.mjs?v=1';
 import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=3';
-import { mountPersonalMentions } from './community-personal-mentions.mjs?v=3';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=18';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=9';
-import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=10';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=3';
-import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=7';
 import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=17';
 import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=16';
-import { mountDeckTable } from './deck-table-view.mjs?v=13';
 import { mountDeckMatch } from './deck-match.mjs?v=14';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
@@ -33,7 +28,6 @@ import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36'
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=26';
-import { mountContributions } from './community-contributions.mjs?v=1';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=3';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=25';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=10';
@@ -175,22 +169,34 @@ let comePlayBrowseHomeProbe;
 // The single pending public link follows the most recent deliberate open.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 let requestActivityReady = false;
+const lazyScreen = communityScreenLoader(privateChallengeOptions);
 const competitionHub = createCompetitionHub({
   mountRequestActivity: options => mountRequestActivity({ ...options,
     canShow: () => requestActivityReady && activeTableRecoveryEpoch === null && !awaitingConfirmedResync
       && !(state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing') }),
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
-  mountDeckTable: options => mountDeckTable({ ...options,
-    openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
-      handle: createPlannedDecksRequest(privateChallengeOptions).open() }) }),
-  mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion, mountPersonalMentions, mountContributions, mountMyResponses,
+  mountDeckTable: lazyScreen(() => import('./deck-table-view.mjs?v=13'),
+    ({ mountDeckTable }, options) => mountDeckTable({ ...options,
+      openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
+        handle: createPlannedDecksRequest(privateChallengeOptions).open() }) })),
+  mountCommunitySocial, renderPersonalPost,
+  mountPersonalDiscussion: lazyScreen(() => import('./community-personal-discussion.mjs?v=7'),
+    ({ mountPersonalDiscussion }, options) => mountPersonalDiscussion(options)),
+  mountPersonalMentions: lazyScreen(() => import('./community-personal-mentions.mjs?v=3'),
+    ({ mountPersonalMentions }, options) => mountPersonalMentions(options)),
+  mountContributions: lazyScreen(() => import('./community-contributions.mjs?v=1'),
+    ({ mountContributions }, options) => mountContributions(options)),
+  mountMyResponses: lazyScreen(() => import('./community-my-responses.mjs?v=1'),
+    ({ mountMyResponses }, options) => mountMyResponses(options)),
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), { includeVersions: false })(),
-  openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
-    gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
-    handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
-  openPersonalMessages: options => mountPersonalMessages({ ...options,
-    loadDecks: matchingDeckReader(currentPersonalAccess()),
-    handle: createPersonalMessagesRequest(privateChallengeOptions).open() }),
+  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=18'),
+    ({ mountPrivateDeckLists, createPrivateDeckListsRequest }, options, open) => mountPrivateDeckLists({ ...options,
+      gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
+      handle: open(createPrivateDeckListsRequest(privateChallengeOptions)) })),
+  openPersonalMessages: lazyScreen(() => import('./community-personal-messages.mjs?v=10'),
+    ({ mountPersonalMessages, createPersonalMessagesRequest }, options, open) => mountPersonalMessages({ ...options,
+      loadDecks: matchingDeckReader(currentPersonalAccess()),
+      handle: open(createPersonalMessagesRequest(privateChallengeOptions)) })),
   openPersonalModeration: options => mountPersonalModeration({ ...options,
     handle: createCommunityPersonalModerationRequest(privateChallengeOptions).open() }),
   async checkPersonalReviewer() {
