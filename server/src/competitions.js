@@ -54,6 +54,19 @@ export function podVisibility(scope) {
       || visibility === 'public' && hiddenSinceVersion >= publicFromVersion)) throw visibilityUnavailable();
   return visibility;
 }
+// Each actual change replaces the unread set in the same scope write. Only
+// the latest version is needed because its value is the current visibility.
+function visibilityNotice(scope, member) {
+  const version = scope.visibilityNotices?.[member.id];
+  if (version === undefined) return {};
+  if (!Number.isSafeInteger(version) || version < 1 || version > scope.version) throw visibilityUnavailable();
+  return { visibilityNotice: { visibility: podVisibility(scope), version } };
+}
+function clearVisibilityNotice(scope, member) {
+  if (!scope.visibilityNotices) return;
+  delete scope.visibilityNotices[member.id];
+  if (!Object.keys(scope.visibilityNotices).length) delete scope.visibilityNotices;
+}
 function podHistoryPolicy(scope) {
   if (scope.historyPolicy === undefined || scope.historyPolicy === 'full') return 'full';
   if (scope.historyPolicy === 'since-joining') return scope.historyPolicy;
@@ -61,7 +74,7 @@ function podHistoryPolicy(scope) {
 }
 const POD_CONTENT_ERASE_LIMIT = 20;
 const podDeletionUnavailable = () => competitionError('Pod deletion could not be confirmed. Try again.', 503, 'POD_DELETION_UNAVAILABLE');
-const deletionObject = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
+const exactFields = (value, fields) => value && typeof value === 'object' && !Array.isArray(value)
   && [Object.prototype, null].includes(Object.getPrototypeOf(value))
   && Object.keys(value).length === fields.length && fields.every(key => Object.hasOwn(value, key));
 
@@ -308,7 +321,7 @@ export class Competitions {
     return {
       id: scope.id, kind: 'pod', name: scope.name, createdAt: scope.createdAt, version: scope.version,
       me: me.id, role: me.role, ...moderation(me), members,
-      visibility: podVisibility(scope),
+      visibility: podVisibility(scope), ...visibilityNotice(scope, me),
       ...(ownership?.ownerId === me.id && scope.visibility === 'public' ? { publicFromVersion: scope.publicFromVersion } : {}),
       historyPolicy: podHistoryPolicy(scope), historyRestricted: me.historyFromVersion !== undefined,
       ...(ownership ? { ownerId:ownership.ownerId, nextOwnerId:ownership.nextOwnerId,
@@ -377,7 +390,7 @@ export class Competitions {
     const identityId = await this.identity(accountId);
     // The directory read can outlast the viewer’s role or membership. Pin the
     // identity before reading the scope, when we do not yet know its member ID.
-    const finish = watchPendingRead(this.store, [accountId, id, id + '/' + identityId, id + '/visibility']);
+    const finish = watchPendingRead(this.store, [accountId, id, id + '/' + identityId, id + '/visibility', id + '/notice/' + identityId]);
     try {
       const scope = await this.readScope('pod', id); const directory = await this.directory(scope, accountId);
       if (!directory.identities[identityId]) throw competitionError('Account data was removed.', 403);
@@ -415,12 +428,12 @@ export class Competitions {
     let erased;
     try {
       const marker = await this.store.read(scopePath('pod', id));
-      if (!deletionObject(marker, ['schemaVersion', 'id', 'kind', 'deleted', 'deletedAt'])
+      if (!exactFields(marker, ['schemaVersion', 'id', 'kind', 'deleted', 'deletedAt'])
         || marker.schemaVersion !== 1 || marker.id !== id || marker.kind !== 'pod' || marker.deleted !== true
         || !Number.isSafeInteger(marker.deletedAt) || marker.deletedAt < 0) throw podDeletionUnavailable();
       // One registry batch per repair call; its permanent fences/progress own resumption.
       const result = await this.podContentEraser.erasePod(id, { limit: POD_CONTENT_ERASE_LIMIT });
-      if (!deletionObject(result, ['erased']) || typeof result.erased !== 'boolean') throw podDeletionUnavailable();
+      if (!exactFields(result, ['erased']) || typeof result.erased !== 'boolean') throw podDeletionUnavailable();
       erased = result.erased;
     } catch { throw podDeletionUnavailable(); }
     if (!erased) throw competitionError('Pod deletion is still removing its content. Try again.', 409, 'POD_DELETION_PENDING');
@@ -449,22 +462,37 @@ export class Competitions {
   async list(accountId, { previewPods } = {}) {
     // First-time account users have no memberships; reads never create an identity.
     if (!accountId) return { pods: [], tournaments: [] };
-    const directory = this.identityStore ? null : await this.directory();
-    const identityId = this.identityStore ? await this.identityStore.lookup(accountId) : directory.accounts[digest(accountId)];
-    if (!identityId || (directory && !directory.identities[identityId])) return { pods: [], tournaments: [] };
-    const scopes = this.identityStore ? await this.identityStore.memberships(identityId) : Object.keys(directory.scopes[identityId] || {});
     const result = { pods: [], tournaments: [] };
-    const candidates = previewPods ? scopes.filter(id => id.startsWith('pod_')) : scopes;
-    if (previewPods) result.hasMore = candidates.length > previewPods;
-    for (const id of previewPods ? candidates.slice(0, previewPods) : candidates) {
-      const kind = id.startsWith('pod_') ? 'pod' : 'tournament';
-      let scope;
-      try { scope = previewPods ? await this.observeScope(kind, id) : await this.readScope(kind, id); }
-      catch (error) { if (error.status === 404) continue; throw error; }
-      const me = Object.values(scope.members).find(item => item.identityId === identityId
-        && (kind === 'pod' ? active(item) : ['active', 'pending', 'left'].includes(item.status)));
-      if (!me) continue;
-      result[kind === 'pod' ? 'pods' : 'tournaments'].push({ id, kind, name: scope.name, role: me.role, status: scope.status || 'active' });
+    // Account erasure retires directory access but leaves anonymous seats.
+    // Watch from the first lookup through the last scope without extra reads.
+    const finishAccount = previewPods ? null : watchPendingRead(this.store, [accountId]);
+    const pending = [];
+    try {
+      const directory = this.identityStore ? null : await this.directory();
+      const identityId = this.identityStore ? await this.identityStore.lookup(accountId) : directory.accounts[digest(accountId)];
+      if (!identityId || (directory && !directory.identities[identityId])) return { pods: [], tournaments: [] };
+      const scopes = this.identityStore ? await this.identityStore.memberships(identityId) : Object.keys(directory.scopes[identityId] || {});
+      const candidates = previewPods ? scopes.filter(id => id.startsWith('pod_')) : scopes;
+      if (previewPods) result.hasMore = candidates.length > previewPods;
+      for (const id of previewPods ? candidates.slice(0, previewPods) : candidates) {
+        const kind = id.startsWith('pod_') ? 'pod' : 'tournament';
+        let scope, row;
+        if (kind === 'pod' && !previewPods) {
+          const finish = watchPendingRead(this.store, [id, id + '/' + identityId, id + '/visibility', id + '/notice/' + identityId]);
+          pending.push(() => { if (finish() && row) delete row.visibilityNotice; });
+        }
+        try { scope = previewPods ? await this.observeScope(kind, id) : await this.readScope(kind, id); }
+        catch (error) { if (error.status === 404) continue; throw error; }
+        const me = Object.values(scope.members).find(item => item.identityId === identityId
+          && (kind === 'pod' ? active(item) : ['active', 'pending', 'left'].includes(item.status)));
+        if (!me) continue;
+        row = { id, kind, name: scope.name, role: me.role, status: scope.status || 'active',
+          ...(kind === 'pod' && !previewPods ? visibilityNotice(scope, me) : {}) };
+        result[kind === 'pod' ? 'pods' : 'tournaments'].push(row);
+      }
+    } finally {
+      for (const finish of pending) finish();
+      if (finishAccount?.()) for (const row of result.pods) delete row.visibilityNotice;
     }
     return result;
   }
@@ -552,6 +580,7 @@ export class Competitions {
       // Capture the policy at admission, even for invitations issued before the change.
       if (active(existing)) return;
       const admitted = existing || { id: candidateId, identityId, kind: 'member', joinedAt: this.now() };
+      clearVisibilityNotice(state, admitted);
       admitted.status = 'active'; admitted.role = 'member'; delete admitted.moderator;
       if (existing) admitted.membershipRevision = state.version + 1;
       if (podHistoryPolicy(state) === 'since-joining') admitted.historyFromVersion = state.version + 1;
@@ -562,13 +591,28 @@ export class Competitions {
     await this.setAlias(identityId, id, member.id, name);
     return this.getPod(accountId, id);
   }
-  async podMemberAction(accountId, id, { action, targetId, enabled, name, historyPolicy, visibility } = {}) {
+  async podMemberAction(accountId, id, input = {}) {
+    const { action, targetId, enabled, name, historyPolicy, visibility, version } = input ?? {};
+    if (action === 'ackVisibility' && (!exactFields(input, ['action', 'version']) || !Number.isSafeInteger(version) || version < 1)) {
+      throw competitionError('Choose a valid Pod visibility notice.');
+    }
     const identityId = await this.identity(accountId);
     const directory = await this.scopeDirectory('pod', id, accountId);
     let revoked, finishVisibility;
     await this.changeScope('pod', id, scope => {
       this.assertDirectory(scope, directory);
       const me = this.member(scope, identityId);
+      if (action === 'ackVisibility') {
+        const unread = visibilityNotice(scope, me).visibilityNotice;
+        if (!unread && version <= scope.version) return false;
+        if (unread?.version !== version) {
+          throw competitionError('Visibility changed again. Open this Pod to review it.', 409, 'POD_VISIBILITY_NOTICE_CHANGED');
+        }
+        if (!Number.isSafeInteger(scope.version) || scope.version === Number.MAX_SAFE_INTEGER) throw visibilityUnavailable();
+        finishVisibility ??= beginReadInvalidation(this.store, id + '/notice/' + identityId);
+        clearVisibilityNotice(scope, me);
+        return;
+      }
       const ownership = this.podOwnershipEnabled ? podOwnership(scope, directory) : null;
       const ownershipChanged = ownership ? applyPodOwnership(scope, ownership) : false;
       if (action === 'leave') {
@@ -578,6 +622,7 @@ export class Competitions {
           scope.ownerId = ownership.nextOwnerId;
           this.audit(scope, 'ownership_transferred', me.id, ownership.nextOwnerId);
         }
+        clearVisibilityNotice(scope, me);
         delete me.adminOrder; delete me.adminSince; delete me.moderator;
         revoked = me;
         me.status = 'left'; me.role = 'member'; this.audit(scope, 'member_left', me.id); return;
@@ -598,6 +643,10 @@ export class Competitions {
         if (!Number.isSafeInteger(scope.version) || scope.version < 1 || scope.version === Number.MAX_SAFE_INTEGER) throw visibilityUnavailable();
         finishVisibility ??= beginReadInvalidation(this.store, id + '/visibility');
         scope.visibility = visibility;
+        const recipients = Object.values(scope.members).filter(member => member.id !== me.id && member.kind === 'member'
+          && active(member) && directory.identities[member.identityId]);
+        if (recipients.length) scope.visibilityNotices = Object.fromEntries(recipients.map(member => [member.id, scope.version + 1]));
+        else delete scope.visibilityNotices;
         if (visibility === 'public') scope.publicFromVersion = scope.version + 1;
         else delete scope.publicFromVersion;
         if (visibility === 'hidden') scope.hiddenSinceVersion = scope.version + 1;
@@ -639,6 +688,7 @@ export class Competitions {
           // A later readmission must not revive invitations issued by this member.
           for (const invite of Object.values(scope.invites)) if (invite.by === target.id) invite.revoked = true;
         }
+        clearVisibilityNotice(scope, target);
         delete target.adminOrder; delete target.adminSince; delete target.moderator;
         revoked = target;
         target.status = 'removed'; target.role = 'member'; target.removedVersion = action === 'ban' ? banCutoff : scope.version;

@@ -3155,3 +3155,54 @@ test('local Community pause and resume retains restricted history, block records
   assert.deepEqual((await read('bob')).data.data.entries, []);
   assert.match(JSON.stringify((await read('alice')).data), /BEFORE_PAUSE_OLD/);
 });
+
+test('mounted Pod visibility notices belong to the affected member and stale acknowledgements cannot clear newer changes', async t => {
+  const f = await fixture(t), app = await f.open();
+  await f.joinMember(await f.accountHistory.ensureAccount('carol'), 'Carol');
+  const path = '/api/competitions/pod/' + f.pod;
+  const change = (token, input) => app(path + '/members', { token, method: 'POST', input });
+  const acknowledge = (version, token = 'bob') => change(token, { action: 'ackVisibility', version });
+  const detail = async token => {
+    const result = await app(path, { token });
+    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.ok(!JSON.stringify(result.data.members).includes('visibilityNotice'));
+    return result.data;
+  };
+  const mine = async token => {
+    const result = await app('/api/competitions/mine', { token });
+    assert.equal(result.status, 200);
+    return result.data.pods.find(row => row.id === f.pod);
+  };
+  const set = async visibility => {
+    const result = await change('alice', { action: 'visibility', visibility });
+    assert.equal(result.status, 200, JSON.stringify(result.data));
+    assert.equal(result.data.visibilityNotice, undefined);
+    return { visibility, version: result.data.version };
+  };
+  assert.equal((await detail('bob')).visibilityNotice, undefined);
+  const first = await set('public');
+  assert.equal((await mine('alice')).visibilityNotice, undefined);
+  assert.deepEqual((await mine('bob')).visibilityNotice, first);
+  assert.deepEqual((await detail('bob')).visibilityNotice, first);
+  assert.equal(await mine('outsider'), undefined);
+  for (const denied of [await app(path, { token: 'outsider' }), await acknowledge(first.version, 'outsider')]) {
+    assert.equal(denied.status, 403);
+    assert.ok(!JSON.stringify(denied.data).includes('visibilityNotice'));
+  }
+
+  const latest = await set('hidden');
+  assert.equal((await acknowledge(first.version)).status, 409);
+  assert.deepEqual((await detail('bob')).visibilityNotice, latest);
+  assert.deepEqual((await mine('bob')).visibilityNotice, latest);
+  const saved = await acknowledge(latest.version);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.data.visibilityNotice, undefined);
+  assert.equal((await acknowledge(latest.version)).status, 200);
+  assert.equal((await detail('bob')).visibilityNotice, undefined);
+  assert.equal((await mine('bob')).visibilityNotice, undefined);
+  assert.deepEqual((await detail('carol')).visibilityNotice, latest);
+  assert.deepEqual((await mine('carol')).visibilityNotice, latest);
+  assert.equal((await change('carol', { action: 'leave' })).status, 200);
+  assert.equal((await acknowledge(latest.version, 'carol')).status, 403);
+  assert.equal(await mine('carol'), undefined);
+});

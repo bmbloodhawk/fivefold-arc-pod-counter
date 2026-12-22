@@ -124,3 +124,95 @@ test('corrupt visibility policies fail closed without publishing or reopening le
     assert.deepEqual(await scope(), broken);
   }
 });
+
+test('visibility notices survive audit rollover, stay personal, and replace older changes', async () => {
+  const { domain, pod, get, scope, set, join, change } = await fixture();
+  const bob = await join('bob');
+  const carol = await join('carol');
+  const ack = version => change('bob', { action: 'ackVisibility', version });
+  const first = await set('public');
+  assert.equal(first.visibilityNotice, undefined);
+  assert.ok(first.members.every(row => !Object.hasOwn(row, 'visibilityNotice')));
+  assert.equal((await domain.list('alice')).pods[0].visibilityNotice, undefined);
+  assert.equal((await domain.list('bob', { previewPods: 4 })).pods[0].visibilityNotice, undefined);
+  assert.equal((await join('dan')).visibilityNotice, undefined);
+  const latest = await set('hidden');
+  const expected = { visibility: 'hidden', version: latest.version };
+  for (let i = 0; i < 32; i++) await change('alice', { action: 'rename', name: 'Friday ' + i });
+  const current = await get('bob');
+  assert.equal(current.audit.some(item => item.action === 'visibility_hidden'), false);
+  assert.deepEqual(current.visibilityNotice, expected);
+  assert.deepEqual((await domain.list('bob')).pods[0].visibilityNotice, expected);
+  for (const bad of [null, 0, -1, 2.5, String(latest.version)]) await assert.rejects(ack(bad), { status: 400 });
+  await assert.rejects(change('bob', { action: 'ackVisibility', version: latest.version, targetId: carol.me }), { status: 400 });
+  await assert.rejects(ack(first.version), { code: 'POD_VISIBILITY_NOTICE_CHANGED' });
+  assert.deepEqual((await get('bob')).visibilityNotice, expected);
+  const saved = await ack(latest.version);
+  assert.equal(saved.visibilityNotice, undefined);
+  assert.equal((await ack(latest.version)).version, saved.version);
+  assert.equal((await scope()).visibilityNotices[bob.me], undefined);
+  assert.deepEqual((await get('carol')).visibilityNotice, expected);
+  assert.equal((await set('hidden')).version, saved.version);
+  const closed = await set('private');
+  assert.deepEqual((await get('bob')).visibilityNotice, { visibility: 'private', version: closed.version });
+  assert.equal(closed.id, pod.id);
+});
+
+test('leaving and removal clear unread notices and rejoining never replays one', async () => {
+  const { domain, pod, get, scope, set, join, change } = await fixture();
+  const bob = await join('bob');
+  await set('public');
+  await change('bob', { action: 'leave' });
+  assert.equal((await scope()).visibilityNotices, undefined);
+  await set('hidden');
+  assert.equal((await join('bob')).visibilityNotice, undefined);
+  const changed = await set('private');
+  await change('alice', { action: 'remove', targetId: bob.me });
+  await assert.rejects(change('bob', { action: 'ackVisibility', version: changed.version }), { status: 403 });
+  assert.equal((await scope()).visibilityNotices, undefined);
+  const invite = await domain.invite('alice', 'pod', pod.id);
+  await domain.joinPod('bob', invite.token, { displayName: 'Bob again' });
+  assert.equal((await get('bob')).visibilityNotice, undefined);
+});
+
+test('a full membership read discards stale notices across seat loss and erasure', async () => {
+  for (const erase of [false, true]) {
+    const { domain, join, set, change } = await fixture();
+    await join('bob');
+    await set('public');
+    const method = erase ? 'directory' : 'readScope';
+    const read = domain[method].bind(domain);
+    const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+    domain[method] = async (...args) => {
+      const result = await read(...args);
+      domain[method] = read;
+      entered.resolve(); await resume.promise;
+      return result;
+    };
+    const listing = domain.list('bob');
+    await entered.promise;
+    try {
+      if (erase) await domain.eraseAccount('bob');
+      else await change('bob', { action: 'leave' });
+    } finally { resume.resolve(); }
+    assert.equal((await listing).pods[0].visibilityNotice, undefined);
+  }
+});
+
+test('notices add no storage reads to membership lists or Pod details', async () => {
+  const { domain, join, set, get, store } = await fixture();
+  await join('bob');
+  const read = store.read.bind(store), calls = [];
+  store.read = async path => { calls.push(path); return read(path); };
+  const paths = async () => {
+    calls.length = 0;
+    await domain.list('bob');
+    await domain.list('bob', { previewPods: 4 });
+    await get('bob');
+    return calls.slice();
+  };
+  const before = await paths();
+  assert.ok(before.length > 0);
+  await set('public');
+  assert.deepEqual(await paths(), before);
+});

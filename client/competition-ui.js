@@ -401,6 +401,15 @@ export function createCompetitionHub(adapter) {
     }
     render('All');
   }
+  function visibilityNotice(pod) {
+    const notice = pod.visibilityNotice;
+    if (!Number.isSafeInteger(notice?.version) || notice.version < 1
+      || !['private', 'public', 'hidden'].includes(notice.visibility)
+      || pod.visibility !== undefined && pod.visibility !== notice.visibility) return null;
+    const { visibility, version } = notice;
+    const title = 'Visibility changed to ' + visibility[0].toUpperCase() + visibility.slice(1);
+    return { visibility, version, title };
+  }
   async function home(kind = 'pod', previous = null) {
     const navigation = navigationEpoch;
     const lease = accountAccess(), signedIn = Boolean(await token(lease));
@@ -416,7 +425,10 @@ export function createCompetitionHub(adapter) {
       <p>${kind === 'pod' ? 'Your recurring groups. Each Pod has its own rating.' : 'Standalone events. Results never change Pod ratings.'}</p>
       <div class="competition-actions">${button('hubCreate', kind === 'pod' ? 'Create a Pod' : 'Create tournament', true)}${button('hubJoin', 'Use an invite')}${kind === 'pod' && signedIn && communityUpdatesEnabled && typeof adapter.mountCommunityUpdates === 'function' ? button('hubUpdates', 'Updates') : ''}${kind === 'pod' && signedIn && storeAccountCurrent(lease) ? button('hubVenueEventLinks', 'Venue event links') : ''}</div>
       ${!signedIn && kind === 'pod' ? `<p>Sign in to create or join a private Pod.</p>${button('hubAccount', 'Sign in')}` : ''}
-      <div class="competition-list">${entries.map(row => `<button class="competition-row" data-open="${escape(row.id)}" type="button"><strong>${escape(row.name)}</strong><span>${escape(row.status || 'Guest access on this phone')} <b aria-hidden="true">›</b></span></button>`).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>`, previous);
+      <div class="competition-list">${entries.map(row => {
+        const notice = kind === 'pod' && visibilityNotice(row);
+        return `<button class="competition-row" data-open="${escape(row.id)}" type="button"><strong>${escape(row.name)}${notice ? `<small class="pod-visibility-change">${notice.title}</small>` : ''}</strong><span>${escape(row.status || 'Guest access on this phone')} <b aria-hidden="true">›</b></span></button>`;
+      }).join('') || '<p class="competition-empty">Nothing here yet. Use an invite or create your first one.</p>'}</div>`, previous);
     bind('#hubCreate', () => createForm(kind)); bind('#hubJoin', () => inviteForm(kind)); bind('#hubAccount', () => signInThen(() => home(kind)));
     bind('#hubUpdates', () => updatesScreen());
     bind('#hubVenueEventLinks', () => venueLinksScreen(lease));
@@ -725,17 +737,48 @@ export function createCompetitionHub(adapter) {
   }
   async function scopeScreen(kind, id) { return kind === 'pod' ? podScreen(id) : eventScreen(id); }
   async function podScreen(id) {
-    const navigation = navigationEpoch;
+    const navigation = navigationEpoch, lease = accountAccess();
     const pod = await request(route('pod', id));
     if (navigation !== navigationEpoch) return;
+    drawPodOverview(pod, lease);
+  }
+  function drawPodOverview(pod, lease) {
+    const { id } = pod, notice = visibilityNotice(pod);
+    const explanation = {
+      public: 'Only new posts the owner explicitly shares can appear in Nearby. Earlier private discussions and direct messages stay private.',
+      private: 'Only members can read Pod discussions. A Nearby listing can still help players find this Pod. Joining requires an invitation.',
+      hidden: 'This Pod is invite-only and no longer appears in Nearby. Only members can read the discussions.',
+    };
     const ranked = pod.members.filter(row => row.status === 'active');
     draw(pod.name, `<div class="competition-actions pod-overview-actions">${button('podPlay', 'Play', true)}${(podConversationEnabled && typeof adapter.mountPodConversation === 'function') || (podFeedEnabled && typeof adapter.mountPodFeed === 'function') ? button('podConversation', 'Discussions') : ''}${button('podHistory', 'Game history')}${button('podManage', 'Pod menu')}</div>
       <div class="competition-actions pod-overview-secondary">${button('podInviteMember', 'Invite members')}${button('podActivity', 'Tables now')}</div>
-      ${pod.visibility === 'public' ? '<p class="competition-help">This Pod is public. Earlier discussions and private messages stay private.</p>' : ''}
+      ${notice ? `<section class="pod-visibility-notice" aria-labelledby="podVisibilityTitle"><strong id="podVisibilityTitle">${notice.title}</strong><p>${explanation[notice.visibility]}</p>${button('podAckVisibility', 'Got it')}</section>`
+        : pod.visibility === 'public' ? '<p class="competition-help">This Pod is public. Earlier discussions and private messages stay private.</p>' : ''}
       ${ranked.length === 1 ? '<p class="competition-help">Invite your group, then create a Table or join your host’s Table by code. Guests can also play.</p>' : ''}
       <ol class="competition-ranks">${ranked.map((row, i) => `<li><span class="competition-rank">${i + 1}</span><span><strong>${escape(row.name)}${row.id === pod.me ? ' · You' : ''}</strong><small>${row.provisional ? `Provisional · ${row.ratedGames}/10 rated games` : `${row.gamesPlayed} games · ${row.wins} wins`}</small></span><b>${Math.round(row.rating)}</b></li>`).join('')}</ol>
       ${pod.pendingGames ? `<button type="button" id="podPending" class="text-action">${pod.pendingGames} result${pod.pendingGames === 1 ? '' : 's'} awaiting confirmation</button>` : ''}
       <p class="competition-help">Ratings change with results and opponent strength. Missing a night does not change your rating.</p>`, () => home('pod'));
+    if (notice) bind('#podAckVisibility', async event => {
+      const target = event.currentTarget, navigation = navigationEpoch;
+      const current = () => dialog.open && navigation === navigationEpoch && content.querySelector('#podAckVisibility') === target;
+      if (!current()) return;
+      checkAccountAccess(lease);
+      let updated;
+      try {
+        updated = await request(route('pod', id, 'members'), { body: { action: 'ackVisibility', version: notice.version }, isCurrent: current });
+      } catch (error) {
+        if (!current()) return;
+        checkAccountAccess(lease);
+        if (error.status !== 409 || error.code !== 'POD_VISIBILITY_NOTICE_CHANGED') throw error;
+        return podScreen(id);
+      }
+      if (!current()) return;
+      checkAccountAccess(lease);
+      if (updated?.id !== id || updated.me !== pod.me || !Array.isArray(updated.members)) {
+        throw new Error('Reopen this Pod to check its visibility.');
+      }
+      drawPodOverview(updated, lease);
+    });
     bind('#podPlay', () => podPlayScreen(pod)); bind('#podConversation', () => conversationScreen(pod));
     bind('#podInviteMember', () => inviteScreen('pod', id));
     bind('#podActivity', () => activityScreen(pod));

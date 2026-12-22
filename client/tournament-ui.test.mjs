@@ -1424,3 +1424,91 @@ test('report review keeps a single seat watch through detail and decision and ig
   assert.equal(context.reportScreen, false);
   assert.equal(calls[3].watch.signal.aborted, true);
 });
+
+async function visibilityHub(acknowledge) {
+  const pod = { ...conversationPod(), visibility: 'public', visibilityNotice: { visibility: 'public', version: 11 } };
+  const calls = [];
+  const f = await conversationHub({ responseFor: async (url, options) => {
+    if (url === '/api/competitions/mine') return recoveryResponse({ pods: [
+      { id: pod.id, name: pod.name, visibilityNotice: pod.visibilityNotice },
+      { ...conversationPod('pod_other'), visibilityNotice: { visibility: 'hidden', version: 0 } },
+    ], tournaments: [] });
+    if (url === '/api/competitions/pod/' + pod.id) return recoveryResponse({ ...pod });
+    if (url === '/api/competitions/pod/' + pod.id + '/members') {
+      calls.push(JSON.parse(options.body));
+      return acknowledge(pod, calls.length);
+    }
+  } });
+  return { ...f, calls, pod };
+}
+
+test('Pod visibility notice appears only in the affected Pod, waits for exact acknowledgement and uses the refreshed detail', async () => {
+  const gate = Promise.withResolvers();
+  const f = await visibilityHub(async pod => {
+    await gate.promise;
+    delete pod.visibilityNotice;
+    return recoveryResponse({ ...pod });
+  });
+  assert.match(f.content.innerHTML, /Visibility changed to Public/);
+  assert.match(f.content.innerHTML, /Only new posts the owner explicitly shares/);
+  assert.match(f.content.innerHTML, /Earlier private discussions and direct messages stay private/);
+  f.elements.get('#competitionBack').click(); await f.settle();
+  const [changed, other] = f.content.querySelectorAll('[data-open]');
+  assert.match(changed.textContent, /pod-visibility-change.*Visibility changed to Public/);
+  assert.doesNotMatch(other.textContent, /Visibility changed/);
+  assert.equal(f.content.querySelector('#podAckVisibility'), null);
+  changed.click(); await f.settle();
+  const button = f.content.querySelector('#podAckVisibility');
+  const count = f.requests.length;
+  button.click(); button.click(); await f.settle();
+  assert.equal(button.disabled, true);
+  assert.match(f.content.innerHTML, /Visibility changed/);
+  assert.deepEqual(f.calls, [{ action: 'ackVisibility', version: 11 }]);
+  gate.resolve(); await f.settle();
+  assert.equal(f.requests.length, count + 1);
+  assert.doesNotMatch(f.content.innerHTML, /Visibility changed|podAckVisibility/);
+  assert.ok(f.content.querySelector('#podPlay'));
+  assert.match(f.content.innerHTML, /This Pod is public/);
+});
+
+test('Pod visibility stale acknowledgement refreshes a newer notice and never dismisses it automatically', async () => {
+  const f = await visibilityHub((pod, number) => {
+    if (number === 1) {
+      pod.visibility = 'hidden'; pod.visibilityNotice = { visibility: 'hidden', version: 17 };
+      return { ok: false, status: 409, json: async () => ({ error: { code: 'POD_VISIBILITY_NOTICE_CHANGED' } }) };
+    }
+    return { ok: false, status: 503, json: async () => ({ message: 'Try again later.' }) };
+  });
+  const original = f.content.querySelector('#podAckVisibility');
+  original.click(); await f.settle();
+  assert.match(f.content.innerHTML, /Visibility changed to Hidden/);
+  assert.match(f.content.innerHTML, /invite-only and no longer appears in Nearby/);
+  assert.equal(f.calls.length, 1);
+  const fresh = f.content.querySelector('#podAckVisibility');
+  fresh.click(); await f.settle();
+  assert.equal(f.calls[1].version, 17);
+  assert.equal(fresh.disabled, false);
+  assert.match(f.content.innerHTML, /Visibility changed to Hidden/);
+  f.pod.visibility = 'private'; f.pod.visibilityNotice = { visibility: 'private', version: 18 };
+  await f.openPod();
+  assert.match(f.content.innerHTML, /Visibility changed to Private/);
+  assert.match(f.content.innerHTML, /Only members can read Pod discussions/);
+});
+
+test('Pod visibility acknowledgement cannot change a replacement account or reopen a closed Pod', async () => {
+  for (const action of ['replace', 'close', 'switch']) {
+    const gate = Promise.withResolvers();
+    const f = await visibilityHub(async pod => {
+      await gate.promise;
+      return recoveryResponse({ ...pod, name: 'Old account response', visibilityNotice: undefined });
+    });
+    if (action === 'replace') f.setAccess({ ...f.lease, uid: 'other' });
+    f.content.querySelector('#podAckVisibility').click(); await f.settle();
+    if (action === 'close') f.elements.get('#competitionClose').click();
+    if (action === 'switch') { f.setAccess({ ...f.lease, uid: 'other' }); f.hub.authChanged(true); }
+    gate.resolve(); await f.settle();
+    assert.equal(f.calls.length, action === 'replace' ? 0 : 1);
+    assert.notEqual(f.elements.get('#competitionTitle').textContent, 'Old account response');
+    if (action === 'close') assert.equal(f.hub.isOpen(), false);
+  }
+});
