@@ -110,6 +110,82 @@ async function unchangedRecheck({ reads, openStreams }, collection) {
   }
 }
 
+// Return the observer's already fetched row only after a separate server has
+// committed the withdrawal. No local invalidation is shared between servers.
+async function expectRetiredFirstRead(observer, operation, input, matches, withdraw, ids) {
+  const read = observer.store.read;
+  let changed = false;
+  observer.store.read = async path => {
+    const row = await read(path);
+    if (!changed && matches(path, row)) {
+      changed = true;
+      await withdraw();
+    }
+    return row;
+  };
+  const result = await observer.request('bob', social + operation, input, 'POST', { accept: 'text/event-stream' });
+  assert.equal(changed, true);
+  if (result.ok) await result.body.cancel();
+  assert.equal(result.status, 409);
+  const error = await result.text();
+  assert.doesNotMatch(error, /Original text|Attribution text|Parent text|Nested text|sharedFrom|authorRef/);
+  for (const id of ids) assert.equal(error.includes(id), false);
+}
+
+for (const filter of ['Saved', 'Mine']) {
+  test('initial personal feed fails closed on remote removal of ' +
+    (filter === 'Saved' ? 'a saved post' : 'an attributed original'), async t => {
+    const { writer, observer, bob } = await fixture(t, { matched: false });
+    const { postId } = (await writer.json('alice', social + 'publish', {
+      audience: 'public', text: 'Original text', createRequestId: 'first_source',
+    })).data.post;
+    if (filter === 'Saved') await writer.json('bob', social + 'save', {
+      action: 'save', postId, authorRef: bob.friendId, requestId: 'save_source',
+    });
+    else await writer.json('bob', social + 'publish', {
+      sharedPostId: postId, audience: 'public', text: 'Attribution text', createRequestId: 'share_source',
+    });
+    const initial = await writer.snapshot('bob', 'read', { filter });
+    assert.equal(initial.data.posts.length, 1);
+    if (filter === 'Saved') assert.equal(initial.data.posts[0].saved, true);
+    else assert.equal(initial.data.posts[0].sharedFrom.postId, postId);
+    await initial.cancel();
+    await expectRetiredFirstRead(observer, 'read', { filter },
+      (path, row) => path.includes('/personal-posts-v1/') && row?.posts?.[postId],
+      () => writer.json('alice', social + 'remove', { postId }), [postId, bob.friendId]);
+    const fresh = await observer.snapshot('bob', 'read', { filter });
+    if (filter === 'Saved') assert.deepEqual(fresh.data.posts, []);
+    else assert.equal(fresh.data.posts[0].sharedFrom, null);
+    await fresh.cancel();
+  });
+}
+
+test('initial nested thread fails closed on remote removal of the parent reply', async t => {
+  const { writer, observer, bob } = await fixture(t, { matched: false });
+  const { postId, authorRef } = (await writer.json('alice', social + 'publish', {
+    audience: 'public', text: 'Original text', createRequestId: 'thread_source',
+  })).data.post;
+  const reader = { postId, authorRef: bob.friendId };
+  await writer.json('alice', social + 'discuss', { postId, authorRef, action: 'reply',
+    requestId: 'first_parent', text: 'Parent text' });
+  const parent = await writer.snapshot('bob', 'thread', reader);
+  const parentId = parent.data.replies[0].replyId;
+  await parent.cancel();
+  await writer.json('bob', social + 'discuss', { ...reader, action: 'reply', parentId,
+    requestId: 'first_nested', text: 'Nested text' });
+  const initial = await writer.snapshot('bob', 'thread', reader);
+  const child = initial.data.replies[1];
+  assert.equal(child.parentId, parentId);
+  await initial.cancel();
+  await expectRetiredFirstRead(observer, 'thread', reader,
+    (path, row) => path.includes('/personal-discussion-v1/') && row?.threads?.[postId]?.replies?.[parentId],
+    () => writer.json('alice', social + 'discuss', { postId, authorRef, action: 'remove',
+      replyId: parentId, requestId: 'remove_parent' }), [postId, parentId, child.replyId]);
+  const fresh = await observer.snapshot('bob', 'thread', reader);
+  assert.deepEqual(fresh.data.replies, []);
+  await fresh.cancel();
+});
+
 async function sharedList(t) {
   const { writer, observer, alice, bob } = await fixture(t);
   const { deck: { deckId } } = await writer.json('alice', '/api/account/decks', { commanderName: 'Krenko', name: 'Private list' });

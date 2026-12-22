@@ -179,9 +179,14 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
       if (operation === 'deck-versions' && !/^[a-f0-9]{64}$/.test(witness)) return failure(409, 'CONFLICT');
       const collection = displayedLists.get(operation);
       if (!collection || result.data[collection]?.length !== 0) {
-        onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
+        const check = recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
           operation, input, contributors, hasMore: operation === 'read' ? result.data.hasMore : undefined,
-          expected: witness ?? fingerprint(operation, result) }));
+          expected: witness ?? fingerprint(operation, result) });
+        // A different worker can withdraw a post or parent while we assemble
+        // the rest of the page. Reconfirm the displayed sources before the
+        // first frame. The periodic callback performs only one scoped pass.
+        if ((operation === 'read' || operation === 'thread') && !await check()) return failure(409, 'CONFLICT');
+        onRecheck(check);
       }
     }
     return reply(200, { targetAccountId: result.accountId, data: result.data });

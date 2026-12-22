@@ -52,14 +52,15 @@ test('only selected successful streams register rechecks, preserving lookup and 
     assert.equal(await check(), true);
     content = 'replaced';
     assert.equal(await check(), false);
-    assert.equal(calls, 4);
-    assert.equal(f.state.verified, 4);
+    const expected = ['read', 'thread'].includes(operation) ? 5 : 4;
+    assert.equal(calls, expected);
+    assert.equal(f.state.verified, expected);
     assert.equal(f.state.admitted, 1);
     assert.equal(f.state.bodyReads, 1);
     assert.equal(f.state.watches, 1);
     assert.equal((await f.open({ admit: () => false })).status, 429);
     assert.equal(f.state.checks.length, 1);
-    assert.equal(calls, 4);
+    assert.equal(calls, expected);
   }
 });
 
@@ -172,7 +173,7 @@ test('thread rechecks read only original contributors, including parent and reac
   assert.equal(first.data.data.replies.length, 2);
   assert.equal(first.data.data.likes, 1);
   const contributors = () => reads.filter(path => path.includes('/personal-discussion-v1/')).length;
-  assert.equal(contributors(), 50);
+  assert.equal(contributors(), 53, 'initial 50 plus three contributors before first disclosure');
   const [check] = f.state.checks;
   reads.length = 0;
   assert.equal(await check(), true);
