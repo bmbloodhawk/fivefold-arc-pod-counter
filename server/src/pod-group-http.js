@@ -514,6 +514,35 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
   return result;
 }
 
+function feedResult(value, target, input, includeStory) {
+  const saved = structuredClone(value);
+  if (!fields(saved, ['targetAccountId', 'data']) || !accountId(saved.targetAccountId)
+    || target !== undefined && saved.targetAccountId !== target
+    || !fields(saved.data, ['entries', 'hasMore']) || typeof saved.data.hasMore !== 'boolean'
+    || !Array.isArray(saved.data.entries) || saved.data.entries.length > 12) throw new TypeError();
+  for (const item of saved.data.entries) {
+    if (!fields(item, ['podId', 'podName', 'entry']) || !friendlyPodId(item.podId)
+      || input.podId && input.podId !== item.podId
+      || cleanText(item.podName, 'Pod name') !== item.podName
+      || !memberRow(item.podId, item.entry, item.entry.kind === 'post')) throw new TypeError();
+    item.entry = storyEntryRepresentation(item.entry, includeStory);
+  }
+  return saved;
+}
+
+// New rows wait for an explicit refresh. Close if an original row is no
+// longer authorized, has changed or has fallen outside its visible window.
+function feedCheck({ handler, verifySubject, authorization, subject, target, input, includeStory, sources, expected }) {
+  const request = Object.freeze({ headers: Object.freeze({ authorization }) });
+  return async () => {
+    if (await verifySubject(request) !== subject) return false;
+    const result = await handler.communityFeed(subject, target, { ...input }, { sources: structuredClone(sources) });
+    const { data } = feedResult(result, target, input, includeStory);
+    const visible = new Set(data.entries.map(item => digest(item)));
+    return expected.every(key => visible.delete(key));
+  };
+}
+
 // Keep only the validated read coordinates, original authority and a digest.
 // The existing stream watches local changes. A remote change may only close
 // the stream, never send replacement evidence or repeat a moderation action.
@@ -533,7 +562,7 @@ function reportCheck({ route, handler, verifySubject, authorization, subject, ta
 // Feed and Conversation share transport gates. Their route-specific captures
 // and receipt checks keep their kinds and physical pages separate.
 export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, scopedChallengeAccess, friendlyChallenges, playerToPodChallenges, podToPodChallenges,
-  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess, onReportCheck }) {
+  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess, onReportCheck, onFeedCheck }) {
   const path = prefix.exec(url.pathname);
   const personal = url.pathname === '/api/community/feed';
   if (!personal && !path && !prefix.test(req.url ?? '')) return null;
@@ -600,12 +629,16 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   const mutation = !['open', 'history', 'reportQueue', 'reportOpen', 'scopedChallengePolicy', 'openFriendlyChallenge', 'listFriendlyChallenges'].includes(route.operation)
     && ![participation, attendance, crossOpen, crossPending, handoffReview, handoffDestination, handoffPreflight].includes(route)
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
-  let value, seat;
+  let value, seat, sources;
+  const monitorFeed = personal && watchAccess && onFeedCheck;
+  const feedInput = monitorFeed && Object.freeze({ ...captured.input });
   const monitored = watchAccess && onReportCheck && (route === reportQueue || route === reportOpen);
   const reportInput = monitored && Object.freeze({ ...captured.input });
   try {
     if (personal) {
-      value = await handler.communityFeed(subject, captured.target, captured.input, { watchAccess });
+      value = await handler.communityFeed(subject, captured.target, captured.input, {
+        watchAccess, ...(monitorFeed ? { captureSources: refs => { sources = refs; } } : {}),
+      });
     } else if (watchAccess && (route === reportQueue || route === reportOpen)) {
       value = await handler[route.serviceMethod](subject, captured.target, captured.input, {
         watchAccess, ...(monitored ? { captureSeat: proof => { seat = proof; } } : {}),
@@ -627,17 +660,15 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   }
   try {
     if (personal) {
-      const saved = structuredClone(value);
-      if (!fields(saved, ['targetAccountId', 'data']) || !accountId(saved.targetAccountId)
-        || captured.target !== undefined && saved.targetAccountId !== captured.target
-        || !fields(saved.data, ['entries', 'hasMore']) || typeof saved.data.hasMore !== 'boolean'
-        || !Array.isArray(saved.data.entries) || saved.data.entries.length > 12) throw new TypeError();
-      for (const item of saved.data.entries) {
-        if (!fields(item, ['podId', 'podName', 'entry']) || !friendlyPodId(item.podId)
-          || captured.input.podId && captured.input.podId !== item.podId
-          || cleanText(item.podName, 'Pod name') !== item.podName
-          || !memberRow(item.podId, item.entry, item.entry.kind === 'post')) throw new TypeError();
-        item.entry = storyEntryRepresentation(item.entry, includeStory);
+      const saved = feedResult(value, captured.target, captured.input, includeStory);
+      if (monitorFeed && saved.data.entries.length) {
+        const ids = new Set(saved.data.entries.map(item => item.podId));
+        if (!Array.isArray(sources) || sources.length !== ids.size
+          || !sources.every(source => fields(source, ['id', 'seat']) && ids.delete(source.id)
+            && typeof source.seat === 'string' && /^[a-f0-9]{64}$/.test(source.seat)) || ids.size) return unavailable();
+        onFeedCheck(feedCheck({ handler, verifySubject, authorization, subject, target: saved.targetAccountId,
+          input: feedInput, includeStory, sources: structuredClone(sources),
+          expected: saved.data.entries.map(item => digest(item)) }));
       }
       return response(200, saved);
     }

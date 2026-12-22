@@ -376,48 +376,74 @@ export class PodGroupService {
   }
 
   // Bounded preview. The full, paginated conversation remains in its Pod.
-  async communityFeed(subject, target, input, { watchAccess } = {}) {
+  async communityFeed(subject, target, input, { watchAccess, captureSources, sources } = {}) {
     fields(input, [], ['podId']);
     if (input.podId !== undefined && (typeof input.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId))) throw invalid();
+    // Only server-held Pod IDs and seat digests survive the initial read.
+    // Bind the digest to the exact viewer and requested scope, never a label.
+    let selected;
+    if (sources !== undefined) {
+      if (!Array.isArray(sources) || sources.length > 4) throw invalid();
+      const seen = new Set();
+      selected = Array.from(sources, source => {
+        fields(source, ['id', 'seat']);
+        const { id, seat } = source;
+        if (typeof id !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(id)
+          || input.podId !== undefined && input.podId !== id || seen.has(id)
+          || typeof seat !== 'string' || !/^[a-f0-9]{64}$/.test(seat)) throw invalid();
+        seen.add(id);
+        return { id, seat };
+      });
+    }
+    const seatFor = (account, id, member) => digest(['community-feed-seat-v1', account, input.podId ?? null, id,
+      member.id, member.identityId, member.membershipRevision ?? 0, member.role, member.moderator === true,
+      Object.hasOwn(member, 'historyFromVersion'), member.historyFromVersion ?? null]);
+    const captured = [];
     const guards = [];
     const guardPage = (store, keys) => guards.push(watchPendingRead(store, keys));
     let changed = false, result;
     try {
-      result = await this.authority.run(subject, target, { capture: target === undefined }, async account => {
+      result = await this.authority.run(subject, target, { capture: target === undefined && !selected }, async account => {
         guardPage(this.accountHistory.store ?? this.accountHistory, [account]);
         watchAccess?.(this.accountHistory.store ?? this.accountHistory, [account]);
         watchAccess?.(this.competitions.store ?? this.competitions, [account]);
-        const sources = input.podId ? { pods: [{ id: input.podId }], hasMore: false }
+        const listing = selected ? { pods: selected, hasMore: false } : input.podId ? { pods: [{ id: input.podId }], hasMore: false }
           : await this.competitions.list(account, { previewPods: 4 });
         // Share only request-local checks across Pods. Watch both directions through the final account check.
         if (!this.invitationBlocks) throw safeFailure({ code: 'GROUP_SERVICE_UNAVAILABLE' });
         const visibility = this.#visibility(account, guards);
         // Keep the first Pod protected while slower sources and the final
         // account check settle. Wait for all workers before releasing guards.
-        const pages = await Promise.allSettled(sources.pods.map(async ({ id }) => {
-          let member;
+        const pages = await Promise.allSettled(listing.pods.map(async ({ id, seat: expected }) => {
+          let member, seat;
           const onMember = initial => {
             member = initial;
+            if (selected || captureSources) {
+              seat = seatFor(account, id, member);
+              if (selected && expected !== seat) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+            }
             guardPage(this.competitions.store ?? this.competitions, [account, id + '/' + member.id]);
             watchAccess?.(this.competitions.store ?? this.competitions, [id + '/' + member.id]);
             watchAccess?.(this.registry.store ?? this.registry, [id]);
           };
           const page = await this.#discussions(subject, account, { podId: id, limit: 3 }, false, undefined,
             { readOnly: true, guardPage, onMember, visibility });
-          return { id, member, data: page.data };
+          return { id, member, seat, data: page.data };
         }));
         const failed = pages.find(page => page.status === 'rejected');
         if (failed) throw failed.reason;
         const entries = [];
-        let hasMore = sources.hasMore === true;
-        await Promise.all(pages.map(async ({ value: { id, member, data } }) => {
+        let hasMore = listing.hasMore === true;
+        await Promise.all(pages.map(async ({ value: { id, member, seat, data } }, index) => {
           const current = await this.#member(account, id, undefined, false, { readOnly: true });
           if (current.member.historyFromVersion !== member.historyFromVersion
             || current.member.id !== member.id || current.member.identityId !== member.identityId
             || current.member.membershipRevision !== member.membershipRevision || current.member.role !== member.role
-            || canModerate(current.member) !== canModerate(member)) {
+            || canModerate(current.member) !== canModerate(member)
+            || seat && seat !== seatFor(account, id, current.member)) {
             throw safeFailure({ code: 'COMPETITION_ACCESS' });
           }
+          if (captureSources && data.entries.some(entry => !entry.removed)) captured[index] = Object.freeze({ id, seat });
           if (data.nextCursor) hasMore = true;
           for (const entry of data.entries) {
             if (!entry.removed) entries.push({ podId: id, podName: current.scope.name, entry });
@@ -430,6 +456,7 @@ export class PodGroupService {
       for (const finish of guards) if (finish()) changed = true;
     }
     if (changed) throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
+    captureSources?.(Object.freeze(captured.filter(Boolean)));
     return { targetAccountId: result.accountId, data: result.data };
   }
 

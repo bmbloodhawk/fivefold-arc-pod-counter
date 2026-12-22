@@ -680,3 +680,46 @@ test('Pod report monitors pin the original target, cursor, identity and seat wit
   assert.equal((await podGroupRoute(options)).status, 503);
   assert.equal(check, undefined);
 });
+
+test('Community feed rechecks compare only delivered Pod entries and pin the resolved account and sources', async () => {
+  const podId = 'pod_test', targetAccountId = 'acct_alice';
+  const item = letter => ({ podId, podName: 'First Pod', entry: { id: 'message_' + letter.repeat(64),
+    kind: 'message', isMine: false, createdAt: 1000, updatedAt: 1000, revision: 1,
+    content: { text: 'Original' }, author: { label: 'Alice' }, actions: { edit: false, cancel: false, remove: false } } });
+  const req = { method: 'POST', url: '/api/community/feed',
+    headers: { 'content-type': 'application/json', accept: 'text/event-stream', authorization: 'Bearer fixture' } };
+  const body = { podId }, refs = [{ id: podId, seat: 'a'.repeat(64) }];
+  let calls = 0, check, subject = 'alice', entries = [item('a')];
+  const options = { req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true,
+    verifySubject: async ({ headers }) => { assert.equal(headers.authorization, 'Bearer fixture'); return subject; },
+    admit: async () => true, readBody: async () => body, watchAccess() {}, onFeedCheck(fn) { check = fn; },
+    service: { async communityFeed(actor, target, input, hooks) {
+      assert.equal(actor, 'alice');
+      assert.deepEqual(input, { podId });
+      if (calls++ === 0) {
+        assert.equal(target, undefined);
+        hooks.captureSources(refs);
+      } else {
+        assert.equal(target, targetAccountId);
+        assert.deepEqual(hooks.sources, [{ id: podId, seat: 'a'.repeat(64) }]);
+        hooks.sources.length = 0;
+        assert.equal(hooks.watchAccess, undefined);
+      }
+      return { targetAccountId, data: { entries, hasMore: calls === 1 } };
+    } } };
+  const result = await podGroupRoute(options);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data, { targetAccountId, data: { entries, hasMore: true } });
+  refs.length = 0;
+  req.headers.authorization = 'Bearer changed';
+  body.podId = 'pod_other';
+  entries.unshift(item('b'));
+  assert.equal(await check(), true);
+  entries[1].entry.content.text = 'Changed';
+  assert.equal(await check(), false);
+  entries.pop();
+  assert.equal(await check(), false);
+  subject = 'other';
+  assert.equal(await check(), false);
+  assert.equal(calls, 4);
+});

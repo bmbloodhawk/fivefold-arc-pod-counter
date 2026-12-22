@@ -1583,3 +1583,90 @@ test('since-joining discards a page if the seat leaves during history evidence l
   try { await f.leave('stranger'); } finally { held.release(); }
   await running;
 });
+
+test('community feed sources skip empty Pods, membership listing and storage writes on bounded rechecks', async t => {
+  const f = await fixture({ blocks: true }), { competitions, service, accounts, store } = f;
+  const empty = [];
+  for (let i = 0; i < 3; i++) empty.push(await competitions.createPod(accounts.alice, { name: 'Empty ' + i, displayName: 'Alice' }));
+  const post = (await f.post('bob', 'private_note_01', 'PRIVATE note')).data.entry;
+  const read = store.read.bind(store);
+  let reads = 0;
+  store.read = key => { reads++; return read(key); };
+  const snapshot = structuredClone(store.values);
+  const run = options => service.communityFeed('alice', accounts.alice, {}, options);
+  const baseline = await run();
+  const normal = reads;
+  let sources;
+  reads = 0;
+  store.pages.length = 0;
+  assert.deepEqual(await run({ captureSources: value => { sources = value; } }), baseline);
+  assert.equal(reads, normal);
+  const initialPages = store.pages.length;
+  assert.deepEqual(sources.map(source => source.id), [f.pod.id]);
+  assert.deepEqual(Object.keys(sources[0]), ['id', 'seat']);
+  assert.match(sources[0].seat, /^[a-f0-9]{64}$/);
+  assert.ok(Object.isFrozen(sources) && Object.isFrozen(sources[0]));
+  assert.ok(!JSON.stringify(sources).includes('PRIVATE'));
+  assert.deepEqual(baseline.data.entries.map(row => row.entry.id), [post.id]);
+  competitions.list = () => assert.fail('A recheck must never list memberships');
+  const observe = competitions.observeScope.bind(competitions);
+  competitions.observeScope = (kind, id) => {
+    assert.equal(id, f.pod.id);
+    return observe(kind, id);
+  };
+  reads = 0;
+  store.pages.length = 0;
+  assert.deepEqual(await run({ sources }), baseline);
+  assert.ok(reads < normal && store.pages.length < initialPages);
+  t.diagnostic('4 Pods, one contributing. Initial ' + normal + ' reads + ' + initialPages + ' pages, recheck ' + reads + ' reads + ' + store.pages.length + ' pages');
+  assert.deepEqual(store.values, snapshot);
+  await assert.rejects(service.communityFeed('alice', undefined, {}, { sources }), { code: 'ACCOUNT_TARGET_REQUIRED' });
+  await assert.rejects(service.communityFeed('bob', accounts.bob, {}, { sources }), denied);
+  await assert.rejects(service.communityFeed('alice', accounts.alice, { podId: empty[0].id }, { sources }), safeStatus(400));
+  for (const bad of [null, [...sources, ...sources], [{ ...sources[0], text: 'PRIVATE' }], Array(5).fill(sources[0])]) {
+    await assert.rejects(run({ sources: bad }), safeStatus(400));
+  }
+  await assert.rejects(service.communityFeed('alice', accounts.alice, { sources }), safeStatus(400));
+});
+
+test('community feed sources keep original Pod ordering and observe block or withdrawal on another read', async () => {
+  const f = await fixture({ blocks: true }), { competitions, service, accounts } = f;
+  const first = (await f.post('bob')).data.entry;
+  const secondPod = await competitions.createPod(accounts.alice, { name: 'Second', displayName: 'Alice' });
+  f.tick();
+  const second = (await service.createFeed('alice', accounts.alice, { podId: secondPod.id, kind: 'post',
+    createRequestId: 'second_post', content: { text: 'Newer' } })).data.entry;
+  const run = options => service.communityFeed('alice', accounts.alice, {}, options);
+  let sources;
+  const initial = await run({ captureSources: value => { sources = value; } });
+  assert.equal(sources.length, 2);
+  assert.deepEqual(initial.data.entries.map(row => row.entry.id), [second.id, first.id]);
+  assert.deepEqual(await run({ sources }), initial);
+  await service.invitationBlocks.block(accounts.bob, accounts.alice, 'Alice');
+  assert.deepEqual((await run({ sources })).data.entries.map(row => row.entry.id), [second.id]);
+  await service.removeFeed('alice', accounts.alice, { podId: secondPod.id, id: second.id });
+  assert.deepEqual((await run({ sources })).data.entries, []);
+  let empty;
+  await run({ captureSources: value => { empty = value; } });
+  assert.deepEqual(empty, []);
+  await f.post('alice', 'added_later');
+  assert.deepEqual((await run({ sources: empty })).data.entries, []);
+});
+
+test('community feed sources reject membership replacement, moderation and history changes even with the same visible row', async () => {
+  const f = await fixture({ blocks: true }), { competitions, service, accounts } = f, podId = f.pod.id;
+  await f.post();
+  const run = options => service.communityFeed('bob', accounts.bob, { podId }, options);
+  let sources;
+  const original = await run({ captureSources: value => { sources = value; } });
+  const member = competitions.member.bind(competitions);
+  for (const change of [{ moderator: true }, { role: 'admin' }, { historyFromVersion: 1 }]) {
+    competitions.member = (...args) => ({ ...member(...args), ...change });
+    await assert.rejects(run({ sources }), denied);
+  }
+  competitions.member = member;
+  await f.leave('bob');
+  await competitions.joinPod(accounts.bob, f.invite.token, { displayName: 'Bob' });
+  assert.deepEqual(await run(), original);
+  await assert.rejects(run({ sources }), denied);
+});
