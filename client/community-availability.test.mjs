@@ -99,7 +99,7 @@ test('the shared 21-slot weekly grid stays separate from status, listing and oth
   const local = storage(), view = mount(t, local);
   await view.ready;
   assert.equal(view.root.tree().filter(el => el.tag === 'input').length, 21);
-  assert.match(view.text(), /do not convert between time zones/);
+  assert.match(view.text(), /Search uses local times/);
   assert.equal(view.slot('sun-evening').checked, true);
   assert.deepEqual(view.current(), { availability: null, mode: null });
   view.check('sun-evening', false);
@@ -335,4 +335,27 @@ test('conflicts require refresh and uncertain retries preserve edits made on thi
   assert.deepEqual(account.state.row, { revision: 2, slots: ['mon-morning', 'sun-evening'] });
   assert.deepEqual(view.current().availability, ['mon-morning']);
   assert.equal(view.canClose(), true);
+});
+
+test('weekly clock preview is local only, tracks selected days and clears when hidden', async t => {
+  const local = storage(), view = mount(t, local);
+  await view.ready;
+  const clocks = view.get('Compare with device time').parent;
+  clocks.open = true;
+  clocks.toggle();
+  const select = view.get('Playing area time zone').children[0];
+  const saved = local.dump(), changes = view.state.changes.length;
+  select.value = 'America/New_York'; select.change();
+  assert.match(view.text(), /Area · Sun, .*18:00–Mon, .*00:00/);
+  assert.match(view.text(), /Device · [A-Z][a-z]{2}, /);
+  assert.equal(local.dump(), saved);
+  assert.equal(view.state.changes.length, changes);
+  assert.deepEqual(view.state.writes, []);
+  view.check('sun-evening', false);
+  assert.match(view.text(), /Any time selected/);
+  view.check('mon-morning', true);
+  assert.match(view.text(), /Area · Mon, .*06:00–12:00/);
+  view.root.ownerDocument.hidden = true;
+  view.listeners.visibilitychange();
+  assert.doesNotMatch(view.text(), /Area · Mon,/);
 });

@@ -1,3 +1,4 @@
+import { weeklyZonePreview, formatWeeklyWindow } from './weekly-zone-preview.mjs?v=1';
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { appendNearbyPreferences, availabilityIds } from './nearby-preferences.mjs?v=2';
 
@@ -85,6 +86,16 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     return el;
   }
   const panel = node('section', '', 'community-availability'), weekly = node('div', '', 'nearby-filters');
+  const clocks = node('details'), zoneLabel = node('label', 'Playing area time zone', 'select-field');
+  const zone = node('select'), preview = node('div');
+  zone.autocomplete = 'off';
+  zoneLabel.append(zone);
+  clocks.append(node('summary', 'Compare with device time'),
+    node('p', 'Choose the time zone where you plan to play. This private preview leaves your schedule and search unchanged.', 'nearby-help'),
+    node('p', 'Preview windows · Morning 06:00–12:00 · Afternoon 12:00–18:00 · Evening 18:00–midnight.', 'nearby-help'),
+    zoneLabel, preview);
+  clocks.addEventListener('toggle', previewTimes);
+  zone.addEventListener('change', previewTimes);
   const accountPanel = node('div'), accountNotice = node('p', '', 'nearby-help');
   accountNotice.setAttribute('role', 'status');
   const notice = node('p', '', 'nearby-help'), status = node('p', '', 'nearby-help'), controls = node('div');
@@ -92,8 +103,8 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   notice.setAttribute('role', 'status');
   panel.append(node('h4', 'Private weekly schedule'),
     node('p', 'Nearby uses these times to search. Saving them on this device does not change your public listing.', 'nearby-help'),
-    node('p', 'Choose local times in the area you’re browsing. Weekly slots do not convert between time zones.', 'nearby-help'),
-    weekly, notice, ...(scheduleHandle ? [accountNotice, accountPanel] : []), node('h4', 'Temporary status'), status, controls);
+    node('p', 'Search uses local times in the area you’re browsing. You can compare them with your device time below.', 'nearby-help'),
+    weekly, notice, clocks, ...(scheduleHandle ? [accountNotice, accountPanel] : []), node('h4', 'Temporary status'), status, controls);
   root.append(panel);
   try {
     const saved = win.localStorage.getItem(key(accountId));
@@ -103,7 +114,47 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
       availability = value;
     }
   } catch { availability = scheduleHandle ? null : []; storageError = true; }
+  function previewTimes() {
+    preview.replaceChildren();
+    if (!active() || doc.hidden || !clocks.open) return;
+    try {
+      const device = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (!zone.children.length) {
+        const zones = new Set(['', device, 'UTC', 'America/Los_Angeles', 'America/Denver', 'America/Phoenix',
+          'America/Chicago', 'America/New_York', 'America/Anchorage', 'Pacific/Honolulu',
+          ...(Intl.supportedValuesOf?.('timeZone') ?? [])]);
+        for (const id of zones) {
+          const option = node('option', id ? id.replaceAll('_', ' ') : 'Choose a time zone');
+          option.value = id;
+          zone.append(option);
+        }
+        zone.value = '';
+      }
+      if (!zone.value) return;
+      if (autoWeek() && !week) {
+        preview.append(node('p', 'Choose weekly times or refresh the account schedule first.'));
+        return;
+      }
+      const windows = weeklyZonePreview(visibleSlots(), zone.value, device, Date.now());
+      if (!windows.length) {
+        preview.append(node('p', 'Any time selected. Choose weekly times above to compare.'));
+        return;
+      }
+      preview.append(node('p', 'Area · ' + zone.value, 'pod-group-text'),
+        node('p', 'Device · ' + device, 'pod-group-text'),
+        node('p', 'Current or next time for each selection. Check dates again when clocks change.', 'nearby-help'));
+      for (const { start, end } of windows) {
+        const item = node('div', '', 'social-post');
+        item.append(node('strong', 'Area · ' + formatWeeklyWindow(start, end, zone.value)),
+          node('p', 'Device · ' + formatWeeklyWindow(start, end, device)));
+        preview.append(item);
+      }
+    } catch {
+      preview.replaceChildren(node('p', 'Cannot compare these times on this device. Your weekly choices are unchanged.'));
+    }
+  }
   function describeWeek() {
+    previewTimes();
     if (autoWeek() && !week) {
       notice.textContent = 'Suggestions are paused until a weekly schedule is available or you choose times here.';
       return;
@@ -273,6 +324,7 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     if (!doc.hidden && !pending && !busy) void sync();
   }
   function foreground() {
+    previewTimes();
     expire();
     if (scheduleHandle && !doc.hidden && !pendingWeek && active()) void syncWeek();
   }
