@@ -391,9 +391,13 @@ export class PodGroupService {
     return receipt;
   }
 
-  // Bounded preview. The full, paginated conversation remains in its Pod.
+  // Merged previews stay bounded. Only an explicit single Pod can page.
   async communityFeed(subject, target, input, { watchAccess, captureSources, sources } = {}) {
-    fields(input, [], ['podId']);
+    fields(input, [], ['podId', 'limit', 'cursor']);
+    const paged = Object.hasOwn(input, 'limit') || Object.hasOwn(input, 'cursor');
+    if (paged && input.limit !== 6) throw invalid();
+    const pageOptions = paged ? captureGroupDiscussions(input.podId, { limit: input.limit, cursor: input.cursor }) : { limit: 3 };
+    input = { ...input };
     if (input.podId !== undefined && (typeof input.podId !== 'string' || !/^pod_[A-Za-z0-9_-]{1,100}$/.test(input.podId))) throw invalid();
     // Only server-held Pod IDs and seat digests survive the initial read.
     // Bind the digest to the exact viewer and requested scope, never a label.
@@ -412,6 +416,7 @@ export class PodGroupService {
       });
     }
     const seatFor = (account, id, member) => digest(['community-feed-seat-v1', account, input.podId ?? null, id,
+      ...(paged ? [pageOptions.limit, pageOptions.cursor] : []),
       member.id, member.identityId, member.membershipRevision ?? 0, member.role, member.moderator === true,
       Object.hasOwn(member, 'historyFromVersion'), member.historyFromVersion ?? null]);
     const captured = [];
@@ -419,7 +424,7 @@ export class PodGroupService {
     const guardPage = (store, keys) => guards.push(watchPendingRead(store, keys));
     let changed = false, result;
     try {
-      result = await this.authority.run(subject, target, { capture: target === undefined && !selected }, async account => {
+      result = await this.authority.run(subject, target, { capture: target === undefined && !selected && !paged }, async account => {
         guardPage(this.accountHistory.store ?? this.accountHistory, [account]);
         watchAccess?.(this.accountHistory.store ?? this.accountHistory, [account]);
         watchAccess?.(this.competitions.store ?? this.competitions, [account]);
@@ -442,7 +447,7 @@ export class PodGroupService {
             watchAccess?.(this.competitions.store ?? this.competitions, [id + '/' + member.id]);
             watchAccess?.(this.registry.store ?? this.registry, [id]);
           };
-          const page = await this.#discussions(subject, account, { podId: id, limit: 3 }, false, undefined,
+          const page = await this.#discussions(subject, account, { podId: id, ...pageOptions }, false, undefined,
             { readOnly: true, guardPage, onMember, visibility });
           return { id, member, seat, data: page.data };
         }));
@@ -465,6 +470,9 @@ export class PodGroupService {
             if (!entry.removed) entries.push({ podId: id, podName: current.scope.name, entry });
           }
         }));
+        // Preserve the exact canonical order and boundary even when an
+        // entire page was filtered by blocks, removals or the history floor.
+        if (paged) return { entries, hasMore, nextCursor: pages[0]?.value.data.nextCursor ?? null };
         entries.sort((a, b) => b.entry.createdAt - a.entry.createdAt || b.entry.id.localeCompare(a.entry.id));
         return { entries, hasMore };
       });

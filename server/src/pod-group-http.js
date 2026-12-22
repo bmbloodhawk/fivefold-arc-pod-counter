@@ -1,5 +1,5 @@
 import { podAudienceToken } from './pod-live-audience.js';
-import { assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
+import { assertDiscussionPageRange, assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
 import { captureFriendlyReply, captureFriendlyReplies, friendlyChallengeId, friendlyPlanId, friendlyPlanRevision,
   friendlyPodId, friendlyRequestId, friendlyRole, friendlyTime, playerToPodApprovalCode, playerToPodRequestCode, podToPodRequestCode, podToPodApprovalCode, capturePodToPodCursor } from './pod-friendly-challenge-values.js';
 import { challengeMemberId, challengeRevision } from './pod-scoped-challenge-values.js';
@@ -165,7 +165,7 @@ const momentSources = { ...storySources, serviceMethod: 'personalMomentSources' 
 const deckSources = { ...storySources, serviceMethod: 'deckFieldNoteSources' };
 const feedEdit = { ...edit, serviceMethod: 'editFeed' };
 const feedRemove = { ...remove, serviceMethod: 'removeFeed' };
-const communityFeed = { ...open, serviceMethod: 'communityFeed', optional: ['targetAccountId', 'podId'] };
+const communityFeed = { ...open, serviceMethod: 'communityFeed', optional: ['targetAccountId', 'podId', 'limit', 'cursor'] };
 const discussionOpen = { ...feedOpen, serviceMethod: 'openDiscussions' };
 const discussionHistory = { ...feedPage, serviceMethod: 'discussions' };
 const report = { ...create, operation: 'report', serviceMethod: 'submitReport',
@@ -230,6 +230,10 @@ function capture(route, { podId, id, parentId, feed, discussions, podToPod }, bo
   const { targetAccountId: target, ...input } = body;
   if (route === communityFeed) {
     if (target !== undefined && !accountId(target) || input.podId !== undefined && !friendlyPodId(input.podId)) throw new TypeError();
+    if (Object.hasOwn(input, 'limit') || Object.hasOwn(input, 'cursor')) {
+      if (!accountId(target) || input.limit !== 6) throw new TypeError();
+      captureGroupDiscussions(input.podId, { limit: input.limit, cursor: input.cursor });
+    }
     return { target, input };
   }
   const context = parentId ? { podId, parentId } : { podId };
@@ -516,11 +520,16 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
 }
 
 function feedResult(value, target, input, includeStory) {
-  const saved = structuredClone(value);
+  const saved = structuredClone(value), paged = input.limit === 6;
   if (!fields(saved, ['targetAccountId', 'data']) || !accountId(saved.targetAccountId)
     || target !== undefined && saved.targetAccountId !== target
-    || !fields(saved.data, ['entries', 'hasMore']) || typeof saved.data.hasMore !== 'boolean'
-    || !Array.isArray(saved.data.entries) || saved.data.entries.length > 12) throw new TypeError();
+    || !fields(saved.data, ['entries', 'hasMore', ...(paged ? ['nextCursor'] : [])]) || typeof saved.data.hasMore !== 'boolean'
+    || !Array.isArray(saved.data.entries) || saved.data.entries.length > (paged ? 6 : 12)) throw new TypeError();
+  if (paged) {
+    const { entries, hasMore, nextCursor } = saved.data;
+    if (hasMore !== (nextCursor !== null) || new Set(entries.map(item => item.entry.id)).size !== entries.length) throw new TypeError();
+    assertDiscussionPageRange(input.podId, input.cursor, nextCursor, entries.map(item => item.entry));
+  }
   for (const item of saved.data.entries) {
     if (!fields(item, ['podId', 'podName', 'entry']) || !friendlyPodId(item.podId)
       || input.podId && input.podId !== item.podId
@@ -632,7 +641,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
   let value, seat, sources;
   const monitorFeed = personal && watchAccess && onFeedCheck;
-  const feedInput = monitorFeed && Object.freeze({ ...captured.input });
+  const feedInput = personal && Object.freeze({ ...captured.input });
   const monitored = watchAccess && onReportCheck && (route === reportQueue || route === reportOpen);
   const reportInput = monitored && Object.freeze({ ...captured.input });
   try {
@@ -661,7 +670,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   }
   try {
     if (personal) {
-      const saved = feedResult(value, captured.target, captured.input, includeStory);
+      const saved = feedResult(value, captured.target, feedInput, includeStory);
       if (monitorFeed && saved.data.entries.length) {
         const ids = new Set(saved.data.entries.map(item => item.podId));
         if (!Array.isArray(sources) || sources.length !== ids.size

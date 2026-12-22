@@ -1,3 +1,4 @@
+import { validateCommunityPodPage } from './pod-group-request.mjs?v=33';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
@@ -370,7 +371,9 @@ export function createCompetitionHub(adapter) {
     const filtered = withSocial && personalFilters.includes(initialFilter);
     const podFilters = ['Pods', 'Discussions'];
     const podOnly = withSocial && podFilters.includes(initialFilter);
+    const podPage = Boolean(sourcePodId && socialEnabled);
     const older = boundaries.length > 0;
+    const olderPlayers = older && !podPage;
     const newer = () => communityScreen(sourcePodId, true, initialFilter, undefined, authorRef, boundaries.slice(0, -1));
     const previous = older ? newer : authorRef ? () => socialScreen(initialFilter === 'Friends' ? 'friends' : 'following') : undefined;
     const reloadPage = () => communityScreen(sourcePodId, expanded, initialFilter, undefined, authorRef, boundaries);
@@ -450,7 +453,8 @@ export function createCompetitionHub(adapter) {
     }
     shell(withSocial ? '<p>Loading your feed…</p>' : '<p>Checking your Pod memberships…</p>');
     const loading = privateScreen('Feed');
-    const scope = sourcePodId ? { podId: sourcePodId } : {};
+    const scope = sourcePodId ? { podId: sourcePodId, ...(podPage ? { limit: 6 } : {}),
+      ...(older && podPage ? { cursor: boundaries.at(-1) } : {}) } : {};
     const preferenceKey = feedKey(lease.targetAccountId);
     const saved = feedPreferences(preferenceKey);
     let recommended = saved.recommended;
@@ -461,14 +465,14 @@ export function createCompetitionHub(adapter) {
       const socialWatch = { signal: watch.signal, retire() { if (!partialFeed) watch.retire(); } };
       const query = filtered ? { filter: initialFilter, ...(authorRef ? { authorRef } : {}) } : {};
       paged = Boolean(social?.readPage && !recent && !['Mine', 'Saved'].includes(initialFilter));
-      if (older && !paged) throw new Error('Feed changed.');
+      if (olderPlayers && !paged) throw new Error('Feed changed.');
       const personalRead = paged
         ? social.readPage({ ...query, ...(older ? { before: boundaries.at(-1) } : {}) }, socialWatch)
         : filtered
         ? social.readFiltered(query, socialWatch)
         : social?.[recent ? 'readLatest' : 'read'](socialWatch);
       const [podFeed, personal] = await Promise.all([
-        older || filtered && initialFilter !== 'Events' ? { targetAccountId: lease.targetAccountId, data: { entries: [] } }
+        olderPlayers || filtered && initialFilter !== 'Events' ? { targetAccountId: lease.targetAccountId, data: { entries: [] } }
           : request('community/feed', { watch, body: { targetAccountId: lease.targetAccountId, ...scope } }),
         personalRead?.catch(error => {
           if (older || filtered || !social.isCurrent() || controller.signal.aborted || !adapter.isAccountAccessCurrent(lease)) throw error;
@@ -480,7 +484,8 @@ export function createCompetitionHub(adapter) {
           return null;
         }),
       ]);
-      result = podFeed;
+      result = podPage ? validateCommunityPodPage(podFeed,
+        { targetAccountId: lease.targetAccountId, podId: sourcePodId, cursor: scope.cursor }) : podFeed;
       if (podOnly) result.personal = [];
       if (personal) {
         result.personal = personal.posts;
@@ -490,7 +495,12 @@ export function createCompetitionHub(adapter) {
     } catch {
       controller.abort(); social?.close();
       if (navigation !== navigationEpoch || !loading() || document.hidden || conversation?.watch !== watch) return;
-      if (older && !authorRef) {
+      if (podPage) {
+        shell('<p>Pod activity is unavailable. Check your membership or try again.</p>'
+          + button('postsRefresh', 'Try again') + button('feedReset', 'All Pods'));
+        bind('#postsRefresh', reloadPage);
+        bind('#feedReset', () => communityScreen());
+      } else if (older && !authorRef) {
         shell('<p>Older posts are unavailable. Check your connection and try again.</p>' + button('postsRefresh', 'Try again'));
         bind('#postsRefresh', reloadPage);
       } else if (authorRef) shell('<p>These posts are unavailable. Check your connection or return to the list.</p>' + button('postsRefresh', 'Try again'));
@@ -551,19 +561,21 @@ export function createCompetitionHub(adapter) {
       const sourceControl = sourcePodId
         ? button('feedReset', 'All Pods') + (sourceName ? ' · ' + escape(sourceName) : '')
         : result.data.hasMore || new Set(rows.filter(row => row.podId).map(row => row.podId)).size > 1 ? button('feedFilter', 'Filter by Pod') : '';
-      const historyControls = older ? button('feedNewerPersonal', 'Show newer posts')
+      const historyControls = older && podPage ? button('feedNewerPod', 'Newer Pod activity')
+        : olderPlayers ? button('feedNewerPersonal', 'Show newer posts')
         + '<p>Older player posts only. Open Pods for older Pod activity.</p>' : '';
-      const more = morePersonal && filter === initialFilter
+      const more = podPage && result.data.hasMore ? button('feedMorePod', 'Older Pod activity')
+        : morePersonal && filter === initialFilter
         ? button('feedMorePersonal', paged ? 'Older player posts' : 'Show older posts') : '';
       if (authorRef) {
         const author = visible[0]?.personal?.author;
         shell((author ? '<h3>' + escape(author) + '</h3>' : '') +
           historyControls + (cards || '<p>No posts available from this player.</p>') + more + button('postsRefresh', 'Refresh posts'));
       } else shell((withSocial ? button('feedCompose', 'Write a post') +
-        (adapter.mountRequestActivity && !podOnly ? '<div id="requestActivity"></div>' : '') : '') + (rows.length || older || filtered || podOnly ? order : '') + sourceControl + (rows.length || older || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
-        ${historyControls}${cards || (older ? '<p>No older posts available.</p>' : '<p>No recent items for this filter.</p>')}
+        (adapter.mountRequestActivity && !podOnly ? '<div id="requestActivity"></div>' : '') : '') + (rows.length || podPage || older || filtered || podOnly ? order : '') + sourceControl + (rows.length || podPage || older || filtered || podOnly ? `<div class="community-tabs">${filters.map(x => button('filter' + x, x, x === filter)).join('')}</div>
+        ${historyControls}${cards || (podPage ? '<p>No visible items on this page for this filter.</p>' : older ? '<p>No older posts available.</p>' : '<p>No recent items for this filter.</p>')}
         ${more}
-        ${result.data.hasMore ? '<p>Showing a selection. Open Pods for all groups and older activity.</p>' : ''}`
+        ${!podPage && result.data.hasMore ? '<p>Showing a selection. Open Pods for all groups and older activity.</p>' : ''}`
         : sourcePodId ? '<p>No recent conversations in this Pod.</p>' : withSocial ? '<p>No posts yet. Write a post for friends or keep it just for you.</p>' : '<p>No recent conversations here. Join a Pod with an invite or start your own. Your discovery profile stays private until you share it.</p>' + button('feedJoin', 'Use an invite') + button('feedCreate', 'Create a Pod')));
       bind('#feedReset', () => communityScreen());
       bind('#feedFilter', async () => {
@@ -597,6 +609,12 @@ export function createCompetitionHub(adapter) {
       function expand(name, focus) {
         void run(() => communityScreen(sourcePodId, true, name, focus));
       }
+      function podHistory(cursors) {
+        if (canRedraw() && podPage) void run(() => communityScreen(sourcePodId, false, filter,
+          { id: cursors.length ? 'feedNewerPod' : 'feedReset' }, undefined, cursors));
+      }
+      content.querySelector('#feedMorePod')?.addEventListener('click', () => podHistory([...boundaries, result.data.nextCursor]));
+      content.querySelector('#feedNewerPod')?.addEventListener('click', () => podHistory(boundaries.slice(0, -1)));
       content.querySelector('#feedMorePersonal')?.addEventListener('click', () => {
         if (!canRedraw()) return;
         if (!paged) return expand('All', { start: visible.length });
@@ -622,7 +640,7 @@ export function createCompetitionHub(adapter) {
       preference('feedRecommended', () => { recommended = true; });
       for (const name of filters) content.querySelector('#filter' + name)?.addEventListener('click', () => {
         if (!canRedraw()) return;
-        if (older || filtered && name !== initialFilter || podOnly && !podFilters.includes(name)) {
+        if (olderPlayers || filtered && name !== initialFilter || podOnly && !podFilters.includes(name)) {
           return void run(() => communityScreen(undefined, false, name, { id: 'filter' + name }));
         }
         // When the general window is full, an older eligible post can fall
@@ -701,7 +719,7 @@ export function createCompetitionHub(adapter) {
         if (next) { next.tabIndex = -1; next.focus(); }
       } else if (focus) content.querySelector('#' + (focus.id ?? 'favorite' + visible.findIndex(row => row.podId === focus.podId)))?.focus();
     }
-    render(withSocial ? initialFilter : 'All', withSocial ? initialFocus : undefined);
+    render(withSocial || podPage ? initialFilter : 'All', withSocial || podPage ? initialFocus : undefined);
     if (!authorRef && withSocial && adapter.openPersonalModeration && adapter.checkPersonalReviewer) {
       void adapter.checkPersonalReviewer().then(allowed => {
         if (!allowed || conversation?.watch !== watch || controller.signal.aborted || navigationEpoch !== navigation

@@ -6,7 +6,7 @@ import { Competitions } from '../server/src/competitions.js';
 import { PodGroupRegistry } from '../server/src/pod-group-registry.js';
 import { PodGroupService } from '../server/src/pod-group-service.js';
 import { podGroupRoute } from '../server/src/pod-group-http.js';
-import { createPodDiscussionsRequest, createPodFeedRequest, createPodGroupRequest } from './pod-group-request.mjs';
+import { createPodDiscussionsRequest, createPodFeedRequest, createPodGroupRequest, validateCommunityPodPage } from './pod-group-request.mjs';
 
 test('conditional opener accepts an older response and validates a separate, bounded following page', async () => {
   const lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {},
@@ -549,6 +549,69 @@ function liveFixture({ unavailable = false } = {}) {
 const liveMessage = { id: 'message_' + 'a'.repeat(64), kind: 'message', isMine: false, revision: 1,
   createdAt: 1, updatedAt: 1, content: { text: 'Hello 🌎' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false } };
 const settleStream = () => new Promise(resolve => setImmediate(resolve));
+
+function communityPodPage() {
+  const scope = { targetAccountId: 'acct_reader', podId: 'pod_current' };
+  const row = (letter, createdAt = 10, kind = 'message') => ({
+    podId: scope.podId, podName: 'Friday games',
+    entry: { ...liveMessage, kind, createdAt, updatedAt: createdAt, id: kind + '_' + letter.repeat(64) },
+  });
+  const at = ({ podId, entry }) => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc',
+    key: 'i_' + String(entry.createdAt).padStart(16, '0') + '_' + entry.id })).toString('base64url');
+  const page = (entries, nextCursor = null) => ({ targetAccountId: scope.targetAccountId,
+    data: { entries, hasMore: Boolean(nextCursor), nextCursor } });
+  return { scope, row, at, page };
+}
+
+test('single-Pod feed validates six discussion roots and allows filtered physical boundaries', () => {
+  const { scope, row, at, page } = communityPodPage();
+  const meetup = row('e', 10, 'plan');
+  meetup.entry.kind = 'meetup';
+  meetup.entry.content = { title: 'Friday game', startsAt: 1000, timeZone: 'UTC', status: 'scheduled',
+    place: { kind: 'remote', label: 'Online' } };
+  const rows = [row('a', 11), row('b', 10, 'post'), meetup, row('f'), row('c'), row('b')];
+  const receipt = page(rows, at(rows.at(-1)));
+  const result = validateCommunityPodPage(receipt, scope);
+  assert.deepEqual(result, receipt);
+  assert.notEqual(result.data.entries[0].entry, rows[0].entry);
+  const next = { ...scope, cursor: receipt.data.nextCursor };
+  for (const value of [page([row('a')], at(row('f', 9))), page([], at(row('a'))), page([]), page([row('a')])]) {
+    assert.deepEqual(validateCommunityPodPage(value, next), value);
+  }
+});
+
+test('single-Pod feed rejects mixed scope, untrusted names, extra fields, tombstones and invalid root DTOs', () => {
+  const { scope, row, at, page } = communityPodPage();
+  const item = row('a'), entry = item.entry;
+  for (const patch of [{ targetAccountId: 'acct_other' }, { podId: 'pod_other' }, { cursor: 'bad' },
+    { cursor: at({ ...item, podId: 'pod_other' }) }]) {
+    assert.throws(() => validateCommunityPodPage(page([item]), { ...scope, ...patch }));
+  }
+  for (const patch of [{ podName: '' }, { podName: 'Archived ' }, { podName: '<b>' }, { podName: 'x'.repeat(81) },
+    { owner: 'acct_private' }, { podId: 'pod_other' }, { entry: { ...entry, private: true } },
+    { entry: { ...entry, author: { ...entry.author, accountId: 'acct_private' } } },
+    { entry: { id: entry.id, kind: entry.kind, removed: true } }, { entry: row('a', 10, 'comment').entry }]) {
+    assert.throws(() => validateCommunityPodPage(page([{ ...item, ...patch }]), scope));
+  }
+  const valid = page([item]);
+  for (const value of [{ ...valid, extra: true }, { ...valid, data: { ...valid.data, private: true } },
+    page([row('b'), { ...item, podName: 'Changed name' }]), page([...('fedcba0')].map(digit => row(digit)))]) {
+    assert.throws(() => validateCommunityPodPage(value, scope));
+  }
+});
+
+test('single-Pod feed enforces exclusive descending time and ID order and advancing scoped continuations', () => {
+  const { scope, row, at, page } = communityPodPage();
+  const cursor = at(row('d')), next = { ...scope, cursor };
+  const invalidCursor = at({ ...row('a'), podId: 'pod_other' });
+  for (const value of [page([row('d')]), page([row('e')]), page([row('a', 11)]), page([row('c'), row('c', 9)]),
+    page([row('a'), row('b')]), page([row('c', 9), row('a')]), page([row('a')], at(row('b'))),
+    page([], cursor), page([], at(row('e'))), page([], invalidCursor), page([], 'bad'), page([], ''),
+    ...[null, true, 0].map(hasMore => ({ ...page([]), data: { ...page([]).data, hasMore } })),
+    { ...page([]), data: { entries: [], hasMore: false, nextCursor: at(row('a')) } }]) {
+    assert.throws(() => validateCommunityPodPage(value, next));
+  }
+});
 
 function audienceFixture(t, create = createPodDiscussionsRequest) {
   const lease = { status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {},

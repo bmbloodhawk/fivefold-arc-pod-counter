@@ -9,7 +9,7 @@ import { finishedTableTransition, finishingChoices, parseCompetitionFragment, to
 import { createTournamentRefresh } from './tournament-refresh.mjs';
 import * as spectator from './tournament-spectator.mjs';
 import { mountPodGroupView } from './pod-group-view.mjs';
-import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
+import { createPodDiscussionsRequest, createPodGroupRequest, validateCommunityPodPage } from './pod-group-request.mjs';
 
 const source = (await readFile(new URL('./competition-ui.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
 function extract(from, to) {
@@ -148,7 +148,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    validNearbyAreaId, readPrivateSnapshot, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
+    validNearbyAreaId, readPrivateSnapshot, validateCommunityPodPage, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
@@ -1801,4 +1801,52 @@ test('Community older player pages replace each snapshot, preserve cursor order 
   await click('feedNewerPersonal');
   assert.deepEqual(calls.at(-1), { filter: 'Friends' });
   assert.equal(podReads, 2);
+});
+
+test('Community selected Pod pages keep scope, cross an empty window and clear on access loss', async () => {
+  const podId = 'pod_conversation', targetAccountId = 'acct_alice', calls = [];
+  const cursor = n => 'pd1.' + Buffer.from(JSON.stringify({ podId, direction: 'desc',
+    key: 'i_' + String(n).padStart(16, '0') + '_message_' + 'a'.repeat(64) })).toString('base64url');
+  const post = n => ({ podId, podName: 'Friday', entry: {
+    id: 'message_' + String(n).padStart(64, '0'), kind: 'message', isMine: false, revision: 1,
+    createdAt: n, updatedAt: n, content: { text: 'Pod entry ' + n }, author: { label: 'Bob' },
+    actions: { edit: false, cancel: false, remove: false } } });
+  let lost = false, personal = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {}, async read() { personal++; return { posts: [] }; } }),
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      assert.equal(url, '/api/community/feed');
+      const input = JSON.parse(options.body);
+      if (!input.podId) return ok({ targetAccountId, data: { hasMore: true, entries: [post(10)] } });
+      calls.push(input);
+      if (lost) return { ok: false, status: 403, json: async () => ({ error: { code: 'COMPETITION_ACCESS' } }) };
+      const nextCursor = !input.cursor ? cursor(9) : input.cursor === cursor(9) ? cursor(5) : null;
+      const entries = !input.cursor ? [post(10)] : nextCursor ? [] : [post(4)];
+      return ok({ targetAccountId, data: { hasMore: !!nextCursor, entries, nextCursor } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  const click = async id => { f.content.querySelector('#' + id).click(); await f.settle(); };
+  await click('feedFilter');
+  await click('filterPod0');
+  assert.deepEqual(calls, [{ targetAccountId, podId, limit: 6 }]);
+  assert.match(f.content.innerHTML, /Pod entry 10/);
+  await click('filterDiscussions');
+  await click('feedMorePod');
+  assert.match(f.content.innerHTML, /No visible items/);
+  assert.doesNotMatch(f.content.innerHTML, /Pod entry 10/);
+  await click('feedMorePod');
+  assert.match(f.content.innerHTML, /Pod entry 4/);
+  assert.doesNotMatch(f.content.innerHTML, /feedMorePod/);
+  await click('feedNewerPod');
+  assert.deepEqual(calls.slice(1).map(c => c.cursor), [cursor(9), cursor(5), cursor(9)]);
+  lost = true;
+  await click('feedNewerPod');
+  assert.match(f.content.innerHTML, /Pod activity is unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /Friday|Pod entry/);
+  assert.equal(personal, 1);
 });

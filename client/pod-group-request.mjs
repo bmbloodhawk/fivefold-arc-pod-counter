@@ -125,15 +125,17 @@ function capture(podId, target, operation, id, input) {
   return { operation, id, path: base + path, method, payload, body };
 }
 
+function validatePodLabel(label) {
+  if (typeof label !== 'string' || !label || [...label].length > 80 || /[\p{Cc}\p{Cf}<>]/u.test(label)
+    || label !== label.normalize('NFC').trim().replace(/\s+/gu, ' ')) throw invalid();
+}
 function memberRow(row, feedKind, parentId) {
   if (!fields(row, ['id', 'kind', 'isMine', 'createdAt', 'updatedAt', 'revision', 'content', 'author', 'actions', ...(parentId ? ['parentId'] : [])], ['story'])
     || (feedKind ? !feedKey(row.id, feedKind) || row.kind !== feedKind : !entryKey(row.id) || row.kind !== (row.id.startsWith('plan_') ? 'meetup' : 'message'))
     || typeof row.isMine !== 'boolean' || !time(row.createdAt) || !time(row.updatedAt) || row.updatedAt < row.createdAt
     || !revision(row.revision) || !fields(row.author, ['label']) || !fields(row.actions, ['edit', 'cancel', 'remove'])
     || Object.values(row.actions).some(value => typeof value !== 'boolean')) throw invalid();
-  const label = row.author.label;
-  if (typeof label !== 'string' || !label || [...label].length > 80 || /[\p{Cc}\p{Cf}<>]/u.test(label)
-    || label !== label.normalize('NFC').trim().replace(/\s+/gu, ' ')) throw invalid();
+  validatePodLabel(row.author.label);
   // Canonical field order also permits semantic comparisons on mutation receipts.
   row.content = content(feedKind ? 'message' : row.kind, row.content);
   if (Object.hasOwn(row, 'story')) { if (row.kind !== 'post') throw invalid(); row.story = captureGameStory(row.story); }
@@ -278,6 +280,31 @@ function discussionRow(row) {
     return row;
   }
   return row?.kind === 'post' ? feedRow(row) : memberRow(row);
+}
+export function validateCommunityPodPage(value, { targetAccountId, podId, cursor = null }) {
+  if (!targetKey(targetAccountId) || !podKey(podId) || !discussionCursor(cursor, podId)
+    || !fields(value, ['targetAccountId', 'data']) || value.targetAccountId !== targetAccountId
+    || !fields(value.data, ['entries', 'hasMore', 'nextCursor'])) throw invalid();
+  const { entries, hasMore, nextCursor } = value.data;
+  if (!Array.isArray(entries) || entries.length > 6 || hasMore !== Boolean(nextCursor)
+    || !discussionCursor(nextCursor, podId, cursor)) throw invalid();
+  let previous = cursor && decodeCursor(cursor).key;
+  const ids = new Set(previous ? [previous.slice(19)] : []);
+  const rows = [];
+  for (const row of entries) {
+    if (!fields(row, ['podId', 'podName', 'entry']) || row.podId !== podId || row.podName !== entries[0].podName
+      || row.entry?.removed === true) throw invalid();
+    validatePodLabel(row.podName);
+    const entry = discussionRow(structuredClone(row.entry));
+    const key = 'i_' + String(entry.createdAt).padStart(16, '0') + '_' + entry.id;
+    if (ids.has(entry.id) || previous && key >= previous) throw invalid();
+    ids.add(entry.id);
+    previous = key;
+    rows.push({ podId, podName: row.podName, entry });
+  }
+  // The last physical row may be hidden, including on an entirely empty page.
+  if (nextCursor && rows.length && decodeCursor(nextCursor).key > previous) throw invalid();
+  return { targetAccountId, data: { entries: rows, hasMore, nextCursor } };
 }
 const friendlyReads = new Set(['friendlyPending', 'friendlyOpen', 'friendlyContact', 'friendlyRestriction']);
 const friendlyWrites = new Set(['friendlyCreate', 'friendlyReply', 'friendlyDecline', 'friendlySetContact', 'friendlySetRestriction']);

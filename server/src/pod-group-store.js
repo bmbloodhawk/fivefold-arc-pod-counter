@@ -298,6 +298,19 @@ export function assertFollowingDiscussionCursor(podId, previous, next) {
   if (!before || next === undefined || after !== null && after >= before) throw invalid();
 }
 
+// A stripped page can end after its last visible row. Its canonical
+// boundary must still advance and contain every returned root in order.
+export function assertDiscussionPageRange(podId, previous, next, entries) {
+  let upper = discussionPage(podId, { cursor: previous }).cursor;
+  const lower = discussionPage(podId, { cursor: next }).cursor;
+  if (next === undefined || upper && lower && lower >= upper) throw invalid();
+  for (const { createdAt, id } of entries) {
+    const key = `i_${String(createdAt).padStart(16, '0')}_${id}`;
+    if (!parsedKey(key) || upper && key >= upper || lower && key < lower) throw invalid();
+    upper = key;
+  }
+}
+
 // Trusted internal persistence only. Account/membership admission, whole-scope
 // closure/discovery, lifecycle/export and caller response filtering are separate.
 export class PodGroupStore {
