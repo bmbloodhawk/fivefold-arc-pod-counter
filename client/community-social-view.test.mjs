@@ -8,7 +8,7 @@ function fixture() {
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_' + ++serial } },
     createElement(tag) {
       const events = {};
-      return { tag, ownerDocument: doc, children: [], value: '', textContent: '', focus() {}, setAttribute() {},
+      return { tag, ownerDocument: doc, children: [], value: '', textContent: '', focus() {}, setAttribute(name, value) { this[name] = value; },
         append(...nodes) { for (const child of nodes) { this.children.push(child); child.parent = this; } },
         replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
         remove() { this.parent.children = this.parent.children.filter(n => n !== this); },
@@ -488,4 +488,82 @@ test('Invite to chat opens only a current public author confirmation and passes 
   card.remove();
   invite.fire();
   assert.deepEqual(opened, [{ authorRef: publicPost.authorRef, postId: publicPost.postId }]);
+});
+
+test('favorite friend controls are local to accepted friends and ignore stale actions', async () => {
+  const f = fixture(), { state, options, root } = f, selected = new Set(), writes = [];
+  state.rows = ['incoming', 'outgoing', 'friends'].map((status, i) => ({
+    status, friendId: String(i).repeat(64), displayName: 'Friend ' + i, revision: 1,
+  }));
+  const { friendId } = state.rows[2];
+  options.friendFavorites = {
+    has: id => selected.has(id),
+    set(id, enabled) {
+      writes.push([id, enabled]);
+      if (enabled) selected.add(id);
+      else selected.delete(id);
+      return true;
+    },
+  };
+  options.onMessage = () => {};
+  const view = await f.open('friends');
+  assert.match(root.text(), /only in Recommended on this device/);
+  assert.ok(root.button('Message') && root.button('Remove friend'));
+  const toggles = root.tree().filter(el => el.textContent === '☆ Favorite friend');
+  assert.equal(toggles.length, 1);
+  const [first] = toggles;
+  assert.equal(first['aria-label'], 'Favorite friend Friend 2');
+  assert.equal(first['aria-pressed'], 'false');
+  first.fire();
+  assert.equal(first['aria-pressed'], 'true');
+  root.button('Remove friend').fire();
+  first.fire();
+  root.button('Keep friend').fire();
+  const second = root.button('★ Favorite');
+  assert.equal(second['aria-pressed'], 'true');
+  second.fire();
+  assert.equal(second['aria-pressed'], 'false');
+  state.current = false;
+  second.fire();
+  state.current = true;
+  state.watches[0].retire();
+  second.fire();
+  assert.deepEqual(writes, [[friendId, true], [friendId, false]]);
+  assert.deepEqual(state.writes, []);
+  assert.equal(state.changes, 0);
+  view.close();
+});
+
+test('favorite storage failures preserve the old button and announce the error until a successful retry', async () => {
+  const f = fixture(), attempts = [];
+  f.state.rows = [{ friendId: 'b'.repeat(64), displayName: 'Bee', status: 'friends', revision: 2 }];
+  f.options.friendFavorites = { has: () => true, set(id, enabled) {
+    attempts.push(enabled);
+    if (attempts.length === 2) throw Error('Storage unavailable');
+    return attempts.length === 3;
+  } };
+  const view = await f.open('friends');
+  const toggle = f.root.button('★ Favorite');
+  const error = f.root.tree().find(el => el.role === 'alert');
+  for (let attempt = 0; attempt < 2; attempt++) {
+    toggle.fire();
+    assert.match(error.textContent, /Could not save/);
+    assert.equal(toggle['aria-pressed'], 'true');
+    assert.equal(toggle.textContent, '★ Favorite');
+  }
+  toggle.fire();
+  assert.equal(error.textContent, '');
+  assert.equal(toggle['aria-pressed'], 'false');
+  assert.deepEqual(attempts, [false, false, false]);
+  view.close();
+});
+
+test('following never offers or reads friend favorites', async () => {
+  const f = fixture();
+  f.options.friendFavorites = { has: () => assert.fail(), set: () => assert.fail() };
+  f.handle.following = async () => ({ following: [{ author: 'Bee', authorRef: 'b'.repeat(64) }] });
+  const view = await f.open('following');
+  assert.ok(f.root.button('Unfollow'));
+  assert.doesNotMatch(f.root.text(), /Favorite/);
+  view.close();
 });

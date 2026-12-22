@@ -64,7 +64,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, renderPersonalPost, openCommunitySocial } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -172,7 +172,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease), waitForInitialAccount,
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, renderPersonalPost, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -1574,4 +1574,43 @@ test('Community Latest preview keeps timeline order and expands before filtering
   assert.equal(f.content.querySelector('#personal0').textContent, '28');
   assert.doesNotMatch(f.content.innerHTML, /Pod message/);
   assert.deepEqual(calls, ['latest', 'full', 'latest', 'full']);
+});
+
+test('Friends favorites share feed preferences, preserve other choices and reject retired account access', async () => {
+  let account = 'acct_1', controls;
+  const ref = 'b'.repeat(64);
+  const access = () => ({ status: 'authorized', targetAccountId: account });
+  const f = privateViewerHarness({ accountAccess: access(), currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {}, async read() { return { posts: [] }; } }),
+    mountCommunitySocial({ friendFavorites }) { controls = friendFavorites; return { close() {} }; },
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      return ok({ targetAccountId: account, data: { entries: [] } });
+    } });
+  await f.hub.init();
+  const open = async () => {
+    f.elements.get('#communityButton').click(); await f.settle();
+    f.content.querySelector('#feedFriends').click(); await f.settle();
+  };
+  await open();
+  const key = 'fivefold-arc:feed-order:acct_1';
+  f.stored.set(key, JSON.stringify({ recommended: true, pods: ['pod_old'] }));
+  assert.equal(controls.set('private name', true), false);
+  assert.equal(controls.set(ref, true), true);
+  assert.deepEqual(JSON.parse(f.stored.get(key)), { recommended: true, pods: ['pod_old'], friends: [ref] });
+  assert.equal(controls.has(ref), true);
+  const old = controls;
+  account = 'acct_2'; f.setAccess(access());
+  assert.equal(old.has(ref), false);
+  assert.equal(old.set(ref, false), false);
+  await open();
+  assert.equal(controls.has(ref), false);
+  assert.equal(old.set(ref, false), false);
+  account = 'acct_1'; f.setAccess(access());
+  await open();
+  assert.equal(controls.has(ref), true);
+  assert.equal(controls.set(ref, false), true);
+  assert.deepEqual(JSON.parse(f.stored.get(key)), { recommended: true, pods: ['pod_old'] });
 });

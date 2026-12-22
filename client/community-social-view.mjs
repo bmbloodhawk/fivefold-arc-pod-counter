@@ -33,7 +33,7 @@ function elements(root) {
   return { make, button, status, requestId: () => doc.defaultView.crypto.randomUUID() };
 }
 
-export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
+export function mountCommunitySocial({ root, handle, mode, shareSource, friendFavorites, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
   if (!['compose', 'friends', 'following'].includes(mode)) throw new TypeError('Unknown Community screen.');
   const { make, button, status, requestId } = elements(root);
   // Retain only the reference while composing. Source access and attribution
@@ -194,6 +194,30 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, 
     body.replaceChildren(form);
     update();
   }
+  function favoriteControl(article, row, friendId, displayName) {
+    const error = make('p', '', 'social-status');
+    error.setAttribute('role', 'alert');
+    let selected = friendFavorites.has(friendId);
+    const toggle = button('', () => {
+      if (!current() || writing || pending) return;
+      let saved = false;
+      try { saved = friendFavorites.set(friendId, !selected) === true; }
+      catch { /* Device storage may be unavailable. */ }
+      if (!current() || !body.contains(toggle)) return;
+      error.textContent = saved ? '' : 'Could not save this favorite on this device. Try again.';
+      if (!saved) return;
+      selected = !selected;
+      update();
+    }, 'text-action');
+    function update() {
+      toggle.textContent = selected ? '★ Favorite' : '☆ Favorite friend';
+      toggle.setAttribute('aria-pressed', String(selected));
+    }
+    toggle.setAttribute('aria-label', 'Favorite friend ' + displayName);
+    update();
+    row.append(toggle);
+    article.append(error);
+  }
   function renderFriends(friendships) {
     confirmation = undefined;
     body.replaceChildren();
@@ -203,6 +227,8 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, 
       const rows = friendships.filter(row => row.status === state);
       if (!rows.length) continue;
       body.append(make('h3', title + ' (' + rows.length + ')'));
+      if (state === 'friends' && friendFavorites) body.append(make('small',
+        'Favorites get priority only in Recommended on this device.'));
       for (const { displayName, friendId, revision } of rows) {
         const article = make('article', undefined, 'social-friend');
         const change = action => save('change', { action, friendId, revision, requestId: requestId() });
@@ -210,9 +236,14 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, 
         if (state === 'incoming') article.append(actions(button('Accept', () => change('accept'), 'primary-action'),
           button('Decline', () => change('decline'))));
         if (state === 'outgoing') article.append(actions(button('Cancel request', () => change('cancel'))));
-        if (state === 'friends' && onMessage) article.append(button('Message', () => {
-          if (current() && !writing && !pending) onMessage({ friendId });
-        }));
+        if (state === 'friends' && (onMessage || friendFavorites)) {
+          const row = actions();
+          article.append(row);
+          if (onMessage) row.append(button('Message', () => {
+            if (current() && !writing && !pending) onMessage({ friendId });
+          }));
+          if (friendFavorites) favoriteControl(article, row, friendId, displayName);
+        }
         if (state === 'friends') article.append(actions(button('Remove friend', () => {
           confirmation = () => renderFriends(friendships);
           const cancel = button('Keep friend', confirmation);

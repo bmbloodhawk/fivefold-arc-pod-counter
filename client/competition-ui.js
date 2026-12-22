@@ -261,6 +261,35 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
+  const friendRef = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
+  function feedPreferences(key) {
+    const saved = readLocal(key);
+    const favorites = new Set(Array.isArray(saved?.pods) ? saved.pods.filter(id => typeof id === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(id)) : []);
+    const friendFavorites = new Set(Array.isArray(saved?.friends) ? saved.friends.filter(friendRef) : []);
+    return { recommended: saved?.recommended === true, favorites, friendFavorites };
+  }
+  function storeFeedPreferences(key, { recommended, favorites, friendFavorites }) {
+    const value = { recommended, pods: [...favorites], ...(friendFavorites.size ? { friends: [...friendFavorites] } : {}) };
+    try { localStorage.setItem(key, JSON.stringify(value)); return true; }
+    catch { return false; }
+  }
+  function friendPreferenceControls(current) {
+    const lease = accountAccess();
+    if (lease?.status !== 'authorized') return;
+    const key = feedKey(lease.targetAccountId);
+    const active = id => friendRef(id) && current() && adapter.isAccountAccessCurrent(lease);
+    return {
+      has: id => active(id) && feedPreferences(key).friendFavorites.has(id),
+      set(id, enabled) {
+        if (!active(id) || typeof enabled !== 'boolean') return false;
+        // Merge with current order and Pod choices, including changes in another tab.
+        const saved = feedPreferences(key);
+        if (enabled) saved.friendFavorites.add(id);
+        else saved.friendFavorites.delete(id);
+        return storeFeedPreferences(key, saved);
+      },
+    };
+  }
   function socialScreen(mode, source, previous = communityScreen, podContacts, focusReplyId) {
     if (!socialEnabled) return;
     const label = { mentions: 'Personal mentions', lists: 'Private deck lists', messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
@@ -311,6 +340,7 @@ export function createCompetitionHub(adapter) {
     }
     mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, focusReplyId, openReport: adapter.openPersonalModeration })
       : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed,
+          friendFavorites: mode === 'friends' ? friendPreferenceControls(current) : undefined,
           shareSource: mode === 'compose' ? source : undefined,
           onMessage: adapter.openPersonalMessages && (peer => {
             if (current()) void run(() => socialScreen('messages', peer, () => socialScreen('friends')));
@@ -394,8 +424,8 @@ export function createCompetitionHub(adapter) {
     const loading = privateScreen('Feed');
     const scope = sourcePodId ? { podId: sourcePodId } : {};
     const preferenceKey = feedKey(lease.targetAccountId);
-    const saved = readLocal(preferenceKey);
-    let recommended = saved?.recommended === true;
+    const saved = feedPreferences(preferenceKey);
+    let recommended = saved.recommended;
     let result, morePersonal = false;
     try {
       if (withSocial) social = adapter.openCommunitySocial();
@@ -435,8 +465,7 @@ export function createCompetitionHub(adapter) {
       rows.sort((a, b) => time(b) - time(a));
     }
     // Only device preferences are retained. Obtain names and content from the authorized response.
-    const favorites = new Set(Array.isArray(saved?.pods) ? saved.pods.filter(id => typeof id === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(id)) : []);
-    const friendFavorites = new Set(Array.isArray(saved?.friends) ? saved.friends.filter(id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id)) : []);
+    const { favorites, friendFavorites } = saved;
     function render(filter, focus) {
       checkAccountAccess(lease);
       if (navigation !== navigationEpoch || document.hidden || !dialog.open) return;
@@ -512,7 +541,7 @@ export function createCompetitionHub(adapter) {
         content.querySelector('#' + id)?.addEventListener('click', () => {
           if (!canRedraw()) return;
           change();
-          writeLocal(preferenceKey, { recommended, pods: [...favorites], ...(friendFavorites.size ? { friends: [...friendFavorites] } : {}) });
+          storeFeedPreferences(preferenceKey, { recommended, favorites, friendFavorites });
           if (recommended && morePersonal) return expand(filter, { id });
           render(filter, podId ? { podId } : { id });
         });
