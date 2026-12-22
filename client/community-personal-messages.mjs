@@ -1,5 +1,5 @@
 import { normalizePrivateDeckList } from './community-private-deck-values.mjs?v=1';
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=8';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 
@@ -56,7 +56,7 @@ function permissionValid(body) {
   if (!requestId(body?.requestId) || !hex(body.friendId)) return false;
   if (body.action === 'invite') return exact(body, ['action', 'friendId', 'postId', 'requestId']) && personalPostId(body.postId);
   return exact(body, ['action', 'friendId', 'revision', 'requestId']) && revision(body.revision)
-    && ['accept', 'remove'].includes(body.action);
+    && ['accept', 'remove', 'block'].includes(body.action);
 }
 
 function sourceValid(body) {
@@ -366,7 +366,8 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
         }, 'text-action')));
       } else {
         pending = undefined;
-        await load(operation === 'messagePermission' ? 'Could not change message permission. Check your messages and settings.'
+        await load(error.code === 'COMMUNITY_SOCIAL_BLOCK_FULL' ? error.message
+          : operation === 'messagePermission' ? 'Could not change message permission. Check your messages and settings.'
           : operation === 'messageRequest' ? 'That change wasn’t saved. Check your message requests and settings.'
           : error.message || messages.UNAVAILABLE);
       }
@@ -375,7 +376,7 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     writing = false;
     pending = undefined;
     if (!current()) return unavailable();
-    if (operation === 'messagePermission') return load('Message permissions updated.');
+    if (operation === 'messagePermission') return load(input?.action === 'block' ? 'Player blocked.' : 'Message permissions updated.');
     if (operation === 'messageRequest') {
       if (page === 'picker') { page = 'inbox'; return load('Message request sent.'); }
       return load('Message requests updated.');
@@ -457,6 +458,12 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
         body.replaceChildren(node('h4', label + ' · ' + name(friendId) + '?'), node('p', detail),
           actions(button('Go back', confirmation), button('Confirm', () => change('remove', target))));
       }));
+      if (status === 'incoming') controls.append(button('Block player', () => {
+        confirmation = () => load();
+        body.replaceChildren(node('h4', 'Block ' + name(friendId) + '?'),
+          node('p', 'This stops contact and matching in both directions. Past messages stay available for reporting.'),
+          actions(button('Go back', confirmation), button('Confirm block', () => change('block', target))));
+      }, 'text-action'));
       body.append(card);
     }
   }

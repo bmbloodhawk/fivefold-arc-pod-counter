@@ -20,7 +20,7 @@ export function capturePermission(body) {
   const invite = body?.action === 'invite';
   if (!exact(body, ['action', 'friendId', 'requestId', invite ? 'postId' : 'revision'])
     || !hex(body.friendId) || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.requestId)
-    || (invite ? !validPost(body.postId) : !['accept', 'remove'].includes(body.action) || !version(body.revision))) throw invalid();
+    || (invite ? !validPost(body.postId) : !['accept', 'remove', 'block'].includes(body.action) || !version(body.revision))) throw invalid();
   return { ...body };
 }
 
@@ -145,8 +145,10 @@ export class MessagePermissions {
     const { viewer, track, watchAccess } = scope;
     const { history, blocks, manifest } = this.discovery;
     if (viewer === peer || !manifest.accounts.has(peer)) return null;
-    const keys = [viewer, peer, preferenceKey(viewer), preferenceKey(peer),
-      digest(viewer + ':' + peer), digest(peer + ':' + viewer)];
+    const keys = [viewer, peer, preferenceKey(viewer), preferenceKey(peer), digest(peer + ':' + viewer)];
+    // The conditional block write already fences this direction. Watching
+    // our own pending write here would invalidate its permission check.
+    if (!scope.writingBlock) keys.push(digest(viewer + ':' + peer));
     if (pending) keys.push(pending.postId);
     track(watchPendingRead(this.store, keys));
     if (await history.isAccountAvailable(peer) !== true) return null;
@@ -199,9 +201,22 @@ export class MessagePermissions {
     }
     return incomingOnly ? count : { permissions };
   }
+  async confirmIncoming(scope, peer, revision) {
+    const a = actorKey(scope.viewer), b = actorKey(peer);
+    scope.watch([pairPath(a, b)]);
+    const row = await this.records.read(a, b);
+    if (row?.action !== 'invite' || row.actor !== b || row.revision !== revision
+      || !await this.#current(scope, peer, row)
+      || !isDeepStrictEqual(row, await this.records.read(a, b))) throw conflict();
+  }
   async change(scope, peer, input, alreadyRelated) {
     const { viewer, confirm } = scope, actor = actorKey(viewer);
     const { action, requestId, postId, revision } = input;
+    if (action === 'block') {
+      const { blockVersion = 0 } = await this.discovery.blocks.publicVersion(viewer);
+      await this.confirmIncoming(scope, peer, revision);
+      return { peer, blockVersion };
+    }
     const prior = await this.records.read(actor, actorKey(peer));
     const receipt = digest([actor, action, requestId, postId ?? revision]);
     if (prior?.receipt === receipt) {

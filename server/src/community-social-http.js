@@ -201,7 +201,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     if (error?.code === 'ACCOUNT_TARGET_CHANGED') return reply(409, { error: { code: error.code, message: 'Your account changed.' } });
     if ([400, 413].includes(error?.status)) return failure(400, 'INPUT');
     if (error?.status === 403) return failure(403, 'FORBIDDEN');
-    if (['block', 'message-request'].includes(operation) && error?.code === 'GROUP_CONTENT_LIMIT')
+    if (['block', 'message-request', 'message-permission'].includes(operation) && error?.code === 'GROUP_CONTENT_LIMIT')
       return reply(409, { error: { code: 'GROUP_CONTENT_LIMIT', message: 'The blocked player list is full.' } });
     if (error?.status === 409) return failure(409, error.code?.endsWith('_LIMIT') ? 'LIMIT' : 'CONFLICT');
     return failure(503, 'UNAVAILABLE');

@@ -66,7 +66,8 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
           close(state);
           throw fail(errorCode === 'ACCOUNT_AUTH_REQUIRED' ? 'AUTH' : 'STALE');
         }
-        if (call.operation === 'block' && response.status === 409 && errorCode === 'GROUP_CONTENT_LIMIT') throw fail('BLOCK_FULL', response.status);
+        if (['block', 'message-request', 'message-permission'].includes(call.operation)
+          && response.status === 409 && errorCode === 'GROUP_CONTENT_LIMIT') throw fail('BLOCK_FULL', response.status);
         if (call.operation === 'submit' && response.status === 409 && errorCode === code('LIMIT') && messages.LIMIT) throw fail('LIMIT', response.status);
         throw fail(response.status === 409 ? 'CONFLICT' : 'UNAVAILABLE', response.status);
       }

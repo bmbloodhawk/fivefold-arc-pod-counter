@@ -33,7 +33,13 @@ async function fixture() {
     { friendId, sendToken, requestId, text: 'Hello' });
   const guards = [], watch = (s, keys) => guards.push(watchPendingRead(s, keys));
   const retired = () => guards.splice(0).map(finish => finish()).some(Boolean);
-  return { store, ids, messages, posts, discovery, follows, friends, invite, ref, publish, call, list, change, start, action, accept,
+  const worker = () => {
+    const remote = new MemoryAccountHistoryStore();
+    remote.values = store.values;
+    return createCommunitySocial(createNearbyDiscovery({ appEnv: 'test',
+      accountHistory: new AccountHistory({ store: remote }), manifest }), () => 13);
+  };
+  return { store, ids, messages, posts, discovery, follows, friends, invite, ref, publish, call, list, change, start, action, accept, worker,
     open, send, watch, retired, records: new MessagePermissionStore(store) };
 }
 
@@ -132,6 +138,99 @@ for (const actor of ['reader', 'author']) test('strict settings and bilateral bl
   await assert.rejects(f.action('author', 'accept', 3), conflict);
   await f.start({ ...f.invite, requestId: 'invite_3' });
   assert.equal((await f.list('author'))[0].revision, 5);
+});
+
+test('only the recipient of a pending public invitation can block, without accepting or creating a conversation', async () => {
+  const f = await fixture(), blocks = f.discovery.blocks;
+  const input = { friendId: f.ref('author'), action: 'block', revision: 1, requestId: 'block_invitation' };
+  await assert.rejects(f.change('author', input), conflict);
+  await f.start();
+  await assert.rejects(f.action('reader', 'block', 1), conflict);
+  await assert.rejects(f.change('third', input), conflict);
+  await assert.rejects(f.change('author', { ...input, friendId: f.friends.friendId(f.ids.author, f.ids.third) }), conflict);
+  await assert.rejects(f.change('author', { ...input, postId: f.invite.postId }), { status: 400 });
+  await assert.rejects(f.action('author', 'block', 2), conflict);
+  await assert.rejects(f.messages['message-permission']('author', f.ids.reader, input), conflict);
+  assert.deepEqual(await blocks.list(f.ids.author), []);
+  await f.list('author', f.watch);
+  await f.list('reader', f.watch);
+  assert.deepEqual(await f.change('author', input), { saved: true });
+  assert.equal(f.retired(), true);
+  const [block] = await blocks.list(f.ids.author);
+  assert.equal(block.label, 'Player ' + input.friendId.slice(0, 8));
+  assert.equal(await blocks.between(f.ids.reader, f.ids.author), true);
+  assert.deepEqual(await f.list('author'), []);
+  assert.deepEqual(await f.list('reader'), []);
+  assert.deepEqual(await f.records.export(f.ids.author), []);
+  assert.deepEqual((await f.call('author', 'inbox', {})).conversations, []);
+  await assert.rejects(f.change('author', input), conflict);
+  await assert.rejects(f.action('author', 'accept', 1), conflict);
+  await blocks.unblock(f.ids.author, block.id);
+  await assert.rejects(f.change('author', input), conflict);
+  await f.start({ ...f.invite, requestId: 'another_invitation' });
+  await assert.rejects(f.change('author', input), conflict);
+  assert.deepEqual(await blocks.list(f.ids.author), []);
+  assert.equal((await f.list('author'))[0].revision, 2);
+});
+
+for (const outcome of ['accept', 'remove', 'delete source', 'change settings']) {
+  test('delayed public invitation block rejects a stale request after ' + outcome, async () => {
+    const f = await fixture();
+    await f.start();
+    const update = f.store.update.bind(f.store);
+    let changed = false;
+    f.store.update = (path, change, options) => {
+      if (changed || !path.includes('/meetup-invitation-blocks/')) return update(path, change, options);
+      return update(path, change, { beforeWrite: async () => {
+        changed = true;
+        const { messages, posts } = f.worker();
+        if (outcome === 'delete source') await posts.remove('author', f.ids.author, { postId: f.invite.postId });
+        else if (outcome === 'change settings') await messages.receive('reader', f.ids.reader, { receive: 'off', revision: 0 });
+        else await messages['message-permission']('author', f.ids.author, {
+          action: outcome, friendId: f.ref('author'), requestId: 'new_decision', revision: 1 });
+        await options.beforeWrite();
+      } });
+    };
+    await assert.rejects(f.action('author', 'block', 1), conflict);
+    assert.equal(changed, true);
+    assert.deepEqual(await f.discovery.blocks.list(f.ids.author), []);
+    if (outcome === 'accept') {
+      await assert.rejects(f.action('author', 'block', 2), conflict);
+      assert.equal((await f.open('reader')).canSend, true);
+    }
+  });
+}
+
+test('a conditional block retry checks the invitation again after a concurrent cancellation', async () => {
+  const f = await fixture(), other = f.worker();
+  await f.start();
+  let attempts = 0;
+  const update = f.store.update.bind(f.store);
+  f.store.update = (path, change, options) => {
+    if (!path.includes('/meetup-invitation-blocks/')) return update(path, change, options);
+    return update(path, change, { beforeWrite: async () => {
+      attempts++;
+      if (attempts === 1) {
+        await options.beforeWrite();
+        await other.discovery.blocks.block(f.ids.author, f.ids.third, 'Other');
+        return;
+      }
+      await other.messages['message-permission']('reader', f.ids.reader, {
+        action: 'remove', friendId: f.ref('reader'), requestId: 'cancel_retry', revision: 1 });
+      await options.beforeWrite();
+    } });
+  };
+  await assert.rejects(f.action('author', 'block', 1), conflict);
+  assert.equal(attempts, 2);
+  assert.deepEqual((await f.discovery.blocks.list(f.ids.author)).map(row => row.label), ['Other']);
+});
+
+test('full block list preserves the pending public invitation', async () => {
+  const f = await fixture();
+  await f.start();
+  for (let i = 0; i < 64; i++) await f.discovery.blocks.block(f.ids.author, 'acct_other_' + i, 'Other');
+  await assert.rejects(f.action('author', 'block', 1), { status: 409, code: 'GROUP_CONTENT_LIMIT' });
+  assert.equal((await f.list('author'))[0].status, 'incoming');
 });
 
 test('owner-only offline export and erasure work without a manifest or transcript', async () => {

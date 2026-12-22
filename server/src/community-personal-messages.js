@@ -139,10 +139,17 @@ export class CommunityPersonalMessages {
 
   async ['message-permission'](subject, target, body) {
     const input = capturePermission(body);
-    return this.#run(subject, target, undefined, scope => {
+    const result = await this.#run(subject, target, undefined, scope => {
       const peer = this.#resolve(scope.viewer, input.friendId);
       return this.permissions.change(scope, peer, input, async () => (await this.#access(scope, peer, undefined, true)).related);
     });
+    if (input.action !== 'block') return result;
+    const { accountId, data: { peer, blockVersion } } = result;
+    const beforeWrite = () => this.#run(subject, accountId, undefined, scope =>
+      this.permissions.confirmIncoming({ ...scope, writingBlock: true }, peer, input.revision));
+    await this.discovery.blocks.block(accountId, peer, 'Player ' + input.friendId.slice(0, 8), blockVersion, beforeWrite);
+    await this.discovery.authority.confirm(subject, accountId);
+    return { accountId, data: { saved: true } };
   }
 
   async ['message-requests'](subject, target, body, watchAccess, options) {

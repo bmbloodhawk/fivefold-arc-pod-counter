@@ -66,13 +66,13 @@ export class MeetupInvitationBlocks {
     catch { throw corrupt(); }
   }
 
-  async #update(owner, change) {
+  async #update(owner, change, beforeWrite) {
     let expected;
     const result = await this.store.update(path(owner), raw => {
       const current = decode(raw);
       expected = change(current);
       return expected === current ? raw : expected;
-    });
+    }, beforeWrite ? { beforeWrite } : undefined);
     if (expected === undefined || !isDeepStrictEqual(decode(result), expected)) throw corrupt();
     return expected;
   }
@@ -137,7 +137,7 @@ export class MeetupInvitationBlocks {
     return value.state === 'closed' || Object.hasOwn(value.blocks ?? {}, id);
   }
 
-  async block(owner, organizer, organizerAlias, expectedVersion) {
+  async block(owner, organizer, organizerAlias, expectedVersion, beforeWrite) {
     const id = key(owner, organizer), block = { id: 'block_' + randomUUID(), label: cleanText(organizerAlias, 'Organizer name') };
     let finish;
     const saved = await this.#update(owner, value => {
@@ -150,7 +150,7 @@ export class MeetupInvitationBlocks {
       if (Object.keys(blocks).length >= limit) throw failure('GROUP_CONTENT_LIMIT', 409);
       finish ??= beginReadInvalidation(this.store, id);
       return { ...value, blocks: { ...blocks, [id]: block } };
-    }).finally(() => finish?.());
+    }, beforeWrite).finally(() => finish?.());
     // A retry of a confirmed block must not repeatedly close the other player's streams.
     if (saved.blocks[id].id === block.id) {
       for (const listener of blockListeners.get(this.store) ?? []) listener(owner, organizer);

@@ -584,7 +584,7 @@ test('message permissions pin post and player, require active streams, and rejec
     assert.throws(() => handle.messagePermission({ ...invite, ...patch }));
   }
   const accept = { action: 'accept', friendId, revision: 1, requestId: 'request_id' };
-  for (const patch of [{ revision: -1 }, { postId: post.postId }, { action: 'block' }, { alias: 'private' }]) {
+  for (const patch of [{ revision: -1 }, { postId: post.postId }, { action: 'block', revision: 0 }, { action: 'mute' }, { alias: 'private' }]) {
     assert.throws(() => handle.messagePermission({ ...accept, ...patch }));
   }
 });
@@ -668,4 +668,38 @@ test('pending activity links recheck each request category without opening an in
     assert.deepEqual(calls.map(item => item.operation), ['message-' + page]);
     assert.ok(root.button('Back to messages'));
   }
+});
+
+test('incoming invitation can be blocked without starting a conversation, with cancel and revision protection', async t => {
+  const { root, calls, replies } = await screen(t);
+  replies['message-permissions'] = { permissions: [permission] };
+  await click(root, 'Message permissions');
+  await click(root, 'Block player');
+  assert.match(root.text(), /stops contact and matching in both directions/);
+  await click(root, 'Go back');
+  assert.ok(!calls.some(c => c.operation === 'message-permission'));
+  await click(root, 'Block player');
+  replies['message-permissions'] = { permissions: [] };
+  replies['message-permission'] = { saved: true };
+  await click(root, 'Confirm block');
+  assert.match(root.text(), /Player blocked/);
+  assert.ok(!root.button('Block player'));
+  assert.ok(!calls.some(c => ['messages', 'send'].includes(c.operation)));
+  assert.deepEqual(calls.filter(c => c.operation === 'message-permission').map(c => c.body),
+    [{ action: 'block', friendId, revision: 1, requestId: 'request_id' }]);
+});
+
+test('invitation block respects capacity and retires after losing access', async t => {
+  const { root, calls, replies, streams } = await screen(t);
+  replies['message-permissions'] = { permissions: [permission] };
+  await click(root, 'Message permissions');
+  await click(root, 'Block player');
+  replies['message-permission'] = Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Full' } }, { status: 409 });
+  await click(root, 'Confirm block');
+  assert.match(root.text(), /block list is full/);
+  await click(root, 'Block player');
+  const stale = root.button('Confirm block');
+  streams.at(-1).close(); await settle();
+  stale.fire();
+  assert.equal(calls.filter(c => c.operation === 'message-permission').length, 1);
 });

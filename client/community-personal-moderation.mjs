@@ -1,4 +1,4 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=8';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 
 const messages = {
