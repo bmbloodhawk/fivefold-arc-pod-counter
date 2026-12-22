@@ -251,3 +251,29 @@ test('planned deck comparison confirms the first disclosure twice and runs one p
   await actions.declaration();
   await stream.expectClosed();
 });
+
+test('cross-instance personal mentions lose links on remote opt-out without disclosing reply text', async t => {
+  const { writer, observer } = await fixture(t);
+  const browse = await writer.json('alice', nearby + 'browse', { areaId, preferences }, 'POST', { 'x-nearby-matching': '1' });
+  const [{ listingId, publicationRevision, choice }] = browse.data.players;
+  await writer.json('alice', social + 'change', { action: 'offer', target: { kind: 'player', areaId, listingId, publicationRevision },
+    choiceToken: choice.choiceVersion, requestId: 'offer_friends' });
+  const offer = await writer.snapshot('bob', 'list', {});
+  const [{ friendId, revision }] = offer.data.friendships;
+  await offer.cancel();
+  await writer.json('bob', social + 'change', { action: 'accept', friendId, revision, requestId: 'accept_friends' });
+  await writer.json('alice', social + 'set-mentions', { enabled: true, revision: 0 });
+  const { postId } = (await writer.json('alice', social + 'publish',
+    { text: 'Private root', createRequestId: 'mention_original', audience: 'friends' })).data.post;
+  await writer.json('bob', social + 'discuss', { action: 'reply', postId, authorRef: friendId,
+    text: 'Private reply', requestId: 'mention_reply', mentionAuthor: true });
+  const stream = await observer.snapshot('alice', 'mentions', {});
+  assert.deepEqual(stream.data.mentions.map(row => row.postId), [postId]);
+  assert.doesNotMatch(JSON.stringify(stream.data), /Private root|Private reply/);
+  await unchangedRecheck(observer, '/personal-mentions-v1/');
+  await writer.json('alice', social + 'set-mentions', { enabled: false, revision: 1 });
+  await stream.expectClosed();
+  const after = await observer.snapshot('alice', 'mentions', {});
+  assert.deepEqual(after.data.mentions, []);
+  await after.cancel();
+});

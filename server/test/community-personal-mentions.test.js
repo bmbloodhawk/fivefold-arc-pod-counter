@@ -9,16 +9,16 @@ import { moderatePersonalReply } from '../src/community-personal-discussion.js';
 import { watchPendingRead } from '../src/pending-read.js';
 
 const conflict = { status: 409 };
-async function fixture() {
+async function fixture(extra = []) {
   const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
-  const ids = {}, names = ['owner', 'actor', 'other'];
+  const ids = {}, names = ['owner', 'actor', 'other', ...extra];
   for (const name of names) ids[name] = await accountHistory.ensureAccount(name);
   const manifest = { areas: ['fixture-salem'], accounts: names.map(providerSubject => ({ providerSubject, accountId: ids[providerSubject] })) };
   const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest });
   let tick = 0;
   const { discussion, posts, friends } = createCommunitySocial(discovery, () => ++tick);
   const { actor, owner } = ids;
-  const friendship = async active => {
+  const friendship = async (active, actor = ids.actor) => {
     const pairs = discussion.pairs;
     await pairs.register(actor, owner);
     const prior = await pairs.read(actor, owner), revision = (prior?.revision ?? 1) + 1;
@@ -31,7 +31,7 @@ async function fixture() {
   const set = async (enabled, revision) => (await discussion['set-mentions']('owner', owner, { enabled, revision })).data;
   const guards = [], watch = (s, keys) => guards.push(watchPendingRead(s, keys));
   const retired = () => guards.splice(0).map(finish => finish()).some(Boolean);
-  const read = async callback => (await discussion.mentions('owner', owner, {}, callback)).data;
+  const read = async (callback, options) => (await discussion.mentions('owner', owner, {}, callback, options)).data;
   const source = (post, name) => ({ postId: post.postId, authorRef: name === 'owner' ? post.authorRef : friends.friendId(ids[name], owner) });
   const reply = async (post, n = 1, extra = {}, name = 'actor') => (await discussion.discuss(name, ids[name], {
     ...source(post, name), action: 'reply', text: 'Message ' + n, requestId: 'mention_' + n, mentionAuthor: true, ...extra,
@@ -79,7 +79,9 @@ test('manual snapshots expire on source, reply, author, block and friendship rev
     await f.friendship(true);
     await f.set(true, 0);
     await f.reply(post);
-    const [{ postId, replyId }] = (await f.read(f.watch)).mentions;
+    let contributors;
+    const [{ postId, replyId }] = (await f.read(f.watch, { captureContributors: actors => { contributors = actors; } })).mentions;
+    assert.deepEqual(contributors, [f.ids.actor]);
     const { owner, actor } = f.ids;
     if (event === 'delete') await f.posts.remove('owner', owner, { postId });
     if (event === 'hide') await moderatePersonalReply(f.store, { authorId: actor, postId, sourceBinding: { replyId } }, 'report_1', 'hide');
@@ -90,6 +92,7 @@ test('manual snapshots expire on source, reply, author, block and friendship rev
     if (event === 'reverse') await f.discovery.blocks.block(actor, owner, 'Player');
     if (event === 'unfriend') { await f.friendship(false); await f.friendship(true); }
     assert.equal(f.retired(), true, event);
+    assert.deepEqual((await f.read(undefined, { contributors })).mentions, [], event);
     assert.deepEqual((await f.read()).mentions, [], event);
   }
 });
@@ -150,4 +153,48 @@ test('owner-only preference export, erasure and stale update fencing work with t
   assert.equal(await settings.export(owner), null);
   assert.equal(await settings.pending(owner), false);
   await assert.rejects(f.set(true, 0), conflict);
+});
+
+test('mention rechecks stay within the visible 50 links and ignore unrelated indexed actors', async () => {
+  const f = await fixture(Array.from({ length: 47 }, (_, i) => 'extra' + i));
+  const { owner, actor } = f.ids;
+  await assert.rejects(f.discussion.mentions('owner', owner, { contributors: [actor] }), { status: 400 });
+  let contributors;
+  const captureContributors = actors => { contributors = Object.freeze([...actors]); };
+  await f.read(undefined, { captureContributors });
+  assert.deepEqual(contributors, []);
+  for (const account of Object.values(f.ids)) {
+    if (account !== owner) await f.friendship(true, account);
+  }
+  await f.set(true, 0);
+  const older = await f.create(20);
+  await f.reply(older, 90, {}, 'other');
+  for (let n = 0; n < 13; n++) {
+    const post = await f.create(n, n % 2 ? 'friends' : 'public');
+    for (let i = 0; i < 4; i++) await f.reply(post, n * 4 + i);
+  }
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  const discussionReads = () => reads.filter(key => key.includes('/personal-discussion-v1/')).length;
+  const first = await f.read(undefined, { captureContributors });
+  assert.equal(first.mentions.length, 50);
+  assert.deepEqual(contributors, [actor]);
+  assert.equal(discussionReads(), 49);
+  const initial = reads.length;
+  reads.length = 0;
+  const check = () => f.read(undefined, { contributors });
+  assert.deepEqual(await check(), first);
+  assert.equal(discussionReads(), 1);
+  assert.equal(reads.filter(key => key.includes('/personal-posts-v1/')).length, 1);
+  assert.deepEqual({ initial, scoped: reads.length }, { initial: 78, scoped: 21 });
+  await f.reply(older, 91, {}, 'other');
+  assert.deepEqual(await check(), first);
+  assert.notDeepEqual(await f.read(), first);
+  f.discovery.manifest.accounts.delete(actor);
+  await assert.rejects(check(), conflict);
+  f.discovery.manifest.accounts.add(actor);
+  await f.set(false, 1);
+  assert.deepEqual(await check(), { enabled: false, revision: 2, mentions: [] });
+  await f.set(true, 2);
+  assert.deepEqual((await check()).mentions, []);
 });

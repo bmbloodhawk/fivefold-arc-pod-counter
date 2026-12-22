@@ -23,7 +23,7 @@ export const isCommunitySocialStream = path => streamPaths.has(path);
 // Only these snapshot handlers may replay a read. Never redispatch the
 // request through a general route, or include a mutation in this set.
 const recheckedReads = new Set(['messages', 'shared-decks', 'deck-shares', 'planned-decks',
-  'deck-list', 'message-review', 'thread', 'review', 'read']);
+  'deck-list', 'message-review', 'thread', 'review', 'read', 'mentions']);
 const noSubscription = () => {};
 function fingerprint(operation, { accountId, data }) {
   // Peers resolve concurrently. Their anonymous summaries are a multiset,
@@ -152,14 +152,16 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     const input = recheck ? structuredClone(body) : undefined;
     const invoke = handler[operation].bind(handler);
     let contributors;
-    const capture = recheck && (operation === 'thread' || operation === 'read')
+    const capture = recheck && ['thread', 'read', 'mentions'].includes(operation)
       ? { captureContributors: actors => { contributors = Object.freeze([...actors]); } } : undefined;
     const result = await invoke(subject, target, body, watchAccess, capture);
     if (recheck) {
       if (result.accountId !== target) return failure(409, 'CONFLICT');
       // An empty page exposes no personal content. Keep its original local
-      // guards but do not poll just to discover newly published posts.
-      if (operation !== 'read' || result.data.posts?.length !== 0) {
+      // guards but do not poll just to discover new posts or mention links.
+      const empty = operation === 'read' && result.data.posts?.length === 0
+        || operation === 'mentions' && result.data.mentions?.length === 0;
+      if (!empty) {
         onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
           operation, input, contributors, hasMore: operation === 'read' ? result.data.hasMore : undefined,
           expected: fingerprint(operation, result) }));

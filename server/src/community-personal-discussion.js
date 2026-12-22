@@ -272,17 +272,24 @@ export class CommunityPersonalDiscussion {
     } catch { return null; }
   }
 
-  async mentions(subject, target, body, watchAccess) {
+  async mentions(subject, target, body, watchAccess, { captureContributors, contributors } = {}) {
     if (!exact(body, [])) throw invalid();
     return this.#run(subject, target, null, watchAccess, async scope => {
       const { viewer, track, watch } = scope;
       const settings = await this.mentionSettings.read(viewer, watch);
-      if (!settings.enabled) return { ...settings, mentions: [] };
+      if (!settings.enabled) {
+        captureContributors?.([]);
+        return { ...settings, mentions: [] };
+      }
+      // The timer receives only IDs from the rendered links. Always recheck
+      // cohort membership, retained friendships and the original consent.
+      const accounts = this.discovery.manifest.accounts;
+      if (contributors?.some(actor => !accounts.has(actor))) throw conflict();
       const eligible = [], roots = new Map(), authorRef = personalPostAuthor(viewer);
       const indexed = await this.pairs.indexedPeers(viewer, track);
       // One discussion read per indexed actor, one root collection for the
       // recipient. Never call thread() per post or copy text into a notice.
-      for (const actor of this.discovery.manifest.accounts) {
+      for (const actor of contributors ?? accounts) {
         if (actor === viewer || !indexed(actor)) continue;
         track(watchPendingRead(this.store, [actor, path(actor)]));
         const row = await this.#read(actor);
@@ -311,15 +318,17 @@ export class CommunityPersonalDiscussion {
       // Otherwise a second root could be withdrawn between cache hits.
       if (eligible.length) track(watchPendingRead(this.store, eligible.flatMap(item => [item.postId, item.replyId])));
       eligible.sort((a, b) => b.createdAt - a.createdAt || a.replyId.localeCompare(b.replyId));
-      const visible = [];
+      const visible = [], rendered = new Set();
       for (const { actor, postId, replyId, createdAt, proof, epochs, friendship, keys } of eligible) {
         const post = await personalPostSource(this.store, viewer, postId, roots);
         if (!post || post.audience === 'only-me' || proof !== contributionProof(actor, viewer, postId,
           post.audience, epochs, post.audience === 'friends' ? friendship : 0)) continue;
         watchAccess?.(this.store, [...keys, postId, replyId]);
+        rendered.add(actor);
         visible.push({ postId, authorRef, replyId, author: author(viewer, actor), createdAt });
         if (visible.length === 50) break;
       }
+      captureContributors?.([...rendered]);
       return { ...settings, mentions: visible };
     });
   }

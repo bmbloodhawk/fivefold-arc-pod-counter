@@ -6,7 +6,7 @@ import { communitySocialRoute, createCommunitySocial } from '../src/community-so
 
 const eligible = { messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
   'planned-decks': 'plannedDecks', 'deck-list': 'deckLists', 'message-review': 'messageReports',
-  thread: 'discussion', review: 'moderation', read: 'posts' };
+  thread: 'discussion', mentions: 'discussion', review: 'moderation', read: 'posts' };
 function route(operation, body, service, account = 'acct_reader') {
   const url = new URL('http://local/api/community/social/' + operation);
   const req = { url: url.pathname, method: 'POST', headers: {
@@ -66,7 +66,7 @@ test('writes, excluded streams, failed reads and missing watchers cannot install
   for (const [operation, key] of Object.entries({ send: 'messages', receive: 'messages', 'message-reviewed': 'messageReports',
     'set-deck-list': 'deckLists', 'planned-deck': 'plannedDecks', 'share-deck': 'deckShares', decide: 'moderation',
     discuss: 'discussion', 'set-mentions': 'discussion', inbox: 'messages', 'deck-versions': 'deckLists',
-    mentions: 'discussion', list: 'friends', following: 'follows' })) {
+    list: 'friends', following: 'follows' })) {
     const f = route(operation, {}, { discovery: cohort(), [key]: {
       async [operation]() { return { accountId: 'acct_reader', data: {} }; },
     } });
@@ -324,4 +324,14 @@ test('preview guards off-page attribution while unrelated continuation changes w
   assert.equal(await shared.state.checks[0](), true);
   await service.posts.remove('author', accounts[1].accountId, { postId: source.postId });
   assert.equal(await shared.state.checks[0](), false);
+});
+
+test('a mention page without links never polls for new replies', async () => {
+  for (const enabled of [true, false]) {
+    const f = route('mentions', {}, { discovery: cohort(), discussion: {
+      async mentions() { return { accountId: 'acct_reader', data: { enabled, revision: 1, mentions: [] } }; },
+    } });
+    assert.equal((await f.open()).status, 200);
+    assert.equal(f.state.checks.length, 0);
+  }
 });
