@@ -415,6 +415,9 @@ export class CommunityPersonalPosts {
       // An off-page author may still supply a visible share's attribution.
       // Resolve only those exact public originals with the same checks.
       if (visited < pending.length || deferred.length) {
+        // The final batch can bypass the early-stop sort. Resolve sources
+        // for the newest visible shares, independent of collection order.
+        rows.sort(order);
         const sources = new Set(rows.slice(0, limit).map(row => shares.get(row.postId)?.sourceId)
           .filter(id => id && !originals.has(id)));
         if (sources.size) await batches(pending.slice(visited).concat(deferred), ({ owner, candidates }) => {

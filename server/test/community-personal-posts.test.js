@@ -415,3 +415,30 @@ test('make-private confirms identity at commit and respects lifetime capacity wi
   assert.equal((await f.read('bob'))[0].postId, postId);
   assert.deepEqual(f.store.values.get(key), row);
 });
+
+
+test('a crowded Events page resolves the newest share after sorting and rechecks its off-topic source', async () => {
+  const f = await fixture();
+  const source = await f.send(open);
+  for (let i = 0; i < 32; i++) {
+    await f.service.publish('carol', f.carol,
+      { ...privateDraft, createRequestId: 'own_event_' + i, topic: 'event' });
+  }
+  const share = await byBob(f, { ...note, topic: 'event', sharedPostId: source.postId });
+  const read = async options => (await f.service.read('carol', f.carol,
+    { filter: 'Events', limit: 32 }, undefined, options)).data;
+  let contributors;
+  const page = await read({ captureContributors: value => { contributors = value; } });
+  assert.equal(page.hasMore, true);
+  assert.equal(page.posts.length, 32);
+  assert.equal(page.posts[0].postId, share.postId);
+  assert.equal(page.posts[0].sharedFrom?.postId, source.postId);
+  assert.equal(JSON.stringify(page).includes(source.text), false);
+  assert.deepEqual(await read({ contributors, hasMore: true }), page);
+  await f.remove(source);
+  for (const options of [undefined, { contributors, hasMore: true }]) {
+    const { posts } = await read(options);
+    assert.equal(posts[0].postId, share.postId);
+    assert.equal(posts[0].sharedFrom, null);
+  }
+});
