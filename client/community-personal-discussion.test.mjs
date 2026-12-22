@@ -258,7 +258,7 @@ test('more reactions switch one choice, show grouped counts and preserve an unse
   view.close();
 });
 
-test('mentions require a deliberate top-level reply to another player and reset after posting', async () => {
+test('mentions require explicit consent on each reply and reset when changing target', async () => {
   const { view, root, state, type, send } = fixture();
   await view.ready;
   const toggle = root.get('input');
@@ -275,7 +275,7 @@ test('mentions require a deliberate top-level reply to another player and reset 
   assert.equal(Object.hasOwn(state.writes[1], 'mentionAuthor'), false);
   root.get('input').checked = true; root.get('input').fire('change');
   root.button('Reply').fire();
-  assert.equal(root.get('input'), undefined);
+  assert.equal(root.get('input').checked, false);
   type('Nested');
   send(); await settle();
   assert.equal(state.writes[2].parentId, parent.replyId);
@@ -292,6 +292,8 @@ test('own posts cannot mention themselves and selected current reply receives fo
   assert.equal(focus['aria-current'], 'true');
   assert.match(focus.text(), /Bring decks.*Selected reply/);
   assert.equal(focus.tabIndex, -1);
+  root.button('Reply').fire();
+  assert.equal(root.get('input'), undefined);
   type('Own response'); send(); await settle();
   assert.equal(Object.hasOwn(state.writes[0], 'mentionAuthor'), false);
   assert.equal(root.get('mark'), undefined);
@@ -304,5 +306,43 @@ test('a stale mention target never selects a different reply', async () => {
   assert.match(root.text(), /selected reply is no longer available/);
   assert.equal(root.get('mark'), undefined);
   assert.equal(root.ownerDocument.focus, undefined);
+  view.close();
+});
+
+test('a nested reply can explicitly mention only the original post author', async () => {
+  const { view, root, state, type, send } = fixture();
+  await view.ready;
+  root.button('Reply').fire();
+  assert.match(root.text(), /Reply to Player deadbeef.*Mention the post author · Player abc12345.*Only the original post author.*enabled mentions/);
+  type('Nested');
+  const toggle = root.get('input');
+  assert.equal(toggle.checked, false);
+  toggle.checked = true; toggle.fire('change');
+  send(); await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: parent.replyId, text: 'Nested',
+    mentionAuthor: true, requestId: 'request_test' }]);
+  assert.equal(root.get('input').checked, false);
+  view.close();
+});
+
+test('cleared or restored nested drafts never carry forward mention consent', async () => {
+  const { view, root, state, type, send } = fixture();
+  await view.ready;
+  root.button('Reply').fire();
+  type('Old');
+  const toggle = root.get('input'), stale = root.get('form');
+  toggle.checked = true; toggle.fire('change');
+  type(' ');
+  assert.equal(toggle.checked, false);
+  type('Restored');
+  toggle.checked = true; toggle.fire('change');
+  state.watches.at(-1).retire();
+  root.button('Refresh discussion').fire(); await settle();
+  toggle.fire('change');
+  stale.fire('submit');
+  assert.equal(root.get('textarea').value, 'Restored');
+  assert.equal(root.get('input').checked, false);
+  send(); await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: parent.replyId, text: 'Restored', requestId: 'request_test' }]);
   view.close();
 });

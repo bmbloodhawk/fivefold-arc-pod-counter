@@ -3,7 +3,7 @@ const audiences = { public: 'Public', friends: 'Friends', 'only-me': 'Only me' }
 export function mountPersonalDiscussion({ root, handle, source, focusReplyId, openReport, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument;
   const target = { postId: source.postId, authorRef: source.authorRef };
-  let closed = false, writing = false, confirmingBlock = false, report, watch, pending, draft = '', parentId, mentionAuthor = false;
+  let closed = false, writing = false, confirmingBlock = false, report, watch, pending, draft = '', parentId;
   const current = () => !closed && isCurrent() && handle.isCurrent();
   function node(tag, text, className) {
     const el = doc.createElement(tag);
@@ -40,7 +40,7 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
     confirmingBlock = false;
     body.replaceChildren();
   }
-  function resetDraft() { draft = ''; parentId = undefined; mentionAuthor = false; }
+  function resetDraft() { draft = ''; parentId = undefined; }
   function close() {
     if (closed) return;
     closed = true;
@@ -236,14 +236,19 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
       const form = node('form', '', 'social-compose');
       const label = node('label', parent ? 'Reply to ' + parent.author : 'Reply to the post');
       const count = node('small');
-      const canMention = !parent && !post.mine && ['public', 'friends'].includes(post.audience);
-      if (!canMention || !draft.trim()) mentionAuthor = false;
+      // Consent belongs to the current form, never to a restored draft or another reply target.
+      const canMention = !post.mine && ['public', 'friends'].includes(post.audience);
+      let mentionAuthor = false, toggle;
       const submit = node('button', 'Post reply', 'primary-action');
       submit.type = 'submit';
       field.value = draft;
       function update() {
         if (!current() || !root.contains(form)) return;
         draft = field.value;
+        if (mentionAuthor && !draft.trim()) {
+          mentionAuthor = false;
+          toggle.checked = false;
+        }
         count.textContent = draft.length + ' / 500';
         submit.disabled = !draft.trim() || draft.length > 500;
       }
@@ -251,20 +256,22 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
       form.addEventListener('submit', event => {
         event.preventDefault();
         if (!current() || !root.contains(form) || submit.disabled) return;
-        write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId }
-          : canMention && mentionAuthor ? { mentionAuthor: true } : {}) });
+        write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId } : {}),
+          ...(mentionAuthor && toggle.checked ? { mentionAuthor: true } : {}) });
       });
       label.append(field);
       const discard = button('Discard reply', () => { resetDraft(); compose(); field.focus(); }, 'text-action');
       form.append(label, node('small', 'Visible to the same audience as the post · ' + audiences[post.audience]), count);
       if (canMention) {
-        const option = node('label', '', 'nearby-check'), toggle = node('input');
+        const option = node('label', '', 'nearby-check');
+        toggle = node('input');
         toggle.type = 'checkbox'; toggle.checked = mentionAuthor; toggle.autocomplete = 'off';
         toggle.addEventListener('change', () => {
           if (current() && root.contains(form)) mentionAuthor = toggle.checked;
         });
-        option.append(toggle, node('span', 'Mention the post author'));
-        form.append(option, node('small', 'The author may see a private link to this reply if you’re friends and they’ve enabled mentions.'));
+        option.append(toggle, node('span', 'Mention the post author' + (parent ? ' · ' + post.author : '')));
+        form.append(option, node('small', (parent ? 'Only the original post author' : 'The post author')
+          + ' may see a private link to this reply if you’re friends and they’ve enabled mentions.'));
       }
       form.append(actions(submit, discard));
       editor.replaceChildren(form);

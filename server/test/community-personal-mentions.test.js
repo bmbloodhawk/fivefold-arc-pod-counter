@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { digest } from '../src/competition-values.js';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { createCommunitySocial, socialAccountData } from '../src/community-social-http.js';
@@ -58,7 +59,7 @@ test('off by default, an explicit top-level mention is scoped to consent at the 
   const { replies } = await f.view(post);
   assert.ok(replies.every(row => !('mention' in row) && !('mentionAuthor' in row)));
   await assert.rejects(f.reply(post, 4, { mentionAuthor: false }), { status: 400 });
-  await assert.rejects(f.reply(post, 4, { parentId: replies[0].replyId }), { status: 400 });
+  await assert.rejects(f.reply(post, 4, { parentId: 'invalid' }), { status: 400 });
   await f.reply(post, 4);
   const [entry] = (await f.read(f.watch)).mentions;
   const last = (await f.view(post)).replies.at(-1);
@@ -197,4 +198,120 @@ test('mention rechecks stay within the visible 50 links and ignore unrelated ind
   assert.deepEqual(await check(), { enabled: false, revision: 2, mentions: [] });
   await f.set(true, 2);
   assert.deepEqual((await check()).mentions, []);
+});
+
+async function nestedFixture({ audience = 'public', parent = 'other', enabled = true } = {}) {
+  const f = await fixture();
+  await f.friendship(true);
+  if (audience === 'friends' && parent === 'other') await f.friendship(true, f.ids.other);
+  if (enabled) await f.set(true, 0);
+  const post = await f.create(1, audience);
+  const parentSource = { postId: post.postId, authorRef: parent === 'owner'
+    ? post.authorRef : f.friends.friendId(f.ids[parent], f.ids.owner) };
+  await f.discussion.discuss(parent, f.ids[parent], { ...parentSource, action: 'reply', requestId: 'parent_reply', text: 'Parent' });
+  const [{ replyId: parentId }] = (await f.view(post)).replies;
+  const child = (n = 1) => f.reply(post, n, { parentId });
+  const removeParent = () => f.discussion.discuss(parent, f.ids[parent], {
+    ...parentSource, action: 'remove', replyId: parentId, requestId: 'parent_remove',
+  });
+  return { ...f, post, parentId, child, removeParent };
+}
+
+test('nested consent points only to the root owner, including owner or sender parents, without changing thread or export data', async () => {
+  for (const parent of ['owner', 'actor', 'other']) {
+    const f = await nestedFixture({ parent });
+    await f.discussion['set-mentions']('other', f.ids.other, { enabled: true, revision: 0 });
+    assert.deepEqual(await f.child(), { saved: true });
+    assert.deepEqual(await f.child(), { saved: true });
+    const thread = await f.view(f.post);
+    assert.equal(thread.replies.length, 2);
+    const { replyId, author, createdAt, parentId } = thread.replies[1];
+    assert.equal(parentId, f.parentId);
+    const owner = await f.read();
+    assert.deepEqual(owner.mentions, [{ postId: f.post.postId, authorRef: f.post.authorRef, replyId, author, createdAt }]);
+    assert.deepEqual((await f.discussion.mentions('other', f.ids.other, {})).data.mentions, []);
+    assert.doesNotMatch(JSON.stringify([thread, await f.discussion.export(f.ids.actor)]), /mention|parentProof|acct_/);
+    await assert.rejects(f.reply(f.post, 4, { parentId: replyId }), conflict);
+    await assert.rejects(f.reply(f.post, 5, { parentId, mentionTarget: f.ids.other }), { status: 400 });
+  }
+});
+
+test('nested replies survive missed consent without retroactive delivery', async () => {
+  const f = await nestedFixture({ enabled: false });
+  await f.child();
+  await f.set(true, 0);
+  await f.child();
+  await f.friendship(false);
+  await f.child(2);
+  await f.friendship(true);
+  assert.deepEqual((await f.read()).mentions, []);
+  assert.equal((await f.view(f.post)).replies.length, 3);
+  await f.child(3);
+  assert.equal((await f.read()).mentions.length, 1);
+  await f.set(false, 1);
+  await f.set(true, 2);
+  assert.deepEqual((await f.read()).mentions, []);
+  assert.equal((await f.view(f.post)).replies.length, 4);
+});
+
+test('nested mentions retire under both live guards and scoped reads when parent visibility or branch consent ends', async () => {
+  for (const event of ['remove', 'moderate', 'erase', 'owner block', 'sender block', 'lost parent friendship', 'lost sender friendship']) {
+    const f = await nestedFixture({ audience: event === 'lost parent friendship' ? 'friends' : 'public' });
+    await f.child();
+    const { actor, owner, other } = f.ids;
+    let contributors;
+    const first = await f.read(f.watch, { captureContributors: ids => { contributors = ids; } });
+    assert.deepEqual(contributors, [actor]);
+    const scoped = () => f.read(undefined, { contributors });
+    assert.deepEqual(await scoped(), first);
+    if (event === 'remove') await f.removeParent();
+    if (event === 'moderate') await moderatePersonalReply(f.store, {
+      authorId: other, postId: f.post.postId, sourceBinding: { replyId: f.parentId },
+    }, 'report_nested', 'hide');
+    if (event === 'erase') await f.discussion.erase(other);
+    if (event === 'lost parent friendship') await f.friendship(false, other);
+    if (event === 'lost sender friendship') await f.friendship(false);
+    if (event.endsWith('block')) {
+      const target = event === 'sender block' ? actor : owner;
+      await f.discovery.blocks.block(other, target, 'Player');
+      assert.deepEqual((await scoped()).mentions, []);
+      const [{ id }] = await f.discovery.blocks.list(other);
+      await f.discovery.blocks.unblock(other, id);
+    }
+    assert.equal(f.retired(), true, event);
+    assert.deepEqual((await scoped()).mentions, [], event);
+    assert.deepEqual((await f.read()).mentions, [], event);
+  }
+});
+
+test('nested rechecks read only the contributing actor and exact parent, reuse guards, and fail closed during removal', async () => {
+  const f = await nestedFixture();
+  const { actor, other } = f.ids;
+  const check = () => f.read(undefined, { contributors: [actor] });
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  await f.child();
+  reads.length = 0;
+  assert.equal((await check()).mentions.length, 1);
+  const single = reads.length;
+  await f.child(2);
+  await f.child(3);
+  reads.length = 0;
+  assert.equal((await check()).mentions.length, 3);
+  assert.equal(reads.length, single);
+  assert.equal(reads.filter(path => path.includes('/personal-discussion-v1/')).length, 2);
+  assert.equal(single, 28);
+  f.discovery.manifest.accounts.delete(other);
+  assert.deepEqual((await check()).mentions, []);
+  f.discovery.manifest.accounts.add(other);
+  const location = 'account-history/personal-discussion-v1/' + digest(['personal-discussion-v1', other]) + '.json';
+  f.store.read = async key => {
+    const row = await read(key);
+    if (key === location) {
+      f.store.read = read;
+      await f.removeParent();
+    }
+    return row;
+  };
+  await assert.rejects(check(), conflict);
 });

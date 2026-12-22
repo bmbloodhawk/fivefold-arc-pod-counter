@@ -330,8 +330,8 @@ test('attribution is limited to feed rows and never carries nested content or pr
   await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
 });
 
-test('mentions accept only guarded links, explicit top-level requests and exact preference changes', async t => {
-  const { handle, replies, watch } = fixture(t);
+test('mentions accept only guarded links, explicit root-author requests and exact preference changes', async t => {
+  const { handle, replies, watch, calls } = fixture(t);
   const link = { postId, authorRef: ref, replyId: ref, author: 'Player deadbeef', createdAt: 1 };
   replies.mentions = { enabled: true, revision: 1, mentions: [link] };
   assert.deepEqual(await handle.mentions({}, watch), replies.mentions);
@@ -345,7 +345,11 @@ test('mentions accept only guarded links, explicit top-level requests and exact 
   assert.throws(() => handle.setMentions({ enabled: true, revision: 0, accountId: 'acct_other' }));
   const body = { action: 'reply', postId, authorRef: ref, text: 'Great!', requestId: 'reply_one', mentionAuthor: true };
   assert.deepEqual(await handle.discuss(body), { saved: true });
-  for (const patch of [{ parentId: ref }, { mentionAuthor: false }, { mentionAuthor: ref }]) {
+  const nested = { ...body, parentId: 'b'.repeat(64), requestId: 'reply_two' };
+  assert.deepEqual(await handle.discuss(nested), { saved: true });
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), nested);
+  for (const patch of [{ parentId: 'invalid' }, { mentionAuthor: false }, { mentionAuthor: ref },
+    { parentId: ref, mentionAuthor: false }, { parentId: ref, recipient: ref }]) {
     assert.throws(() => handle.discuss({ ...body, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
 });

@@ -973,7 +973,7 @@ test('mounted personal mentions contain only newest-first root-owner pointers an
     ({ ...source, replyId, author, createdAt }));
   assert.doesNotMatch(JSON.stringify(thread), /mentionAuthor|mentionRevision|mentionSettings/);
   await thread.cancel();
-  for (const patch of [{ mentionAuthor: false }, { parentId: expected[0].replyId }, { accountId: 'acct_alice' }]) {
+  for (const patch of [{ mentionAuthor: false }, { parentId: 'invalid' }, { accountId: 'acct_alice' }]) {
     assert.equal((await app.request('bob', social + 'discuss', { ...reply, requestId: 'bad_mention', ...patch })).status, 400);
   }
   for (const actor of ['bob', 'carol']) {
@@ -981,8 +981,12 @@ test('mounted personal mentions contain only newest-first root-owner pointers an
     assert.deepEqual(other.data, { enabled: true, revision: 1, mentions: [] });
     await other.cancel();
   }
+  await app.mutate('bob', 'discuss', { ...reply, text: 'Nested mention', requestId: 'nested_mention', parentId: expected[0].replyId });
+  const nested = await app.snapshot('alice', 'thread', source);
+  const { replyId, author, createdAt } = nested.replies.find(row => row.parentId === expected[0].replyId);
+  await nested.cancel();
   const received = await read();
-  assert.deepEqual(received.data, { enabled: true, revision: 1, mentions: expected });
+  assert.deepEqual(received.data, { enabled: true, revision: 1, mentions: [{ ...source, replyId, author, createdAt }, ...expected] });
   await app.mutate('bob', 'discuss', { ...sender, action: 'remove', replyId: expected[0].replyId, requestId: 'remove_mention' });
   await received.retired();
   const remaining = await read();

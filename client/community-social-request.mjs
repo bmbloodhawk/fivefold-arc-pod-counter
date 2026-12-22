@@ -87,7 +87,7 @@ function discussionChange(body) {
   if (body.action === 'reply') {
     const child = Object.hasOwn(body, 'parentId');
     const mention = Object.hasOwn(body, 'mentionAuthor');
-    return (!mention || !child && body.mentionAuthor === true)
+    return (!mention || body.mentionAuthor === true)
       && exact(body, [...keys, 'text', ...(child ? ['parentId'] : []), ...(mention ? ['mentionAuthor'] : [])]) && text(body.text)
       && body.text === body.text.trim() && (!child || reference(body.parentId));
   }

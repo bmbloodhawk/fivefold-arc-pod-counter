@@ -108,7 +108,7 @@ export function mountPersonalMentions({ root, handle, onBack, onUnavailable, isC
   }
   function render({ enabled, revision, mentions }) {
     body.append(node('h3', 'Mentions on my posts'),
-      node('p', 'Only you see these links. Friends can mention you when they reply directly to your personal posts. Replies keep the post’s audience.'));
+      node('p', 'Only you see these links. Friends can mention you in a reply to your personal post or to a comment on it. Replies keep the post’s audience.'));
     if (!enabled) {
       body.append(node('p', 'Mentions are off. Enable them to see new mentions here.'),
         button('Enable mentions', () => save({ enabled: true, revision }), true));
