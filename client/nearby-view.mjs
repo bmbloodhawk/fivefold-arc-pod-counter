@@ -233,7 +233,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
     const fitViews = [];
     const excluded = node('p', '', 'nearby-help');
     excluded.setAttribute('aria-live', 'polite');
-    function preference(label, target, key, choices) {
+    function preference(label, target, key, choices, initial = choices[0][0]) {
       const field = node('label', label, 'select-field'), select = node('select');
       select.setAttribute('aria-label', label);
       for (const [value, text] of choices) {
@@ -241,10 +241,15 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
         option.value = value;
         select.append(option);
       }
-      select.value = target[key] ?? choices[0][0];
+      select.value = target[key] ?? initial;
       select.addEventListener('change', () => {
         if (!current(view) || locked()) return;
-        target[key] = select.value;
+        if (key === 'earliest') {
+          const turn = Number(select.value);
+          if (!Number.isInteger(turn) || turn < 1 || turn > 20) return;
+          if (turn === 4) delete target.earliest;
+          else target.earliest = turn;
+        } else target[key] = select.value;
         rankCards();
       });
       field.append(select);
@@ -289,7 +294,10 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
         ]);
         disclosure.append(node('p', 'Choose your own level to include players within one level. Players who haven’t shared a level stay visible. This choice stays private.', 'nearby-help'));
       }
-      preference('Before turn four', deckRules, 'early', [['warn', 'Warn me'], ['avoid', 'Avoid']]);
+      preference('Earliest acceptable threat', deckRules, 'earliest',
+        Array.from({ length: 20 }, (_, i) => [String(i + 1), 'Turn ' + (i + 1)]), '4');
+      preference('Earlier threats', deckRules, 'early', [['warn', 'Warn me'], ['avoid', 'Avoid']]);
+      disclosure.append(node('p', 'This includes rare early wins. Unknown timing stays visible for discussion.', 'nearby-help'));
       preference('Infinite combos', deckRules, 'combos', [['allow', 'Allow'], ['avoid-easy', 'Avoid combo-focused decks'], ['avoid-all', 'Avoid all infinites']]);
       for (const [key, label] of [['chaos', 'Chaos'], ['control', 'Control'], ['stax', 'Stax'], ['resource-denial', 'Resource denial']]) {
         preference(label, deckRules.disruption, key, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']]);

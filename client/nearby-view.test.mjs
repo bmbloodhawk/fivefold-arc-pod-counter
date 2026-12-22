@@ -906,7 +906,15 @@ test('private deck preferences hide known conflicts without losing matches or di
     el.dispatchEvent({ type: 'change' });
   };
   assert.deepEqual(visible(), ['nl_1', 'nl_2', 'nl_3', 'nl_4', 'nl_5']);
-  select('Before turn four', 'avoid');
+  const threshold = root.querySelectorAll('select').find(node => node.getAttribute('aria-label') === 'Earliest acceptable threat');
+  assert.equal(threshold.value, '4');
+  select('Earlier threats', 'avoid');
+  assert.ok(!visible().includes('nl_1'));
+  select('Earliest acceptable threat', '3');
+  assert.ok(visible().includes('nl_1'));
+  select('Earliest acceptable threat', '9');
+  assert.deepEqual(visible(), ['nl_4']);
+  select('Earliest acceptable threat', '4');
   select('Stax', 'avoid');
   select('Infinite combos', 'avoid-easy');
   assert.deepEqual(visible(), ['nl_4', 'nl_5']);
