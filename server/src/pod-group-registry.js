@@ -1283,34 +1283,41 @@ export class PodGroupRegistry {
   }
   // Nearby checks the listing and current owner outside this boundary. Keep
   // invalidation guards active through those final authorization checks.
-  async publicPodTexts(podId, owner, publicAudience, track, watchAccess, { references = false, postRef } = {}) {
+  async publicPodTexts(podId, owner, publicAudience, track, watchAccess, { references = false, postRef, postId, onResolved } = {}) {
     const key = pod(podId), audience = capturePublicAudience(publicAudience);
     if (!ownerId(owner) || track !== undefined && typeof track !== 'function') throw invalid();
     if (postRef !== undefined && (typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef))) throw invalid();
+    if (postId !== undefined && (postRef === undefined || typeof postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(postId))) throw invalid();
+    if (onResolved !== undefined && (postRef === undefined || typeof onResolved !== 'function')) throw invalid();
     const guards = [this.watchPublicPodListing(key, owner)];
     let transferred = false;
     try {
       watchAccess?.(this.store, [key, author(owner)]);
       await this.#available(key);
       await this.#available(author(owner));
-      const { candidates } = await this.#point.publicPostCandidates(key, audience);
-      // Keep the internal post ID and owner out of responses. An exact
-      // report may still resolve within this page after a newer post arrives.
+      // A stored report locator only selects a candidate. Resolve the
+      // canonical source and match its full public reference on every read.
       const ref = entry => hash(['nearby-public-post-v1', key, owner, audience.publicFromVersion, audience.listingLifetime,
         entry.id, entry.revision, entry.createdAt, entry.content.text]);
-      const chosen = candidates.filter(row => row.scope.ownerId === owner && (postRef === undefined || ref(row.entry) === postRef))
-        .slice(0, postRef === undefined ? 3 : 1);
-      if (chosen.length) {
-        const ids = chosen.map(row => row.entry.id);
+      let ids;
+      if (postId !== undefined) ids = [postId];
+      else {
+        const { candidates } = await this.#point.publicPostCandidates(key, audience);
+        ids = candidates.filter(row => row.scope.ownerId === owner && (postRef === undefined || ref(row.entry) === postRef))
+          .slice(0, postRef === undefined ? 3 : 1).map(row => row.entry.id);
+      }
+      if (ids.length) {
         guards.push(watchPendingRead(this.store, ids));
         watchAccess?.(this.store, ids);
       }
       const texts = [];
-      for (const { entry } of chosen) {
-        const current = await this.resolvePublished(key, entry.id);
-        if (current?.entry.revision === 1 && current.scope.ownerId === owner && current.entry.content.text === entry.content.text) {
-          texts.push({ text: entry.content.text, createdAt: entry.createdAt, ...(references ? { postRef: ref(entry) } : {}) });
-        }
+      for (const id of ids) {
+        const current = await this.resolvePublished(key, id, undefined, false, audience);
+        if (current?.entry.revision !== 1 || current.scope.ownerId !== owner) continue;
+        const { entry } = current;
+        if (postRef !== undefined && ref(entry) !== postRef) continue;
+        texts.push({ text: entry.content.text, createdAt: entry.createdAt, ...(references ? { postRef: ref(entry) } : {}) });
+        onResolved?.(entry.id);
       }
       if (track) {
         track(() => guards.splice(0).map(finish => finish()).some(Boolean));
@@ -1719,12 +1726,12 @@ export class PodGroupRegistry {
     if (await this.#point.confirmPlanParticipant(value, proof.placement, proof.result, proof.binding) !== true) throw corrupt();
     return { ...proof.result };
   }
-  async resolvePublished(id, recordId, parentId, includeAttendanceHost = false) {
+  async resolvePublished(id, recordId, parentId, includeAttendanceHost = false, publicAudience) {
     const value = captureGroupId({ podId: id, id: recordId, ...(parentId === undefined ? {} : { parentId }) }), key = pod(value.podId);
     await this.#available(key);
     let result, observedScope, failure, failed = false;
     try {
-      result = await this.#point.resolvePublished(key, value.id, value.parentId, includeAttendanceHost);
+      result = await this.#point.resolvePublished(key, value.id, value.parentId, includeAttendanceHost, publicAudience);
       if (result) {
         if (result.scope.podId !== key || result.entry.id !== value.id || result.entry.kind !== value.kind) throw corrupt();
         observedScope = result.scope;

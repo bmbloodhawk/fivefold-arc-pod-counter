@@ -404,3 +404,45 @@ test('report references remain exact beyond the three preview rows inside one bo
   assert.deepEqual(await read(original.postRef), [original]);
   assert.deepEqual(await read('0'.repeat(64)), []);
 });
+
+test('a verified report locator survives page churn and still requires current source and audience', async t => {
+  let now = 1000;
+  const store = new PublicTextStore();
+  const registry = new (await import('../src/pod-group-registry.js')).PodGroupRegistry({ store, now: () => now++ });
+  const audience = { publicFromVersion: 2, listingLifetime: 1 };
+  const publish = async i => {
+    const item = scope('report_direct_' + i, { kind: 'post' });
+    const entry = await registry.stage(item, { text: 'identical' }, undefined, undefined, 3, audience);
+    await registry.publish(item, 1);
+    return { item, id: entry.id };
+  };
+  const original = await publish(0);
+  const read = (options, window = audience, owner = 'acct_A', track) =>
+    registry.publicPodTexts('pod_group', owner, window, track, undefined, { references: true, ...options });
+  const [row] = await read({});
+  let postId;
+  const { postRef } = row;
+  assert.deepEqual(await read({ postRef, onResolved: id => { postId = id; } }), [row]);
+  assert.equal(postId, original.id);
+  assert.equal(Object.hasOwn(row, 'postId'), false);
+  for (let i = 1; i <= 8; i++) await publish(i);
+  const newer = await publish(9);
+  assert.deepEqual(await read({ postRef }), []);
+  store.page = () => assert.fail('direct lookup should not page');
+  let finish;
+  store.calls.length = 0;
+  assert.deepEqual(await read({ postRef, postId }, audience, 'acct_A', guard => { finish = guard; }), [row]);
+  t.diagnostic('Direct review reads: ' + store.calls.length);
+  assert.ok(store.calls.length <= 14);
+  assert.equal(store.calls.filter(([, path]) => path.includes('/bodies/')).length, 1);
+  await assert.rejects(read({ postId }));
+  await assert.rejects(read({ postRef, postId: 'not-a-post' }));
+  assert.deepEqual(await read({ postRef, postId: newer.id, onResolved: () => assert.fail() }), []);
+  assert.deepEqual(await read({ postRef, postId }, { ...audience, publicFromVersion: 3 }), []);
+  assert.deepEqual(await read({ postRef, postId }, { ...audience, listingLifetime: 2 }), []);
+  assert.deepEqual(await read({ postRef, postId }, audience, 'acct_B'), []);
+  const found = await registry.resolvePublished('pod_group', postId);
+  await registry.removePublished(original.item, found.placement);
+  assert.equal(finish(), true);
+  assert.deepEqual(await read({ postRef, postId }), []);
+});

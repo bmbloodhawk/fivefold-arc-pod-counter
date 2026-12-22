@@ -37,16 +37,24 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
       const requestStartedAt = projectResponse && call.operation !== 'capability' ? performance.now() : undefined;
       sent = true;
       const response = await fetchImpl(route + '/' + call.operation, {
-        method: call.body ? 'POST' : 'GET', signal: state.controller.signal, cache: 'no-store', credentials: 'omit',
-        mode: 'same-origin', redirect: 'error', headers: { authorization: 'Bearer ' + token,
+        method: call.body ? 'POST' : 'GET', signal: call.watch ? AbortSignal.any([state.controller.signal, call.watch.signal]) : state.controller.signal, cache: 'no-store', credentials: 'omit',
+        mode: 'same-origin', redirect: 'error', headers: { ...(call.watch ? { accept: 'text/event-stream' } : {}), authorization: 'Bearer ' + token,
           'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}) },
         ...(call.body ? { body: call.body } : {}),
       });
       check(state);
-      const raw = await response.text();
-      check(state);
-      if (raw.length > 8192) throw fail('UNAVAILABLE');
-      const value = JSON.parse(raw);
+      let value;
+      if (call.watch && response.ok) {
+        if (response.headers.get('content-type') !== 'text/event-stream') throw fail('UNAVAILABLE');
+        value = await call.watch.read(response);
+        check(state);
+        if (call.watch.signal.aborted) throw fail('UNAVAILABLE');
+      } else {
+        const raw = await response.text();
+        check(state);
+        if (raw.length > 8192) throw fail('UNAVAILABLE');
+        value = JSON.parse(raw);
+      }
       if (!response.ok) {
         const errorCode = exactPublicObject(value, ['error']) && exactPublicObject(value.error, ['code', 'message']) ? value.error.code : null;
         definitive = known.has(errorCode) && response.status >= 400 && response.status < 500;
@@ -91,8 +99,8 @@ export function createPublicCardRequest({ getAccountAccess, isAccountAccessCurre
     const state = { lease, pinned: Object.fromEntries(leaseFields.map(key => [key, lease[key]])), controller: new AbortController(), attempt: null, busy: false };
     active = state;
     state.opened = dispatch(state, { operation: 'capability' });
-    const call = async (operation, body, validate, mutation = false) => {
-      const fixed = Object.freeze({ operation, ...(body ? { body: JSON.stringify(structuredClone(body)) } : {}), mutation, validate });
+    const call = async (operation, body, validate, mutation = false, watch) => {
+      const fixed = Object.freeze({ operation, ...(body ? { body: JSON.stringify(structuredClone(body)) } : {}), mutation, validate, watch });
       if (!await state.opened) throw fail('UNAVAILABLE');
       check(state);
       return dispatch(state, fixed);

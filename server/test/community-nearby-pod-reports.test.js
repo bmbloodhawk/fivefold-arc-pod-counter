@@ -73,7 +73,7 @@ async function fixture(t, hooks, namespace) {
       const text = await response.text();
       return { status: response.status, headers: response.headers, data: text ? JSON.parse(text) : null, text };
     }
-    return { call, close, verifications: () => verifies };
+    return { call, close, origin: 'http://127.0.0.1:' + app.server.address().port, verifications: () => verifies };
   }
   async function succeed() {
     const invite = await competitions.invite(accounts.author, 'pod', source.id);
@@ -397,9 +397,12 @@ test('post reports are source-specific, require fresh reviewer access and explic
   assert.notEqual(result(await submit(app, target, 'report_listing_1')).report.reportId, reportId);
   const stored = f.db.read(reportPath(reportId));
   assert.equal(stored.sourceBinding.postRef, first.postRef);
+  assert.match(stored.sourceBinding.postId, /^post_[a-f0-9]{64}$/);
+  assert.equal(JSON.stringify(await ownExport(app, 'reporter', f.accounts.reporter)).includes(stored.sourceBinding.postId), false);
   assert.ok(!JSON.stringify(stored).includes(first.text));
   result(await app.call(reports + '/context', 'reporter', { reportId }), 403);
   const report = result(await detail(app, reportId)).report;
+  assert.equal(Object.hasOwn(report, 'postId'), false);
   assert.equal(report.postRef, first.postRef); assert.equal(report.canHide, true);
   assert.deepEqual(result(await context(app, reportId)), { card: { displayName: profile.displayName, introduction: profile.introduction },
     publicationRevision: target.publicationRevision, post: first });
@@ -425,4 +428,29 @@ test('post reports cannot read, replay or hide a retired source after public vis
   result(await decide(app, reportId, 'hide-listing'), 404);
   assert.equal((await browse(app)).length, 1);
   assert.equal(result(await decide(app, reportId, 'decline')).report.state, 'declined');
+});
+
+test('Reviewer post snapshot closes on a Pod visibility change without revealing the reason', async t => {
+  const { f, app, posts, file } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  const open = subject => fetch(app.origin + reports + '/context', {
+    method: 'POST', signal: AbortSignal.timeout(12000),
+    headers: { authorization: 'Bearer ' + subject, 'x-account-target': f.accounts[subject],
+      'content-type': 'application/json', accept: 'text/event-stream' },
+    body: JSON.stringify({ reportId }),
+  });
+  const denied = await open('author');
+  assert.equal(denied.status, 403);
+  assert.equal((await denied.text()).includes(posts[0].text), false);
+  const response = await open('reviewer');
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'text/event-stream');
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const receipt = JSON.parse((await reader.read()).value.slice(6));
+  assert.equal(receipt.targetAccountId, f.accounts.reviewer);
+  assert.deepEqual(receipt.data.post, posts[0]);
+  await f.competitions.podMemberAction(f.accounts.author, f.source.id, { action: 'visibility', visibility: 'hidden' });
+  assert.equal((await reader.read()).value, 'data: {"type":"closed"}\n\n');
+  assert.equal((await reader.read()).done, true);
 });

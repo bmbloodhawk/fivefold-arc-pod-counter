@@ -1,4 +1,4 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=15';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=16';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE',
@@ -47,9 +47,25 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
     focus(body.querySelector('button') ?? status);
     return false;
   }
+  let contextController;
+  function stopContext() {
+    const controller = contextController;
+    contextController = undefined;
+    controller?.abort();
+  }
+  function watchContext() {
+    const controller = contextController = new AbortController();
+    return { signal: controller.signal, retire() {
+      if (controller !== contextController) return;
+      stopContext();
+      publication = undefined;
+      confirming = false;
+      if (attached()) render();
+    } };
+  }
   function close() {
     if (closed) return;
-    closed = true; reader?.close(); handle.close();
+    closed = true; stopContext(); reader?.close(); handle.close();
     panel.remove();
   }
   function submissionForm() {
@@ -78,6 +94,7 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
     return form;
   }
   function decision(action) {
+    if (action === 'hide-listing' && (!publication || !confirming || !report?.canHide)) return;
     void write('decide', Object.freeze({ reportId: reference.reportId, action,
       ...(action === 'finish-hide' ? {} : { requestId: win.crypto.randomUUID() }) }));
   }
@@ -156,7 +173,7 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
   }
   async function load() {
     if (!current() || !available || loading || writing || pending) return;
-    report = publication = undefined;
+    stopContext(); report = publication = undefined;
     confirming = false; loading = true; status.textContent = 'Opening report…'; render();
     try {
       const data = await handle.detail(reference.reportId);
@@ -167,8 +184,9 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       render();
       if (report.state !== 'open' || report.canFinishHide || report.hidePending) return;
       if (nearby || comePlay) {
-        const context = await handle.context(nearby ? report.reportId : report.comePlayId);
-        if (current() && context.publicationRevision === report.publicationRevision) {
+        const watch = nearbyPod && report.postRef ? watchContext() : undefined;
+        const context = await handle.context(nearby ? report.reportId : report.comePlayId, watch);
+        if (!watch?.signal.aborted && current() && context.publicationRevision === report.publicationRevision) {
           if (nearbyPod && report.postRef) {
             if (context.post?.postRef === report.postRef) publication = { displayName: context.card.displayName, text: context.post.text };
           } else if (!context.post) publication = context.card;
@@ -184,6 +202,7 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
       if (retired(error)) { close(); onUnavailable?.(); return; }
       if (!report) status.textContent = unavailable;
     } finally {
+      if (!publication) stopContext();
       reader?.close(); reader = undefined; loading = false;
       if (current()) {
         if (report?.state === 'open' && !report.canFinishHide && !report.hidePending) status.textContent = '';
@@ -193,6 +212,7 @@ export function mountIntroductionReport({ root, handle, source, postText, refere
   }
   async function write(operation, input, retry = false) {
     if (!current() || writing || loading || pending && !retry) return;
+    stopContext(); publication = undefined;
     writing = true; confirming = false;
     status.textContent = operation === 'submit' ? 'Submitting report…' : 'Saving decision…';
     render();

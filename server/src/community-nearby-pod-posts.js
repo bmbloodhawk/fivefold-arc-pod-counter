@@ -25,22 +25,26 @@ function watch(discovery, viewer, id, point, track, watchAccess, listingWrite = 
 
 // The caller authorizes the reporter or reviewer. Re-resolve the exact post
 // against current owner, listing and audience before returning any text.
-export async function resolveNearbyPodPost(discovery, podId, point, postRef, track, watchAccess, { listingWrite = false } = {}) {
+export async function resolveNearbyPodPost(discovery, podId, point, postRef, track, watchAccess,
+  { listingWrite = false, viewer, postId, onResolved } = {}) {
   if (typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef) || !point?.ownerBinding || !point.browseAreaId
     || !discovery.manifest.pods.has(podId) || !discovery.manifest.areas.has(point.browseAreaId)) return null;
   const owner = point.ownerBinding.accountId;
-  if (!discovery.manifest.accounts.has(owner)) return null;
+  if (!discovery.manifest.accounts.has(owner)
+    || viewer !== undefined && (!discovery.manifest.accounts.has(viewer) || viewer === owner)) return null;
   const guards = [];
   const bind = track ?? (finish => guards.push(finish));
   let changed = false, result;
   try {
-    watch(discovery, owner, podId, point, bind, watchAccess, listingWrite);
+    watch(discovery, viewer ?? owner, podId, point, bind, watchAccess, listingWrite);
+    if (viewer && listingWrite) bind(discovery.blocks.watchBetween(viewer, owner));
     const current = await discovery.ownerWitness(owner, podId);
     if (!version(current.publicFromVersion) || !isDeepStrictEqual(current.binding, point.ownerBinding)) return null;
     const [row] = await discovery.registry.publicPodTexts(podId, owner, audience(point, current.publicFromVersion),
-      bind, watchAccess, { references: true, postRef });
+      bind, watchAccess, { references: true, postRef, postId, onResolved });
     if (row?.postRef !== postRef || !isDeepStrictEqual(await discovery.listings.read(podId), point)) return null;
     await discovery.registry.confirmPublicPodListing({ kind: podListingKind, podId, ownerId: owner, ownerBinding: current.binding });
+    if (viewer && (await discovery.blocks.blocks(viewer, owner) || await discovery.blocks.blocks(owner, viewer))) return null;
     const final = await discovery.ownerWitness(owner, podId);
     if (final.publicFromVersion !== current.publicFromVersion || !isDeepStrictEqual(final.binding, point.ownerBinding)
       || await discovery.history.isAccountAvailable(owner) !== true) return null;

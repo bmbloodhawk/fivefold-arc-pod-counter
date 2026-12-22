@@ -1,4 +1,5 @@
-import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=6';
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validateComePlayCard } from './public-come-play-request.mjs?v=12';
 
 export const introductionReportReasons = Object.freeze({ spam: 'Spam', harassment: 'Harassment', other: 'Something else' });
@@ -76,8 +77,8 @@ function createReportRequest(options, kind) {
       return report;
     }
     return { ...handle,
-      ...(nearby ? { context(id) {
-        if (!reportId(id)) throw fail('INPUT');
+      ...(nearby ? { context(id, watch) {
+        if (!reportId(id) || watch && (!nearbyPod || typeof watch.retire !== 'function' || !watch.signal)) throw fail('INPUT');
         return call('context', { reportId: id }, data => {
           const post = nearbyPod && Object.hasOwn(data ?? {}, 'post');
           if (!exact(data, ['card', 'publicationRevision', ...(post ? ['post'] : [])]) || !revision(data.publicationRevision)
@@ -86,7 +87,7 @@ function createReportRequest(options, kind) {
             || !exact(data.card, ['displayName', 'introduction'])
             || typeof data.card.displayName !== 'string' || !data.card.displayName || data.card.displayName.length > 64
             || typeof data.card.introduction !== 'string' || data.card.introduction.length > 160) throw fail('UNAVAILABLE');
-        });
+        }, false, watch && { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
       } } : comePlay ? { context(id) {
         if (!comePlayId(id)) throw fail('INPUT');
         return call('context', { comePlayId: id }, data => {

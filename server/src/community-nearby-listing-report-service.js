@@ -124,10 +124,12 @@ class NearbyListingReportService {
     await this.#participants(id, point);
     await this.#source(point);
   }
-  async #participants(id, point, retained = true) {
+  async #participants(id, point, retained = true, checkingPost = false) {
     if (!(await Promise.all([this.history.isAccountAvailable(point.reporterId), this.history.isAccountAvailable(point.authorId),
       this.reports.retained(id, point)])).every(value => value === true)) throw this.#missing();
-    await this.#assertPodRetained(point);
+    // A canonical post check in this same phase verifies the registry and
+    // current Pod directly. Keep full retention checks for metadata alone.
+    if (!checkingPost) await this.#assertPodRetained(point);
     if (retained && !isDeepStrictEqual(await this.#point(id), point)) throw this.#conflict();
   }
 
@@ -151,19 +153,24 @@ class NearbyListingReportService {
 
   // Keep the exact canonical post under observation until the last visibility
   // and reviewer checks. The listing CAS guards its own revision during Hide.
-  async #withPost(viewer, point, source, confirm, listingWrite = false) {
+  async #withPost(viewer, point, source, { grant, reportId, listingWrite = false, watchAccess } = {}) {
     const postRef = point.sourceBinding?.postRef;
-    if (!postRef) { await confirm(); return; }
+    if (!postRef) {
+      await this.#visible(viewer, point, source);
+      if (grant !== undefined) await this.#grant(viewer, grant);
+      return;
+    }
     if (!this.podSource.resolvePost || !this.#applies(point, source)) throw this.#missing();
     const guards = [];
     let post, changed = false;
     try {
       guards.push(watchPendingRead(this.history.store, [viewer, point.reporterId]));
-      if (viewer !== point.authorId) guards.push(this.discovery.blocks.watchBetween(viewer, point.authorId));
+      watchAccess?.(this.history.store, [viewer, point.reporterId]);
       post = await this.podSource.resolvePost(this.discovery, point.sourceBinding.podId, source, postRef,
-        finish => guards.push(finish), undefined, { listingWrite });
+        finish => guards.push(finish), watchAccess, { listingWrite, viewer, postId: point.sourceBinding.postId });
       if (post?.postRef !== postRef) throw this.#missing();
-      await confirm();
+      if (reportId) await this.#participants(reportId, point, true, true);
+      if (grant !== undefined) await this.#grant(viewer, grant);
     } finally {
       for (const finish of guards) if (finish()) changed = true;
     }
@@ -193,16 +200,17 @@ class NearbyListingReportService {
         }
         if (!this.reports.matchesSubmission(point, input)) throw this.#conflict();
         return { data: { report: { reportId: id } }, release: async () => {
-          await this.#participants(id, point);
+          await this.#participants(id, point, true, !!input.postRef);
           if (input.postRef) {
             const source = await this.#source(point);
-            await this.#withPost(reporter, point, source, () => this.#visible(reporter, point, source));
+            await this.#withPost(reporter, point, source);
           }
         } };
       }
       let captured;
       try {
-        captured = await this.discovery.resolveForRequest(reporter, input.target);
+        captured = input.postRef ? await this.discovery.resolveForPostReport(reporter, input.target, input.postRef)
+          : await this.discovery.resolveForRequest(reporter, input.target);
       } catch (error) {
         if (error?.code !== 'NEARBY_REQUEST_CONFLICT') throw error;
         await this.reports.retireSubmission(id, reporter, undefined, input);
@@ -210,21 +218,22 @@ class NearbyListingReportService {
       }
       if (![...this.subjects.values()].includes(captured.accountId)) throw this.#missing();
       const binding = this.podSource ? { podId: captured.id, ownerBinding: captured.point.ownerBinding,
-        ...(input.postRef ? { postRef: input.postRef } : {}) } : undefined;
+        ...(input.postRef ? { postRef: input.postRef, postId: captured.postId } : {}) } : undefined;
       point = this.reports.submission(id, input, reporter, captured.accountId, this.now(), binding);
       const confirmSource = async retained => {
-        try { await this.#withPost(reporter, point, captured.point, () => this.#confirmPublicSource(reporter, captured)); }
-        catch (error) {
+        try {
+          if (input.postRef) await this.#withPost(reporter, point, captured.point);
+          else await this.#confirmPublicSource(reporter, captured);
+        } catch (error) {
           if (error?.code === 'NEARBY_REQUEST_CONFLICT' || error?.code === this.#missing().code) throw retained ? this.#conflict() : this.type.fail('SOURCE_CHANGED', 409);
           throw error;
         }
       };
       const confirm = async retained => {
-        await this.#participants(id, point, retained);
+        await this.#participants(id, point, retained, !!input.postRef);
         await confirmSource(retained);
       };
       try {
-        if (input.postRef) await confirmSource(false);
         point = await this.reports.create(id, point, () => confirm(false), this.podSource ? () => confirmSource(false) : undefined);
       } catch (error) {
         if (error?.code === this.type.fail('SOURCE_CHANGED').code) throw this.#conflict();
@@ -251,7 +260,12 @@ class NearbyListingReportService {
         let canFinishHide = canSettle;
         if ((unapplied && !source.moderationReceipt) || (canHide && report.postRef)) {
           try {
-            await this.#withPost(account, point, source, () => this.#visible(account, point, source));
+            if (report.postRef) {
+              await this.#withPost(account, point, source, { reportId, grant });
+              if (unapplied) report.canFinishHide = true;
+              return;
+            }
+            await this.#visible(account, point, source);
             if (unapplied) canFinishHide = true;
           } catch (cause) {
             if (cause?.code !== this.#missing().code) throw cause;
@@ -265,7 +279,7 @@ class NearbyListingReportService {
     });
   }
 
-  context(subject, target, value) {
+  context(subject, target, value, { watchAccess } = {}) {
     const { reportId } = captureReview(value, false, this.type);
     return this.#run(subject, target, async account => {
       const grant = await this.#grant(account), point = await this.#point(reportId);
@@ -274,13 +288,13 @@ class NearbyListingReportService {
       const card = { displayName: source.displayName, introduction: source.introduction };
       const data = { card, publicationRevision: point.publicationRevision };
       return { data, release: async () => {
-        await this.#participants(reportId, point);
-        await this.#grant(account, grant);
-        const post = await this.#withPost(account, point, source, async () => {
+        const post = !!point.sourceBinding?.postRef;
+        await this.#participants(reportId, point, true, post);
+        if (post) data.post = await this.#withPost(account, point, source, { grant, watchAccess });
+        else {
+          await this.#grant(account, grant);
           await this.#visible(account, point, source);
-          if (point.sourceBinding?.postRef) await this.#grant(account, grant);
-        });
-        if (post) data.post = post;
+        }
       } };
     });
   }
@@ -308,10 +322,7 @@ class NearbyListingReportService {
           if (!exactPublication || source.moderationReceipt || point.state === 'hiding' && point.decisionKey !== key) throw this.#conflict();
           const confirmVisible = async (listingWrite = false) => {
             await confirm();
-            await this.#withPost(account, point, source, async () => {
-              await this.#visible(account, point, source);
-              await this.#grant(account, grant);
-            }, listingWrite);
+            await this.#withPost(account, point, source, { grant, listingWrite });
           };
           await confirmVisible();
           if (point.state === 'open') point = await this.reports.transition(reportId, point, 'hiding', key, confirmVisible);

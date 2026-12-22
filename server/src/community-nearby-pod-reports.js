@@ -23,11 +23,15 @@ const Repository = createBoundedPublicReportRepository({
     tag: sourceTag,
     capture(binding, author) {
       const post = Object.hasOwn(binding ?? {}, 'postRef');
-      if (!exactPodListingShape(binding, post ? [...bindingFields, 'postRef'] : bindingFields)
-        || post && !validPostRef(binding.postRef) || !podListingId(binding.podId)) throw nearbyPodReportFailure('STORAGE');
+      const direct = post && Object.hasOwn(binding, 'postId');
+      if (!exactPodListingShape(binding, [...bindingFields, ...(post ? ['postRef'] : []), ...(direct ? ['postId'] : [])])
+        || post && !validPostRef(binding.postRef)
+        || direct && (typeof binding.postId !== 'string' || !/^post_[a-f0-9]{64}$/.test(binding.postId))
+        || !podListingId(binding.podId)) throw nearbyPodReportFailure('STORAGE');
       const ownerBinding = capturePodPublisherBinding(binding.ownerBinding);
       if (author !== ownerBinding.accountId) throw nearbyPodReportFailure('STORAGE');
-      return { podId: binding.podId, ownerBinding, ...(post ? { postRef: binding.postRef } : {}) };
+      return { podId: binding.podId, ownerBinding, ...(post ? { postRef: binding.postRef } : {}),
+        ...(direct ? { postId: binding.postId } : {}) };
     },
   },
 });

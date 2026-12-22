@@ -6,7 +6,7 @@ const statuses = {
   INTRODUCTION_REPORT_TARGET_CHANGED: 409, INTRODUCTION_REPORT_LIMIT: 409, ACCOUNT_TARGET_CHANGED: 409, ACCOUNT_TARGET_REQUIRED: 409,
   ACCOUNT_UNAVAILABLE: 503, INTRODUCTION_REPORT_STORAGE: 503, INTRODUCTION_REPORT_SAVE_UNKNOWN: 503,
 };
-async function reportRoute({ req, url, service, verifySubject, readBody, admit }, { base, prefix, message, recoveryHeader, pendingRepresentation, context = false }) {
+async function reportRoute({ req, url, service, verifySubject, readBody, admit, watchAccess }, { base, prefix, message, recoveryHeader, pendingRepresentation, context = false }) {
   const error = (status, code) => reply(status, { error: { code, message } });
   if (!service) return error(404, prefix + '_DISABLED');
   const operation = url.pathname.slice(base.length + 1), capability = req.method === 'GET' && operation === 'capability';
@@ -23,7 +23,10 @@ async function reportRoute({ req, url, service, verifySubject, readBody, admit }
     if (!admit({ subject, operation: ['submit', 'decide'].includes(operation) ? operation : 'open' })) return error(429, prefix + '_RATE_LIMIT');
     if (guest && capability && !await service.guests.verify(subject, req.headers['x-account-target'])) return error(403, prefix + '_FORBIDDEN');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
-    const result = await service[operation](subject, req.headers['x-account-target'], await readBody(1024));
+    const body = await readBody(1024);
+    const result = operation === 'context' && prefix === 'NEARBY_POD_REPORT' && watchAccess
+      ? await service.context(subject, req.headers['x-account-target'], body, { watchAccess })
+      : await service[operation](subject, req.headers['x-account-target'], body);
     if (pendingRepresentation && operation === 'detail' && result.data.report?.hidePending === true
       && req.headers[pendingRepresentation] !== '2') return error(409, prefix + '_CONFLICT');
     const response = reply(200, { targetAccountId: result.accountId, data: result.data });

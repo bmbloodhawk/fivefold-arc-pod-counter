@@ -1126,8 +1126,9 @@ export class PodGroupStore {
     return placement(raw, original.id).state !== 'erased';
   }
   // Known-ID resolution is trusted internal composition, not a user DTO.
-  async resolvePublished(podId, id, parentId, includeAttendanceHost = false) {
-    return this.#resolvePublished(podId, id, parentId, { includeAttendanceHost });
+  async resolvePublished(podId, id, parentId, includeAttendanceHost = false, publicAudience) {
+    const audience = publicAudience === undefined ? undefined : capturePublicAudience(publicAudience);
+    return this.#resolvePublished(podId, id, parentId, { includeAttendanceHost, audience });
   }
   async #resolvePublished(podId, id, parentId, { includeAttendanceHost = false, includeMention = false, discussionKey, audience } = {}) {
     const value = captureGroupId({ podId, id, ...(id?.startsWith?.('comment_') ? { parentId } : {}) }), path = `${root(value.podId)}/locators/${value.id}.json`;

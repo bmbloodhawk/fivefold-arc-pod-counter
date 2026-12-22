@@ -48,7 +48,7 @@ const context = { publicationRevision: 1, card: { displayName: 'Public Pod', int
 
 function reportFixture(create = createNearbyPodReportRequest) {
   const account = { status: 'authorized', uid: 'fixture', targetAccountId: 'acct_viewer', sessionKey: {}, hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
-  const calls = [], replies = { detail: { report }, context, submit: { report: { reportId } }, decide: { report: { reportId, state: 'hidden' } } };
+  const streams = [], calls = [], replies = { detail: { report }, context, submit: { report: { reportId } }, decide: { report: { reportId, state: 'hidden' } } };
   const handle = create({
     getAccountAccess: () => account, isAccountAccessCurrent: value => value === account, getAccountToken: async () => 'fixture',
     async fetchImpl(path, init) {
@@ -56,10 +56,20 @@ function reportFixture(create = createNearbyPodReportRequest) {
       if (operation === 'capability') return Response.json({ enabled: true, syntheticOnly: false });
       calls.push({ operation, body: JSON.parse(init.body) });
       if (!replies[operation]) return Response.json({ error: { code: 'NEARBY_POD_REPORT_UNAVAILABLE', message: 'Private error' } }, { status: 404 });
-      return Response.json({ targetAccountId: account.targetAccountId, data: replies[operation] });
+      const value = { targetAccountId: account.targetAccountId, data: replies[operation] };
+      if (init.headers.accept === 'text/event-stream' && !replies.ignoreStream) {
+        assert.equal(operation, 'context');
+        const stream = new ReadableStream({ start(controller) {
+          streams.push({ controller, signal: init.signal });
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(value) + '\n\n'));
+          if (replies.immediateClose) controller.close();
+        } });
+        return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      return Response.json(value);
     },
   }).open();
-  return { handle, calls, replies };
+  return { handle, calls, replies, streams };
 }
 
 test('only Nearby Pod reports accept an exact opaque post reference and whole-listing decision', async () => {
@@ -92,7 +102,7 @@ function reportRoot() {
     createElement(tag) {
       const events = {};
       return { tag, ownerDocument: doc, children: [], textContent: '', get childElementCount() { return this.children.length; },
-        focus() {}, setAttribute() {}, append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; },
+        focus() {}, remove() {}, setAttribute() {}, append(...nodes) { this.children.push(...nodes); }, replaceChildren() { this.children = []; },
         addEventListener(name, fn) { events[name] = fn; }, fire(name) { events[name]({ preventDefault() {} }); },
         tree() { return [this, ...this.children.flatMap(child => child.tree())]; },
         querySelector(name) { return this.tree().find(el => el.tag === name); },
@@ -125,7 +135,7 @@ test('post report form explains reviewer access and sends a reference without co
 });
 
 test('post review requires the exact available post and explicit confirmation to hide the whole listing', async () => {
-  const root = reportRoot(), { handle, calls } = reportFixture();
+  const root = reportRoot(), { handle, calls, streams } = reportFixture();
   const mounted = mountIntroductionReport({ root, handle, nearbyPod: true, reference: { reportId } });
   await mounted.ready;
   assert.match(root.text(), /This exact post/);
@@ -134,6 +144,8 @@ test('post review requires the exact available post and explicit confirmation to
   assert.match(root.text(), /all its public posts/);
   assert.equal(calls.length, 2);
   root.button('Confirm hide entire listing').fire('click');
+  assert.equal(streams[0].signal.aborted, true);
+  assert.doesNotMatch(root.text(), /This exact post/);
   await settled();
   assert.deepEqual(calls.at(-1), { operation: 'decide', body: { reportId, action: 'hide-listing', requestId: 'fixture_request' } });
   assert.doesNotMatch(root.text(), /This exact post/);
@@ -153,4 +165,54 @@ test('post review clears stale text and cannot substitute a listing or a differe
     assert.doesNotMatch(root.text(), /This exact post|Listing introduction|Private error|Hide entire listing/);
   }
   handle.close();
+});
+
+test('reviewer retirement clears a quoted post and a pending listing confirmation without accepting a stale click', async () => {
+  const root = reportRoot(), { handle, streams, calls } = reportFixture();
+  const view = mountIntroductionReport({ root, handle, nearbyPod: true, reference: { reportId } });
+  await view.ready;
+  root.button('Hide entire listing').fire('click');
+  const stale = root.button('Confirm hide entire listing');
+  streams[0].controller.close();
+  await settled();
+  assert.doesNotMatch(root.text(), /This exact post|Confirm hide|Hide entire/);
+  assert.match(root.text(), /reported post is unavailable/);
+  stale.fire('click');
+  await settled();
+  assert.equal(calls.some(call => call.operation === 'decide'), false);
+  root.button('Refresh report').fire('click');
+  await settled();
+  assert.match(root.text(), /This exact post/);
+  root.button('Refresh report').fire('click');
+  await settled();
+  assert.equal(streams[1].signal.aborted, true);
+  streams[1].controller.close();
+  await settled();
+  assert.match(root.text(), /This exact post/);
+  view.close();
+  assert.equal(streams[2].signal.aborted, true);
+});
+
+for (const mode of ['ignoreStream', 'immediateClose']) test('reviewers suppress a post on ' + mode, async () => {
+  const root = reportRoot(), { handle, replies } = reportFixture();
+  replies[mode] = true;
+  const view = mountIntroductionReport({ root, handle, nearbyPod: true, reference: { reportId } });
+  await view.ready;
+  await settled();
+  assert.match(root.text(), /reported post is unavailable/);
+  assert.doesNotMatch(root.text(), /This exact post|Hide entire/);
+  view.close();
+});
+
+test('ordinary Nearby listing reviews keep JSON and their original hide action', async () => {
+  const root = reportRoot(), { handle, replies, streams } = reportFixture();
+  const { postRef, ...listingReport } = report;
+  replies.detail = { report: listingReport };
+  replies.context = { card: context.card, publicationRevision: 1 };
+  const view = mountIntroductionReport({ root, handle, nearbyPod: true, reference: { reportId } });
+  await view.ready;
+  assert.equal(streams.length, 0);
+  assert.match(root.text(), /Listing introduction/);
+  assert.ok(root.button('Hide listing'));
+  view.close();
 });

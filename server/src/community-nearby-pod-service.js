@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { resolveNearbyPodPost } from './community-nearby-pod-posts.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { MeetupInvitationBlocks } from './meetup-invitation-blocks.js';
 import { podVisibility } from './competitions.js';
@@ -142,13 +143,26 @@ class NearbyPodDiscovery {
     if (!point?.browseAreaId || !this.manifest.areas.has(point.browseAreaId)) return null;
     return this.#candidate(viewer, { id, point });
   }
-  async resolveForRequest(viewer, input) {
+  async #selectedListing(input) {
     const target = captureNearbyTarget(input);
     if (target.kind !== 'pod' || !this.manifest.areas.has(target.areaId)) throw requestConflict();
     const rows = (await this.#area(target.areaId)).filter(row => row.point.listingId === target.listingId);
     if (rows.length !== 1 || rows[0].point.revision !== target.publicationRevision) throw requestConflict();
-    const result = await this.#candidate(viewer, rows[0]);
+    return rows[0];
+  }
+  async resolveForRequest(viewer, input) {
+    const result = await this.#candidate(viewer, await this.#selectedListing(input));
     if (!result) throw requestConflict(); return result;
+  }
+  async resolveForPostReport(viewer, input, postRef) {
+    const { id, point } = await this.#selectedListing(input);
+    // The exact post resolver checks current listing, owner, account, bilateral
+    // blocks and registry. No separate candidate read is needed in this phase.
+    let postId;
+    const post = await resolveNearbyPodPost(this, id, point, postRef, undefined, undefined,
+      { viewer, onResolved: current => { postId = current; } });
+    if (!post || !postId) throw requestConflict();
+    return { id, point, accountId: point.ownerBinding.accountId, postId };
   }
   async confirmForRequest(viewer, witness) {
     const result = await this.#candidate(viewer, witness);

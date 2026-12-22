@@ -2812,9 +2812,15 @@ export function createRealtimeServer(options = {}) {
         return sendPublicResponse(report);
       }
       if (url.pathname.startsWith('/api/community/nearby/pod-reports') || req.url.startsWith('/api/community/nearby/pod-reports')) {
-        const report = await nearbyPodReportRoute({ req, url, service: nearbyPodReports, verifySubject: verifyPodSubject,
-          readBody: limit => readJson(req, limit), admit: admitNearbyPodReports });
-        return sendPublicResponse(report);
+        const handleReport = watchAccess => nearbyPodReportRoute({ req, url, service: nearbyPodReports, watchAccess,
+          verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitNearbyPodReports });
+        if (nearbyPodPosts && req.method === 'POST' && req.url === '/api/community/nearby/pod-reports/context'
+          && req.headers.accept === 'text/event-stream') {
+          const result = await podLive.openFeed(req, res, handleReport);
+          if (result !== true) sendPublicResponse(result);
+          return;
+        }
+        return sendPublicResponse(await handleReport());
       }
       if (url.pathname.startsWith('/api/community/nearby/requests') || req.url.startsWith('/api/community/nearby/requests')) {
         const nearby = await nearbyRequestRoute({ req, url, service: nearbyRequests, verifySubject: verifyPodSubject,
