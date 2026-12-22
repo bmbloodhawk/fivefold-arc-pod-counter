@@ -394,6 +394,81 @@ test('latest social feed rejects saved extras, impossible continuation, private 
   await assert.rejects(handle.readLatest(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
 });
 
+test('paged reads pin an exclusive boundary and filter, use fixed-size private streams and retire', async t => {
+  const { handle, replies, watch, calls, streams } = fixture(t);
+  const peer = { ...row, author: 'Player aaaaaaaa', mine: false, friend: true, following: true, audience: 'public' };
+  const posts = Array.from({ length: 32 }, (_, i) => ({ ...peer, createdAt: 100 - Math.floor(i / 2),
+    postId: 'personal_post_' + i.toString(16).padStart(64, '0') }));
+  replies.read = { posts, hasMore: true };
+  let retired = false;
+  assert.deepEqual(await handle.readPage({}, { ...watch, retire() { retired = true; } }), replies.read);
+  assert.equal(calls[0].url, '/api/community/social/read');
+  assert.deepEqual(JSON.parse(calls[0].options.body), { limit: 32 });
+  streams[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retired, true);
+  const before = { createdAt: posts[0].createdAt, postId: posts[0].postId };
+  for (const filter of ['Friends', 'Following']) {
+    replies.read = { posts: posts.slice(1), hasMore: false };
+    const input = { filter, authorRef: ref, before: { ...before } };
+    const result = handle.readPage(input, watch);
+    input.authorRef = 'b'.repeat(64);
+    input.before.createdAt = 0;
+    assert.deepEqual(await result, replies.read);
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), { filter, authorRef: ref, before, limit: 32 });
+  }
+  for (const topic of ['game', 'invitation', 'result', 'event']) {
+    replies.read = { posts: [{ ...row, topic }], hasMore: false };
+    assert.deepEqual(await handle.readPage({ filter: topic === 'event' ? 'Events' : 'Games' }, watch), replies.read);
+  }
+  replies.read = { posts: [], hasMore: false };
+  assert.deepEqual(await handle.readPage({ before }, watch), replies.read);
+});
+
+test('paged reads reject caller limits, invalid filters, cursors and unavailable watches before dispatch', t => {
+  const { handle, watch, calls } = fixture(t);
+  const before = { createdAt: 100, postId };
+  const error = { code: 'COMMUNITY_SOCIAL_INPUT' };
+  for (const invalid of [null, {}, { signal: watch.signal }, { ...watch, signal: {} }, { ...watch, signal: AbortSignal.abort() }]) {
+    assert.throws(() => handle.readPage({}, invalid), error);
+  }
+  for (const input of [null, [], undefined, { limit: 32 }, { authorRef: ref }, { filter: 'Friends', authorRef: ref.toUpperCase() },
+    { filter: 'Following', authorRef: undefined }, { filter: 'Events', authorRef: ref }, { filter: 'Games', authorRef: ref },
+    ...['All', 'Mine', 'Saved', 'toString', undefined].map(filter => ({ filter })),
+    ...[null, undefined, {}, { postId }, { ...before, extra: true }, { ...before, postId: ref },
+      ...[-1, 1.5, 8_640_000_000_000_001].map(createdAt => ({ ...before, createdAt }))].map(before => ({ before }))]) {
+    assert.throws(() => handle.readPage(input, watch), error);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('paged reads reject leaks, replayed boundaries, misordered ties, extra rows and invalid continuation', async t => {
+  const { handle, watch, replies } = fixture(t);
+  const next = { ...row, postId: 'personal_post_' + 'b'.repeat(64) };
+  const peer = { ...row, mine: false, friend: true, following: true, audience: 'public', author: 'Zed' };
+  const before = { createdAt: row.createdAt, postId };
+  const reject = async (body, data) => {
+    replies.read = data;
+    await assert.rejects(handle.readPage(body, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  };
+  for (const item of [row, { ...row, createdAt: 65 }, { ...next, createdAt: 101 }, { ...next, postId: 'personal_post_' + '0'.repeat(64) }]) {
+    await reject({ before }, { posts: [item], hasMore: false });
+  }
+  for (const filter of ['Games', 'Events', 'Friends', 'Following']) {
+    await reject({ filter }, { posts: [row], hasMore: false });
+  }
+  for (const filter of ['Friends', 'Following']) {
+    await reject({ filter, authorRef: 'c'.repeat(64) }, { posts: [peer], hasMore: false });
+  }
+  const many = Array.from({ length: 33 }, (_, i) => ({ ...row, saved: true, postId: 'personal_post_' + i.toString(16).padStart(64, '0') }));
+  for (const posts of [many, [row, { ...row, createdAt: 99 }], [next, row], [row, { ...next, createdAt: 101 }],
+    [{ ...row, privateId: ref }], [{ ...row, mine: false }]]) await reject({}, { posts, hasMore: false });
+  for (const page of [{ posts: [] }, { posts: [], hasMore: false, next: before }, { posts: [], hasMore: 0 },
+    { posts: many.slice(2), hasMore: true }]) await reject({}, page);
+  replies.jsonOnly = true;
+  await reject({}, { posts: [], hasMore: false });
+});
+
 test('filtered reads use the exact requested subset and retire with the private stream', async t => {
   const { handle, replies, watch, calls, streams } = fixture(t);
   const peer = { ...row, author: 'Zed', mine: false, friend: true };

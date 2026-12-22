@@ -251,7 +251,7 @@ test('12-post preview keeps its continuation hint, excludes older saves and rech
   const service = createCommunitySocial(discovery, () => ++now);
   const reader = accounts[0].accountId, open = body => route('read', body, service, reader);
   const preview = () => open({ limit: 12 });
-  for (const body of [{ limit: 0 }, { limit: '12' }, { limit: 32 }, { limit: 12, hasMore: true }, { limit: 12, contributors: [] }]) {
+  for (const body of [{ limit: 0 }, { limit: '12' }, { limit: 31 }, { limit: 12, hasMore: true }, { limit: 12, contributors: [] }]) {
     assert.equal((await open(body).open()).status, 400);
   }
   assert.deepEqual((await preview().open()).data.data, { posts: [], hasMore: false });
@@ -285,12 +285,25 @@ test('12-post preview keeps its continuation hint, excludes older saves and rech
   const full = (await open({}).open()).data.data;
   assert.equal(full.posts.length, 33);
   assert.equal(full.posts.at(-1).saved, true);
+  const first = open({ limit: 32 }), initial = (await first.open()).data.data;
+  assert.deepEqual(initial, { posts: full.posts.slice(0, 32), hasMore: true });
+  const { postId, createdAt } = initial.posts.at(-1);
+  const second = open({ limit: 32, before: { postId, createdAt } });
+  const next = (await second.open()).data.data;
+  assert.deepEqual(next.posts.map(row => row.postId), [posts[1].postId, posts[0].postId]);
+  assert.equal(next.posts[1].saved, true);
+  assert.equal(next.hasMore, false);
+  reads.length = 0;
+  assert.equal(await second.state.checks[0](), true);
+  assert.equal(reads.filter(key => key.includes('/personal-posts-v1/')).length, 3);
   const limited = preview(), page = (await limited.open()).data.data;
   assert.deepEqual(page, { posts: full.posts.slice(0, 12), hasMore: true });
   assert.equal(page.posts[0].saved, true);
   const [check] = limited.state.checks;
   assert.equal(await check(), true);
   await service.posts.remove('author1', accounts[1].accountId, { postId: posts[0].postId });
+  assert.equal(await second.state.checks[0](), false);
+  assert.equal(await first.state.checks[0](), true);
   assert.equal(await check(), true);
   await service.posts.remove('author34', accounts[34].accountId, { postId: posts[33].postId });
   assert.equal(await check(), false);

@@ -122,14 +122,21 @@ export function moderatePersonalPost(store, { authorId, postId }, reportId, mode
 
 function feedQuery(input) {
   if (exact(input, [])) return {};
-  if (exact(input, ['limit']) && input.limit === previewLimit) return { preview: true };
-  const targeted = exact(input, ['filter', 'authorRef']);
-  if (!targeted && !exact(input, ['filter'])) throw invalid();
-  const { filter, authorRef } = input;
-  if (!['Friends', 'Following', 'Mine', 'Games', 'Events', 'Saved'].includes(filter)
-    || targeted && (!['Friends', 'Following'].includes(filter)
+  if (exact(input, ['limit']) && input.limit === previewLimit) return { limit: previewLimit };
+  const paged = input?.limit === maxLive;
+  const filtered = Object.hasOwn(input ?? {}, 'filter');
+  const targeted = Object.hasOwn(input ?? {}, 'authorRef');
+  const cursor = Object.hasOwn(input ?? {}, 'before');
+  if (!exact(input, [...(paged ? ['limit'] : []), ...(filtered ? ['filter'] : []),
+    ...(targeted ? ['authorRef'] : []), ...(cursor && paged ? ['before'] : [])])) throw invalid();
+  const { filter, authorRef, before } = input;
+  if (filtered && !['Friends', 'Following', 'Games', 'Events', ...(!paged ? ['Mine', 'Saved'] : [])].includes(filter)
+    || targeted && (!filtered || !['Friends', 'Following'].includes(filter)
       || typeof authorRef !== 'string' || !/^[a-f0-9]{64}$/.test(authorRef))) throw invalid();
-  return targeted ? { filter, authorRef } : { filter };
+  if (cursor && (!exact(before, ['createdAt', 'postId']) || !validId(before.postId)
+    || !Number.isSafeInteger(before.createdAt) || before.createdAt < 0 || before.createdAt > 8_640_000_000_000_000)) throw invalid();
+  return { ...(paged ? { limit: maxLive } : {}), ...(filtered ? { filter } : {}), ...(targeted ? { authorRef } : {}),
+    ...(cursor ? { before: { createdAt: before.createdAt, postId: before.postId } } : {}) };
 }
 
 function matchesFilter(row, filter, owner, saved) {
@@ -273,7 +280,7 @@ export class CommunityPersonalPosts {
     return (await this.#page(viewer, track, watchAccess, includeSaved, {}, options)).posts;
   }
 
-  async #page(viewer, track, watchAccess, includeSaved, { preview, filter, authorRef: requested },
+  async #page(viewer, track, watchAccess, includeSaved, { limit, before, filter, authorRef: requested },
     { captureContributors, contributors, hasMore } = {}) {
     const { manifest, blocks, history } = this.discovery;
     if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
@@ -310,7 +317,10 @@ export class CommunityPersonalPosts {
     const rows = [], originals = new Map(), shares = new Map();
     const authors = captureContributors && new Map();
     const add = (owner, post, row) => {
-      if ((!scope || scope.displayed.has(row.postId)) && (!focus || focus === owner) && matchesFilter(row, filter, owner, saved)) rows.push(row);
+      // The boundary is a position, never a permission or a source lookup.
+      // Keep off-page public originals available for authorized attribution.
+      if ((!scope || scope.displayed.has(row.postId)) && (!focus || focus === owner)
+        && (!before || order(row, before) > 0) && matchesFilter(row, filter, owner, saved)) rows.push(row);
       authors?.set(row.postId, owner);
       if (post.sharedPostId) shares.set(row.postId, { owner, sourceId: post.sharedPostId });
       else if (post.audience === 'public') originals.set(row.postId, { owner, row });
@@ -353,15 +363,20 @@ export class CommunityPersonalPosts {
     const collectBatch = (owners, denied, sources) => batches(owners.filter(owner => !denied.has(owner)),
       async owner => collect(owner, await candidatesFor(owner, sources)),
       sources && (() => [...sources].every(id => originals.has(id))));
-    if (preview && !scope) {
+    if (limit && !scope && !peer) {
       // Inspect only unblocked timelines. Each newest candidate is an upper
       // bound, even when friendship checks later rule out a private post.
-      const pending = [];
+      const pending = [], deferred = [];
       await batches(initial.filter(owner => !blocked.has(owner)), async owner => {
         const candidates = await candidatesFor(owner);
         if (!candidates.length) return;
-        const newest = candidates.map(([postId, post]) => ({ postId, createdAt: post.createdAt })).sort(order)[0];
-        pending.push({ owner, candidates, newest });
+        const newest = candidates.filter(([, post]) => {
+          if (filter === 'Following') return post.audience === 'public';
+          return filter !== 'Games' && filter !== 'Events' || matchesFilter(post, filter);
+        }).map(([postId, post]) => ({ postId, createdAt: post.createdAt }))
+          .filter(row => !before || order(row, before) > 0).sort(order)[0];
+        if (newest) pending.push({ owner, candidates, newest });
+        else deferred.push({ owner, candidates });
       });
       pending.sort((a, b) => order(a.newest, b.newest));
       let visited = 0;
@@ -369,17 +384,17 @@ export class CommunityPersonalPosts {
         visited++;
         return collect(owner, candidates);
       }, () => {
-        if (rows.length <= previewLimit || visited === pending.length) return false;
-        // Only authorized rows can prove that a thirteenth item exists.
+        if (rows.length <= limit || visited === pending.length) return false;
+        // Only authorized rows can prove that another item exists.
         rows.sort(order);
-        return order(pending[visited].newest, rows[previewLimit]) > 0;
+        return order(pending[visited].newest, rows[limit]) > 0;
       });
-      // An older author may still supply a visible share's attribution.
+      // An off-page author may still supply a visible share's attribution.
       // Resolve only those exact public originals with the same checks.
-      if (visited < pending.length) {
-        const sources = new Set(rows.slice(0, previewLimit).map(row => shares.get(row.postId)?.sourceId)
+      if (visited < pending.length || deferred.length) {
+        const sources = new Set(rows.slice(0, limit).map(row => shares.get(row.postId)?.sourceId)
           .filter(id => id && !originals.has(id)));
-        if (sources.size) await batches(pending.slice(visited), ({ owner, candidates }) => {
+        if (sources.size) await batches(pending.slice(visited).concat(deferred), ({ owner, candidates }) => {
           const matching = candidates.filter(([id, post]) => sources.has(id) && post.audience === 'public');
           if (matching.length) return collect(owner, matching);
         });
@@ -388,10 +403,10 @@ export class CommunityPersonalPosts {
     // Reauthorize the exact rendered page, including every originally saved
     // row. New posts and new saves wait for the viewer's next explicit read.
     rows.sort(order);
-    const page = preview ? rows.slice(0, previewLimit) : filter ? rows.slice(0, maxLive) : rows;
+    const page = limit ? rows.slice(0, limit) : filter ? rows.slice(0, maxLive) : rows;
     if (includeSaved) await this.saves?.decorate(viewer, page, track, watchAccess);
     const posts = saved ? page.filter(post => post.saved === true)
-      : scope || preview || filter ? page : page.filter((post, index) => index < maxLive || post.saved);
+      : scope || limit || filter ? page : page.filter((post, index) => index < maxLive || post.saved);
     // Only an unresolved public attribution on a displayed row can expand
     // the search beyond selected authors. Rechecks never leave their scope.
     if (primary) {
@@ -438,10 +453,10 @@ export class CommunityPersonalPosts {
       owner: authors.get(postId), postId,
       ...(sharedFrom ? { sourceOwner: authors.get(sharedFrom.postId), sourceId: sharedFrom.postId } : {}),
     }))));
-    if (!preview) return { posts };
+    if (!limit) return { posts };
     // A recheck observes only the original page. Its continuation hint belongs
     // to that snapshot, so do not scan undisplayed authors to recalculate it.
     if (scope && typeof hasMore !== 'boolean') throw conflict();
-    return { posts, hasMore: scope ? hasMore : rows.length > previewLimit };
+    return { posts, hasMore: scope ? hasMore : rows.length > limit };
   }
 }

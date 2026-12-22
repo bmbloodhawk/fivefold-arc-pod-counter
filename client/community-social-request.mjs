@@ -47,6 +47,41 @@ const filters = {
   Games: row => ['game', 'invitation', 'result'].includes(row.topic),
   Events: row => row.topic === 'event',
 };
+function pageInput(body) {
+  const keys = ['filter', 'authorRef', 'before'].filter(key => Object.hasOwn(body ?? {}, key));
+  if (!exact(body, keys)) throw failure('INPUT');
+  const input = { limit: 32 };
+  if (keys.includes('filter')) {
+    input.filter = body.filter;
+    if (!['Friends', 'Following', 'Games', 'Events'].includes(input.filter)) throw failure('INPUT');
+  }
+  if (keys.includes('authorRef')) {
+    input.authorRef = body.authorRef;
+    if (!['Friends', 'Following'].includes(input.filter) || !reference(input.authorRef)) throw failure('INPUT');
+  }
+  if (keys.includes('before')) {
+    const cursor = body.before;
+    if (!exact(cursor, ['createdAt', 'postId'])) throw failure('INPUT');
+    const { createdAt, postId: id } = cursor;
+    if (!Number.isSafeInteger(createdAt) || createdAt < 0 || createdAt > 8_640_000_000_000_000 || !postId(id)) throw failure('INPUT');
+    input.before = { createdAt, postId: id };
+  }
+  return input;
+}
+function validatePage(data, { limit, filter, authorRef, before }) {
+  if (!exact(data, ['posts', 'hasMore']) || !Array.isArray(data.posts) || data.posts.length > limit
+    || typeof data.hasMore !== 'boolean' || data.hasMore && data.posts.length !== limit) throw failure('UNAVAILABLE');
+  const seen = new Set(before ? [before.postId] : []);
+  let previous = before;
+  for (const row of data.posts) {
+    if (!post(row, true) || seen.has(row.postId) || filter && !filters[filter](row) || authorRef && row.authorRef !== authorRef
+      || previous && (row.createdAt > previous.createdAt || row.createdAt === previous.createdAt && row.postId <= previous.postId)) {
+      throw failure('UNAVAILABLE');
+    }
+    seen.add(row.postId);
+    previous = row;
+  }
+}
 const personalSource = body => postId(body?.postId) && reference(body.authorRef);
 function contribution(row) {
   return typeof row.mine === 'boolean' && (row.mine ? row.author === 'You' : matches(row.author, /^Player [a-f0-9]{8}$/))
@@ -154,6 +189,13 @@ export function createCommunitySocialRequest(options) {
         row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
           && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
+      readPage(body, watch) {
+        const { signal, retire } = watch ?? {};
+        if (!(signal instanceof AbortSignal) || signal.aborted || typeof retire !== 'function') throw failure('INPUT');
+        const input = pageInput(body);
+        return call('read', input, data => validatePage(data, input), false,
+          { signal, read: response => readPrivateSnapshot(response, { signal, retire }) });
+      },
       readFiltered(body, watch) {
         const scoped = Object.hasOwn(body ?? {}, 'authorRef');
         const filter = body?.filter, authorRef = scoped ? body.authorRef : undefined;

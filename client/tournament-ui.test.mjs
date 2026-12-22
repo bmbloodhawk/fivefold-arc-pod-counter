@@ -1726,3 +1726,79 @@ test('Nearby saved areas stay on device per account and stale pickers cannot cha
   assert.equal(controls.set(id, false), true);
   assert.equal(f.stored.has(key), false);
 });
+
+test('Community older player pages replace each snapshot, preserve cursor order and return to the current feed', async () => {
+  let podReads = 0, active, denied = false, action;
+  const calls = [], posts = Array.from({ length: 67 }, (_, i) => ({
+    postId: 'personal_post_' + String(i).padStart(64, '0'), createdAt: 100 - Math.floor(i / 3),
+    friend: true, authorRef: (i === 31 ? 'b' : 'a').repeat(64), text: 'Row ' + i,
+  }));
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_1' },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { posts: posts.slice(0, 12), hasMore: true }; },
+      async readPage(query, watch) {
+        calls.push(structuredClone(query));
+        active = watch;
+        if (denied) throw new Error('Lost access');
+        const start = query.before ? 1 + posts.findIndex(p => p.postId === query.before.postId) : 0;
+        return { posts: posts.slice(start, start + 32), hasMore: posts.length > start + 32 };
+      } }),
+    renderPersonalPost(options) {
+      action = options;
+      // The viewer harness normally builds only nodes found in shell markup.
+      // The favorite button is created dynamically inside a personal card.
+      options.root.ownerDocument.createElement = () => new options.root.constructor();
+      options.root.append = node => f.content.nodes.set(node.id, node);
+      options.root.textContent = options.entry.text;
+      return options.root;
+    },
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      podReads++;
+      return ok({ targetAccountId: 'acct_1', data: { entries: [] } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  const click = async id => { f.content.querySelector('#' + id).click(); await f.settle(); };
+  const at = i => ({ postId: posts[i].postId, createdAt: posts[i].createdAt });
+  const first = () => f.content.querySelector('#personal0').textContent;
+  await click('feedMorePersonal');
+  assert.deepEqual(calls, [{}]);
+  const stream = active, stale = f.content.querySelector('#feedMorePersonal');
+  await click('friendFavorite31');
+  await click('feedRecommended');
+  assert.equal(first(), 'Row 31');
+  await click('feedMorePersonal');
+  assert.equal(stream.signal.aborted, true);
+  assert.equal(first(), 'Row 32');
+  assert.deepEqual(calls.at(-1), { before: at(31) });
+  stale.click(); await f.settle();
+  assert.equal(calls.length, 2);
+  await click('feedMorePersonal');
+  assert.deepEqual(calls.at(-1), { before: at(63) });
+  assert.equal(first(), 'Row 64');
+  assert.doesNotMatch(f.content.innerHTML, /feedMorePersonal/);
+  assert.equal(podReads, 2);
+  await click('feedNewerPersonal');
+  assert.equal(first(), 'Row 32');
+  const finish = action.onBeforeRemove('save');
+  active.retire(); finish(); await f.settle();
+  assert.deepEqual(calls.at(-1), { before: at(31) });
+  assert.equal(first(), 'Row 32');
+  await click('filterFriends');
+  assert.deepEqual(calls.at(-1), { filter: 'Friends' });
+  denied = true;
+  await click('feedMorePersonal');
+  assert.deepEqual(calls.at(-1), { filter: 'Friends', before: at(31) });
+  assert.match(f.content.innerHTML, /Older posts are unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /personal0/);
+  denied = false;
+  await click('postsRefresh');
+  assert.equal(first(), 'Row 32');
+  await click('feedNewerPersonal');
+  assert.deepEqual(calls.at(-1), { filter: 'Friends' });
+  assert.equal(podReads, 2);
+});

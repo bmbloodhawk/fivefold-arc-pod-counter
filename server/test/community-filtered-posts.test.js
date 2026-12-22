@@ -32,7 +32,7 @@ async function fixture(extra = []) {
   const save = (name, post, action = 'save') => posts.save('viewer', viewer, { action, requestId: action + '_' + post.postId.slice(-12),
     postId: post.postId, authorRef: name === 'viewer' ? post.authorRef : ref(name) });
   const remove = (name, post) => posts.remove(name, ids[name], { postId: post.postId });
-  return { store, ids, discovery, read, publish, follow, unfollow, save, ref, disconnect, remove };
+  return { store, ids, discovery, posts, read, publish, follow, unfollow, save, ref, disconnect, remove };
 }
 
 test('filter before the global cutoff, matching every personal topic and audience without exposing private rows', async () => {
@@ -244,4 +244,103 @@ test('unresolved public links expand only for displayed rows and stop after the 
   count = 0;
   assert.equal((await f.read(query)).posts.length, 32);
   assert.equal(count, 3);
+});
+
+const position = ({ createdAt, postId }) => ({ createdAt, postId });
+
+test('cursor feed traverses tied timestamps after deletion and decorates only in-page saves', async () => {
+  const f = await fixture(), entries = [];
+  f.posts.now = () => 40;
+  for (let i = 0; i < 66; ++i) {
+    const name = ['author', 'friend', 'viewer'][i % 3];
+    const post = await f.publish(name, 'Post ' + i, { createRequestId: 'cursor_feed_' + i, topic: 'event',
+      audience: name === 'author' ? 'public' : name === 'viewer' ? 'only-me' : 'friends' });
+    entries.push({ name, post });
+  }
+  entries.sort((a, b) => a.post.postId < b.post.postId ? -1 : 1);
+  for (const { name, post } of [entries[0], entries[65]]) await f.save(name, post);
+  const query = { limit: 32, filter: 'Events' };
+  const first = await f.read(query);
+  assert.equal(first.hasMore, true);
+  assert.equal(first.posts[0].saved, true);
+  assert.deepEqual(await f.read({ limit: 32 }), first);
+  assert.deepEqual((await f.read({})).posts.slice(0, 32), first.posts);
+  assert.deepEqual(await f.read({ filter: 'Events' }), { posts: first.posts });
+  const before = position(first.posts.at(-1));
+  await f.remove(entries[31].name, entries[31].post);
+  f.posts.now = () => 41;
+  await f.publish('stranger', 'New since opening', { topic: 'event' });
+  const second = await f.read({ ...query, before });
+  assert.equal(second.hasMore, true);
+  const third = await f.read({ ...query, before: position(second.posts.at(-1)) });
+  assert.equal(third.hasMore, false);
+  assert.equal(third.posts.at(-1).saved, true);
+  assert.deepEqual([...first.posts, ...second.posts, ...third.posts].map(position), entries.map(row => position(row.post)));
+  assert.deepEqual(await f.read({ ...query, before: position(third.posts.at(-1)) }), { posts: [], hasMore: false });
+});
+
+test('cursor feed applies topic and relationship rules before deciding whether another page exists', async () => {
+  const f = await fixture();
+  await f.publish('author', 'Denied game', { topic: 'game', audience: 'friends' });
+  const blocked = await f.publish('stranger', 'Blocked result', { topic: 'result' });
+  await f.follow('stranger', blocked);
+  await f.discovery.blocks.block(f.ids.stranger, f.ids.viewer, 'Viewer');
+  const older = await f.publish('friend', 'Private game', { topic: 'game', audience: 'friends' });
+  const latest = await f.publish('friend', 'Announcement', { topic: 'invitation' });
+  await f.follow('friend', latest);
+  for (let i = 0; i < 30; i++) await f.publish('author', 'Result ' + i, { topic: 'result' });
+  const games = await f.read({ filter: 'Games', limit: 32 });
+  assert.equal(games.posts.length, 32);
+  assert.equal(games.hasMore, false);
+  assert.equal(games.posts.at(-1).postId, older.postId);
+  const before = position(latest), authorRef = f.ref('friend');
+  for (const filter of ['Friends', 'Following']) {
+    const query = { filter, before, limit: 32 };
+    const data = await f.read(query);
+    assert.deepEqual(data, { posts: filter === 'Friends' ? games.posts.slice(-1) : [], hasMore: false });
+    assert.deepEqual(await f.read({ ...query, authorRef }), data);
+  }
+  await f.disconnect();
+  await assert.rejects(f.read({ limit: 32, filter: 'Friends', before, authorRef }), conflict);
+  await f.unfollow('friend');
+  await assert.rejects(f.read({ limit: 32, filter: 'Following', before, authorRef }), conflict);
+});
+
+test('cursor feed rechecks only selected shares and their off-topic public originals', async () => {
+  const f = await fixture();
+  const original = await f.publish('author', 'Original', { topic: 'advice' });
+  const shared = await f.publish('friend', 'Related game', { topic: 'game', sharedPostId: original.postId });
+  const newer = await f.publish('stranger', 'Outside page', { topic: 'game' });
+  const input = { limit: 32, before: position(newer), filter: 'Games' };
+  let contributors;
+  const first = await f.read(input, { captureContributors: value => { contributors = value; } });
+  assert.deepEqual(contributors, [{ owner: f.ids.friend, postId: shared.postId,
+    sourceOwner: f.ids.author, sourceId: original.postId }]);
+  assert.equal(first.posts[0].sharedFrom.postId, original.postId);
+  assert.equal(first.hasMore, false);
+  assert.doesNotMatch(JSON.stringify(first), /Original|acct_|sharedPostId/);
+  const check = () => f.read(input, { contributors, hasMore: first.hasMore });
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = path => { reads.push(path); return read(path); };
+  assert.deepEqual(await check(), first);
+  assert.equal(reads.filter(path => path.includes('/personal-posts-v1/')).length, 3);
+  await f.discovery.blocks.block(f.ids.author, f.ids.friend, 'Player');
+  assert.equal((await check()).posts[0].sharedFrom, null);
+  await f.discovery.blocks.block(f.ids.viewer, f.ids.friend, 'Player');
+  assert.deepEqual(await check(), { posts: [], hasMore: false });
+});
+
+test('cursor feed accepts only an exact bounded ordering key on the supported page queries', async () => {
+  const f = await fixture(), before = { postId: 'personal_post_' + 'a'.repeat(64), createdAt: 0 };
+  const snapshot = structuredClone(f.store.values);
+  for (const input of [{ before }, { limit: 12, before }, { limit: 32, filter: 'Saved' },
+    { limit: 32, filter: 'Mine' }, { limit: 32, filter: 'All' }, { limit: 32, authorRef: f.ref('friend') },
+    { limit: 32, filter: 'Events', authorRef: f.ref('friend') }, { limit: 32, contributors: [] },
+    ...[null, [], {}, { ...before, extra: true }, { ...before, postId: 'x' }, { ...before, createdAt: -1 },
+      { ...before, createdAt: 0.5 }, { ...before, createdAt: 8640000000000001 }, { ...before, createdAt: '1' }]
+      .map(value => ({ limit: 32, before: value }))]) {
+    await assert.rejects(f.read(input), { status: 400 });
+  }
+  assert.deepEqual(await f.read({ limit: 32, before }), { posts: [], hasMore: false });
+  assert.deepEqual(f.store.values, snapshot);
 });
