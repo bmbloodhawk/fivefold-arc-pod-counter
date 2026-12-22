@@ -28,13 +28,13 @@ function createRoot() {
   return doc.createElement('main');
 }
 
-async function editor(t, { initial = [], choices = true, retry = false, fail = false } = {}) {
+async function editor(t, { initial = [], choices = true, commander = deck.commander, retry = false, fail = false } = {}) {
   const root = createRoot(), writes = [], saves = [], checks = [], reads = [];
   const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
     displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [],
     matching: { bracket: 0, pace: 0, consistency: 'unknown',
       ...(initial.length ? { roster: initial.map((_, i) => ({ ...deck, commander: 'Deck ' + i })) } : {}) } };
-  const choice = { commander: deck.commander, matching: { bracket: 3 }, ...receipt };
+  const choice = { commander, matching: { bracket: 3 }, ...receipt };
   const reviewReceipts = {
     read(revision, size) { reads.push([revision, size]); return initial; },
     write(revision, slots) { writes.push([revision, slots]); return !fail; },
@@ -153,4 +153,51 @@ test('unchecked copies do not write receipts and a local save failure never repo
   failed.copy(true); await failed.publish();
   assert.match(failed.text(), /Listing published.*Could not update private reminders/);
   assert.equal(failed.view.isDirty(), false);
+});
+
+const prior = { ...receipt, status: 'changed', listRevision: 3 };
+
+test('a linked deck refresh replaces one draft slot even at capacity without publishing private values', async t => {
+  const f = await editor(t, { initial: [null, prior, null, null, null, null] });
+  assert.equal(f.button('Add deck summary'), undefined);
+  const stale = f.button('Replace deck 2 in draft');
+  f.button('Move deck 2 up').fire();
+  stale.fire();
+  assert.equal(f.field('Commander 1').value, 'Deck 1');
+  f.button('Replace deck 1 in draft').fire();
+  assert.equal(f.field('Commander 1').value, deck.commander);
+  assert.equal(f.field('Commander 2').value, 'Deck 0');
+  assert.equal(f.field('Commander 6').value, 'Deck 5');
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.saves, []);
+  f.submit();
+  assert.match(f.text(), /clears existing interests and matches/);
+  f.button('Publish listing').fire(); await settle();
+  assert.deepEqual(f.saves[0].matching.roster[0], deck);
+  assert.doesNotMatch(JSON.stringify(f.saves), /deck_private|listRevision|updatedAt/);
+  assert.deepEqual(f.writes, [[2, [receipt, null, null, null, null, null]]]);
+});
+
+test('review of an identical summary refreshes only the local reminder', async t => {
+  const f = await editor(t, { initial: [prior], commander: 'Deck 0' });
+  f.button('Mark reviewed on this device').fire();
+  assert.deepEqual(f.saves, []);
+  assert.deepEqual(f.writes, [[1, [receipt]]]);
+  assert.equal(f.view.isDirty(), false);
+  assert.match(f.text(), /No changes detected/);
+});
+
+test('reviewing a changed deck cannot apply a stale or deselected source', async t => {
+  for (const options of [{ choices: false }, { initial: [{ ...prior, deckId: 'deck_other' }] }]) {
+    const f = await editor(t, { initial: [prior], ...options });
+    assert.equal(f.button('Replace deck 1 in draft'), undefined);
+  }
+  const f = await editor(t, { initial: [prior] });
+  const stale = f.button('Replace deck 1 in draft');
+  f.view.retireDeckChoices();
+  stale.fire();
+  assert.equal(f.field('Commander 1').value, 'Deck 0');
+  assert.doesNotMatch(f.text(), /Tatyova/);
+  assert.deepEqual(f.writes, []);
+  assert.deepEqual(f.saves, []);
 });

@@ -66,6 +66,78 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     try { return reviewReceipts.write(base.revision, next.map(link => link?.source ?? null)) === true; }
     catch { return false; }
   }
+  function copySummary(commander, source) {
+    // Copy only the reviewed summary fields. Keep the private selection,
+    // card list, calculated minimum and library metadata off the listing.
+    const row = { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0,
+      consistency: source.consistency ?? 'unknown', earliest: source.earliest ?? 0,
+      combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
+    if (typeof source.disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, source.disruptionLevel)) {
+      row.disruptionLevel = source.disruptionLevel;
+    }
+    if (typeof source.playstyle === 'string' && Object.hasOwn(playstyleLabels, source.playstyle)) {
+      row.playstyle = source.playstyle;
+    }
+    return row;
+  }
+  function compareSummary(row) {
+    const turn = value => value ? 'turn ' + value : 'unknown';
+    return [row.commander || 'No commander', 'Bracket ' + (row.bracket || 'unknown'),
+      'Usual threat ' + turn(row.pace), 'Earliest ' + turn(row.earliest), 'Consistency ' + row.consistency,
+      'Combo ' + comboLabels[row.combo], 'Playstyle ' + (playstyleLabels[row.playstyle] ?? 'unspecified'),
+      'Disruption ' + (disruptionLevels[row.disruptionLevel] ?? 'unspecified'),
+      row.disruption.map(tag => disruptionLabels[tag]).sort().join(', ') || 'No categories specified'].join(' · ');
+  }
+  function offerRefresh(row, index, link, slot) {
+    if (preview || conflict || uncertain || choicesRetired || slot < 0 || !link.source.deckId) return;
+    // A saved slot may point to an excluded deck or one outside Tonight.
+    // Only the current selection can supply a new copy, never the reminder.
+    function locate() {
+      try {
+        const choices = deckChoices.filter(choice => reviewReceipts.source(choice)?.deckId === link.source.deckId);
+        if (choices.length !== 1) return;
+        const source = reviewReceipts.source(choices[0]);
+        if (reviewReceipts.status(source) === 'current') return { source, choice: choices[0] };
+      } catch { /* A disconnected selection cannot refresh a summary. */ }
+    }
+    const match = locate();
+    if (!match) return;
+    const { source, choice } = match;
+    const details = node('details');
+    const title = node('summary', 'Review changes to deck ' + (index + 1));
+    const replacement = copySummary(choice.commander, choice.matching);
+    const before = JSON.stringify(row);
+    const same = compareSummary(row) === compareSummary(replacement)
+      && compareSummary(base.matching.roster[slot]) === compareSummary(replacement);
+    const use = button(same ? 'Mark reviewed on this device' : 'Replace deck ' + (index + 1) + ' in draft', () => {
+      if (!current() || busy || uncertain || conflict || preview || choicesRetired || !reminders.contains(use)
+        || links.get(row) !== link || draft.matching?.roster?.[index] !== row) return;
+      if (locate()?.choice !== choice || before !== JSON.stringify(row)) {
+        showReminders();
+        return showError('The selection or draft changed. Review the summary again.');
+      }
+      const next = { source };
+      if (same) {
+        const updated = savedLinks.slice();
+        updated[slot] = next;
+        if (!storeLinks(updated)) return showError('Could not save this reminder on this device.');
+        savedLinks = updated;
+        links.set(row, next);
+        showReminders();
+        return showError('Reviewed on this device. Your listing and matches are unchanged.');
+      }
+      copiedRows.add(replacement);
+      links.set(replacement, next);
+      draft.matching.roster[index] = replacement;
+      render();
+      showError('Deck ' + (index + 1) + ' updated in the draft. Check the estimates before publishing.');
+    });
+    details.append(title, node('strong', 'Current draft'), node('p', compareSummary(row)),
+      node('strong', 'My Decks'), node('p', compareSummary(replacement)),
+      node('p', same ? 'The summaries agree. You can refresh this reminder without publishing.'
+        : 'Replacing this draft also replaces its estimates, including any now marked unknown. Publishing changes clears interests and matches.'), use);
+    reminders.append(details);
+  }
   function showReminders() {
     reminders.replaceChildren();
     if (!reviewReceipts) return;
@@ -97,6 +169,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       forget.setAttribute('aria-label', 'Forget reminder for deck ' + (index + 1));
       forget.disabled = busy || !!uncertain || conflict;
       reminders.append(node('p', 'Private reminder · Deck ' + (index + 1) + ' · ' + note), forget);
+      if (state === 'changed') offerRefresh(row, index, link, slot);
     });
   }
   function updateCopyNotice() {
@@ -268,17 +341,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     }
     function append(commander = '', source = {}, copied = false, reminder) {
       if (matching.roster?.length >= 6) return;
-      // Copy only the reviewed summary fields. Keep the private selection,
-      // card list, calculated minimum and library metadata off the listing.
-      const row = { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0,
-        consistency: source.consistency ?? 'unknown', earliest: source.earliest ?? 0,
-        combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
-      if (typeof source.disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, source.disruptionLevel)) {
-        row.disruptionLevel = source.disruptionLevel;
-      }
-      if (typeof source.playstyle === 'string' && Object.hasOwn(playstyleLabels, source.playstyle)) {
-        row.playstyle = source.playstyle;
-      }
+      const row = copySummary(commander, source);
       if (copied) copiedRows.add(row);
       if (reminder) links.set(row, { source: reminder });
       (matching.roster ??= []).push(row);
