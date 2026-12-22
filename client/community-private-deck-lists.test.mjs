@@ -330,7 +330,7 @@ test('private combo report distinguishes drawing pieces from also hitting the la
   type(list);
   await tick();
   assert.match(root.text(), /Draw both pieces By turn 3 · 0.9%/);
-  assert.match(root.text(), /Pair plus every land drop.*Turn 3 · Pair and 3\+ lands · 0.58%.*Turn 6 · Pair and 6\+ lands · 0.28%/);
+  assert.match(root.text(), /Pair plus every land drop.*Redraw keeps hands with 2–4 lands.*Turn 3 · Keep 0\.58% · Redraw 0\.66%.*Turn 6 · Keep 0\.28% · Redraw 0\.31%/);
   assert.match(root.text(), /chance can drop.*whether you can cast the pair/);
   type(list.replace('Demonic Consultation', 'Mountain'));
   assert.doesNotMatch(root.text(), /Pair plus every land drop/);

@@ -270,18 +270,39 @@ function jointCase(pieces, commanders, lands, complete) {
     return result;
   };
   assert.deepEqual(report.pairLandDraws.map(row => row.turn), [3, 6]);
-  for (const { turn, probability } of report.pairLandDraws) {
+  const openings = choose(library, 7);
+  const accepted = [2, 3, 4].reduce((sum, h) => sum + choose(lands, h) * choose(library - lands, 7 - h), 0n);
+  for (const { turn, probability, redraw } of report.pairLandDraws) {
     const draws = 7 + turn;
     let count = 0n;
+    const successful = Array(pieces.length + 1).fill(0n);
     for (let mask = 0; mask < 2 ** pieces.length; mask++) {
       const picked = pieces.filter((_, i) => mask & (1 << i));
       if (!complete(new Set([...commanders, ...picked]))) continue;
+      successful[picked.length]++;
       for (let k = turn; k <= draws - picked.length; k++) {
         count += choose(lands, k) * choose(filler.length, draws - k - picked.length);
       }
     }
     const wanted = Number(count) / Number(choose(library, draws));
     assert.ok(Math.abs(wanted - probability) < 1e-14, 'turn ' + turn + ' expected ' + wanted + ', got ' + probability);
+    // Count kept openings and later draws separately. For each winning
+    // subset of n pieces, choose which p appear in the opening seven.
+    let keptWins = 0n;
+    for (let h = 2; h <= 4; h++) {
+      for (const [n, subsets] of successful.entries()) {
+        for (let p = 0; p <= Math.min(n, 7 - h); p++) {
+          const spells = 7 - h - p;
+          const first = choose(lands, h) * subsets * choose(n, p) * choose(filler.length, spells);
+          for (let later = Math.max(0, turn - h); later <= turn; later++) {
+            keptWins += first * choose(lands - h, later) * choose(filler.length - spells, turn - later - (n - p));
+          }
+        }
+      }
+    }
+    const expected = Number(keptWins) / Number(openings * choose(library - 7, turn))
+      + Number(openings - accepted) / Number(openings) * wanted;
+    assert.ok(Math.abs(expected - redraw) < 1e-14, 'turn ' + turn + ' expected redraw ' + expected + ', got ' + redraw);
   }
   return report;
 }
@@ -303,9 +324,11 @@ test('joint hand counts cover overlapping and disjoint pairs, command zone piece
   const thin = jointCase(overlap, ['Leader'], 3, shared);
   assert.ok(thin.pairLandDraws[0].probability > 0);
   assert.equal(thin.pairLandDraws[1].probability, 0);
+  assert.equal(thin.pairLandDraws[1].redraw, 0);
   const both = jointCase([], overlap.slice(0, 2), 36, shared);
-  for (const { turn, probability } of both.pairLandDraws) {
+  for (const { turn, probability, redraw } of both.pairLandDraws) {
     assert.ok(Math.abs(probability - both.landDraws[turn - 1].keep) < 1e-14);
+    assert.ok(Math.abs(redraw - both.landDraws[turn - 1].redraw) < 1e-14);
   }
   jointCase([], overlap.slice(0, 2), 98, shared);
 });

@@ -4,7 +4,7 @@ import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckTextExport } from './community-deck-text-export.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=11';
+import { inspectDeckList } from './deck-match.mjs?v=12';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -252,7 +252,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       const byTurn = chances => node('p', chances.map(({ turn, probability }) =>
         'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / '));
       odds.append(node('summary', 'How often could I draw the combo pieces?'),
-        node('p', 'Natural draws assume seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
+        node('p', 'Natural draws assume seven opening cards and one draw each turn. Counts commanders as available. Only the labeled scenarios include a redraw or tutors.'));
       if (report.references) odds.append(node('p', 'These draw chances cover only the built-in pairs listed below. Other reference matches are excluded.'));
       if (report.anyPairDraws?.length) {
         odds.append(node('strong', 'At least one recognized pair'), byTurn(report.anyPairDraws),
@@ -265,9 +265,10 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       }
       if (report.pairLandDraws?.length) {
         odds.append(node('strong', 'Pair plus every land drop'),
-          node('p', 'Keep the first seven. Count hands with a recognized pair available and a front-face land for every turn so far.'));
-        for (const { turn, probability } of report.pairLandDraws) {
-          odds.append(node('p', 'Turn ' + turn + ' · Pair and ' + turn + '+ lands · ' + (100 * probability).toFixed(2) + '%'));
+          node('p', 'Count hands with a recognized pair available and a front-face land for every turn so far.'),
+          node('p', 'Keep uses your first seven. Redraw keeps hands with 2–4 lands. Otherwise, shuffle back once and keep a fresh seven, even if the first hand had combo pieces.'));
+        for (const { turn, probability, redraw } of report.pairLandDraws) {
+          odds.append(node('p', 'Turn ' + turn + ' · Keep ' + (100 * probability).toFixed(2) + '% · Redraw ' + (100 * redraw).toFixed(2) + '%'));
         }
         odds.append(node('small', 'Turn six requires more lands, so the chance can drop. This does not check mana colors, tapped lands or whether you can cast the pair.'));
       }

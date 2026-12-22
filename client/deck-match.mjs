@@ -122,11 +122,13 @@ function combinedPairDraws(library, requirements) {
   return drawTurns.map(turn => ({ turn, probability: chance(library, 7 + turn) }));
 }
 
-function pairLandDraws({ library, lands }, requirements) {
+function pairLandDraws({ library, lands, probabilities }, requirements) {
   const nonlands = library - lands, chance = pairChance(requirements);
+  const rejected = probabilities[0] + probabilities[1] + probabilities[5] + probabilities[6] + probabilities[7];
   return [3, 6].map(turn => {
     const draws = 7 + turn;
-    let probability = 0;
+    const openings = combinations(draws, 7);
+    let probability = 0, keptSuccess = 0;
     // With one draw each turn, having t lands by turn t guarantees every
     // earlier drop: at most t - k of those lands arrived after turn k.
     for (let k = Math.max(turn, draws - nonlands); k <= Math.min(draws, lands); k++) {
@@ -136,9 +138,16 @@ function pairLandDraws({ library, lands }, requirements) {
       for (let i = 0; i < draws; i++) {
         weight *= (i < k ? lands - i : nonlands - (i - k)) / (library - i);
       }
-      probability += weight * chance(nonlands, draws - k);
+      const joint = weight * chance(nonlands, draws - k);
+      probability += joint;
+      // Every seven-card subset of these draws was equally likely to open.
+      // Keep only the successful hands that started with two to four lands.
+      for (let h = 2; h <= 4; h++) {
+        keptSuccess += joint * combinations(k, h) * combinations(draws - k, 7 - h) / openings;
+      }
     }
-    return { turn, probability: Math.min(1, probability) };
+    // A rejected seven is fully shuffled back. Keep the second hand unconditionally.
+    return { turn, probability: Math.min(1, probability), redraw: Math.min(1, keptSuccess + rejected * probability) };
   });
 }
 
