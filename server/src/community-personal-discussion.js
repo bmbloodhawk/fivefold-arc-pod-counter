@@ -23,14 +23,20 @@ const ordered = (a, b) => a.createdAt - b.createdAt || (a.replyId < b.replyId ? 
 const items = value => Object.entries(value ?? {});
 const map = value => value && exact(value, Object.keys(value));
 
+// Existing like rows have no subtype. Store just the optional themed choice.
+const themes = ['gg', 'combo', 'mana'];
 function capture(input, write) {
   const fields = ['authorRef', 'postId'];
   if (!hex(input?.authorRef) || !validId(input?.postId)) throw invalid();
   if (write) {
     const { requestId, action } = input;
-    if (!['reply', 'remove', 'like', 'unlike'].includes(action)
+    if (!['reply', 'remove', 'like', 'unlike', 'react'].includes(action)
       || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(requestId)) throw invalid();
     fields.push('requestId', 'action');
+    if (action === 'react') {
+      if (input.reaction !== 'like' && !themes.includes(input.reaction)) throw invalid();
+      fields.push('reaction');
+    }
     if (action === 'remove') {
       if (!hex(input.replyId)) throw invalid();
       fields.push('replyId');
@@ -58,8 +64,9 @@ function decode(raw, actor) {
     || items(raw.requests).some(([id, value]) => !hex(id) || !hex(value))
     || !map(raw.threads ?? {}) || items(raw.threads).length > 128) throw failure();
   for (const [postId, entry] of items(raw.threads)) {
-    if (!validId(postId) || !exact(entry, ['proof', 'liked', ...(entry?.replies ? ['replies'] : [])])
+    if (!validId(postId) || !exact(entry, ['proof', 'liked', ...(entry?.reaction ? ['reaction'] : []), ...(entry?.replies ? ['replies'] : [])])
       || !hex(entry.proof) || typeof entry.liked !== 'boolean'
+      || entry.reaction && (!entry.liked || !themes.includes(entry.reaction))
       || !map(entry.replies ?? {}) || items(entry.replies).length > 512 || visibleReplies(raw, entry).length > 4) throw failure();
     for (const [id, row] of items(entry.replies)) {
       if (!hex(id) || !exact(row, ['text', 'createdAt', ...(row?.parentId ? ['parentId', 'parentProof'] : [])])
@@ -100,8 +107,8 @@ export class CommunityPersonalDiscussion {
   async export(actor) {
     const finish = watchPendingRead(this.store, [actor, path(actor)]);
     try {
-      return items((await this.#read(actor))?.threads).map(([postId, { liked, replies }]) => ({
-        postId, liked, replies: items(replies).map(([replyId, { text, createdAt }]) => ({ replyId, text, createdAt })).sort(ordered),
+      return items((await this.#read(actor))?.threads).map(([postId, { liked, replies, reaction }]) => ({
+        postId, liked, ...(reaction ? { reaction } : {}), replies: items(replies).map(([replyId, { text, createdAt }]) => ({ replyId, text, createdAt })).sort(ordered),
       }));
     } finally { if (finish()) throw conflict(); }
   }
@@ -239,11 +246,13 @@ export class CommunityPersonalDiscussion {
       scope.watch([threadKey(postId)]);
       const entries = await this.#entries(scope, source);
       const parents = new Map(), children = [];
-      let likes = 0, liked = false;
+      const reactions = { mana: 0, combo: 0, gg: 0 };
+      let likes = 0, reaction = null;
       for (const { actor, entry } of entries) {
         if (entry.liked) {
           likes++;
-          if (actor === viewer) liked = true;
+          if (entry.reaction) reactions[entry.reaction]++;
+          if (actor === viewer) reaction = entry.reaction ?? 'like';
         }
         for (const [replyId, { text, createdAt, parentId, parentProof }] of items(entry.replies)) {
           const reply = { replyId, author: author(viewer, actor), mine: actor === viewer, text, createdAt };
@@ -262,7 +271,8 @@ export class CommunityPersonalDiscussion {
       const replies = [...parents.values()].sort((a, b) => ordered(a.reply, b.reply))
         .flatMap(parent => [parent.reply, ...parent.children.sort(ordered)]);
       const post = { ...input, author: author(viewer, owner), mine: viewer === owner, ...source.post };
-      return { post, replies, likes, liked };
+      return { post, replies, likes, liked: reaction !== null,
+        ...(Object.values(reactions).some(Boolean) ? { reactions, reaction } : {}) };
     });
   }
 
@@ -327,6 +337,7 @@ export class CommunityPersonalDiscussion {
         const previous = threads[postId]?.proof === source.proof ? threads[postId] : undefined;
         const replies = { ...previous?.replies };
         let liked = previous?.liked ?? false;
+        let reaction = previous?.reaction;
         if (action === 'reply') {
           if (reclaim && visibleReplies(row, previous).length >= 4) delete replies[reclaim];
           if (visibleReplies(row, { replies }).length >= 4) throw limit();
@@ -335,12 +346,18 @@ export class CommunityPersonalDiscussion {
         } else if (action === 'remove') {
           if (!replies[replyId]) throw conflict();
           delete replies[replyId];
+        } else if (action === 'react') {
+          const next = input.reaction === 'like' ? undefined : input.reaction;
+          if (liked && reaction === next) throw conflict();
+          liked = true;
+          reaction = next;
         } else {
           if (liked === (action === 'like')) throw conflict();
           liked = !liked;
+          reaction = undefined;
         }
         if (!liked && !items(replies).length) delete threads[postId];
-        else threads[postId] = { proof: source.proof, liked, ...(items(replies).length ? { replies } : {}) };
+        else threads[postId] = { proof: source.proof, liked, ...(reaction ? { reaction } : {}), ...(items(replies).length ? { replies } : {}) };
         const requests = { ...row.requests, [request]: witness };
         // Keep room for removing every active reply and reaction.
         const active = items(threads).reduce((n, [, entry]) => n + Number(entry.liked) + items(entry.replies).length, 0);

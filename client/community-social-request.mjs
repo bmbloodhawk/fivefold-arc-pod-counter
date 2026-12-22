@@ -39,9 +39,19 @@ function contribution(row) {
     && text(row.text) && row.text.trim() === row.text && Number.isSafeInteger(row.createdAt)
     && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
 }
+const themes = ['mana', 'combo', 'gg'];
+const reactionType = value => value === 'like' || themes.includes(value);
 function thread(data, id, authorRef) {
-  if (!exact(data, ['post', 'replies', 'liked', 'likes']) || !Array.isArray(data.replies) || data.replies.length > 200
+  const themed = Object.hasOwn(data ?? {}, 'reactions');
+  if (!exact(data, ['post', 'replies', 'liked', 'likes', ...(themed ? ['reactions', 'reaction'] : [])]) || !Array.isArray(data.replies) || data.replies.length > 200
     || typeof data.liked !== 'boolean' || !Number.isInteger(data.likes) || data.likes < Number(data.liked) || data.likes > 50) return false;
+  if (themed) {
+    const { reactions, reaction, likes, liked } = data;
+    if (!exact(reactions, themes) || !themes.every(key => Number.isInteger(reactions[key]) && reactions[key] >= 0)
+      || (liked ? !reactionType(reaction) : reaction !== null)) return false;
+    const total = reactions.mana + reactions.combo + reactions.gg;
+    if (!total || total > likes || liked && !(reaction === 'like' ? likes - total : reactions[reaction])) return false;
+  }
   const root = data.post;
   if (!validTopic(root) || !exact(root, [...topicFields(root), 'postId', 'authorRef', 'author', 'mine', 'text', 'audience', 'createdAt'])
     || root.postId !== id || root.authorRef !== authorRef || !contribution(root) || !audience(root.audience)
@@ -66,6 +76,7 @@ function discussionChange(body) {
     return exact(body, [...keys, 'text', ...(child ? ['parentId'] : [])]) && text(body.text)
       && body.text === body.text.trim() && (!child || reference(body.parentId));
   }
+  if (body.action === 'react') return exact(body, [...keys, 'reaction']) && reactionType(body.reaction);
   if (body.action === 'remove') return exact(body, [...keys, 'replyId']) && reference(body.replyId);
   return ['like', 'unlike'].includes(body.action) && exact(body, keys);
 }

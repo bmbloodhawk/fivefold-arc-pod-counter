@@ -271,3 +271,29 @@ test('list version checks return no names, list contents, or ratings beyond a br
     await assert.rejects(handle.deckVersions(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
   }
 });
+
+test('discussion reaction counts and own choice must agree without revealing identities', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const source = { postId, authorRef: ref };
+  const reactions = { mana: 1, combo: 1, gg: 0 };
+  const snapshot = { post: row, replies: [], likes: 3, liked: true, reactions, reaction: 'mana' };
+  for (const reaction of [null, 'mana', 'combo', 'like']) {
+    replies.thread = { ...snapshot, liked: !!reaction, reaction };
+    assert.deepEqual(await handle.thread(source, watch), replies.thread);
+  }
+  for (const patch of [{ reaction: 'gg' }, { reaction: 'other' }, { liked: false }, { reaction: null },
+    { reactions: { ...reactions, gg: -1 } }, { reactions: { ...reactions, combo: 1.5 } }, { likes: 1 },
+    { likes: 2, reaction: 'like' }, { reactions: { ...reactions, actor: 'You' } },
+    { reaction: undefined }, { reactions: undefined }]) {
+    replies.thread = { ...snapshot, ...patch };
+    await assert.rejects(handle.thread(source, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.discuss = { saved: true };
+  const change = { ...source, action: 'react', requestId: 'discuss_02' };
+  for (const reaction of ['mana', 'combo', 'gg', 'like']) {
+    assert.deepEqual(await handle.discuss({ ...change, reaction }), { saved: true });
+  }
+  for (const patch of [{}, { reaction: 'other' }, { reaction: 'mana', actor: 'Me' }, { reaction: 'gg', action: 'unlike' }]) {
+    assert.throws(() => handle.discuss({ ...change, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+});

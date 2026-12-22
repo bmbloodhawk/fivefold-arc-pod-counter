@@ -21,6 +21,11 @@ const messageText = text => typeof text === 'string' && !!text && text.trim() ==
 const policy = body => typeof body.receive === 'string' && Object.hasOwn(policies, body.receive)
   && Number.isSafeInteger(body.revision) && body.revision >= 0;
 
+const reasons = { spam: 'Spam', harassment: 'Harassment', other: 'Other' };
+const reason = value => typeof value === 'string' && Object.hasOwn(reasons, value);
+const messageReportId = value => typeof value === 'string' && /^message_report_[a-f0-9]{64}$/.test(value);
+const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
+
 function sourceValid(body) {
   if (exact(body, ['friendId'])) return hex(body.friendId);
   if (!exact(body, ['target', 'choiceToken']) || !hex(body.choiceToken)) return false;
@@ -84,6 +89,36 @@ export function createPersonalMessagesRequest(options) {
         const { friendId } = body;
         return snapshot('messages', body, watch, data => historyValid(data, friendId));
       },
+      reportMessage(body) {
+        if (!exact(body, ['friendId', 'messageId', 'reason', 'requestId']) || !hex(body.friendId)
+          || !hex(body.messageId) || !reason(body.reason) || !requestId(body.requestId)) throw failure('INPUT');
+        return write('message-report', body);
+      },
+      messageReviewer: () => call('message-reviewer', {}, data => {
+        if (!exact(data, ['reviewer']) || typeof data.reviewer !== 'boolean') throw failure('UNAVAILABLE');
+      }),
+      messageQueue(offset) {
+        if (!Number.isInteger(offset) || offset < 0 || offset > 6396 || offset % 6) throw failure('INPUT');
+        return call('message-queue', { offset }, data => {
+          if (!exact(data, ['items', 'more']) || !Array.isArray(data.items) || data.items.length > 6
+            || typeof data.more !== 'boolean' || (data.more && offset === 6396)
+            || !data.items.every(row => exact(row, ['reportId', 'reason']) && messageReportId(row.reportId) && reason(row.reason))
+            || new Set(data.items.map(row => row.reportId)).size !== data.items.length) throw failure('UNAVAILABLE');
+        });
+      },
+      messageReview(reportId, watch) {
+        if (!messageReportId(reportId)) throw failure('INPUT');
+        return snapshot('message-review', { reportId }, watch, data =>
+          exact(data, ['reportId', 'reason', 'item']) && data.reportId === reportId && reason(data.reason)
+          && exact(data.item, ['text', 'createdAt']) && messageText(data.item.text) && time(data.item.createdAt));
+      },
+      messageReviewed(body) {
+        if (!exact(body, ['reportId', 'requestId']) || !messageReportId(body.reportId)
+          || !requestId(body.requestId)) throw failure('INPUT');
+        return call('message-reviewed', body, data => {
+          if (!exact(data, ['state']) || data.state !== 'reviewed') throw failure('UNAVAILABLE');
+        }, true);
+      },
       sharedDecks: watch => snapshot('shared-decks', {}, watch, data => exact(data, ['shares'])
         && Array.isArray(data.shares) && data.shares.length <= 49
         && data.shares.every(row => exact(row, ['friendId', 'shareId', 'deckId', 'revision'])
@@ -108,7 +143,7 @@ export function createPersonalMessagesRequest(options) {
       },
       send(body) {
         if (!exact(body, ['friendId', 'sendToken', 'requestId', 'text']) || !hex(body.friendId) || !hex(body.sendToken)
-          || typeof body.requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(body.requestId)
+          || !requestId(body.requestId)
           || !messageText(body.text)) throw failure('INPUT');
         return write('send', body);
       },
@@ -276,6 +311,8 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     writing = false;
     pending = undefined;
     if (!current()) return unavailable();
+    if (operation === 'reportMessage') return load('Message reported.');
+    if (operation === 'messageReviewed') return load('Report marked reviewed.');
     if (operation === 'shareDeck') return load('Deck sharing updated.');
     draft = '';
     await load(operation === 'send' ? 'Sent.' : operation === 'block' ? 'Player blocked.' : 'Message preference saved.');
@@ -299,6 +336,13 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
     settings.append(label, update);
     body.append(settings);
     if (loadDecks) body.append(button('Manage shared decks', () => deckAccess()));
+    // An unavailable reviewer check never delays a player's private inbox.
+    const controller = watch;
+    handle.messageReviewer().then(({ reviewer }) => {
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      if (reviewer) settings.append(button('Review message reports', () => reviews(0)));
+    }).catch(() => { if (watch === controller && !current()) unavailable(); });
     body.append(node('h4', 'Conversations'));
     if (!conversations.length) body.append(node('p', 'Start a conversation from Friends or a mutual match in Nearby.'));
     for (const { friendId, displayName, updatedAt } of conversations) {
@@ -307,6 +351,67 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       body.append(open);
     }
     body.append(button('Refresh messages', () => load(), 'text-action'));
+  }
+  function report(friendId, message) {
+    const form = node('div', '', 'social-compose');
+    const label = node('label', 'Reason'), select = node('select');
+    for (const [value, title] of Object.entries({ '': 'Choose a reason', ...reasons })) {
+      const option = node('option', title); option.value = value; select.append(option);
+    }
+    select.autocomplete = 'off';
+    label.append(select);
+    const confirm = button('Confirm report', () => {
+      if (!reason(select.value)) return;
+      void save('reportMessage', { friendId, messageId: message.messageId, reason: select.value,
+        requestId: doc.defaultView.crypto.randomUUID() });
+    }, 'primary-action');
+    confirm.disabled = true;
+    select.addEventListener('change', () => { confirm.disabled = !reason(select.value); });
+    const excerpt = node('article', '', 'social-post');
+    excerpt.append(node('small', new Date(message.createdAt).toLocaleString()), node('p', message.text, 'pod-group-text'));
+    confirmation = () => load();
+    form.append(node('h4', 'Report this message?'), excerpt, label,
+      node('p', 'Private message reviewers can see this message, its time and your reason. They won’t see the rest of the conversation.'),
+      actions(button('Cancel', () => load()), confirm));
+    status.textContent = '';
+    body.replaceChildren(form);
+    select.focus();
+  }
+  async function reviews(offset, entry) {
+    clear();
+    const controller = new AbortController();
+    watch = controller;
+    confirmation = entry ? () => reviews(offset) : () => load();
+    const retire = () => {
+      if (watch === controller) disconnected('Message reports changed. Refresh to check access.');
+    };
+    status.textContent = 'Checking reports…';
+    body.append(button(entry ? 'Back to reports' : 'Back to messages', confirmation, 'text-action'));
+    try {
+      if (entry) {
+        const { item, reason } = await handle.messageReview(entry.reportId, { signal: controller.signal, retire });
+        if (watch !== controller) return;
+        if (!current()) return unavailable();
+        if (entry.reason !== reason) return retire();
+        const excerpt = node('article', '', 'social-post');
+        excerpt.append(node('strong', reasons[reason]), node('small', new Date(item.createdAt).toLocaleString()),
+          node('p', item.text, 'pod-group-text'));
+        body.append(excerpt, node('p', 'Marking reviewed closes this report. The message stays in the conversation.'),
+          button('Mark reviewed', () => save('messageReviewed', { reportId: entry.reportId,
+            requestId: doc.defaultView.crypto.randomUUID() })));
+      } else {
+        const { items, more } = await handle.messageQueue(offset);
+        if (watch !== controller) return;
+        if (!current()) return unavailable();
+        body.append(node('h4', 'Private message reports'));
+        if (!items.length) body.append(node('p', 'No pending reports here.'));
+        items.forEach((row, index) => body.append(button('Open report ' + (offset + index + 1) + ' · ' + reasons[row.reason],
+          () => reviews(offset, row))));
+        if (offset) body.append(button('Previous reports', () => reviews(offset - 6)));
+        if (more) body.append(button('Next reports', () => reviews(offset + 6)));
+      }
+      status.textContent = '';
+    } catch { retire(); }
   }
   // Use the conversation's watch for every child read. Losing any one
   // permission removes the list, its preview and all action buttons together.
@@ -404,6 +509,7 @@ export function mountPersonalMessages({ root, handle, isCurrent = () => true, on
       const article = node('article');
       article.append(node('strong', message.mine ? 'You' : displayName),
         node('small', new Date(message.createdAt).toLocaleString()), node('p', message.text, 'pod-group-text'));
+      if (!message.mine) article.append(button('Report', () => report(friendId, message), 'text-action'));
       history.append(article);
     }
     if (!rows.length) history.append(node('p', 'No messages yet.'));

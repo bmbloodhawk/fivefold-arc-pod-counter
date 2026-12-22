@@ -55,10 +55,10 @@ function pair(raw, a, b) {
 // The pair is authoritative. Reciprocal keys let either participant erase
 // the whole conversation without consulting today's pilot roster.
 export class PersonalMessageStore {
-  constructor(store) { this.store = store; }
+  constructor(store) { this.store = store; this.reports = new MessageReportStore(store); }
   async pending(account) {
     const row = index(await this.store.read(indexPath(actorKey(account))));
-    return Boolean(row && row.state !== 'closed');
+    return Boolean(row && row.state !== 'closed') || this.reports.pending(account);
   }
   async read(account, watch) {
     const location = indexPath(actorKey(account));
@@ -180,7 +180,7 @@ export class PersonalMessageStore {
           .map(({ messageId, text, createdAt }) => ({ messageId, text, createdAt }));
         if (messages.length) personalMessages.push({ friendId: ref, messages });
       }
-      return { ...(row?.revision ? { personalMessageReceive: row.receive } : {}),
+      return { ...await this.reports.export(account, watch), ...(row?.revision ? { personalMessageReceive: row.receive } : {}),
         ...(personalMessages.length ? { personalMessages } : {}) };
     } finally { if (guards.map(finish => finish()).some(Boolean)) throw messageConflict(); }
   }
@@ -191,12 +191,108 @@ export class PersonalMessageStore {
       return current?.state === 'active' ? { ...current, state: 'closing' } : current ?? closed;
     }));
     if (!row || row.state === 'active') throw messageError();
+    await this.reports.erase(account);
     for (const [peer] of contacts(row)) {
       const saved = await updateWithInvalidation(this.store, pairPath(owner, peer), () => notify(owner, peer), () => closed);
       if (!isDeepStrictEqual(saved, closed)) throw messageError();
+      await this.reports.forget(peer, owner);
       await this.#link(peer, owner);
     }
     if (!isDeepStrictEqual(await this.store.update(location, () => closed), closed)) throw messageError();
     return { erased: true };
+  }
+}
+
+// References live outside pair history. Reporting or acknowledging a report
+// must never notify the sender, including through their open transcript.
+export const messageGrantKey = account => 'account-history/message-report-grants-v1/' + account + '.json';
+const reportPath = owner => 'account-history/message-reports-v1/' + owner + '.json';
+const reportRef = (owner, messageId) => 'message_report_' + digest([owner, messageId]);
+export const messageReason = value => ['spam', 'harassment', 'other'].includes(value);
+const entries = row => Object.entries(row?.reports ?? {});
+
+function reports(raw, owner) {
+  if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
+  if (!exact(raw, ['state', 'generation', ...(raw?.reports ? ['reports'] : [])]) || raw.state !== 'active'
+    || !revision(raw.generation) || !raw.generation || entries(raw).length > 128
+    || raw.reports && !exact(raw.reports, Object.keys(raw.reports))) throw messageError();
+  for (const [id, item] of entries(raw)) {
+    if (!exact(item, ['peer', 'messageId', 'reason', 'request', 'submittedAt', ...(item?.decision ? ['decision'] : [])])
+      || !hex(item.peer) || item.peer === owner || !hex(item.messageId) || id !== reportRef(owner, item.messageId)
+      || !messageReason(item.reason) || !hex(item.request) || !revision(item.submittedAt)
+      || item.decision && !hex(item.decision)) throw messageError();
+  }
+  return raw;
+}
+
+class MessageReportStore {
+  constructor(store) { this.store = store; }
+  async grant(account) {
+    const row = await this.store.read(messageGrantKey(account));
+    return exact(row, ['scope', 'active', 'revision']) && row.scope === 'private-message'
+      && row.active === true && revision(row.revision) && row.revision > 0 ? row.revision : null;
+  }
+  async read(account, watch) {
+    const owner = actorKey(account), path = reportPath(owner);
+    watch?.([path]);
+    return entries(reports(await this.store.read(path), owner));
+  }
+  async pending(account) {
+    return Boolean((await this.read(account)).length || await this.store.read(messageGrantKey(account)));
+  }
+  async export(account, watch) {
+    const personalMessageReports = (await this.read(account, watch)).map(([reportId, item]) => ({
+      reportId, messageId: item.messageId, reason: item.reason, submittedAt: item.submittedAt,
+      state: item.decision ? 'reviewed' : 'open',
+    }));
+    return personalMessageReports.length ? { personalMessageReports } : {};
+  }
+  async #update(owner, change, confirm) {
+    const path = reportPath(owner);
+    let expected;
+    const saved = await updateWithInvalidation(this.store, path, (before, after) => [path,
+      ...entries(before).filter(([id, value]) => value !== after.reports?.[id]).map(([id]) => id)], raw => {
+      const row = reports(raw, owner);
+      if (row?.state === 'closed') {
+        if (confirm) throw messageConflict();
+        return expected = raw;
+      }
+      const items = change(row?.reports);
+      if (items === row?.reports) return expected = raw;
+      return expected = reports({ state: 'active', generation: (row?.generation ?? 0) + 1,
+        ...(Object.keys(items).length ? { reports: items } : {}) }, owner);
+    }, { beforeWrite: confirm });
+    if (!isDeepStrictEqual(saved, expected)) throw messageError();
+  }
+  async submit(account, author, { messageId, reason, requestId }, submittedAt, confirm) {
+    const owner = actorKey(account), id = reportRef(owner, messageId), peer = actorKey(author), request = digest(requestId);
+    await this.#update(owner, items => {
+      const prior = items?.[id];
+      if (prior) {
+        if (prior.peer !== peer || prior.reason !== reason) throw messageConflict();
+        return items;
+      }
+      if (Object.values(items ?? {}).some(item => item.request === request)) throw messageConflict();
+      if (Object.keys(items ?? {}).length >= 128) throw limit();
+      return { ...items, [id]: { peer, messageId, reason, request, submittedAt } };
+    }, confirm);
+  }
+  async acknowledge(account, id, item, decision, confirm) {
+    await this.#update(actorKey(account), items => {
+      if (!isDeepStrictEqual(items?.[id], item)) throw messageConflict();
+      if (item.decision === decision) return items;
+      if (item.decision) throw messageConflict();
+      return { ...items, [id]: { ...item, decision } };
+    }, confirm);
+  }
+  async forget(owner, peer) {
+    // Advance the generation even when empty to fence a first report racing deletion.
+    await this.#update(owner, items => Object.fromEntries(Object.entries(items ?? {}).filter(([, item]) => item.peer !== peer)));
+  }
+  async erase(account) {
+    const path = reportPath(actorKey(account)), key = messageGrantKey(account);
+    const saved = await updateWithInvalidation(this.store, path, raw => [path, ...entries(raw).map(([id]) => id)], () => closed);
+    if (!isDeepStrictEqual(saved, closed)) throw messageError();
+    if (await updateWithInvalidation(this.store, key, () => [key], () => null) !== null) throw messageError();
   }
 }

@@ -173,3 +173,33 @@ test('reply withdrawal during account confirmation and intervening unblock both 
   await assert.rejects(f.block('carol'), { status: 409 });
   assert.deepEqual(await blocks.list(f.ids.carol), []);
 });
+
+test('themed reactions replace a like, survive replies and respect the viewer’s blocks', async () => {
+  const f = await setup();
+  const react = (reaction, id) => f.write('bob', 'react', id, { reaction });
+  await f.write('alice', 'like', 'regular_like');
+  await f.write('bob', 'like', 'first_like');
+  await react('combo', 'react_combo');
+  await react('combo', 'react_combo');
+  await assert.rejects(react('mana', 'react_combo'), conflict);
+  await assert.rejects(react('invalid', 'react_bad'), { status: 400 });
+  await f.write('bob', 'reply', 'reply_001', { text: 'Nice' });
+  const owner = await f.thread('alice');
+  assert.equal(owner.likes, 2);
+  assert.equal(owner.reaction, 'like');
+  assert.deepEqual(owner.reactions, { mana: 0, gg: 0, combo: 1 });
+  assert.equal((await f.thread('carol')).reaction, null);
+  assert.equal((await f.discussion.export(f.ids.bob))[0].reaction, 'combo');
+  await react('gg', 'react_gg');
+  assert.equal((await f.thread('bob')).reaction, 'gg');
+  await f.discovery.blocks.block(f.ids.bob, f.ids.carol, 'Player');
+  const third = await f.thread('carol');
+  assert.equal(third.likes, 1);
+  assert.equal(third.reactions, undefined);
+  await react('like', 'like_again');
+  assert.equal((await f.thread('bob')).reactions, undefined);
+  await react('mana', 'mana_001');
+  await f.write('bob', 'unlike', 'unlike_001');
+  assert.equal((await f.thread('alice')).likes, 1);
+  assert.equal((await f.discussion.export(f.ids.bob))[0].reaction, undefined);
+});

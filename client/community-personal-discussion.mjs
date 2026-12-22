@@ -156,7 +156,7 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
     if (action === 'reply') resetDraft();
     await load(action === 'reply' ? 'Reply posted.' : action === 'remove' ? 'Reply deleted.' : 'Updated.');
   }
-  function render({ post, replies, likes, liked }) {
+  function render({ post, replies, likes, liked, reactions: counts, reaction }) {
     function article(row, detail) {
       const card = node('article', '', 'community-card social-post');
       card.append(node('strong', row.author),
@@ -193,11 +193,32 @@ export function mountPersonalDiscussion({ root, handle, source, openReport, isCu
       }, 'text-action'));
     }
     const original = article(post, audiences[post.audience]);
-    const like = button(liked ? 'Unlike' : 'Like', () => write({ action: liked ? 'unlike' : 'like' }));
+    const custom = liked && reaction && reaction !== 'like';
+    const like = button(custom ? 'Remove reaction' : liked ? 'Unlike' : 'Like', () => write({ action: liked ? 'unlike' : 'like' }));
     like.setAttribute('aria-pressed', String(liked));
-    const reactions = actions(like, node('span', likes + (likes === 1 ? ' like' : ' likes')));
+    const unit = counts ? 'reaction' : 'like';
+    const reactions = actions(like, node('span', likes + ' ' + unit + (likes === 1 ? '' : 's')));
     safetyActions(reactions);
-    original.append(reactions);
+    const more = node('details');
+    const labels = { mana: 'Nice ramp', combo: 'Great combo', gg: 'Good game' };
+    const choices = actions();
+    const breakdown = [];
+    let plain = likes;
+    for (const [kind, label] of Object.entries(labels)) {
+      const count = counts?.[kind] ?? 0;
+      plain -= count;
+      if (count) breakdown.push(label + ' ' + count);
+      const option = button(label, () => write({ action: 'react', reaction: kind }));
+      option.disabled = reaction === kind;
+      option.setAttribute('aria-pressed', String(option.disabled));
+      choices.append(option);
+    }
+    if (plain) breakdown.unshift('Like ' + plain);
+    if (custom) choices.append(button('Switch to Like', () => write({ action: 'react', reaction: 'like' })));
+    more.append(node('summary', custom ? 'Your reaction · ' + labels[reaction] : 'More reactions'));
+    if (counts) more.append(node('p', breakdown.join(' · ')));
+    more.append(choices);
+    original.append(reactions, more);
     body.append(original);
     const editor = node('div'), field = node('textarea');
     field.rows = 3; field.maxLength = 500; field.autocomplete = 'off'; field.required = true;

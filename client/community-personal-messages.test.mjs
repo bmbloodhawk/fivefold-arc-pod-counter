@@ -10,7 +10,7 @@ const conversation = { friendId, displayName, sendToken, canSend: true, messages
 const send = { friendId, sendToken, text: 'Count me in', requestId: 'request_id' };
 function fixture(t) {
   const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
-  const replies = { inbox: { receive: 'matches', revision: 0, conversations: [{ friendId, displayName, updatedAt: 40 }] },
+  const replies = { 'message-reviewer': { reviewer: false }, inbox: { receive: 'matches', revision: 0, conversations: [{ friendId, displayName, updatedAt: 40 }] },
     messages: structuredClone(conversation), send: { saved: true }, receive: { saved: true }, block: { blocked: true } };
   const calls = [], streams = [];
   const handle = createPersonalMessagesRequest({
@@ -26,7 +26,7 @@ function fixture(t) {
       if (!result) throw new Error('Lost acknowledgement');
       if (result instanceof Response) return result;
       const payload = { targetAccountId: lease.targetAccountId, data: result };
-      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list'].includes(operation) && !replies.plain) {
+      if (['inbox', 'messages', 'deck-shares', 'shared-decks', 'deck-list', 'message-review'].includes(operation) && !replies.plain) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(controller) {
           streams.push(controller);
@@ -117,7 +117,7 @@ test('receive controls submit the current revision and history stays inside the 
   root.find('form').fire('submit');
   await settle();
   assert.equal(calls[0].signal.aborted, true);
-  assert.deepEqual(calls[1].body, { receive: 'friends', revision: 0 });
+  assert.deepEqual(calls.find(c => c.operation === 'receive').body, { receive: 'friends', revision: 0 });
   assert.equal(root.find('select').value, 'friends');
   root.button('Kim').fire();
   await settle();
@@ -350,4 +350,87 @@ test('deck picker and preview fall back to commander or Deck and Back to message
     assert.equal(root.find('textarea').value, 'Still composing');
     assert.doesNotMatch(root.text(), /1 Sol Ring/);
   }
+});
+
+const reportId = 'message_report_' + 'f'.repeat(64);
+const summary = { reportId, reason: 'spam' };
+const reportItem = { ...summary, item: { text: original.text, createdAt: original.createdAt } };
+
+test('message reports and review projections reject extra private fields, bad IDs and unguarded text', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const input = { friendId, messageId: original.messageId, reason: 'spam', requestId: 'request_id' };
+  for (const patch of [{ text: original.text }, { friendId: 'acct_abc' }, { reason: 'misc' }, { messageId: null }]) {
+    assert.throws(() => handle.reportMessage({ ...input, ...patch }));
+  }
+  for (const offset of [-6, 1, 6402]) assert.throws(() => handle.messageQueue(offset));
+  for (const items of [[{ ...summary, text: original.text }], [summary, summary], [{ ...summary, reason: 'unknown' }]]) {
+    replies['message-queue'] = { items, more: false };
+    await assert.rejects(handle.messageQueue(0));
+  }
+  assert.throws(() => handle.messageReview(reportId));
+  assert.throws(() => handle.messageReview('personal_report_' + friendId, watch));
+  assert.throws(() => handle.messageReviewed({ reportId, requestId: 'request_id', text: original.text }));
+  for (const patch of [{ reportId: 'message_report_' + friendId }, { item: { ...reportItem.item, author: 'Kim' } }, { friendId }]) {
+    replies['message-review'] = { ...reportItem, ...patch };
+    await assert.rejects(handle.messageReview(reportId, watch));
+  }
+  replies['message-reviewer'] = { reviewer: true, accountId: 'acct_abc' };
+  await assert.rejects(handle.messageReviewer());
+});
+
+test('retained received message can be reported after block without sharing other messages or losing a draft', async t => {
+  const { root, replies, calls, type, view } = await screen(t, match);
+  type('Keep draft');
+  replies.messages = { ...conversation, canSend: false, sendToken: null, messages: [original,
+    { ...original, messageId: sendToken, text: 'My reply', mine: true }] };
+  await click(root, 'Refresh messages');
+  assert.equal(root.tree().filter(el => el.textContent === 'Report').length, 1);
+  await click(root, 'Report');
+  assert.match(root.text(), /Friday/);
+  assert.doesNotMatch(root.text(), /My reply|Keep draft/);
+  assert.ok(root.button('Confirm report').disabled);
+  view.back(); await settle();
+  assert.equal(root.find('textarea').value, 'Keep draft');
+  await click(root, 'Report');
+  const select = root.find('select');
+  select.value = 'harassment'; select.fire('change');
+  assert.ok(calls.every(c => c.operation === 'messages'));
+  await click(root, 'Confirm report');
+  replies['message-report'] = { saved: true };
+  await click(root, 'Retry same action');
+  const expected = { friendId, messageId: original.messageId, requestId: 'request_id', reason: 'harassment' };
+  assert.deepEqual(calls.filter(c => c.operation === 'message-report').map(c => c.body), [expected, expected]);
+  assert.match(root.text(), /Message reported/);
+  assert.equal(root.find('textarea').value, 'Keep draft');
+});
+
+test('message reviewer capability gates the queue, reveals only selected text and clears it on retirement', async t => {
+  const { root, replies, calls, streams } = await screen(t);
+  assert.ok(!root.button('Review message reports'));
+  replies['message-reviewer'] = { reviewer: true };
+  replies['message-queue'] = { items: [summary], more: true };
+  replies['message-review'] = reportItem;
+  replies['message-reviewed'] = { state: 'reviewed' };
+  await click(root, 'Refresh messages');
+  await click(root, 'Review message reports');
+  assert.doesNotMatch(root.text(), /Friday|Kim/);
+  assert.ok(!calls.some(c => c.operation === 'message-review'));
+  await click(root, 'Next reports');
+  assert.deepEqual(calls.at(-1).body, { offset: 6 });
+  await click(root, 'Previous reports');
+  await click(root, 'Open report 1 · Spam');
+  assert.match(root.text(), /Friday/);
+  assert.ok(!root.find('img'));
+  const stale = root.button('Mark reviewed');
+  streams.at(-1).close(); await settle();
+  stale.fire();
+  assert.doesNotMatch(root.text(), /Friday/);
+  assert.ok(!calls.some(c => c.operation === 'message-reviewed'));
+  await click(root, 'Refresh messages');
+  await click(root, 'Review message reports');
+  await click(root, 'Open report 1 · Spam');
+  await click(root, 'Mark reviewed');
+  assert.deepEqual(calls.find(c => c.operation === 'message-reviewed').body, { reportId, requestId: 'request_id' });
+  assert.match(root.text(), /Report marked reviewed/);
+  assert.doesNotMatch(root.text(), /Friday/);
 });

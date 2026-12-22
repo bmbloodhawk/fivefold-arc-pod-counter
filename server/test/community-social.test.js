@@ -99,7 +99,8 @@ async function fixture(t, extras = []) {
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
-  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability']) {
+  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
+    'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -550,4 +551,94 @@ test('only the owner can load a private list and removing the My Decks entry ret
   await restored.retired();
   assert.equal(await exported('alice'), undefined);
   assert.ok(!JSON.stringify([...f.store.values]).includes('Ancient Tomb'));
+});
+
+async function reportedMessage(t) {
+  const f = await fixture(t, ['reviewer', 'moderator']), app = await f.open();
+  await f.store.write('account-history/personal-report-grants-v1/' + f.ids.moderator + '.json',
+    { scope: 'personal-content', revision: 1, active: true });
+  await f.store.write('account-history/message-report-grants-v1/' + f.ids.reviewer + '.json',
+    { scope: 'private-message', revision: 1, active: true });
+  const aliceRef = await app.connect();
+  const sender = await app.snapshot('bob', 'messages', { friendId: aliceRef });
+  const send = (text, requestId) => app.mutate('bob', 'send', { friendId: aliceRef, sendToken: sender.sendToken, text, requestId });
+  await send('Unrelated private message', 'first_private_message');
+  await sender.retired();
+  await send('Selected private message', 'second_private_message');
+  const inbox = await app.snapshot('alice', 'inbox');
+  const [{ friendId }] = inbox.conversations;
+  await inbox.cancel();
+  const recipient = await app.snapshot('alice', 'messages', { friendId });
+  await app.mutate('alice', 'block', { friendId, sendToken: recipient.sendToken });
+  await recipient.retired();
+  const history = await app.snapshot('alice', 'messages', { friendId });
+  assert.equal(history.canSend, false);
+  assert.equal(history.messages.length, 2);
+  const item = history.messages[1];
+  await history.cancel();
+  const report = { friendId, messageId: item.messageId, reason: 'harassment', requestId: 'report_private_message' };
+  assert.deepEqual(await app.mutate('alice', 'message-report', report), { saved: true });
+  const queue = await app.mutate('reviewer', 'message-queue', { offset: 0 });
+  const reportId = queue.items[0]?.reportId;
+  assert.match(reportId, /^message_report_[a-f0-9]{64}$/);
+  assert.deepEqual(queue, { items: [{ reportId, reason: report.reason }], more: false });
+  return { ...f, app, report, reportId, item, aliceRef };
+}
+
+test('mounted private message reports survive a block and require a separate third-party grant for just the selected message', async t => {
+  const { app, report, reportId, item, aliceRef, store, ids } = await reportedMessage(t);
+  const stream = { accept: 'text/event-stream' };
+  assert.deepEqual(await app.mutate('moderator', 'reviewer', {}), { reviewer: true });
+  assert.deepEqual(await app.mutate('moderator', 'message-reviewer', {}), { reviewer: false });
+  assert.deepEqual(await app.mutate('reviewer', 'message-reviewer', {}), { reviewer: true });
+  assert.deepEqual(await app.mutate('reviewer', 'reviewer', {}), { reviewer: false });
+  assert.deepEqual(await app.mutate('moderator', 'queue', { offset: 0 }), { items: [], more: false });
+  const receipt = { reportId, requestId: 'acknowledge_report' };
+  async function denied(actor, operation, body, headers) {
+    const response = await app.request(actor, social + operation, body, 'POST', headers);
+    assert.ok([403, 409].includes(response.status), operation + ' returned ' + response.status);
+    assert.doesNotMatch(await response.text(), /private message|acct_|message_report_|harassment/i);
+  }
+  await denied('moderator', 'message-queue', { offset: 0 });
+  await denied('moderator', 'message-review', { reportId }, stream);
+  await denied('moderator', 'message-reviewed', receipt);
+  await denied('bob', 'message-report', { ...report, friendId: aliceRef });
+  await denied('reviewer', 'messages', { friendId: report.friendId }, stream);
+  assert.equal((await app.request('reviewer', social + 'message-review', { reportId })).status, 400);
+  assert.equal((await app.request('alice', social + 'message-report', { ...report, text: 'Substituted text' })).status, 400);
+  assert.deepEqual(await app.mutate('alice', 'message-report', report), { saved: true });
+  for (const name of ['alice', 'bob']) {
+    await store.write('account-history/message-report-grants-v1/' + ids[name] + '.json',
+      { scope: 'private-message', revision: 1, active: true });
+    assert.deepEqual(await app.mutate(name, 'message-queue', { offset: 0 }), { items: [], more: false });
+    await denied(name, 'message-review', { reportId }, stream);
+  }
+  const context = await app.snapshot('reviewer', 'message-review', { reportId });
+  const { cancel, retired, ...data } = context;
+  const exported = await app.json('reviewer', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  assert.doesNotMatch(JSON.stringify(exported), /Selected private message|Unrelated private message|message_report_/);
+  assert.deepEqual(data, { reportId, reason: report.reason, item: { text: item.text, createdAt: item.createdAt } });
+  assert.deepEqual(await app.mutate('reviewer', 'message-reviewed', receipt), { state: 'reviewed' });
+  await context.retired();
+  assert.deepEqual(await app.mutate('reviewer', 'message-queue', { offset: 0 }), { items: [], more: false });
+  await denied('reviewer', 'message-review', { reportId }, stream);
+  const retained = await app.snapshot('alice', 'messages', { friendId: report.friendId });
+  assert.deepEqual(retained.messages.map(row => row.text), ['Unrelated private message', 'Selected private message']);
+  await retained.cancel();
+});
+
+test('mounted private message review retires when the participant erases their account with social disabled', async t => {
+  const f = await reportedMessage(t);
+  const context = await f.app.snapshot('reviewer', 'message-review', { reportId: f.reportId });
+  assert.equal(context.item.text, f.item.text);
+  const disabled = await f.open(false);
+  const result = await disabled.request('bob', '/api/account', {
+    targetAccountId: f.ids.bob, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  await context.retired();
+  assert.deepEqual(await f.app.mutate('reviewer', 'message-queue', { offset: 0 }), { items: [], more: false });
+  assert.doesNotMatch(JSON.stringify([...f.store.values]), /Selected private message|Unrelated private message/);
 });

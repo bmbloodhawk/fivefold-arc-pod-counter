@@ -233,3 +233,27 @@ test('lost block receipt never restores private text or offers a duplicate block
   assert.equal(state.retries, 0);
   view.close();
 });
+
+test('more reactions switch one choice, show grouped counts and preserve an unsent reply', async () => {
+  const { root, view, type, state } = fixture();
+  await view.ready;
+  type('Keep this draft');
+  assert.equal(root.get('summary').textContent, 'More reactions');
+  const old = root.button('Nice ramp');
+  state.snapshot = { ...state.snapshot, likes: 3, liked: true, reactions: { mana: 1, combo: 0, gg: 1 }, reaction: 'mana' };
+  old.fire(); await settle();
+  assert.match(root.text(), /Remove reaction 3 reactions/);
+  assert.match(root.text(), /Your reaction · Nice ramp/);
+  assert.match(root.text(), /Like 1 · Nice ramp 1 · Good game 1/);
+  assert.ok(root.button('Nice ramp').disabled);
+  old.fire();
+  root.button('Nice ramp').fire();
+  for (const label of ['Great combo', 'Good game', 'Switch to Like', 'Remove reaction']) {
+    root.button(label).fire(); await settle();
+    assert.equal(root.get('textarea').value, 'Keep this draft');
+  }
+  assert.deepEqual(state.writes, ['mana', 'combo', 'gg', 'like', null].map(reaction => ({
+    ...source, requestId: 'request_test', ...(reaction ? { action: 'react', reaction } : { action: 'unlike' }),
+  })));
+  view.close();
+});
