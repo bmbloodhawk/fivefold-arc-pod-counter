@@ -166,3 +166,31 @@ test('playstyle is a seat description independent of comparison results', () => 
   assert.match(view.text(), /Aggro ·/);
   view.tool.close();
 });
+
+test('private table distinguishes None from unspecified disruption types after editing', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(7);
+  view.select('Stax', 'avoid');
+  view.click('Next seat');
+  view.deck(7);
+  view.click('Compare all seats');
+  assert.match(view.text(), /Seat 2 has no disruption details/);
+  view.click('Review seats');
+  view.click('Seat 2');
+  const none = () => view.get('span', 'None').parent.children[0];
+  none().checked = true;
+  none().change();
+  view.click('Compare all seats');
+  assert.doesNotMatch(view.text(), /no disruption details/);
+  assert.match(view.text(), /Good fit/);
+  view.click('Review seats');
+  view.click('Seat 2');
+  assert.equal(none().checked, true);
+  none().checked = false;
+  none().change();
+  view.click('Compare all seats');
+  assert.match(view.text(), /Seat 2 has no disruption details/);
+  view.tool.close();
+});

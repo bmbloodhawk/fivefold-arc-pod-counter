@@ -128,3 +128,16 @@ test('overall disruption is independent of power, tags and skill, and a cap appl
   const table = tableFit([{ deck: heavy }, { deck: light }, { deck: mine, preferences: filter }]);
   assert.deepEqual(table.pairs.filter(row => !row.eligible).map(row => [row.a, row.b]), [[0, 2]]);
 });
+
+test('unspecified disruption types need discussion only for an active avoid preference', () => {
+  const deck = { ...mine, disruption: [], disruptionLevel: 'light' };
+  const prefs = { disruption: { stax: 'avoid' } };
+  assert.equal(compareDecks(mine, deck).label, 'Good fit');
+  assert.equal(compareDecks(mine, deck, { disruption: { stax: 'enjoy' } }).label, 'Good fit');
+  const result = compareDecks(mine, deck, prefs);
+  assert.equal(result.label, 'Talk first');
+  assert.equal(result.eligible, true);
+  assert.match(result.reasons.join(' '), /no disruption details/);
+  assert.match(deckFit(mine, { ...mine, disruptionLevel: 'light' }).reasons.join(' '), /light disruption/);
+  assert.equal(compareDecks(mine, { ...deck, disruption: ['stax'] }, prefs).eligible, false);
+});

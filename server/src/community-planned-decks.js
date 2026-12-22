@@ -148,7 +148,24 @@ export class CommunityPlannedDecks {
     // Only use the list as a revision witness. Never derive or update fields.
     return Boolean(await this.lists.shareSource(account, deckId, revision, scope.track, scope.watchAccess));
   }
-  async ['planned-decks'](subject, accountTarget, input, watchAccess) {
+  // Local guards cannot observe a second server's writes while the first
+  // batch awaits peer lists. Before disclosure, check current eligibility
+  // and just the declarations being shown. Do not register live watches twice.
+  async #confirmComparison(scope, plan, token, occupied, displayed) {
+    const check = { ...scope, watchAccess: undefined };
+    const latest = await this.#proof(check, plan, true);
+    if (latest.token !== token || latest.occupied !== occupied || !Array.isArray(latest.seats)) throw conflict();
+    const seats = new Map(latest.seats.map(seat => [seat.accountId, seat.token]));
+    if (seats.size !== latest.seats.length || seats.get(scope.account) !== token) throw conflict();
+    const checked = await Promise.allSettled(displayed.map(async ([owner, original]) => {
+      if (seats.get(owner) !== original.token) throw conflict();
+      const row = await this.repository.read(owner, plan);
+      if (!isDeepStrictEqual(row, original) || !await this.#available(check, owner, row.listSource)) throw conflict();
+    }));
+    const rejected = checked.find(result => result.status === 'rejected');
+    if (rejected) throw rejected.reason;
+  }
+  async ['planned-decks'](subject, accountTarget, input, watchAccess, { rechecking = false } = {}) {
     if (exact(input, ['mine']) && input.mine === true) {
       return this.#run(subject, accountTarget, async ({ account, watch }) =>
         ({ declarations: await this.repository.read(account, null, watch) }), watchAccess);
@@ -169,14 +186,19 @@ export class CommunityPlannedDecks {
       const own = await this.repository.read(account, plan, watch);
       const current = own?.token === token;
       const stale = current && !await this.#available(scope, account, own.listSource);
-      const others = [];
+      const displayed = [];
       // Settle every lookup before releasing the request's read guards.
       const batch = await Promise.allSettled([...eligible].map(async ([peer, seatToken]) => {
         const row = await this.repository.read(peer, plan, watch);
-        if (row?.token === seatToken && await this.#available(scope, peer, row.listSource)) others.push(row.deck);
+        if (row?.token === seatToken && await this.#available(scope, peer, row.listSource)) displayed.push([peer, row]);
       }));
       const rejected = batch.find(result => result.status === 'rejected');
       if (rejected) throw rejected.reason;
+      const others = displayed.map(([, row]) => row.deck);
+      if (!rechecking) {
+        if (current && !stale) displayed.push([account, own]);
+        await this.#confirmComparison(scope, plan, token, occupied, displayed);
+      }
       // The host is a potential player outside occupied. Excluding the viewer
       // leaves exactly occupied others, including held, external and hidden seats.
       others.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));

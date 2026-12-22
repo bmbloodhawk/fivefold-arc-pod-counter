@@ -81,7 +81,7 @@ async function fixture(t) {
         assert.equal(buffer, 'data: {"type":"closed"}\n\n');
       } };
     }
-    return { request, json, snapshot, reads, openStreams: () => openStreams };
+    return { request, json, snapshot, reads, store, competitions, ids, openStreams: () => openStreams };
   }
   const writer = await start(), observer = await start();
   const headers = { 'x-nearby-matching': '1' };
@@ -166,4 +166,88 @@ test('cross-instance personal feed loses a removed original without disclosing a
   const fresh = await observer.snapshot('bob', 'read', {});
   assert.deepEqual(fresh.data.posts.map(post => post.text), ['Refresh to see this post']);
   await fresh.cancel();
+});
+
+async function comparison(t) {
+  const { writer, observer } = await fixture(t);
+  const { competitions, ids } = writer;
+  const pod = await competitions.createPod(ids.alice, { name: 'Private table', displayName: 'Host' });
+  const invite = await competitions.invite(ids.alice, 'pod', pod.id);
+  const joined = await competitions.joinPod(ids.bob, invite.token, { displayName: 'Guest' });
+  const base = '/api/competitions/pods/' + pod.id + '/conversation/';
+  const { data: { entry } } = await writer.json('alice', base + 'entries', {
+    targetAccountId: ids.alice, kind: 'meetup', createRequestId: 'planned_decks_fixture',
+    content: { title: 'Friday', startsAt: 1900000000000, timeZone: 'America/Los_Angeles',
+      place: { kind: 'public-venue', label: 'Shop' }, status: 'scheduled' },
+  });
+  const plan = { podId: pod.id, postId: entry.id };
+  const seat = (subject, operation, termsRevision, expectedVersion, extra = {}) =>
+    writer.json(subject, base + 'plans/' + entry.id + '/attendance/change', {
+      targetAccountId: ids[subject], operation, termsRevision, expectedVersion, requestId: 'seat_action_' + operation, ...extra,
+    });
+  await seat('alice', 'configure', 0, 0, { capacity: 8, logistics: 'Logistics' });
+  await seat('bob', 'request', 1, 0);
+  await seat('alice', 'confirm', 1, 1, { memberId: joined.me });
+  const { deck: { deckId } } = await writer.json('alice', '/api/account/decks', { commanderName: 'Veyran', name: 'Private library' });
+  const edit = (revision, text) => writer.json('alice', social + 'set-deck-list', { action: 'save', deckId, revision, text });
+  await edit(0, '1 Sol Ring');
+  const first = await writer.snapshot('alice', 'planned-decks', plan);
+  const { token } = first.data;
+  await first.cancel();
+  const deck = { commander: 'Veyran', bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'incidental', disruption: [] };
+  await writer.json('alice', social + 'planned-deck', { ...plan, token, revision: 0, deck, listSource: { deckId, revision: 1 } });
+  return { observer, plan, deck, actions: {
+    seat: () => seat('bob', 'withdraw', 1, 2),
+    list: () => edit(1, '1 Arcane Signet'),
+    declaration: () => writer.json('alice', social + 'planned-deck', { ...plan, token, revision: 1, deck: null }),
+    block: async () => {
+      const { MeetupInvitationBlocks } = await import('../src/meetup-invitation-blocks.js');
+      await new MeetupInvitationBlocks(writer.store).block(ids.alice, ids.bob, 'Guest');
+    },
+  } };
+}
+
+for (const event of ['seat', 'block', 'list', 'declaration']) {
+  test('initial planned deck comparison fails closed on a remote change to ' + event, async t => {
+    const { observer, plan, actions } = await comparison(t);
+    const read = observer.store.read;
+    let changed = false;
+    observer.store.read = async path => {
+      const row = await read(path);
+      if (!changed && path.includes('/private-deck-lists-v1/')) {
+        changed = true;
+        await actions[event]();
+      }
+      return row;
+    };
+    const result = await observer.request('bob', social + 'planned-decks', plan, 'POST', { accept: 'text/event-stream' });
+    assert.equal(changed, true);
+    assert.equal(result.status, 409);
+    assert.doesNotMatch(await result.text(), /Veyran|Sol Ring|token|commander/);
+  });
+}
+
+test('planned deck comparison confirms the first disclosure twice and runs one pass per remote recheck', async t => {
+  const { observer, plan, deck, actions } = await comparison(t);
+  const injected = await observer.request('bob', social + 'planned-decks', { ...plan, rechecking: true }, 'POST',
+    { accept: 'text/event-stream' });
+  assert.equal(injected.status, 400);
+  observer.reads.length = 0;
+  const stream = await observer.snapshot('bob', 'planned-decks', plan);
+  assert.deepEqual(stream.data.others, [deck]);
+  await unchangedRecheck(observer, '/private-deck-lists-v1/');
+  // Each authority.run brackets one complete pass with two subject
+  // observations before and two after. Ignore any later timer ticks.
+  const mapping = observer.reads.flatMap((key, i) => key.includes('/subjects/') ? [i] : []);
+  assert.ok(mapping.length >= 8);
+  const counts = i => {
+    const paths = observer.reads.slice(mapping[i], mapping[i + 3]);
+    return { scope: paths.filter(path => path === 'competitions/pods/' + plan.podId + '.json').length,
+      plans: paths.filter(path => path.includes('/planned-decks-v1/')).length,
+      lists: paths.filter(path => path.includes('/private-deck-lists-v1/')).length };
+  };
+  assert.deepEqual(counts(0), { scope: 4, plans: 3, lists: 2 });
+  assert.deepEqual(counts(4), { scope: 2, plans: 2, lists: 1 });
+  await actions.declaration();
+  await stream.expectClosed();
 });

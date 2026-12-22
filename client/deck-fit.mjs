@@ -74,7 +74,9 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
         if (choice === 'enjoy') welcomed++;
       }
     }
-    if (!Array.isArray(tags) && categories.some(type => rules.disruption?.[type] === 'avoid')) {
+    // Public summaries use [] for unspecified. Only the private table editor
+    // can explicitly say none of the listed categories apply.
+    if ((!Array.isArray(tags) || !tags.length) && categories.some(type => rules.disruption?.[type] === 'avoid')) {
       caution(name + ' has no disruption details. Check the avoid list together.');
     }
     const combo = deck?.combo;
@@ -120,7 +122,7 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
 // Keep the original three-field Nearby projection and wording intact.
 export function deckFit(mine, theirs, prefs) {
   const legacy = prefs === undefined && [mine, theirs].every(deck =>
-    deck?.earliest === undefined && deck?.combo === undefined && deck?.disruption === undefined);
+    deck?.earliest === undefined && deck?.combo === undefined && deck?.disruption === undefined && deck?.disruptionLevel === undefined);
   const { label, reasons } = assess(mine, theirs, prefs, undefined, legacy).fit;
   return { label, reasons };
 }

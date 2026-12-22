@@ -44,7 +44,7 @@ function recheckRead({ req, verifySubject, discovery, subject, target, read, ope
       // The handler revalidates the target and current source under its
       // temporary read guards. Keep the initial stream's live watchers only.
       const result = await read(subject, target, structuredClone(input), noSubscription,
-        contributors ? { contributors, hasMore } : undefined);
+        operation === 'planned-decks' ? { rechecking: true } : contributors ? { contributors, hasMore } : undefined);
       return result.accountId === target && discovery.allowsPair(subject, target)
         && fingerprint(operation, result) === expected;
     } catch { return false; }

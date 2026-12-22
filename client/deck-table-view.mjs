@@ -1,5 +1,5 @@
 import { playstyleLabels, disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { tableFit } from './deck-fit.mjs?v=6';
+import { tableFit } from './deck-fit.mjs?v=7';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);
@@ -124,14 +124,14 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
     for (const [key, title] of [...categories, ['none', 'None']]) {
       const label = node('label'), box = node('input');
       box.type = 'checkbox'; box.autocomplete = 'off';
-      box.checked = key === 'none' ? deck.disruption?.length === 0 : deck.disruption?.includes(key) ?? false;
+      box.checked = deck.disruption?.includes(key) ?? false;
       boxes.push([key, box]);
       box.addEventListener('change', () => {
         if (box.checked) for (const [other, field] of boxes) {
           if (other !== key && (key === 'none' || other === 'none')) field.checked = false;
         }
         const selected = boxes.filter(([, field]) => field.checked).map(([type]) => type);
-        if (selected.length) deck.disruption = selected.filter(type => type !== 'none');
+        if (selected.length) deck.disruption = selected;
         else delete deck.disruption;
       });
       label.append(box, node('span', title)); group.append(label);

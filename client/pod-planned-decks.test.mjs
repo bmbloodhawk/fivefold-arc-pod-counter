@@ -105,7 +105,7 @@ test('the full meetup counts every pair, including unknowns, and only suggests a
   assert.match(root.text(), /Deck comparisons · 3/);
   assert.match(root.text(), /Consider Private option/);
   assert.doesNotMatch(root.text(), /deck_hidden|skill|minimum/);
-  const pairs = root.tree().filter(el => el.tag === 'details');
+  const pairs = root.tree().filter(el => el.tag === 'details' && el.children[0].textContent !== 'Opponent preferences');
   assert.equal(pairs.length, 3);
   pairs[2].open = true; pairs[2].fire('toggle');
   assert.match(pairs[2].text(), /Deck 1 3, Deck 2 3/);
@@ -117,6 +117,67 @@ test('the full meetup counts every pair, including unknowns, and only suggests a
   root.button('Share my plan').fire(); await settle();
   assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, commander: 'Private option' } }]);
   assert.equal(state.streams[0].signal.aborted, true);
+});
+
+test('private opponent preferences flag known decks without a viewer plan, never hide seats or send a change', async t => {
+  const others = [{ ...deck, earliest: 3, disruptionLevel: 'heavy', combo: 'supported', disruption: ['stax'] },
+    { ...second, combo: 'incidental', disruption: ['resource-denial'] }];
+  const { root, state, view } = await screen(t, { ...snapshot, others });
+  const field = root.field('Earlier threats');
+  assert.equal(root.field('Earliest acceptable threat').value, '4');
+  assert.match(root.text(), /Earlier threats · Deck 1 · Krenko \(turn 3\)/);
+  assert.doesNotMatch(root.text(), /Outside your preferences|Enjoy|Deck range|Player experience/);
+  root.set('Earlier threats', 'avoid');
+  assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
+  root.set('Earliest acceptable threat', '3');
+  assert.doesNotMatch(root.text(), /Outside your preferences/);
+  root.set('Maximum disruption', 'moderate');
+  assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
+  root.set('Maximum disruption', 'any');
+  root.set('Infinite combos', 'avoid-easy');
+  assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
+  assert.doesNotMatch(root.text(), /Krenko, Deck 2/);
+  root.set('Infinite combos', 'avoid-all');
+  assert.match(root.text(), /Krenko, Deck 2 · Tatyova/);
+  root.set('Infinite combos', 'allow');
+  root.set('Resource denial', 'avoid');
+  assert.match(root.text(), /Outside your preferences · Deck 2 · Tatyova/);
+  assert.match(root.text(), /Deck comparisons · 1/);
+  assert.match(root.text(), /Unknown plans · 2/);
+  assert.equal(field, root.field('Earlier threats'));
+  assert.equal(state.streams.length, 1);
+  assert.deepEqual(state.receipts, []);
+  assert.equal(view.hasDrafts(), false);
+  view.close();
+  field.fire('change');
+  assert.equal(root.text().trim(), '');
+  const fresh = await screen(t, { ...snapshot, others });
+  assert.equal(fresh.root.field('Resource denial').value, 'tolerate');
+  assert.equal(fresh.root.field('Earlier threats').value, 'warn');
+});
+
+test('viewer-only updates preserve expanded comparisons and private selection and distinguish power gaps', async t => {
+  const others = [{ ...deck, disruption: ['control'] }, second];
+  const { root, state } = await screen(t, { ...snapshot, own: { ...deck, bracket: 5 }, others, unknown: 0 }, { deckChoices: alternatives });
+  const copy = root.field('Copy a summary');
+  root.set('Copy a summary', '0');
+  const pairs = root.tree().filter(el => el.tag === 'details' && el.children[0].textContent.includes(' and '));
+  for (const pair of pairs) { pair.open = true; pair.fire('toggle'); }
+  const peerText = pairs[2].text();
+  assert.doesNotMatch(root.text(), /Outside your preferences/);
+  root.set('Control', 'avoid');
+  assert.match(root.text(), /Outside your preferences · Deck 1 · Krenko/);
+  assert.match(pairs[0].text(), /Deck 1 uses control, which is on the avoid list/);
+  assert.equal(pairs[2].text(), peerText);
+  assert.match(root.text(), /Consider Private option · Talk first/);
+  root.set('Control', 'tolerate');
+  assert.doesNotMatch(root.text(), /Outside your preferences|on the avoid list/);
+  assert.match(root.text(), /Consider Private option · Good fit/);
+  assert.ok(pairs.every(pair => root.contains(pair) && pair.open));
+  assert.equal(root.field('Copy a summary'), copy);
+  assert.equal(copy.value, '0');
+  assert.deepEqual(state.receipts, []);
+  assert.equal(state.streams.length, 1);
 });
 
 test('manual plan validates timing, keeps editing separate from consent, retries exactly and confirms withdrawal', async t => {
