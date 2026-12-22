@@ -31,11 +31,12 @@ const restart = (token, revision) => digest(['planned-deck-restart-v1', token, r
 function summary(value, stored = false) {
   // Empty arrays disappear from RTDB. Never fill in missing wire fields.
   const deck = stored && value && !Object.hasOwn(value, 'disruption') ? { ...value, disruption: [] } : value;
-  if (!validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [deck] }, true, true, false, false, true)) {
+  if (!validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [deck] }, true, true, false, false, 'traits')) {
     throw stored ? failure() : invalid();
   }
   const { commander, bracket, pace, consistency, earliest, combo, disruption } = deck;
   return { commander, bracket, pace, consistency, earliest, combo, disruption: [...disruption],
+    ...(Object.hasOwn(deck, 'playstyle') ? { playstyle: deck.playstyle } : {}),
     ...(Object.hasOwn(deck, 'disruptionLevel') ? { disruptionLevel: deck.disruptionLevel } : {}) };
 }
 

@@ -5,9 +5,9 @@ import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCo
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=5';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=5';
-import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=5';
-import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=9';
-import { mountDeckTable } from './deck-table-view.mjs?v=7';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=6';
+import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=10';
+import { mountDeckTable } from './deck-table-view.mjs?v=8';
 import { mountDeckMatch } from './deck-match.mjs?v=6';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
@@ -29,11 +29,11 @@ import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pa
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=23';
+import { createNearbyRequest } from './nearby-request.mjs?v=24';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=13';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=7';
-import { mountNearbyView } from './nearby-view.mjs?v=48';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=15';
+import { mountNearbyView } from './nearby-view.mjs?v=49';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=16';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=6';

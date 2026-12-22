@@ -684,3 +684,79 @@ test('disruption levels reject incomplete details and malformed storage and are 
     await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
   }
 });
+
+const traitHeaders = { ...levelHeaders, 'x-community-deck-traits': '1' };
+test('playstyle requires deck traits, retains existing levels and allows an exact hide without losing unseen traits', async t => {
+  const f = await fixture(t), path = prefix + '/profile';
+  const app = await f.open({ communitySocialTestEnabled: true, podConversationEnabled: true, podFeedEnabled: true });
+  const disabled = await f.open();
+  const save = (matching, expectedRevision = 0, headers = traitHeaders, discoverable = true, server = app) =>
+    server.call(path, { method: 'PUT', subject: 'player', headers, body: { ...profile, discoverable, expectedRevision, matching } });
+  const read = async (headers = traitHeaders, server = app) => ok(await server.call(prefix + '/browse', { method: 'POST', headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data.players[0];
+  const own = async (headers = traitHeaders, server = app) => ok(await server.call(path, { subject: 'player', headers })).data.profile;
+  const prior = { ...extended, disruptionLevel: 'light', skill: 4, playMode: 'both',
+    roster: [roster[0], { ...roster[1], disruptionLevel: 'moderate' }] };
+  const declared = { ...prior, playstyle: 'aggro', roster: [
+    { ...prior.roster[0], playstyle: 'midrange' }, { ...prior.roster[1], playstyle: 'aggro' },
+  ] };
+  assert.equal((await save(declared, 0, levelHeaders)).status, 400);
+  assert.equal((await save(declared, 0, traitHeaders, true, disabled)).status, 400);
+  assert.equal((await save(general, 0, { ...playModeHeaders, 'x-community-deck-traits': '1' })).status, 400);
+  assert.equal((await save(general, 0, { ...levelHeaders, 'x-community-deck-traits': 'true' })).status, 400);
+  assert.deepEqual(ok(await save(declared)).data.profile.matching, declared);
+  await f.store.update(nearbyProfilePath(f.accounts.player), value => {
+    const raw = structuredClone(value);
+    delete raw.matching.disruption;
+    delete raw.matching.roster[0].disruption;
+    return raw;
+  });
+  assert.equal(ok(await save(declared)).data.profile.revision, 1);
+  assert.deepEqual((await own()).matching, declared);
+  assert.deepEqual((await read()).matching, declared);
+  for (const [headers, server, expected] of [[levelHeaders, app, prior], [traitHeaders, disabled, { ...extended, roster, skill: 4 }]]) {
+    assert.deepEqual((await own(headers, server)).matching, expected);
+    assert.deepEqual((await read(headers, server)).matching, expected);
+    assert.equal((await save(expected, 1, headers, true, server)).status, 409);
+  }
+  assert.equal((await save({ ...prior, disruptionLevel: 'heavy' }, 1, levelHeaders, false)).status, 409);
+  assert.deepEqual(ok(await save(prior, 1, levelHeaders, false)).data.profile.matching, prior);
+  assert.equal(await read(), undefined);
+  assert.deepEqual((await own()).matching, declared);
+  const exported = ok(await disabled.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  assert.deepEqual(captureAccountExportManifest(exported, f.accounts.player).export.preferences.nearby.matching, declared);
+  const nested = { ...general, roster: [declared.roster[0]] };
+  assert.deepEqual(ok(await save(nested, 2)).data.profile.matching, nested);
+  assert.equal((await save({ ...general, roster: [roster[0]] }, 3, levelHeaders)).status, 409);
+  const only = { ...extended, playstyle: 'midrange' };
+  assert.deepEqual(ok(await save(only, 3)).data.profile.matching, only);
+  assert.equal((await save(extended, 4, levelHeaders)).status, 409);
+  assert.deepEqual(ok(await save(extended, 4)).data.profile.matching, extended);
+});
+
+test('playstyle rejects malformed or partial declarations and remains outside staging matching', async t => {
+  const f = await fixture(t), owner = f.accounts.viewer;
+  const profiles = new NearbyProfiles({ store: f.store });
+  const submit = matching => profiles.save(owner, { ...profile, expectedRevision: 0, matching }, true, true, true, true, true, 'traits');
+  const declared = { ...extended, playstyle: 'midrange' };
+  const invalid = ['custom', 'aggro ', 'Aggro', null, 1, false, ['aggro'], {}].flatMap(playstyle =>
+    [{ ...extended, playstyle }, { ...general, roster: [{ ...roster[0], playstyle }] }]);
+  invalid.push({ ...general, playstyle: 'aggro' });
+  for (const value of invalid) await assert.rejects(submit(value), { code: 'NEARBY_INPUT' });
+  await submit(declared);
+  const { createNearbyDiscovery } = await import('../src/community-nearby-service.js');
+  const service = createNearbyDiscovery({ appEnv: 'staging', cohortOnly: true, manifest: f.manifest, accountHistory: f.history });
+  assert.deepEqual((await service.get('viewer', owner, true, true, true, true, 'traits')).data.profile.matching, extended);
+  const browse = await service.browse('player', f.accounts.player, { areaId: profile.areaId,
+    preferences: { deckExpectations: [], availability: [] } }, undefined, true, undefined, true, false, true, true, true, 'traits');
+  assert.deepEqual(browse.data.players[0].matching, extended);
+  await assert.rejects(service.save('player', f.accounts.player, { ...profile, expectedRevision: 0, matching: declared },
+    true, true, true, true, true, 'traits'), { status: 400 });
+  const path = nearbyProfilePath(owner), canonical = await f.store.read(path);
+  for (const matching of invalid) {
+    await f.store.write(path, { ...canonical, matching });
+    await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
+  }
+});

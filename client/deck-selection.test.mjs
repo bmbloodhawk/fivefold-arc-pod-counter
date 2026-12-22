@@ -286,3 +286,17 @@ test('overall disruption is private until copied and clears independently of dis
   assert.deepEqual(matching.disruption, ['control']);
   assert.equal(matching.bracket, 3);
 });
+
+test('playstyle survives reopening, stays separate from control tags, and can be omitted', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.select('Playstyle', 'control');
+  view.select('Overall disruption', 'light');
+  view.close();
+  const again = mount(t, win);
+  assert.equal(again.deckChoices()[0].matching.playstyle, 'control');
+  assert.deepEqual(again.selected()[0].matching.disruption, []);
+  again.select('Playstyle', '');
+  assert.ok(!Object.hasOwn(again.deckChoices()[0].matching, 'playstyle'));
+  assert.equal(again.selected()[0].matching.disruptionLevel, 'light');
+});

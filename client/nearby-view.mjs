@@ -1,9 +1,9 @@
-import { disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=6';
-import { mountDeckSelection } from './deck-selection.mjs?v=9';
+import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
+import { mountDeckSelection } from './deck-selection.mjs?v=10';
 import { mountDeckMatch } from './deck-match.mjs?v=6';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=6';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=15';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=16';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -421,6 +421,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
               else if (playerFilters.level) details.append(node('p', 'Player experience not shared.', 'nearby-help'));
               if (outside && existing) details.append(node('p', 'Outside your selected experience range.', 'nearby-help'));
               const opponent = best ? theirs[best.theirs] : row.matching;
+              if (opponent.playstyle) details.append(node('p', 'Playstyle · ' + playstyleLabels[opponent.playstyle], 'nearby-help'));
               const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
               if (best) details.append(node('p', (mine ? 'Your best fit · ' : 'Their best fit · ') + pairing(best), 'nearby-help'));
               if (pairs?.length > 1) {
@@ -456,6 +457,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
                   'Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + (deck.pace || 'unknown'),
                   'Earliest ' + (deck.earliest || 'unknown'), 'Consistency ' + deck.consistency,
                   'Infinite combos ' + deck.combo,
+                  ...(deck.playstyle ? ['Playstyle ' + playstyleLabels[deck.playstyle]] : []),
                   ...(deck.disruptionLevel ? ['Overall disruption ' + disruptionLevels[deck.disruptionLevel]] : []),
                   'Disruption types ' + (deck.disruption.join(', ') || 'unspecified'),
                 ].join(' · '), 'nearby-help'));

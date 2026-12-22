@@ -1,4 +1,4 @@
-import { disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=6';
+import { playstyleLabels, disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=7';
 import { tableFit } from './deck-fit.mjs?v=6';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
@@ -8,7 +8,7 @@ const unknown = ['', 'Unknown'];
 const seatName = index => 'Seat ' + (index + 1);
 
 function summary(deck) {
-  return [deck.bracket && 'Bracket ' + deck.bracket, deck.pace && 'Usually turn ' + deck.pace,
+  return [playstyleLabels[deck.playstyle], deck.bracket && 'Bracket ' + deck.bracket, deck.pace && 'Usually turn ' + deck.pace,
     deck.earliest && 'Earliest turn ' + deck.earliest, deck.consistency && deck.consistency + ' consistency']
     .filter(Boolean).join(' · ') || 'No timing or bracket yet';
 }
@@ -103,7 +103,7 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       if (value === '') delete deck[key];
       else deck[key] = value;
     });
-    const more = section('Power, disruption and combos');
+    const more = section('Playstyle, power, disruption and combos');
     const power = node('input');
     power.type = 'number'; power.min = '1'; power.max = '100'; power.inputMode = 'numeric';
     power.autocomplete = 'off'; power.placeholder = 'Unknown'; power.value = String(deck.power ?? '');
@@ -137,7 +137,8 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       label.append(box, node('span', title)); group.append(label);
     }
     filters.append(group);
-    more.append(powerField, choose('disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels)),
+    more.append(powerField, choose('playstyle', 'Playstyle', Object.entries(playstyleLabels)),
+      choose('disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels)),
       help('How often this deck interrupts opponents. This estimate is separate from power.'), filters, choose('combo', 'Infinite combos', [
       ['none', 'None known'], ['incidental', 'Incidental'], ['supported', 'Built to find one'],
     ]), help('These are player estimates. Ask about any lines the group wants to avoid.'));

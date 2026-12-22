@@ -1030,6 +1030,7 @@ async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEna
       input.checked = value;
       input.change();
     },
+    styles: () => root.querySelectorAll('label').filter(el => el.textContent === 'Playstyle').map(el => el.children[0]),
     levels: () => root.querySelectorAll('label').filter(el => el.textContent === 'Overall disruption').map(el => el.children[0]),
     button: text => root.querySelectorAll('button').find(el => el.textContent === text),
     field: text => root.querySelectorAll('label').find(el => el.textContent === text)?.children[0],
@@ -1360,11 +1361,50 @@ test('overall disruption is optional, separately reviewed for general and copied
   assert.deepEqual(saved[1].matching, { ...matching, roster: [{ commander: choice.commander, ...summary }] });
 });
 
-test('overall disruption is hidden outside the synthetic social pilot even with shared details', async t => {
+test('overall disruption and playstyle are hidden outside the synthetic social pilot even with shared details', async t => {
   for (const [synthetic, enabled] of [[false, true], [true, false]]) {
-    const { shareDetails, levels, text } = await rosterEditor(t, [], synthetic, enabled);
+    const { shareDetails, levels, styles, text } = await rosterEditor(t, [], synthetic, enabled);
     shareDetails(true);
     assert.deepEqual(levels(), []);
+    assert.deepEqual(styles(), []);
     assert.doesNotMatch(text(), /separate from deck power/);
   }
+});
+
+test('public playstyle starts omitted and survives review only on explicitly chosen summaries', async t => {
+  const summary = { bracket: 3, pace: 8, consistency: 'medium', earliest: 4, combo: 'none', disruption: [], disruptionLevel: 'light' };
+  const choice = { commander: 'Tatyova', matching: { ...summary, playstyle: 'midrange' } };
+  const { styles, shareDetails, submit, text, button, field, saved, matching } = await rosterEditor(t, [choice]);
+  const choose = (el, value) => { el.value = value; el.change(); };
+  assert.deepEqual(styles(), []);
+  shareDetails(true);
+  assert.equal(styles()[0].value, '');
+  submit();
+  assert.doesNotMatch(text(), /Playstyle/);
+  button('Back to edit').click();
+  choose(styles()[0], 'invalid');
+  submit();
+  assert.equal(button('Publish listing'), undefined);
+  choose(styles()[0], 'aggro');
+  choose(field('Copy from My Decks'), '0');
+  assert.equal(styles().length, 1);
+  button('Copy to draft').click();
+  assert.deepEqual(styles().map(el => el.value), ['aggro', 'midrange']);
+  submit();
+  assert.match(text(), /Playstyle · Aggro.*Tatyova.*Playstyle · Midrange.*Overall disruption · Light/);
+  assert.deepEqual(saved, []);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const deck = { commander: choice.commander, ...summary };
+  assert.deepEqual(saved[0].matching, { ...matching, earliest: 0, combo: 'unknown', disruption: [], playstyle: 'aggro',
+    roster: [{ ...deck, playstyle: 'midrange' }] });
+  shareDetails(false);
+  assert.deepEqual(styles().map(el => el.value), ['midrange']);
+  choose(styles()[0], '');
+  assert.equal(choice.matching.playstyle, 'midrange');
+  submit();
+  assert.doesNotMatch(text(), /Playstyle/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1].matching, { ...matching, roster: [deck] });
 });

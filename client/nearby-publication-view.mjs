@@ -1,4 +1,4 @@
-import { disruptionLevels, playModeLabels, playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=6';
+import { disruptionLevels, playstyleLabels, playModeLabels, playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=7';
 import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
@@ -158,7 +158,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     label.append(field);
     parent.append(label, node('p', help));
   }
-  function editRoster(parent, select, disruption) {
+  function editRoster(parent, select, deckTraits) {
     const section = node('section');
     parent.append(section);
     const matching = draft.matching;
@@ -178,6 +178,9 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
       if (typeof source.disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, source.disruptionLevel)) {
         row.disruptionLevel = source.disruptionLevel;
+      }
+      if (typeof source.playstyle === 'string' && Object.hasOwn(playstyleLabels, source.playstyle)) {
+        row.playstyle = source.playstyle;
       }
       (matching.roster ??= []).push(row);
       draw(row);
@@ -204,7 +207,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         select('consistency', 'Consistency · deck ' + n, ['unknown', 'low', 'medium', 'high'], card, null, row);
         select('earliest', 'Earliest threat · deck ' + n, turns, card, turnLabels, row);
         select('combo', 'Infinite combo plan · deck ' + n, Object.keys(comboLabels), card, comboLabels, row);
-        disruption(card, row);
+        deckTraits(card, row);
         function move(to) {
           rows.splice(i, 1);
           rows.splice(to, 0, row);
@@ -279,12 +282,14 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
             + '. Infinite combo: ' + comboLabels[combo] + '. Disruption: '
             + (disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified') + '.'));
         }
-        function showDisruptionLevel(summary) {
-          if (rosterEnabled && summary.disruptionLevel) {
+        function showDeckTraits(summary) {
+          if (!rosterEnabled) return;
+          if (summary.playstyle) body.append(node('p', 'Playstyle · ' + playstyleLabels[summary.playstyle]));
+          if (summary.disruptionLevel) {
             body.append(node('p', 'Overall disruption · ' + disruptionLevels[summary.disruptionLevel]));
           }
         }
-        showDisruptionLevel(draft.matching);
+        showDeckTraits(draft.matching);
         if (draft.matching.roster) {
           body.append(node('h4', 'Deck summaries for matching'),
             node('p', 'These replace the general estimate for matching in newer versions. They stay as shown until you edit this listing.'));
@@ -295,7 +300,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
                 + ' · Consistency ' + deck.consistency + ' · Earliest threat ' + turn(deck.earliest)
                 + ' · Combo ' + comboLabels[deck.combo] + ' · Disruption '
                 + (deck.disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified')));
-            showDisruptionLevel(deck);
+            showDeckTraits(deck);
           });
         }
         if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
@@ -410,11 +415,15 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           details.append(node('p', 'Anyone who sees your listing can see these estimates. Your decklist stays private.'));
           select('earliest', 'Earliest possible win threat, even if rare', turns, details);
           select('combo', 'Infinite combo plan', Object.keys(comboLabels), details, comboLabels);
-          disruption(details, draft.matching);
+          deckTraits(details, draft.matching);
         }
-        function disruption(parent, target) {
-          if (rosterEnabled) publicChoice(parent, 'disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels),
-            'Estimate how often this deck disrupts other players. This is separate from deck power.', target);
+        function deckTraits(parent, target) {
+          if (rosterEnabled) {
+            publicChoice(parent, 'playstyle', 'Playstyle', Object.entries(playstyleLabels),
+              'Choose the style that best describes how this deck plays.', target);
+            publicChoice(parent, 'disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels),
+              'Estimate how often this deck disrupts other players. This is separate from deck power.', target);
+          }
           const group = node('fieldset');
           group.append(node('legend', 'Disruption this deck uses'), node('p', 'Leave unchecked to skip.'));
           for (const [tag, title] of Object.entries(disruptionLabels)) {
@@ -438,6 +447,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
             delete draft.matching.combo;
             delete draft.matching.disruption;
             delete draft.matching.disruptionLevel;
+            delete draft.matching.playstyle;
           }
           editDetails();
         });
@@ -448,7 +458,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
             'Optional. Choose how you describe your own experience. Anyone who sees your listing can see this choice.');
           publicChoice(preferences, 'playMode', 'Public play mode', Object.entries(playModeLabels),
             'Optional. Show how you want to play. Even remote listings show your chosen playing area.');
-          editRoster(preferences, select, disruption);
+          editRoster(preferences, select, deckTraits);
         }
       }
       toggle.addEventListener('change', () => {
@@ -479,9 +489,8 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           if (deck.pace && deck.earliest > deck.pace) return showError('Deck ' + (i + 1) + ' has an earliest threat later than its usual turn.');
         }
       }
-      if (draft.matching && (draft.matching.roster || Object.hasOwn(draft.matching, 'skill')
-        || Object.hasOwn(draft.matching, 'playMode') || Object.hasOwn(draft.matching, 'disruptionLevel'))
-        && (!rosterEnabled || !validMatching(draft.matching, true, true, true, true, true))) {
+      if (draft.matching && ['roster', 'skill', 'playMode', 'disruptionLevel', 'playstyle'].some(key => Object.hasOwn(draft.matching, key))
+        && (!rosterEnabled || !validMatching(draft.matching, true, true, true, true, 'traits'))) {
         return showError('Check your player experience, play mode and deck estimates before continuing.');
       }
       preview = true; locationEpoch++; locationPending = false; render();

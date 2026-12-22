@@ -1,4 +1,9 @@
 // Zero means no deck declaration. Player skill is optional and never inferred from a deck.
+// A broad self-description, independent of both disruption and win timing.
+export const playstyleLabels = Object.freeze({
+  aggro: 'Aggro', midrange: 'Midrange', control: 'Control', combo: 'Combo', ramp: 'Ramp',
+  tempo: 'Tempo', politics: 'Politics', hybrid: 'Hybrid', other: 'Other',
+});
 export const disruptionLevels = Object.freeze({ light: 'Light', moderate: 'Moderate', heavy: 'Heavy' });
 export const disruptionLimits = [['any', 'Any amount'], ['moderate', 'Up to moderate'], ['light', 'Light only']];
 export const playModeLabels = Object.freeze({ 'in-person': 'In person', remote: 'Remote', both: 'In person or remote' });
@@ -32,7 +37,8 @@ export function validMatching(value, deckDetails = false, deckRoster = false, pl
   return validSummary(general, true, levels) && Array.isArray(roster) && roster.length > 0 && roster.length <= 6
     && [...roster].every(entry => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-        || Reflect.ownKeys(entry).length !== extended.length + 1 + Number(Object.hasOwn(entry, 'disruptionLevel')) || !Object.hasOwn(entry, 'commander')) return false;
+        || Reflect.ownKeys(entry).length !== extended.length + 1 + Number(Object.hasOwn(entry, 'disruptionLevel'))
+          + Number(Object.hasOwn(entry, 'playstyle')) || !Object.hasOwn(entry, 'commander')) return false;
       const { commander, ...summary } = entry;
       return validRosterCommander(commander) && validSummary(summary, true, levels);
     });
@@ -40,6 +46,11 @@ export function validMatching(value, deckDetails = false, deckRoster = false, pl
 
 function validSummary(value, deckDetails, levels) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.hasOwn(value, 'playstyle')) {
+    const { playstyle, ...summary } = value;
+    return levels === 'traits' && deckDetails && typeof playstyle === 'string' && Object.hasOwn(playstyleLabels, playstyle)
+      && Object.hasOwn(summary, 'disruption') && validSummary(summary, true, true);
+  }
   if (Object.hasOwn(value, 'disruptionLevel')) {
     const { disruptionLevel, ...summary } = value;
     return levels && deckDetails && typeof disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, disruptionLevel)

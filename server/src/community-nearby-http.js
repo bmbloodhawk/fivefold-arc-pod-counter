@@ -34,7 +34,9 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   const playMode = requestedMode === '1' && Boolean(friends);
   const requestedLevel = req.headers['x-community-disruption-level'];
   if (requestedLevel !== undefined && (requestedMode !== '1' || requestedLevel !== '1')) return error(400, 'NEARBY_INPUT');
-  const levels = playMode && requestedLevel === '1';
+  const requestedTraits = req.headers['x-community-deck-traits'];
+  if (requestedTraits !== undefined && (requestedLevel !== '1' || requestedTraits !== '1')) return error(400, 'NEARBY_INPUT');
+  const levels = playMode && requestedLevel === '1' && (requestedTraits === '1' ? 'traits' : true);
   const availability = req.headers['x-community-availability'];
   if (browse && service.availability && availability !== undefined && availability !== '1') return error(400, 'NEARBY_INPUT');
   const friendships = req.headers['x-community-friendships'];

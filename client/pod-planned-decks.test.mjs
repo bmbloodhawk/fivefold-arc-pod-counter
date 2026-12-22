@@ -50,6 +50,7 @@ test('guarded planned deck responses and submissions reject unscoped, oversized 
   assert.deepEqual(await handle.read(target, watch), snapshot);
   for (const patch of [{ unknown: 31 }, { revision: -1 }, { own: { ...deck, skill: 4 } },
     { others: [{ ...deck, disruptionLevel: 'high' }] },
+    { others: [{ ...deck, playstyle: 'invalid' }] },
     { others: [{ ...deck, cardList: 'private' }] }, { author: 'private' }, { token: null }]) {
     state.response = { ...snapshot, ...patch };
     await assert.rejects(handle.read(target, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
@@ -63,6 +64,7 @@ test('guarded planned deck responses and submissions reject unscoped, oversized 
   await assert.rejects(handle.read(target, watch));
   for (const patch of [{ deck: { ...deck, name: 'bad' } }, { deck: { ...deck, earliest: 12 } },
     { deck: { ...deck, disruptionLevel: 3 } },
+    { deck: { ...deck, playstyle: ['aggro'] } },
     { token: null }, { memberId: 'member_other' }]) assert.throws(() => handle.update({ ...saved, ...patch }));
   assert.deepEqual(state.receipts, []);
 });
@@ -121,6 +123,7 @@ test('manual plan validates timing, keeps editing separate from consent, retries
   const { root, state, view } = await screen(t, snapshot, { loadChoices: async () => { throw new Error('unavailable'); } });
   root.button('Add my plan').fire();
   assert.equal(root.field('Overall disruption').value, '');
+  assert.equal(root.field('Playstyle').value, '');
   assert.equal(view.canClose(), false);
   root.set('Commander', ' Krenko ');
   root.set('Usual win threat', '8');
@@ -211,8 +214,26 @@ test('an optional disruption estimate can be changed or cleared independently of
   assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, disruption: ['control'] } }]);
 });
 
+test('playstyle can be edited and cleared while retaining disruption and an existing private link', async t => {
+  const own = { ...deck, playstyle: 'midrange', disruptionLevel: 'moderate' };
+  const { root, state } = await screen(t, { ...snapshot, own, ownLinked: true, others: [{ ...second, playstyle: 'aggro' }] });
+  assert.match(root.text(), /Playstyle Aggro/);
+  root.button('Edit my plan').fire();
+  assert.equal(root.field('Playstyle').value, 'midrange');
+  root.set('Playstyle', 'aggro');
+  root.submit();
+  assert.match(root.text(), /Playstyle Aggro/);
+  root.button('Keep editing').fire();
+  root.set('Playstyle', '');
+  root.submit();
+  assert.match(root.text(), /Playstyle unspecified/);
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, disruptionLevel: 'moderate' } }]);
+});
+
 test('only explicit saved-list copies submit the exact private reference separately from the reviewed deck', async t => {
-  const choice = { ...alternatives[0], matching: { ...alternatives[0].matching, disruptionLevel: 'light' }, listSource: { ...listSource } };
+  const traits = { disruptionLevel: 'light', playstyle: 'midrange' };
+  const choice = { ...alternatives[0], matching: { ...alternatives[0].matching, ...traits }, listSource: { ...listSource } };
   const { root, state } = await screen(t, snapshot, { loadChoices: async () => [choice] });
   await settle();
   root.set('Copy a summary', '0');
@@ -221,7 +242,9 @@ test('only explicit saved-list copies submit the exact private reference separat
   assert.doesNotMatch(root.text(), /deck_secret|deck_hidden/);
   choice.listSource.revision++;
   assert.equal(root.field('Overall disruption').value, 'light');
+  assert.equal(root.field('Playstyle').value, 'midrange');
   root.submit();
+  assert.match(root.text(), /Playstyle Midrange/);
   assert.match(root.text(), /Overall disruption Light/);
   assert.match(root.text(), /selected saved list.*other card names stay private/);
   assert.deepEqual(state.receipts, []);
@@ -229,7 +252,7 @@ test('only explicit saved-list copies submit the exact private reference separat
   root.button('Share my plan').fire(); await settle();
   state.lost = false;
   root.button('Retry same change').fire(); await settle();
-  const expected = { ...saved, deck: { ...deck, commander: 'Private option', disruptionLevel: 'light' }, listSource };
+  const expected = { ...saved, deck: { ...deck, commander: 'Private option', ...traits }, listSource };
   assert.deepEqual(state.receipts, [expected, expected]);
 });
 

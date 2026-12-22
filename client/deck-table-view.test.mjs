@@ -149,3 +149,20 @@ test('overall disruption for one seat can exceed a different seat’s private li
   assert.doesNotMatch(view.text(), /Likely power gap/);
   view.tool.close();
 });
+
+test('playstyle is a seat description independent of comparison results', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(7);
+  view.select('Playstyle', 'control');
+  view.click('Next seat');
+  view.deck(7);
+  view.select('Playstyle', 'aggro');
+  view.click('Compare all seats');
+  assert.match(view.text(), /Good fit/);
+  view.click('Review seats');
+  assert.match(view.text(), /Control ·/);
+  assert.match(view.text(), /Aggro ·/);
+  view.tool.close();
+});

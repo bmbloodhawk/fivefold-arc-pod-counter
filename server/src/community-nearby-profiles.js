@@ -33,15 +33,21 @@ export function nearbyProfilePath(accountId) {
   if (!nearbyAccountId(accountId)) throw failure('NEARBY_STORAGE');
   return 'account-history/nearby-profiles-v1/' + accountId + '.json';
 }
-export function matchingProjection(matching, deckDetails, deckRoster = false, playerSkill = false, playMode = false, levels = false) {
-  const showLevels = deckDetails && deckRoster && playerSkill && playMode && levels;
+function deckSummary(matching, deckDetails, levels) {
   const { bracket, pace, consistency, earliest, combo, disruption } = matching;
   const summary = { bracket, pace, consistency };
-  if (deckDetails && Object.hasOwn(matching, 'earliest')) Object.assign(summary, { earliest, combo, disruption: [...disruption] });
-  if (showLevels && Object.hasOwn(matching, 'disruptionLevel')) summary.disruptionLevel = matching.disruptionLevel;
+  if (deckDetails && Object.hasOwn(matching, 'earliest')) {
+    Object.assign(summary, { earliest, combo, disruption: [...disruption] });
+    if (levels && Object.hasOwn(matching, 'disruptionLevel')) summary.disruptionLevel = matching.disruptionLevel;
+    if (levels === 'traits' && Object.hasOwn(matching, 'playstyle')) summary.playstyle = matching.playstyle;
+  }
+  return summary;
+}
+export function matchingProjection(matching, deckDetails, deckRoster = false, playerSkill = false, playMode = false, levels = false) {
+  const showLevels = deckDetails && deckRoster && playerSkill && playMode && levels;
+  const summary = deckSummary(matching, deckDetails, showLevels);
   if (deckDetails && deckRoster && matching.roster) summary.roster = matching.roster.map(entry => ({
-    commander: entry.commander, ...matchingProjection(entry, true),
-    ...(showLevels && Object.hasOwn(entry, 'disruptionLevel') ? { disruptionLevel: entry.disruptionLevel } : {}),
+    commander: entry.commander, ...deckSummary(entry, true, showLevels),
   }));
   if (deckDetails && deckRoster && playerSkill && Object.hasOwn(matching, 'skill')) summary.skill = matching.skill;
   if (deckDetails && deckRoster && playerSkill && playMode && Object.hasOwn(matching, 'playMode')) summary.playMode = matching.playMode;
@@ -53,14 +59,14 @@ function restoreDisruption(row) {
   return plain(row) && Object.hasOwn(row, 'earliest') && Object.hasOwn(row, 'combo')
     && !Object.hasOwn(row, 'disruption') ? { ...row, disruption: [] } : row;
 }
-function matchingFields(input, { deckDetails = true, deckRoster = true, playerSkill = true, playMode = true, levels = true, stored = false } = {}) {
+function matchingFields(input, { deckDetails = true, deckRoster = true, playerSkill = true, playMode = true, levels = 'traits', stored = false } = {}) {
   if (!Object.hasOwn(input, 'matching')) return {};
   let { matching } = input;
   if (stored) {
     matching = restoreDisruption(matching);
     if (plain(matching) && Array.isArray(matching.roster)) matching = { ...matching, roster: matching.roster.map(restoreDisruption) };
   }
-  if (!validMatching(matching, deckDetails, deckRoster, playerSkill, playMode, levels && playMode && playerSkill && deckRoster)) throw failure('NEARBY_INPUT', 400);
+  if (!validMatching(matching, deckDetails, deckRoster, playerSkill, playMode, deckRoster && playerSkill && playMode && levels)) throw failure('NEARBY_INPUT', 400);
   return { matching: matchingProjection(matching, deckDetails, deckRoster, playerSkill, playMode, levels) };
 }
 const browseArea = profile => profile.discoverable && (profile.acceptChallenges || profile.matching) ? profile.areaId : null;
@@ -169,7 +175,11 @@ export class NearbyProfiles {
         let desired = submitted;
         const hasLevels = current?.matching?.disruptionLevel !== undefined
           || current?.matching?.roster?.some(entry => entry.disruptionLevel !== undefined);
-        if (hasLevels && !(matching && deckDetails && deckRoster && playerSkill && playMode && levels)
+        const hasTraits = current?.matching?.playstyle !== undefined
+          || current?.matching?.roster?.some(entry => entry.playstyle !== undefined);
+        const supportsLevels = matching && deckDetails && deckRoster && playerSkill && playMode && levels;
+        if (hasTraits && supportsLevels !== 'traits'
+          || hasLevels && !supportsLevels
           || current?.matching?.roster && !(matching && deckDetails && deckRoster)
           || current?.matching?.skill !== undefined && !(matching && deckDetails && deckRoster && playerSkill)
           || current?.matching?.playMode !== undefined && !(matching && deckDetails && deckRoster && playerSkill && playMode)) {

@@ -483,3 +483,23 @@ test('overall disruption is negotiated for profiles and browse only, with exact 
   await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_UNKNOWN' });
   handle.close();
 });
+
+test('playstyle negotiates public summaries and rejects arbitrary descriptions', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  const matching = { ...selected, playstyle: 'control', skill: 3, playMode: 'both',
+    roster: [{ ...selected, disruptionLevel: 'heavy', playstyle: 'midrange' }] };
+  delete matching.commander;
+  const body = { ...desired(), matching };
+  reply({ profile: owned(body) });
+  assert.deepEqual(await handle.saveProfile(body), { profile: owned(body) });
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-traits'], '1');
+  reply(peerRows(matching));
+  assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences), peerRows(matching));
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-traits'], '1');
+  for (const playstyle of ['constructor', null, false, ['combo'], 'My private combo', 1]) {
+    const invalid = { ...matching, roster: [{ ...selected, playstyle }] };
+    await assert.rejects(handle.saveProfile({ ...body, matching: invalid }), { code: 'NEARBY_INPUT' });
+  }
+  handle.close();
+});

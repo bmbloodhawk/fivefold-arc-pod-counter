@@ -50,7 +50,7 @@ class NearbyDiscovery {
   get(subject, target, deckDetails = false, deckRoster = false, playerSkill = false, playMode = false, levels = false) {
     return this.#run(subject, target, async accountId => {
       const profile = await this.profiles.get(accountId);
-      if (profile.matching) profile.matching = matchingProjection(profile.matching, deckDetails, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, levels && !this.cohortOnly);
+      if (profile.matching) profile.matching = matchingProjection(profile.matching, deckDetails, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, !this.cohortOnly && levels);
       return { profile };
     });
   }
@@ -58,7 +58,7 @@ class NearbyDiscovery {
     let fixed;
     try { fixed = structuredClone(input); } catch { throw failure('NEARBY_INPUT', 400); }
     if (fixed?.areaId !== null && !this.manifest.areas.has(fixed?.areaId)) throw failure('NEARBY_INPUT', 400);
-    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed, matching, deckDetails, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, levels && !this.cohortOnly) }));
+    return this.#run(subject, target, async accountId => ({ profile: await this.profiles.save(accountId, fixed, matching, deckDetails, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, !this.cohortOnly && levels) }));
   }
   async #area(areaId) {
     if (this.cohortOnly) {
@@ -266,7 +266,7 @@ class NearbyDiscovery {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
           const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row =>
-            this.#browsePlayer(viewer, row, own, matching, friends, deckDetails, status, viewerMode, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, levels && !this.cohortOnly)));
+            this.#browsePlayer(viewer, row, own, matching, friends, deckDetails, status, viewerMode, deckRoster && !this.cohortOnly, playerSkill && !this.cohortOnly, playMode && !this.cohortOnly, !this.cohortOnly && levels)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }
