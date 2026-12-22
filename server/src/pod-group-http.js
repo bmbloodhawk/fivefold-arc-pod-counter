@@ -1,3 +1,4 @@
+import { podAudienceToken } from './pod-live-audience.js';
 import { assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed, captureGroupDiscussions, captureGroupHistory, captureGroupId, captureGroupIdChange, captureGroupStage, captureGroupText, groupIdForScope } from './pod-group-store.js';
 import { captureFriendlyReply, captureFriendlyReplies, friendlyChallengeId, friendlyPlanId, friendlyPlanRevision,
   friendlyPodId, friendlyRequestId, friendlyRole, friendlyTime, playerToPodApprovalCode, playerToPodRequestCode, podToPodRequestCode, podToPodApprovalCode, capturePodToPodCursor } from './pod-friendly-challenge-values.js';
@@ -684,6 +685,8 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
       saved.data.following.entries = saved.data.following.entries.map(entry => storyEntryRepresentation(entry, includeStory));
     }
     const result = response(route.operation === 'create' || [friendlyCreate, friendlyReply, crossCreate, crossReply, handoffSend].includes(route) ? 201 : 200, saved);
+    const audience = req.headers['x-pod-audience'] === '1' && podAudienceToken(value);
+    if (audience) result.headers['x-pod-audience'] = audience;
     if (challengePolicies.includes(route) && Object.hasOwn(captured.input, 'enabled')) result.friendlyScopeChanged = true;
     return result;
   }

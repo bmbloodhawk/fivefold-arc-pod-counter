@@ -1,3 +1,4 @@
+import { podAudienceToken } from './pod-live-audience.js';
 import { watchPendingRead } from './pending-read.js';
 import { memberRow } from './pod-group-http.js';
 import { wantsStoryRepresentation, storyEntryRepresentation } from './pod-game-story.js';
@@ -130,7 +131,9 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
               kind: event.kind, id: event.id, ...(event.parentId ? { parentId: event.parentId } : {}) },
               subscriber.seat ? { readOnly: true, expectedSeat: subscriber.seat } : undefined);
             if (subscriber.closed) return;
-            write(subscriber, { type: 'entry', entry: recipientEntry(result, subscriber, event) });
+            const audience = subscriber.useReceipts && podAudienceToken(result);
+            if (subscriber.useReceipts && !audience) { close(subscriber); return; }
+            write(subscriber, { type: 'entry', entry: recipientEntry(result, subscriber, event), ...(audience ? { audience } : {}) });
           }
         } catch (error) {
           if (subscriber.closed) return;
@@ -228,7 +231,12 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       catch (error) { const status = statusOf(error); return json(res, status === 413 ? 413 : status === 400 ? 400 : 503,
         status === 413 ? 'GROUP_HTTP_BODY_TOO_LARGE' : status === 400 ? 'GROUP_HTTP_INPUT' : 'GROUP_HTTP_UNAVAILABLE'); }
       if (subscriber.closed) return true;
-      if (!exact(body, ['targetAccountId', ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
+      const handoff = Object.hasOwn(body ?? {}, 'audience');
+      subscriber.useReceipts = !!(recheck && liveAudience?.enabled && req.headers['x-pod-audience'] === '1');
+      if (handoff && (!subscriber.useReceipts || !Array.isArray(body.audience) || !body.audience.length
+        || body.audience.length > 256 || !body.audience.every(token => typeof token === 'string' && token.length <= 6144)
+        || Buffer.byteLength(JSON.stringify(body.audience)) > 30 * 1024)) return json(res, 400, 'GROUP_HTTP_INPUT');
+      if (!exact(body, ['targetAccountId', ...(handoff ? ['audience'] : []), ...(['feed', 'discussions'].includes(surface) && Object.hasOwn(body ?? {}, 'parentId') ? ['parentId'] : [])])
         || !account(body.targetAccountId) || Object.hasOwn(body, 'parentId') && !post(body.parentId)) return json(res, 400, 'GROUP_HTTP_INPUT');
       if (surface === 'feed' && body.parentId && !body.parentId.startsWith('post_') && enabled('conversation') !== true) return json(res, 404, 'GROUP_ROUTE_UNAVAILABLE');
       subscriber.subject = subject; subscriber.target = body.targetAccountId; subscriber.parentId = body.parentId;
@@ -245,8 +253,17 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
         if (typeof seat !== 'string' || !/^[a-f0-9]{64}$/.test(seat)) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
         subscriber.seat = seat;
         if (liveAudience) {
+          if (handoff) {
+            try { liveAudience.restore(subscriber.target, subscriber.podId, seat, body.audience); }
+            catch { return json(res, 403, 'COMPETITION_ACCESS'); }
+          }
           subscriber.audience = liveAudience.open(subscriber.target, subscriber.podId);
           subscriber.guards.push(subscriber.audience.close);
+          if (handoff) {
+            const allowed = await subscriber.audience.current();
+            if (subscriber.closed) return true;
+            if (!allowed) return json(res, 403, 'COMPETITION_ACCESS');
+          }
         }
       }
       if (subscriber.revoked || !subscriber.invalidated || subscriber.invalidated.has(subscriber.target)) return json(res, 403, 'COMPETITION_ACCESS');

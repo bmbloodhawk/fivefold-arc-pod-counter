@@ -22,6 +22,7 @@ import { PodToPlayerActionEnvelope } from './pod-to-player-action-envelope.js';
 import { podToPlayerRoute } from './pod-to-player-http.js';
 import { PodScopedChallengeAccess } from './pod-scoped-challenge-access.js';
 import { coordinateCompetitionWrites } from './competition-write-coordinator.js';
+import { createPodAudienceReceipts } from './pod-audience-receipts.js';
 import { createPodLiveAudience } from './pod-live-audience.js';
 import { createPodGroupLive } from './pod-group-live.js';
 import { podGroupExportRoute } from './pod-group-export-http.js';
@@ -2566,7 +2567,8 @@ export function createRealtimeServer(options = {}) {
     manifest: stagingNearby ? { accounts: stagingNearby.accounts } : options.externalAttendanceTestManifest,
     accountHistory, competitions, registry, guests: publicSeats ? guests : null, readNearbyInvite: readNearbyAttendanceInvite });
   if (externalAttendance && nearbySeats) nearbyRequests.enablePlannedAttendance(accountId => externalAttendance.allowsAccount(accountId));
-  const liveAudience = invitationBlocks && (conversationEnabled || feedEnabled) ? createPodLiveAudience(invitationBlocks) : undefined;
+  const liveAudience = invitationBlocks && (conversationEnabled || feedEnabled) ? createPodLiveAudience(invitationBlocks,
+    createPodAudienceReceipts(options.podAudienceReceiptKey)) : undefined;
   const podConversation = conversationEnabled || feedEnabled || communityUpdatesEnabled ? new PodGroupService({ accountHistory, competitions, registry, liveAudience,
     replyDelivery, mentionDelivery, invitationDelivery: communityUpdatesDeliveryEnabled ? invitationDelivery : undefined,
     meetupAnnouncementDelivery: communityUpdatesDeliveryEnabled ? meetupAnnouncementDelivery : undefined,

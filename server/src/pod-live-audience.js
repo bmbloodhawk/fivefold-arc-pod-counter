@@ -1,7 +1,30 @@
 // A page is usually served just before its event stream opens. Keep only
 // server-observed author IDs for this viewer and Pod. Never trust client
 // labels or retain messages here. Other workers may serve different pages.
-export function createPodLiveAudience(blocks) {
+// Bind the opaque header to the exact service result without changing its
+// public shape. Only the HTTP and live adapters read this ephemeral metadata.
+const receipts = new WeakMap();
+export const podAudienceToken = result => receipts.get(result);
+
+export function forwardPodAudience(source, result) {
+  if (receipts.has(source)) receipts.set(result, receipts.get(source));
+  return result;
+}
+
+export function createPodLiveAudience(blocks, codec) {
+  function capture(result, viewer, pod, seat, authors) {
+    if (codec) receipts.set(result, codec.seal(viewer, pod, seat, authors));
+    delivered(viewer, pod, authors);
+  }
+  function restore(viewer, pod, seat, tokens) {
+    if (!codec) throw new Error('Pod audience unavailable.');
+    const authors = new Set();
+    for (const token of tokens) {
+      for (const id of codec.open(viewer, pod, seat, token)) authors.add(id);
+      if (authors.size > 256) throw new Error('Pod audience unavailable.');
+    }
+    delivered(viewer, pod, authors);
+  }
   const active = new Map(), recent = new Map();
   const key = (viewer, pod) => JSON.stringify([viewer, pod]);
   function remove(row) {
@@ -68,5 +91,5 @@ export function createPodLiveAudience(blocks) {
       if (row.viewer === a || row.viewer === b) remove(row);
     }
   }
-  return { delivered, open, retirePair };
+  return { enabled: !!codec, capture, restore, delivered, open, retirePair };
 }

@@ -539,6 +539,15 @@ function responseError(status, value) {
   return new RequestError(code, message);
 }
 
+// Updates hands the validated selection directly to this transport. Keep its
+// server receipt separate from every DTO, bound to the exact account lease.
+const selectedAudience = new WeakMap();
+const validAudience = token => typeof token === 'string' && /^[A-Za-z0-9_-]{1,6144}$/.test(token);
+export function attachSelectedAudience(value, lease, token) {
+  if (!validAudience(token)) throw invalid();
+  selectedAudience.set(value, { lease, podId: value.data.podId, token });
+}
+
 export function validateSelectedFriendlyChallenge(value, target) {
   if (!fields(value, ['targetAccountId', 'data']) || !targetKey(target) || value.targetAccountId !== target
     || !fields(value.data, ['kind', 'podId', 'challengeId']) || value.data.kind !== 'pod-friendly-challenge'
@@ -632,6 +641,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
   let active;
   function retire(state) {
     if (active === state) active = undefined;
+    state?.audience.clear();
     if (state) { state.live?.close(); state.friendlyLive?.close(); state.ready = false; state.attempt = state.friendlyAttempt = state.crossAttempt = state.podCrossAttempt = null; state.lease = null; }
   }
   function current(state) {
@@ -647,6 +657,29 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
   }
   function requireCurrent(state) {
     if (!current(state)) { retire(state); throw new RequestError('POD_GROUP_STALE'); }
+  }
+  // Receipts cover all pages seen in this visit, including the timeline
+  // behind a replies panel. Keep them out of both row DTOs and write bodies.
+  // Once this visit receives a receipt, a missing one would silently leave
+  // a later page or live row outside cross-worker checks.
+  function rememberAudience(state, token) {
+    if (state.audience.has(token)) return false;
+    if (!validAudience(token)
+      || state.audience.size >= 256 || JSON.stringify([...state.audience, token]).length > 30 * 1024) {
+      if (state.live) state.live.denied();
+      else retire(state);
+      throw invalid();
+    }
+    state.audience.add(token);
+    return true;
+  }
+  function trackSelection(state, selection) {
+    requireCurrent(state);
+    const receipt = selectedAudience.get(selection);
+    if (!receipt && !state.audience.size) return;
+    if (receipt && (receipt.lease !== state.lease || receipt.podId !== state.podId || selection.targetAccountId !== state.target)) throw invalid();
+    if (rememberAudience(state, receipt?.token)) state.live?.rebind();
+    requireCurrent(state);
   }
   const sourceReads = new Set(['gameStorySources', 'personalMomentSources', 'deckFieldNoteSources']);
   const attemptFor = call => call.family === 'pod-to-pod' ? 'podCrossAttempt' : call.family === 'player-to-pod' ? 'crossAttempt' : call.family === 'friendly' ? 'friendlyAttempt' : 'attempt';
@@ -673,6 +706,8 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
       const options = { method: call.method, cache: 'no-store', mode: 'same-origin', credentials: 'omit', redirect: 'error',
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-pod-story-representation': '3' }, body: call.body };
       if (call.firstReadable) options.headers['x-pod-first-readable'] = '1';
+      const contentRead = ['open', 'history', 'comments'].includes(call.operation);
+      if (contentRead) options.headers['x-pod-audience'] = '1';
       requireCurrent(state);
       dispatched = true;
       const response = await fetchImpl(call.path, options);
@@ -706,6 +741,11 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
       else if (['player-to-pod', 'pod-to-pod'].includes(call.family)) data = crossReceipt(state, call, status, value);
       else data = (call.family === 'discussions' ? discussionReceipt : call.family === 'group' ? receipt : feed ? feedReceipt : receipt)(state, call, status, value);
       requireCurrent(state);
+      if (contentRead) {
+        const audience = response.headers?.get?.('x-pod-audience');
+        if ((audience != null || state.audience.size) && rememberAudience(state, audience)) state.live?.rebind();
+        requireCurrent(state);
+      }
       if (attempt && state[attemptField] === attempt) state[attemptField] = null;
       if (call.operation === 'open') state.ready = true;
       return data;
@@ -768,10 +808,16 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
       || ['onEntry', 'onMissed', 'onClosed'].some(key => typeof hooks?.[key] !== 'function')) throw invalid();
     const { parentId } = scope, { onEntry, onMissed, onClosed } = hooks;
     const url = '/api/competitions/pods/' + state.podId + (discussions ? '/discussions/events' : feed ? '/feed/events' : '/conversation/events');
-    const body = JSON.stringify({ targetAccountId: state.target, ...(parentId ? { parentId } : {}) });
     state.live?.close();
-    let controller, reconnect, delay = 1000;
-    const live = { close() {
+    let controller, reconnect, delay = 1000, sent = false;
+    const live = { denied, rebind() {
+      // A pending token lookup or a scheduled reconnect already takes the
+      // latest snapshot. Replace only a connection that sent an older body.
+      if (!sent || !stillHere()) return;
+      controller.abort();
+      void connect();
+      onMissed();
+    }, close() {
       if (state.live !== live) return;
       state.live = null;
       clearTimeout(reconnect);
@@ -791,53 +837,66 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
     }
     async function connect() {
       if (!stillHere()) return;
-      controller = new AbortController();
+      const connection = controller = new AbortController();
+      const connected = () => controller === connection && stillHere();
+      sent = false;
       let reader;
       try {
         const token = await getAccountToken(state.lease);
-        if (!stillHere()) return;
+        if (!connected()) return;
         if (typeof token !== 'string' || !token.trim()) { denied(); return; }
+        const body = JSON.stringify({ targetAccountId: state.target, ...(parentId ? { parentId } : {}),
+          ...(state.audience.size ? { audience: [...state.audience] } : {}) });
+        sent = true;
         const response = await fetchImpl(url, { method: 'POST', cache: 'no-store', mode: 'same-origin',
-          credentials: 'omit', redirect: 'error', signal: controller.signal, body,
-          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'text/event-stream', 'x-pod-story-representation': '3' } });
-        if (!stillHere()) return;
+          credentials: 'omit', redirect: 'error', signal: connection.signal, body,
+          headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'text/event-stream',
+            'x-pod-story-representation': '3', 'x-pod-audience': '1' } });
+        if (!connected()) return;
         if (response.status !== 200) {
-          if (response.status === 401 || response.status === 403) { denied(); return; }
+          if (state.audience.size || response.status === 401 || response.status === 403) { denied(); return; }
           const raw = await response.text();
-          if (!stillHere()) return;
+          if (!connected()) return;
           const error = raw.length <= 4096 && responseError(response.status, JSON.parse(raw));
           if (error && (lostAccess.has(error.code) || error.code === 'GROUP_CONTENT_UNAVAILABLE')) { denied(); return; }
           throw invalid();
         }
-        if (response.headers.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') throw invalid();
+        if (response.headers.get('content-type')?.split(';')[0].trim() !== 'text/event-stream') {
+          if (state.audience.size) { denied(); return; }
+          throw invalid();
+        }
         reader = response.body.getReader();
         let ready = false;
-        await readLiveFrames(reader, stillHere, event => {
+        await readLiveFrames(reader, connected, event => {
+          if (plain(event) && Object.hasOwn(event, 'audience')
+            && (!ready || event.type !== 'entry' || !fields(event, ['type', 'entry', 'audience']))) { denied(); return false; }
           if (fields(event, ['type']) && event.type === 'closed') { denied(); return false; }
           if (!ready && fields(event, ['type']) && event.type === 'ready') { ready = true; delay = 1000; return; }
           if (!ready) throw invalid();
           if (fields(event, ['type']) && event.type === 'missed') { onMissed(); return; }
-          if (!fields(event, ['type', 'entry']) || event.type !== 'entry') throw invalid();
+          if (!fields(event, ['type', 'entry'], ['audience']) || event.type !== 'entry') throw invalid();
           const row = discussions ? event.entry?.kind === 'comment' ? feedRow(event.entry, parentId) : discussionRow(event.entry)
             : feed ? feedRow(event.entry, event.entry?.kind === 'comment' ? parentId : undefined) : memberRow(event.entry);
-          if (stillHere()) onEntry(row);
-        }, 65536);
+          if (state.audience.size || Object.hasOwn(event, 'audience')) rememberAudience(state, event.audience);
+          if (connected()) onEntry(row);
+        }, 65536 + 6160);
       } catch (error) {
-        if (!stillHere()) return;
+        if (!connected()) return;
         if (error?.status === 401 || ['ACCOUNT_RECOVERY_BLOCKED', 'ACCOUNT_RECOVERY_STALE',
           'ACCOUNT_SESSION_CHANGED', 'ACCOUNT_SESSION_DISPOSED'].includes(error?.code)) { denied(); return; }
       } finally {
-        controller?.abort();
+        if (controller === connection) sent = false;
+        connection.abort();
         reader?.releaseLock();
       }
-      if (!stillHere()) return;
+      if (!connected()) return;
       onMissed();
-      if (!stillHere()) return;
+      if (!connected()) return;
       reconnect = setTimeout(connect, delay);
       delay = Math.min(delay * 2, 30_000);
     }
     void connect();
-    return live;
+    return { close: live.close };
   }
   function subscribeFriendly(state, id, hooks) {
     requireCurrent(state);
@@ -917,6 +976,7 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
                 : state.selected === 'mention' ? validateSelectedMention : validateSelectedReplyWindow;
         const saved = validate(selection, state.target);
         requireCurrent(state); state.podId = saved.data.podId; state.ready = true;
+        trackSelection(state, selection);
         const entries = state.selected === 'friendly-challenge' ? [] : [saved.data.entry ?? saved.data.root];
         return { targetAccountId: state.target, data: { podId: state.podId, entries, nextCursor: null } };
       }
@@ -931,10 +991,11 @@ function createPodRequest({ getAccountAccess, isAccountAccessCurrent, getAccount
   }
   function makeView(podId, options = {}, providedLease, selection, selected = false) {
     retire(active);
-    const state = { podId, ready: false, attempt: null, selected };
+    const state = { podId, ready: false, attempt: null, selected, audience: new Set() };
     active = state;
     return Object.freeze({
       opened: begin(state, options, providedLease, selection),
+      ...(selected ? { trackSelection: fresh => trackSelection(state, fresh) } : {}),
       subscribe: (scope, hooks) => subscribe(state, scope, hooks),
       history: (page = {}) => start(state, 'history', undefined, page),
       create: input => start(state, 'create', undefined, input),

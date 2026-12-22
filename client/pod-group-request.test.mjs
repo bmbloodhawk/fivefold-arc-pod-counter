@@ -6,7 +6,7 @@ import { Competitions } from '../server/src/competitions.js';
 import { PodGroupRegistry } from '../server/src/pod-group-registry.js';
 import { PodGroupService } from '../server/src/pod-group-service.js';
 import { podGroupRoute } from '../server/src/pod-group-http.js';
-import { createPodDiscussionsRequest, createPodGroupRequest } from './pod-group-request.mjs';
+import { createPodDiscussionsRequest, createPodFeedRequest, createPodGroupRequest } from './pod-group-request.mjs';
 
 test('conditional opener accepts an older response and validates a separate, bounded following page', async () => {
   const lease = { status: 'authorized', uid: 'alice', targetAccountId: 'acct_alice', sessionKey: {},
@@ -550,6 +550,155 @@ const liveMessage = { id: 'message_' + 'a'.repeat(64), kind: 'message', isMine: 
   createdAt: 1, updatedAt: 1, content: { text: 'Hello 🌎' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false } };
 const settleStream = () => new Promise(resolve => setImmediate(resolve));
 
+function audienceFixture(t, create = createPodDiscussionsRequest) {
+  const lease = { status: 'authorized', uid: 'viewer', targetAccountId: 'acct_viewer', sessionKey: {},
+    hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
+  const streams = [], pages = [], entries = [], missed = [], closed = [];
+  const hooks = { onEntry: row => entries.push(row), onMissed: () => missed.push(true), onClosed: () => closed.push(true) };
+  const f = { streams, pages, entries, missed, closed, hooks, token: 'first_a-b' };
+  const request = create({ getAccountAccess: () => lease, isAccountAccessCurrent: current => current === lease,
+    getAccountToken: async () => 'fixture', fetchImpl: async (url, init) => {
+      const body = JSON.parse(init.body);
+      if (url.endsWith('/events')) {
+        const stream = { body, init };
+        streams.push(stream);
+        if (f.reject) return new Response('Denied', { status: 409 });
+        return new Response(new ReadableStream({ start(controller) {
+          stream.emit = event => controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(event) + '\n\n'));
+          stream.end = () => controller.close();
+        } }), { headers: { 'content-type': 'text/event-stream' } });
+      }
+      pages.push(init);
+      const parentId = /\/posts\/([^/]+)\/comments/.exec(url)?.[1];
+      const data = { podId: 'pod_live', entries: [], nextCursor: null, ...(parentId ? { parentId, parentRemoved: false } : {}) };
+      return Response.json({ targetAccountId: lease.targetAccountId, data },
+        { headers: f.token === null ? {} : { 'x-pod-audience': f.token } });
+    } });
+  f.open = () => {
+    const handle = request.open('pod_live');
+    t.after(() => handle.close());
+    return handle;
+  };
+  return f;
+}
+
+test('Pod audience receipts follow pages, comments and live rows without stale hooks or subscription loops', async t => {
+  const parentId = 'post_' + 'b'.repeat(64);
+  for (const create of [createPodDiscussionsRequest, createPodFeedRequest]) {
+    const f = audienceFixture(t, create), handle = f.open();
+    assert.deepEqual((await handle.opened).data, { podId: 'pod_live', entries: [], nextCursor: null });
+    const subscription = handle.subscribe({ parentId }, f.hooks);
+    await settleStream();
+    const original = f.streams[0];
+    assert.deepEqual(original.body, { targetAccountId: 'acct_viewer', parentId, audience: ['first_a-b'] });
+    original.emit({ type: 'ready' });
+    const post = { ...liveMessage, id: parentId, kind: 'post' };
+    original.emit({ type: 'entry', entry: post, audience: 'second' });
+    await settleStream();
+    assert.deepEqual(f.entries, [post]);
+    assert.equal(f.streams.length, 1);
+    f.token = 'third';
+    await handle.comments(parentId);
+    await settleStream();
+    assert.equal(original.init.signal.aborted, true);
+    const replacement = f.streams[1];
+    assert.deepEqual(replacement.body, { ...original.body, audience: ['first_a-b', 'second', 'third'] });
+    original.emit({ type: 'closed' });
+    replacement.emit({ type: 'ready' });
+    await handle.history();
+    await settleStream();
+    assert.deepEqual(f.closed, []);
+    assert.deepEqual(f.missed, [true]);
+    assert.equal(f.streams.length, 2);
+    assert.ok(!replacement.init.signal.aborted);
+    assert.ok(f.pages.every(page => !Object.hasOwn(JSON.parse(page.body), 'audience')));
+    assert.ok([...f.pages, ...f.streams.map(s => s.init)].every(init => init.headers['x-pod-audience'] === '1'));
+    subscription.close();
+    assert.ok(replacement.init.signal.aborted);
+    handle.subscribe({}, f.hooks);
+    await settleStream();
+    assert.deepEqual(f.streams[2].body, { targetAccountId: 'acct_viewer', audience: ['first_a-b', 'second', 'third'] });
+    f.token = null;
+    const fresh = f.open();
+    await fresh.opened;
+    fresh.subscribe({}, f.hooks);
+    await settleStream();
+    assert.deepEqual(f.streams[3].body, { targetAccountId: 'acct_viewer' });
+  }
+});
+
+test('Pod audience reconnect snapshots live entries and pages received during backoff once', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const f = audienceFixture(t, createPodGroupRequest), handle = f.open();
+  await handle.opened;
+  handle.subscribe({}, f.hooks);
+  await settleStream();
+  const original = f.streams[0];
+  original.emit({ type: 'ready' });
+  original.emit({ type: 'entry', entry: liveMessage, audience: 'live' });
+  original.end();
+  await settleStream();
+  f.token = 'page';
+  await handle.history();
+  assert.equal(f.streams.length, 1);
+  t.mock.timers.tick(1000); await settleStream();
+  assert.deepEqual(f.entries, [liveMessage]);
+  assert.deepEqual(f.missed, [true]);
+  assert.equal(f.streams.length, 2);
+  assert.deepEqual(f.streams[1].body.audience, ['first_a-b', 'live', 'page']);
+});
+
+test('Pod audience invalid pages, invalid live receipts and rejected streams retire the visit', async t => {
+  for (const token of ['', 'bad.token', 'A'.repeat(6145)]) {
+    const f = audienceFixture(t);
+    f.token = token;
+    const handle = f.open();
+    await assert.rejects(handle.opened);
+    assert.equal(handle.isCurrent(), false);
+  }
+  for (const source of ['event', 'page', 'rejection']) {
+    const f = audienceFixture(t), handle = f.open();
+    await handle.opened;
+    f.reject = source === 'rejection';
+    handle.subscribe({}, f.hooks); await settleStream();
+    if (source === 'event') {
+      f.streams[0].emit({ type: 'ready' });
+      f.streams[0].emit({ type: 'entry', entry: liveMessage, audience: null });
+    } else if (source === 'page') {
+      f.token = 'a,b';
+      await assert.rejects(handle.history());
+    }
+    await settleStream();
+    assert.equal(handle.isCurrent(), false);
+    assert.deepEqual(f.entries, []);
+    assert.deepEqual(f.missed, []);
+    assert.deepEqual(f.closed, [true]);
+    assert.ok(f.streams[0].init.signal.aborted);
+  }
+});
+
+test('Pod audience caps count unique tokens and the entire serialized array before exposing a live entry', async t => {
+  for (const tokens of [Array.from({ length: 256 }, (_, i) => 't' + i),
+    ['a', 'b', 'c', 'd', 'e'].map((letter, i) => letter.repeat(6144 - (i === 4 ? 16 : 0)))]) {
+    const f = audienceFixture(t), handle = f.open();
+    f.token = null;
+    await handle.opened;
+    f.token = tokens[0]; await handle.history();
+    handle.subscribe({}, f.hooks); await settleStream();
+    const stream = f.streams[0];
+    stream.emit({ type: 'ready' });
+    for (const audience of tokens) stream.emit({ type: 'entry', entry: liveMessage, audience });
+    await settleStream();
+    assert.equal(f.entries.length, tokens.length);
+    assert.equal(handle.isCurrent(), true);
+    stream.emit({ type: 'entry', entry: liveMessage, audience: 'overflow' });
+    await settleStream();
+    assert.equal(f.entries.length, tokens.length);
+    assert.deepEqual(f.closed, [true]);
+    assert.equal(handle.isCurrent(), false);
+  }
+});
+
 test('foreground request consumes split UTF-8 frames from a credential-free URL and performs zero history reads', async () => {
   const f = liveFixture(); await f.opened.opened;
   try {
@@ -707,4 +856,23 @@ test('an unavailable conversation stream retires the view without scheduling a r
   assert.deepEqual(f.denied, [true]);
   assert.equal(f.opened.isCurrent(), false);
   assert.deepEqual(f.missed, []);
+});
+
+test('Pod audience protection cannot silently disappear partway through a visit', async t => {
+  for (const source of ['entry', 'history']) {
+    const f = audienceFixture(t), handle = f.open();
+    await handle.opened;
+    handle.subscribe({}, f.hooks); await settleStream();
+    if (source === 'entry') {
+      f.streams[0].emit({ type: 'ready' });
+      f.streams[0].emit({ type: 'entry', entry: liveMessage });
+    } else {
+      f.token = null;
+      await assert.rejects(handle.history());
+    }
+    await settleStream();
+    assert.equal(handle.isCurrent(), false);
+    assert.deepEqual(f.entries, []);
+    assert.deepEqual(f.closed, [true]);
+  }
 });

@@ -69,6 +69,7 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
       catch (cause) { if (cause?.code === 'UPDATES_TARGET_UNAVAILABLE' && childCurrent())
         await restore(true, invitation ? 'That invitation is unavailable.' : announcement ? 'That meetup is unavailable.' : mention ? 'That post is unavailable.' : undefined); throw cause; }
       if (!childCurrent()) throw new Error('Updates closed.');
+      source.trackSelection?.(fresh);
       return fresh;
     }
     const selectedHandle = invitation ? { ...source, async challengeState() {

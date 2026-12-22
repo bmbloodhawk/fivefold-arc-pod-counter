@@ -1,5 +1,5 @@
 import { COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, validateCommunityInboxExportPage, captureCommunityInboxPreferences, captureCommunityInboxPreferenceChange } from './account-export-contract.mjs?v=7';
-import { validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge, validateSelectedMention } from './pod-group-request.mjs?v=31';
+import { attachSelectedAudience, validateSelectedReplyWindow, validateSelectedInvitation, validateSelectedMeetupAnnouncement, validateSelectedFriendlyChallenge, validateSelectedMention } from './pod-group-request.mjs?v=32';
 
 const messages = { UPDATES_AUTH: 'Sign in with an existing profile to open Updates.', UPDATES_STALE: 'Updates closed. Open them again to continue.', UPDATES_TARGET_UNAVAILABLE: 'That update is unavailable.',
   UPDATES_INPUT: 'Check the updates request.', UPDATES_SETTING_LIMIT: 'You have reached the limit for this Update setting.',
@@ -48,6 +48,7 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         mode: 'same-origin', redirect: 'error', signal: state.controller.signal,
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json', 'x-pod-story-representation': '3',
           'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+          ...(operation === 'open' ? { 'x-pod-audience': '1' } : {}),
           ...(operation === 'preferences' || operation === 'preferences/set' ? { [COMMUNITY_POD_REPLIES_HEADER]: '1' } : {}) },
         body: JSON.stringify({ targetAccountId: state.target, ...input }) });
       check(state); const raw = await response.text(); check(state);
@@ -108,7 +109,13 @@ export function createCommunityInboxRequest({ getAccountAccess, isAccountAccessC
         if (!notice || value.data.podId !== notice.podId || (challenge ? value.data.challengeId !== notice.challengeId : invitation || announcement
           ? value.data.planId !== notice.planId || invitation && (value.data.planRevision !== notice.planRevision || value.data.invitationId !== notice.invitationId)
           : mention ? value.data.postId !== notice.postId : value.data.parentId !== notice.postId || value.data.selectedReplyId !== notice.replyId)) throw invalid();
-        check(state); return value;
+        check(state);
+        const audience = response.headers?.get?.('x-pod-audience');
+        if (audience != null) {
+          try { attachSelectedAudience(value, state.lease, audience); }
+          catch { throw new UpdatesError('UPDATES_TARGET_UNAVAILABLE'); }
+        }
+        return value;
       }
       const page = await validateCommunityInboxExportPage(receipt, { targetAccountId: state.target, ...input }, {
         assertCurrent: () => check(state), includeInvitations: true, includeAnnouncements: true, includeFriendlyChallenges: true, includeMentions: true });

@@ -239,7 +239,8 @@ export class PodGroupService {
     // Do not adopt a replacement membership (or its new history boundary)
     // while an earlier seat's read or mutation is still pending.
     const writing = purpose === 'create' || purpose === 'revise';
-    const monitorSeat = controls.captureSeat !== undefined || controls.expectedSeat !== undefined;
+    const readContent = ['history', 'feed', 'discussions', 'comments', 'live-entry', 'live-authorize', 'selected-reply'].includes(purpose);
+    const monitorSeat = readContent && this.liveAudience?.enabled || controls.captureSeat !== undefined || controls.expectedSeat !== undefined;
     let seat, liveSeat = controls.expectedSeat, writeRevoked = false;
     const observe = async (account, ...args) => {
       const checked = await readMember(account, ...args), { member } = checked;
@@ -320,7 +321,6 @@ export class PodGroupService {
         throw finalAccessFailure;
       }
     };
-    const readContent = ['history', 'feed', 'discussions', 'comments', 'live-entry', 'live-authorize', 'selected-reply'].includes(purpose);
     const visibility = controls.visibility ?? (readContent && this.invitationBlocks ? this.#visibility(accountId, blockGuards) : null);
     const allowedRoots = seat.restricted ? new Set() : null;
     let revoked, parentOwner;
@@ -385,7 +385,7 @@ export class PodGroupService {
       // Only authors left after the final block and history filters. Merged
       // Community feed pages have their own exact contributor rechecks.
       const entries = purpose === 'live-entry' ? [result] : [result.root, ...(result.entries ?? []), ...(result.following?.entries ?? [])];
-      this.liveAudience.delivered(accountId, podId, entries.filter(entry => entry && !entry.removed).map(entry => entry.ownerId));
+      this.liveAudience.capture(receipt, accountId, podId, liveSeat, entries.filter(entry => entry && !entry.removed).map(entry => entry.ownerId));
     }
     controls.captureSeat?.(liveSeat);
     return receipt;

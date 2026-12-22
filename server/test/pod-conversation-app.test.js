@@ -1,6 +1,6 @@
 import { MeetupInvitationBlocks } from '../src/meetup-invitation-blocks.js';
 import assert from 'node:assert/strict';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { once } from 'node:events';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -3143,7 +3143,121 @@ for (const [blocker, later] of [['alice', false], ['bob', false], ['alice', true
     });
 }
 
-async function checkRemotePodSnapshot(f, path, input, expected, revoke, { beforeOpen, afterReady } = {}) {
+async function podReceiptWorker(f, podAudienceReceiptKey) {
+  const store = competitionStoreForEnvironment(f.ledger, 'staging');
+  const accounts = accountHistoryStoreForEnvironment(f.ledger, 'staging');
+  const registry = new PodGroupRegistry({ store });
+  const competitions = new Competitions({ store, podOwnershipEnabled: true, podContentEraser: registry });
+  const setups = new TrackerSetupStore({ store: accounts, authorize: () => false });
+  return f.open({ appEnv: 'test', podFeedEnabled: true, podAudienceReceiptKey,
+    accountHistory: new AccountHistory({ store: accounts }), competitionStore: store, competitions,
+    competitionEraser: competitions, podContentPrivacy: { registry, setups } });
+}
+
+const audienceHeaders = { authorization: 'Bearer bob', 'content-type': 'application/json', 'x-pod-audience': '1' };
+
+async function readPodReceipt(worker, path, input, text) {
+  const response = await fetch(worker.origin + path, {
+    method: 'POST', headers: audienceHeaders, body: JSON.stringify(input),
+  });
+  assert.equal(response.status, 200);
+  const { data } = await response.json();
+  assert.deepEqual(data.entries.map(row => row.content.text), [text]);
+  const receipt = response.headers.get('x-pod-audience');
+  assert.ok(receipt && !receipt.includes(text) && !receipt.includes('acct_'));
+  return { receipt, cursor: data.nextCursor };
+}
+
+async function deniedPodReceipt(worker, path, targetAccountId, audience, token = 'bob') {
+  const response = await fetch(worker.origin + path, {
+    method: 'POST', headers: { ...audienceHeaders, authorization: 'Bearer ' + token, accept: 'text/event-stream' },
+    body: JSON.stringify({ targetAccountId, audience }), signal: AbortSignal.timeout(5000),
+  });
+  try { assert.equal(response.status, 403); }
+  finally { await response.body?.cancel(); }
+}
+
+for (const later of [false, true]) {
+  test('multi-worker Pod audience retires idle history from a different worker on ' + (later ? 'pagination' : 'opening'),
+    { timeout: 30000 }, async t => {
+      const f = await fixture(t), podAudienceReceiptKey = randomBytes(32);
+      // Three distinct account and competition wrappers share only the REST
+      // fixture and the key. No local history or block hooks reach the stream.
+      const writer = await f.open({ podFeedEnabled: true, podAudienceReceiptKey });
+      const reader = await podReceiptWorker(f, podAudienceReceiptKey);
+      const base = '/api/competitions/pods/' + f.pod + '/discussions/';
+      const post = async (token, id, text) => assert.equal((await writer(conversation(f.pod, 'entries'),
+        { method: 'POST', token, input: message(id, text) })).status, 201);
+      await post('alice', f.alice, 'Earlier message');
+      if (later) {
+        const carol = await f.accountHistory.ensureAccount('carol');
+        await f.joinMember(carol, 'Carol');
+        await post('carol', carol, 'Recent message');
+      }
+      const first = await readPodReceipt(reader, base + 'open', { limit: 1 }, later ? 'Recent message' : 'Earlier message');
+      const audience = [first.receipt];
+      if (later) {
+        assert.ok(first.cursor);
+        const page = await readPodReceipt(reader, base + 'history',
+          { targetAccountId: f.bob, cursor: first.cursor, limit: 1 }, 'Earlier message');
+        audience.push(page.receipt);
+      }
+      const events = base + 'events';
+      if (!later) {
+        await deniedPodReceipt(writer, events, f.alice, audience, 'alice');
+        await deniedPodReceipt(writer, events, f.bob, [(first.receipt[0] === 'a' ? 'b' : 'a') + first.receipt.slice(1)]);
+        await deniedPodReceipt(await podReceiptWorker(f, randomBytes(32)), events, f.bob, audience);
+      }
+      await checkRemotePodSnapshot(f, events, { targetAccountId: f.bob, audience }, { type: 'ready' }, async () => {
+        const blocks = new MeetupInvitationBlocks(f.accountHistory.store);
+        const [from, to] = later ? [f.bob, f.alice] : [f.alice, f.bob];
+        await blocks.block(from, to, 'Player');
+        return writer(base + 'open', { token: 'bob', method: 'POST', input: { limit: 10 } });
+      }, { podAudienceReceiptKey });
+      await deniedPodReceipt(await podReceiptWorker(f, podAudienceReceiptKey), events, f.bob, audience);
+    });
+}
+
+test('multi-worker Pod audience rejects receipts issued before a seat privilege change', { timeout: 30000 }, async t => {
+  const f = await fixture(t), key = randomBytes(32);
+  const writer = await f.open({ podFeedEnabled: true, podAudienceReceiptKey: key });
+  const reader = await podReceiptWorker(f, key);
+  const base = '/api/competitions/pods/' + f.pod + '/discussions/';
+  const pod = '/api/competitions/pod/' + f.pod;
+  const targetId = (await writer(pod, { token: 'bob' })).data.me;
+  assert.equal((await writer(conversation(f.pod, 'entries'), {
+    method: 'POST', input: message(f.alice, 'Before promotion'),
+  })).status, 201);
+  const { receipt } = await readPodReceipt(reader, base + 'open', { limit: 1 }, 'Before promotion');
+  assert.equal((await writer(pod + '/members', { method: 'POST',
+    input: { action: 'moderator', enabled: true, targetId } })).status, 200);
+  await deniedPodReceipt(await podReceiptWorker(f, key), base + 'events', f.bob, [receipt]);
+});
+
+test('multi-worker Updates audience carries a selected reply into an idle Pod subscription', { timeout: 30000 }, async t => {
+  const f = await fixture(t), podAudienceReceiptKey = randomBytes(32);
+  const request = await f.open({ communityUpdatesEnabled: true, podFeedEnabled: true, podAudienceReceiptKey });
+  const base = '/api/competitions/pods/' + f.pod;
+  const root = await request(base + '/feed/posts', { method: 'POST', token: 'bob',
+    input: { targetAccountId: f.bob, createRequestId: randomUUID(), content: { text: 'My post' } } });
+  assert.equal(root.status, 201);
+  const parentId = root.data.data.entry.id;
+  const reply = await request(base + '/feed/posts/' + parentId + '/comments', { method: 'POST',
+    input: { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text: 'Selected reply' } } });
+  assert.equal(reply.status, 201);
+  await waitForReplyDelivery(f, reply);
+  const [notice] = (await new CommunityInboxStore({ store: f.competitionStore }).list(f.bob)).items;
+  assert.equal(notice.replyId, reply.data.data.entry.id);
+  const { receipt } = await readPodReceipt(request, '/api/community/updates/open',
+    { targetAccountId: f.bob, noticeId: notice.id }, 'Selected reply');
+  await checkRemotePodSnapshot(f, base + '/discussions/events',
+    { targetAccountId: f.bob, parentId, audience: [receipt] }, { type: 'ready' }, async () => {
+      await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
+      return request(base + '/discussions/open', { token: 'bob', method: 'POST', input: { limit: 1 } });
+    }, { podAudienceReceiptKey });
+});
+
+async function checkRemotePodSnapshot(f, path, input, expected, revoke, { beforeOpen, afterReady, podAudienceReceiptKey } = {}) {
   // The local REST fixture is shared, but neither store identity nor the
   // process-local membership watchers are shared between the servers.
   const store = competitionStoreForEnvironment(f.ledger, 'staging');
@@ -3158,6 +3272,7 @@ async function checkRemotePodSnapshot(f, path, input, expected, revoke, { before
     return read(key);
   };
   const observer = await f.open({
+    ...(podAudienceReceiptKey ? { podAudienceReceiptKey } : {}),
     appEnv: 'test', podFeedEnabled: true, podReportRecheckMs: interval, podFeedRecheckMs: interval, podLiveRecheckMs: interval,
     accountHistory: new AccountHistory({ store: accounts }), competitionStore: store, competitions, competitionEraser: competitions,
     podContentPrivacy: { registry, setups },
@@ -3167,7 +3282,8 @@ async function checkRemotePodSnapshot(f, path, input, expected, revoke, { before
   try {
     await beforeOpen?.(observer);
     const response = await fetch(observer.origin + path, {
-      method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json' },
+      method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json',
+        ...(podAudienceReceiptKey ? { 'x-pod-audience': '1' } : {}) },
       body: JSON.stringify(input), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
     });
     assert.equal(response.status, 200);
@@ -3376,4 +3492,42 @@ test('mounted Pod visibility notices belong to the affected member and stale ack
   assert.equal((await change('carol', { action: 'leave' })).status, 200);
   assert.equal((await acknowledge(latest.version, 'carol')).status, 403);
   assert.equal(await mine('carol'), undefined);
+});
+
+test('live author receipts follow streamed messages through a worker change', { timeout: 30000 }, async t => {
+  const f = await fixture(t), podAudienceReceiptKey = randomBytes(32);
+  const publisher = await f.open({ podFeedEnabled: true, podAudienceReceiptKey });
+  const path = conversation(f.pod, 'events');
+  const response = await fetch(publisher.origin + path, {
+    method: 'POST', headers: { ...audienceHeaders, accept: 'text/event-stream' },
+    body: JSON.stringify({ targetAccountId: f.bob }), signal: AbortSignal.timeout(15000),
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = '';
+  async function frame() {
+    while (!buffer.includes('\n\n')) {
+      const { done, value } = await reader.read();
+      assert.equal(done, false);
+      buffer += value;
+    }
+    const stop = buffer.indexOf('\n\n'), next = JSON.parse(buffer.slice(5, stop));
+    buffer = buffer.slice(stop + 2);
+    return next;
+  }
+  let token;
+  try {
+    assert.deepEqual(await frame(), { type: 'ready' });
+    const sent = await publisher(conversation(f.pod, 'entries'), {
+      method: 'POST', input: message(f.alice, 'Live before reconnect'),
+    });
+    assert.equal(sent.status, 201);
+    const row = await frame();
+    assert.equal(row.type, 'entry');
+    assert.equal(row.entry.id, sent.data.data.entry.id);
+    assert.match(row.audience, /^[A-Za-z0-9_-]+$/);
+    token = row.audience;
+  } finally { await reader.cancel(); }
+  await new MeetupInvitationBlocks(f.accountHistory.store).block(f.alice, f.bob, 'Player');
+  await deniedPodReceipt(await podReceiptWorker(f, podAudienceReceiptKey), path, f.bob, [token]);
 });

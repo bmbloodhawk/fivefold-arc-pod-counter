@@ -1,3 +1,4 @@
+import { forwardPodAudience } from './pod-live-audience.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { CommunityInboxOwnedExportService } from './community-inbox-owned-export-service.js';
 import { publicInboxPreferences, captureInboxPreferenceChange } from './community-inbox-store.js';
@@ -175,7 +176,7 @@ export class CommunityInboxService {
     if (kind === 'pod-mention') {
       const saved = await this.#groups.liveEntry(subject, completed.accountId, { podId, id: postId, kind: 'post', surface: 'discussions' });
       if (saved.data.entry.removed) throw error('INBOX_NOTICE_UNAVAILABLE', 404, 'That post is unavailable.');
-      return { targetAccountId: saved.targetAccountId, data: { kind, podId, postId, entry: saved.data.entry } };
+      return forwardPodAudience(saved, { targetAccountId: saved.targetAccountId, data: { kind, podId, postId, entry: saved.data.entry } });
     }
     if (kind === 'pod-friendly-challenge') {
       const targetAccountId = await this.#friendlyChallenges.authorizeUpdate(subject, completed.accountId, { podId, id: challengeId });
@@ -184,7 +185,7 @@ export class CommunityInboxService {
     if (kind === 'pod-meetup-announcement') {
       const saved = await this.#groups.liveEntry(subject, completed.accountId, { podId, id: planId, kind: 'meetup', surface: 'discussions' });
       if (saved.data.entry.content?.status !== 'scheduled') throw error('INBOX_NOTICE_UNAVAILABLE', 404, 'That meetup is unavailable.');
-      return { targetAccountId: saved.targetAccountId, data: { kind, podId, planId, entry: saved.data.entry } };
+      return forwardPodAudience(saved, { targetAccountId: saved.targetAccountId, data: { kind, podId, planId, entry: saved.data.entry } });
     }
     if (kind === 'pod-invitation') {
       const selected = await this.#authority.run(subject, completed.accountId, { capture: false },

@@ -1,3 +1,4 @@
+import { podAudienceToken } from './pod-live-audience.js';
 import { captureInboxExportRequest, validateInboxExportReceipt } from './community-inbox-owned-export-service.js';
 import { createHash } from 'node:crypto';
 import { memberRow } from './pod-group-http.js';
@@ -163,15 +164,21 @@ export async function communityInboxRoute({ req, url, enabled, verifySubject, ad
   try {
     if (method === 'list') return response(200, validateInboxExportReceipt(saved, target, input, includeInvitations, includeAnnouncements, includeFriendlyChallenges, includeMentions));
     if (method === 'openNotice') {
+      const selected = data => {
+        const result = response(200, data);
+        const audience = req.headers?.['x-pod-audience'] === '1' && podAudienceToken(saved);
+        if (audience) result.headers['x-pod-audience'] = audience;
+        return result;
+      };
       if (includeInvitations && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-invitation')
         return response(200, invitationReceipt(saved, target, input.noticeId));
       if (includeFriendlyChallenges && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-friendly-challenge')
         return response(200, friendlyChallengeReceipt(saved, target, input.noticeId));
       if (includeAnnouncements && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-meetup-announcement')
-        return response(200, meetupAnnouncementReceipt(saved, target, input.noticeId));
+        return selected(meetupAnnouncementReceipt(saved, target, input.noticeId));
       if (includeMentions && Object.getOwnPropertyDescriptor(saved?.data ?? {}, 'kind')?.value === 'pod-mention')
-        return response(200, mentionReceipt(saved, target, input.noticeId, includeStory));
-      const value = selectedReceipt(saved, target, input.noticeId); value.data.root = storyEntryRepresentation(value.data.root, includeStory); return response(200, value); }
+        return selected(mentionReceipt(saved, target, input.noticeId, includeStory));
+      const value = selectedReceipt(saved, target, input.noticeId); value.data.root = storyEntryRepresentation(value.data.root, includeStory); return selected(value); }
     if (method === 'preferences') {
       if (!exact(saved, ['targetAccountId', 'data']) || saved.targetAccountId !== target) throw invalid();
       const available = includeInvitations && Object.getOwnPropertyDescriptor(saved.data ?? {}, 'privateInvitationsAvailable')?.value === true;

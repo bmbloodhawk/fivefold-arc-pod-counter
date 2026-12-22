@@ -17,6 +17,47 @@ function fixture() {
   return f;
 }
 const load = async f => (await import('./community-inbox-request.mjs')).createCommunityInboxRequest(f.options);
+test('Updates selected audience passes through the app’s pinned Discussions module and refreshes without changing selections', async t => {
+  // The WeakMap handoff requires the same module instance on both sides.
+  const { readFile } = await import('node:fs/promises');
+  const app = await readFile(new URL('./app.js', import.meta.url), 'utf8');
+  const [, path] = app.match(/from '([.]\/pod-group-request[.]mjs[?]v=\d+)'/);
+  const { createPodDiscussionsRequest } = await import(path);
+  const f = fixture(), selection = selectedWindow(f), streams = [];
+  let audience = 'page-one';
+  f.fetch = async (url, init) => {
+    if (url.endsWith('/events')) {
+      streams.push(init);
+      return new Response(new ReadableStream(), { headers: { 'content-type': 'text/event-stream' } });
+    }
+    if (url.endsWith('/open')) return Response.json(selection, { headers: { 'x-pod-audience': audience } });
+    return Response.json(f.receipt);
+  };
+  const updates = (await load(f)).open();
+  t.after(() => updates.close());
+  await updates.opened;
+  const selected = await updates.openNotice(f.item.id);
+  assert.deepEqual(selected, selection);
+  assert.equal(f.calls[0].init.headers['x-pod-audience'], undefined);
+  assert.equal(f.calls[1].init.headers['x-pod-audience'], '1');
+  const source = createPodDiscussionsRequest(f.options).fromSelection(updates.pinnedLease(), selected);
+  t.after(() => source.close());
+  await source.opened;
+  let missed = 0;
+  source.subscribe({ parentId: f.item.postId }, { onEntry: assert.fail, onClosed: assert.fail, onMissed: () => missed++ });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(streams[0].body).audience, ['page-one']);
+  audience = 'page-two';
+  const fresh = await updates.openNotice(f.item.id);
+  source.trackSelection(fresh);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(streams[0].signal.aborted, true);
+  assert.deepEqual(JSON.parse(streams[1].body).audience, ['page-one', 'page-two']);
+  assert.equal(missed, 1);
+  assert.deepEqual(fresh, selection);
+  audience = 'bad.token';
+  await assert.rejects(updates.openNotice(f.item.id), { code: 'UPDATES_TARGET_UNAVAILABLE' });
+});
 function selectedWindow(f) {
   const common = { createdAt: 1000, updatedAt: 1000, revision: 1, content: { text: 'Canonical text' }, author: { label: 'Bob' }, actions: { edit: false, cancel: false, remove: false }, isMine: false };
   return { targetAccountId: f.lease.targetAccountId, data: { podId: f.item.podId, parentId: f.item.postId, selectedReplyId: f.item.replyId,
