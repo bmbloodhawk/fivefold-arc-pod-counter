@@ -30,7 +30,7 @@ export function createPlannedDecksRequest(options) {
       read(body, watch) {
         const owner = exact(body, ['mine']) && body.mine === true;
         if (!(owner || exact(body, ['podId', 'postId']) && scoped(body)) || !watch?.signal || typeof watch.retire !== 'function') throw fail('INPUT');
-        return call('planned-decks', body, data => {
+        return call('planned-decks', owner ? body : { ...body, ownEstimate: true }, data => {
           if (owner) {
             if (!exact(data, ['declarations']) || !Array.isArray(data.declarations) || data.declarations.length > 32
               || !data.declarations.every(row => exact(row, ['podId', 'postId', 'token', 'revision', 'deck'])
@@ -39,7 +39,10 @@ export function createPlannedDecksRequest(options) {
             return;
           }
           const linked = Object.hasOwn(data ?? {}, 'ownLinked');
-          if (!exact(data, ['token', 'revision', 'own', 'others', 'unknown', ...(linked ? ['ownLinked'] : [])]) || !watched(data)
+          const estimate = Object.hasOwn(data ?? {}, 'ownMinimum');
+          if (!exact(data, ['token', 'revision', 'own', 'others', 'unknown', ...(linked ? ['ownLinked'] : []),
+            ...(estimate ? ['ownMinimum'] : [])]) || !watched(data)
+            || estimate && (!linked || ![3, 4, 5].includes(data.ownMinimum))
             || linked && (data.ownLinked !== true || !data.own)
             || data.own !== null && !summary(data.own) || !Array.isArray(data.others) || !version(data.unknown)
             || data.others.length + data.unknown > 32 || !data.others.every(summary)) throw fail('UNAVAILABLE');
@@ -258,7 +261,8 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     const { own, others, unknown } = snapshot;
     // Only the local comparison sees this hint. The shared draft and list reference stay separate.
     const alternatives = options.map(({ deck, minimum }) => minimum ? { ...deck, minimum } : deck);
-    return tableFit([{ deck: own ?? {}, alternatives, preferences }, ...others.map(deck => ({ deck })),
+    const mine = snapshot.ownMinimum ? { ...own, minimum: snapshot.ownMinimum } : own ?? {};
+    return tableFit([{ deck: mine, alternatives, preferences }, ...others.map(deck => ({ deck })),
       ...Array.from({ length: unknown }, () => ({ deck: {} }))]);
   }
   function opponentPreferences(refresh) {
@@ -317,9 +321,11 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       opponentPreferences(() => { update(evaluate([])); updateSuggestion(); }), conflicts);
     update(fit);
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
+    if (snapshot.ownMinimum) body.append(node('p', 'Only you · Your private list suggests bracket ' + snapshot.ownMinimum
+      + ' or higher. Other players see your declared bracket and may see a different table estimate.'));
     if (snapshot.ownLinked) body.append(node('p', linkExplanation(null, true)));
     body.append(button(own ? 'Edit my plan' : 'Add my plan', () => {
-      draft = { deck: own ? structuredClone(own) : declaration() };
+      draft = { deck: own ? structuredClone(own) : declaration(), minimum: snapshot.ownMinimum };
       editor();
     }, true));
     if (own) body.append(button('Withdraw my plan', withdraw));

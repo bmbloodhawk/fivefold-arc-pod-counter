@@ -5,7 +5,7 @@ import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCo
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=6';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=5';
-import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=8';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=9';
 import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=11';
 import { mountDeckTable } from './deck-table-view.mjs?v=9';
 import { mountDeckMatch } from './deck-match.mjs?v=6';

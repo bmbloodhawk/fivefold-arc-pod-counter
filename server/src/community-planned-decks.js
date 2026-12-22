@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { CommunityPrivateDeckLists } from './community-private-deck-lists.js';
+import { inspectDeckList } from '../../client/deck-match.mjs';
 import { deckNoteId } from '../../client/deck-field-note-values.mjs';
 import { validMatching } from '../../client/nearby-matching.mjs';
 import { attendanceSlots } from '../../client/pod-attendance-values.mjs';
@@ -142,11 +143,11 @@ export class CommunityPlannedDecks {
     if (!proof || !hex(proof.token)) throw conflict();
     return proof;
   }
+  #linkedText(scope, account, { deckId, revision }) {
+    return this.lists.shareSource(account, deckId, revision, scope.track, scope.watchAccess);
+  }
   async #available(scope, account, listSource) {
-    if (!listSource) return true;
-    const { deckId, revision } = listSource;
-    // Only use the list as a revision witness. Never derive or update fields.
-    return Boolean(await this.lists.shareSource(account, deckId, revision, scope.track, scope.watchAccess));
+    return !listSource || Boolean(await this.#linkedText(scope, account, listSource));
   }
   // Local guards cannot observe a second server's writes while the first
   // batch awaits peer lists. Before disclosure, check current eligibility
@@ -170,8 +171,9 @@ export class CommunityPlannedDecks {
       return this.#run(subject, accountTarget, async ({ account, watch }) =>
         ({ declarations: await this.repository.read(account, null, watch) }), watchAccess);
     }
-    if (!exact(input, ['podId', 'postId']) || !target(input)) throw invalid();
-    const plan = { ...input };
+    const estimate = exact(input, ['podId', 'postId', 'ownEstimate']) && input.ownEstimate === true;
+    if ((!estimate && !exact(input, ['podId', 'postId'])) || !target(input)) throw invalid();
+    const plan = { podId: input.podId, postId: input.postId };
     return this.#run(subject, accountTarget, async scope => {
       const { account, watch } = scope;
       const { manifest } = this.discovery;
@@ -185,7 +187,14 @@ export class CommunityPlannedDecks {
       // block, account status and current attendance under live guards.
       const own = await this.repository.read(account, plan, watch);
       const current = own?.token === token;
-      const stale = current && !await this.#available(scope, account, own.listSource);
+      let stale = false, ownMinimum;
+      if (current && own.listSource) {
+        const text = await this.#linkedText(scope, account, own.listSource);
+        stale = !text;
+        // Reuse the viewer's exact revision witness. Never inspect a peer's
+        // list for an estimate or modify the voluntary deck summary.
+        if (estimate && text) ownMinimum = inspectDeckList(text, {}).signals?.minimum;
+      }
       const displayed = [];
       // Settle every lookup before releasing the request's read guards.
       const batch = await Promise.allSettled([...eligible].map(async ([peer, seatToken]) => {
@@ -204,7 +213,7 @@ export class CommunityPlannedDecks {
       others.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
       return { token: stale ? restart(token, own.revision) : token, revision: own?.revision ?? 0,
         own: current && !stale ? own.deck : null, ...(current && !stale && own.listSource ? { ownLinked: true } : {}),
-        others, unknown: occupied - others.length };
+        ...([3, 4, 5].includes(ownMinimum) ? { ownMinimum } : {}), others, unknown: occupied - others.length };
     }, watchAccess);
   }
   async #prepare(scope, plan) {

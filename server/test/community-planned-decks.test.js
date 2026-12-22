@@ -297,3 +297,59 @@ test('a list changed before the declaration write cannot authorize the stale sum
   assert.equal((await f.call('guest')).own, null);
   assert.deepEqual((await f.call('guest', { mine: true })).declarations, []);
 });
+
+test('only the linked owner can opt into a current estimate with no extra storage reads', async t => {
+  const f = await linkedFixture(), input = { ...plan, ownEstimate: true };
+  await f.set('guest', f.linked);
+  assert.deepEqual(await f.call('guest', input), await f.call('guest')); // Sol Ring alone has no estimate.
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  const compare = async (body, rechecking) => {
+    reads.length = 0;
+    const { data } = await f.service['planned-decks']('guest', f.ids.guest, body, undefined, { rechecking });
+    return { data, paths: [...reads] };
+  };
+  let revision = 1;
+  for (const [minimum, text] of [[3, '1 Rhystic Study'], [4, '1 Mana Vault'],
+    [5, '1 Mana Vault\n1 Chrome Mox\n1 Mox Diamond\n1 Ancient Tomb']]) {
+    await f.edit(revision++, text);
+    const stale = await f.call('guest', input);
+    assert.equal(stale.own, null);
+    assert.equal(Object.hasOwn(stale, 'ownMinimum'), false);
+    await f.set('guest', { ...await f.input('guest'), listSource: { deckId: f.deckId, revision } });
+    for (const rechecking of [false, true]) {
+      const original = await compare(plan, rechecking), estimate = await compare(input, rechecking);
+      assert.deepEqual(estimate.paths, original.paths);
+      assert.equal(estimate.paths.filter(path => path.includes('/private-deck-lists-v1/')).length, rechecking ? 1 : 2);
+      assert.equal(Object.hasOwn(original.data, 'ownMinimum'), false);
+      assert.deepEqual(estimate.data, { ...original.data, ownMinimum: minimum });
+      assert.deepEqual(estimate.data.own, deck);
+      assert.doesNotMatch(JSON.stringify(estimate.data), /deckId|listSource|Rhystic|Vault|Mox|Tomb/);
+      if (minimum === 3) t.diagnostic((rechecking ? 'Scheduled' : 'Initial') + ' reads: ' + estimate.paths.length);
+    }
+    const peer = await f.call('host', input);
+    assert.deepEqual(peer, await f.call('host'));
+    assert.deepEqual(peer.others, [deck]);
+    assert.doesNotMatch(JSON.stringify([await f.call('guest', { mine: true }), await f.service.repository.export(f.ids.guest)]),
+      /ownMinimum|ownEstimate|listSource|deckId/);
+  }
+  await f.call('guest', input, f.watch);
+  await f.archive(true);
+  assert.equal(f.retired(), true);
+  assert.equal(Object.hasOwn(await f.call('guest', input), 'ownMinimum'), false);
+});
+
+test('estimate is read-only, requires exact true and never applies to standalone declarations', async () => {
+  const f = await fixture(), body = await f.input('guest');
+  for (const ownEstimate of [false, null, 1, 'true', {}]) {
+    await assert.rejects(f.call('guest', { ...plan, ownEstimate }), { status: 400 });
+  }
+  await assert.rejects(f.call('guest', { mine: true, ownEstimate: true }), { status: 400 });
+  await assert.rejects(f.call('guest', { ...plan, ownEstimate: true, deckId: 'deck_private' }), { status: 400 });
+  await assert.rejects(f.set('guest', { ...body, ownEstimate: true }), { status: 400 });
+  await assert.rejects(f.set('guest', { ...body, ownMinimum: 4 }), { status: 400 });
+  await f.set('guest', body);
+  assert.deepEqual(await f.call('guest', { ...plan, ownEstimate: true }), await f.call('guest'));
+  f.update('guest');
+  await assert.rejects(f.call('guest', { ...plan, ownEstimate: true }), conflict);
+});

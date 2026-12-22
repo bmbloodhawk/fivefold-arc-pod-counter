@@ -392,3 +392,31 @@ test('list link checks reject source leakage, malformed consent and stale drafts
   assert.doesNotMatch(root.text(), /Private option|deck_secret|suggests bracket/);
   assert.deepEqual(state.receipts, []);
 });
+
+test('reopened owner plan uses the private estimate only on the linked seat and never sends it', async t => {
+  const table = { ...snapshot, own: deck, ownLinked: true, ownMinimum: 4, unknown: 0, others: [second] };
+  const { root, state } = await screen(t, table);
+  assert.deepEqual(state.read, { ...target, ownEstimate: true });
+  assert.match(root.text(), /Table estimate · Talk first/);
+  assert.match(root.text(), /Only you · Your private list suggests bracket 4/);
+  root.button('Edit my plan').fire();
+  assert.match(root.text(), /suggests bracket 4/);
+  assert.equal(root.field('Commander bracket').value, '3');
+  root.submit();
+  assert.match(root.text(), /suggests bracket 4/);
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [saved]);
+  const peer = await screen(t, { ...snapshot, own: second, others: [deck], unknown: 0 });
+  assert.match(peer.root.text(), /Table estimate · Good fit/);
+  assert.doesNotMatch(peer.root.text(), /private list suggests/);
+});
+
+test('only a linked owner receipt may include a recognized private estimate', async t => {
+  const f = harness(t);
+  for (const patch of [{ ownMinimum: 4 }, { own: { ...deck, ownMinimum: 5 } }, { others: [{ ...deck, minimum: 3 }] },
+    ...[2, 6, '4', null, false].map(ownMinimum => ({ ownLinked: true, ownMinimum }))]) {
+    f.state.response = { ...snapshot, own: deck, ...patch };
+    await assert.rejects(f.handle.read(target, f.watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  assert.throws(() => f.handle.update({ ...saved, ownMinimum: 4 }));
+});
