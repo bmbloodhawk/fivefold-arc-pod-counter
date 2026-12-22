@@ -1002,7 +1002,7 @@ test('Message uses only the current mutual listing and choice without requiring 
     choiceToken: '2'.repeat(64) }]);
 });
 
-async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEnabled = true) {
+async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEnabled = true, hooks = {}) {
   const root = createRoot(), saved = [];
   if (!syntheticOnly) {
     // The town attribution mixes native text strings with links.
@@ -1019,9 +1019,15 @@ async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEna
   const view = mountNearbyPublication({ root, deckChoices, rosterEnabled, handle: {
     opened: Promise.resolve({ enabled: true, syntheticOnly }), isCurrent: () => true,
     profile: async () => ({ profile }),
-    saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: saved.length + 1, matching: body.matching } }; },
+    saveProfile: async body => {
+      saved.push(body);
+      await hooks.write?.(body);
+      return { profile: { ...profile, revision: saved.length + 1, discoverable: body.discoverable, matching: body.matching } };
+    },
+    retry: () => hooks.retry(profile, saved.at(-1)),
   } });
   t.after(view.close);
+  hooks.beforeReady?.(view);
   await view.ready;
   return { view, saved, matching,
     shareDetails(value) {
@@ -1407,4 +1413,158 @@ test('public playstyle starts omitted and survives review only on explicitly cho
   button('Publish listing').click();
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(saved[1].matching, { ...matching, roster: [deck] });
+});
+
+const liveDecks = [{ commander: 'Tatyova', matching: { bracket: 3 } }, { commander: 'Unselected' }];
+function copyFirstDeck({ field, button }) {
+  const picker = field('Copy from My Decks');
+  picker.value = '0';
+  button('Copy to draft').click();
+}
+
+test('retiring My Decks during listing load or editing removes choices without discarding manual work', async t => {
+  const early = await rosterEditor(t, liveDecks, true, true, { beforeReady: view => view.retireDeckChoices() });
+  assert.equal(early.field('Copy from My Decks'), undefined);
+  assert.equal(early.button('Copy to draft'), undefined);
+  const { view, field, saved, submit, button, text } = await rosterEditor(t, liveDecks);
+  button('Add deck summary').click();
+  const manual = field('Commander 1');
+  manual.value = 'Krenko'; manual.dispatchEvent({ type: 'input' });
+  const stale = button('Copy to draft'), picker = field('Copy from My Decks');
+  picker.value = '0';
+  view.retireDeckChoices();
+  assert.equal(picker.options.length, 0);
+  assert.equal(field('Copy from My Decks'), undefined);
+  assert.equal(field('Commander 1'), manual);
+  stale.click();
+  assert.equal(field('Commander 2'), undefined);
+  submit();
+  assert.match(text(), /Krenko/);
+  assert.doesNotMatch(text(), /Tatyova|Unselected|out of date/);
+  assert.deepEqual(saved, []);
+});
+
+test('retiring My Decks invalidates a copied preview until a deliberate fresh review', async t => {
+  const editor = await rosterEditor(t, liveDecks);
+  const { view, field, saved, submit, button, text } = editor;
+  copyFirstDeck(editor);
+  const name = field('Short introduction');
+  name.value = 'Keep this'; name.dispatchEvent({ type: 'input' });
+  submit();
+  const stale = button('Publish listing');
+  view.retireDeckChoices();
+  stale.click();
+  assert.deepEqual(saved, []);
+  assert.equal(button('Publish listing'), undefined);
+  assert.equal(field('Copy from My Decks'), undefined);
+  assert.equal(field('Short introduction').value, 'Keep this');
+  assert.equal(field('Commander 1').value, 'Tatyova');
+  submit();
+  assert.match(text(), /snapshots.*out of date.*Keep this.*Tatyova/);
+  assert.doesNotMatch(text(), /Unselected/);
+  view.retireDeckChoices();
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved.length, 1);
+  assert.deepEqual(saved[0].matching.roster, [{ commander: 'Tatyova', bracket: 3, pace: 0, consistency: 'unknown',
+    earliest: 0, combo: 'unknown', disruption: [] }]);
+  assert.doesNotMatch(text(), /out of date/);
+  assert.equal(field('Copy from My Decks'), undefined);
+});
+
+for (const outcome of ['withdraw', 'conflict', 'retry', 'failure']) {
+  test('retiring My Decks preserves pending listing changes · ' + outcome, async t => {
+    const pending = Promise.withResolvers();
+    let retries = 0;
+    const editor = await rosterEditor(t, liveDecks, true, true, {
+      write: () => pending.promise,
+      retry: (profile, change) => {
+        retries++;
+        return { profile: { ...profile, revision: 2, matching: change.matching } };
+      },
+    });
+    const { view, field, saved, submit, button, text } = editor;
+    copyFirstDeck(editor);
+    const withdrawing = outcome === 'withdraw';
+    if (!withdrawing) submit();
+    const old = button(withdrawing ? 'Withdraw listing' : 'Publish listing');
+    old.click();
+    view.retireDeckChoices();
+    old.click();
+    assert.equal(saved.length, 1);
+    if (withdrawing) pending.resolve();
+    else pending.reject(Object.assign(Error('Save failed'), { code: outcome === 'retry' ? 'NEARBY_UNKNOWN'
+      : outcome === 'conflict' ? 'NEARBY_CONFLICT' : 'NEARBY_UNAVAILABLE' }));
+    await new Promise(resolve => setImmediate(resolve));
+    old.click();
+    assert.equal(saved.length, 1);
+    assert.equal(field('Copy from My Decks'), undefined);
+    assert.match(text(), /out of date/);
+    if (withdrawing) {
+      assert.equal(saved[0].discoverable, false);
+      assert.equal(saved[0].matching.roster, undefined);
+      assert.equal(field('Commander 1').value, 'Tatyova');
+      button('Remove deck 1').click();
+      assert.doesNotMatch(text(), /out of date/);
+    } else if (outcome === 'retry') {
+      assert.equal(button('Retry same change').hidden, false);
+      button('Retry same change').click();
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(retries, 1);
+      assert.equal(view.isDirty(), false);
+    } else if (outcome === 'conflict') {
+      assert.ok(button('Reload saved listing'));
+      assert.equal(button('Publish listing'), undefined);
+    } else {
+      assert.ok(button('Preview listing'));
+      assert.equal(button('Publish listing'), undefined);
+    }
+  });
+}
+
+test('Nearby passes the current library watch to publication and releases it on retirement or return', async t => {
+  const root = createRoot(), watches = [];
+  const deck = { deckId: 'deck_example', commanderName: 'Tatyova', updatedAt: 90 };
+  const matching = { bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'none', disruption: [] };
+  const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
+    displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [], matching };
+  root.ownerDocument.defaultView = {
+    localStorage: { getItem: () => JSON.stringify([{ deckId: deck.deckId, updatedAt: deck.updatedAt, matching }]) },
+    sessionStorage: { getItem: () => null, removeItem() {} },
+  };
+  const view = mountNearbyView({ root, openSocial() {}, async loadMatchingDecks(watch) {
+    watches.push(watch);
+    return { accountId: 'acct_1', decks: [deck], isCurrent: () => !watch.signal.aborted };
+  }, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {}, profile: async () => ({ profile }),
+    browse: async () => ({ players: [] }),
+  } });
+  t.after(view.close);
+  await view.ready;
+  const open = async () => {
+    root.querySelectorAll('button').find(node => node.textContent === 'My public listing').click();
+    await new Promise(setImmediate);
+  };
+  const picker = () => root.querySelectorAll('label').find(node => node.textContent === 'Copy from My Decks');
+  await open();
+  assert.ok(picker());
+  assert.equal(watches.length, 1);
+  assert.equal(watches[0].signal.aborted, false);
+  watches[0].retire();
+  assert.equal(watches[0].signal.aborted, true);
+  assert.ok(!picker());
+  view.back();
+  await new Promise(setImmediate);
+  await open();
+  assert.equal(watches.length, 2);
+  watches[0].retire();
+  assert.ok(picker());
+  assert.equal(watches[1].signal.aborted, false);
+  view.back();
+  await new Promise(setImmediate);
+  assert.equal(watches[1].signal.aborted, true);
+  assert.equal(watches.length, 3);
+  view.close();
+  assert.equal(watches[2].signal.aborted, true);
 });

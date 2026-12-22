@@ -35,7 +35,36 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     locationEpoch++; allowLeave = true;
     if (uncertain) { handle.close(); onUnavailable?.(); } else onBack?.();
   }); leave.hidden = true;
-  panel.append(message, retry, leave, body);
+  // Provenance stays local and follows a row through edits and reordering.
+  // Saved profiles are fresh objects, so they never inherit this warning.
+  const copiedRows = new WeakSet(), copyNotice = node('p');
+  let deckPicker, choicesRetired = false;
+  copyNotice.setAttribute('role', 'status');
+  copyNotice.hidden = true;
+  panel.append(message, retry, leave, copyNotice, body);
+  function updateCopyNotice() {
+    const affected = choicesRetired && draft?.matching?.roster?.some(row => copiedRows.has(row));
+    copyNotice.hidden = !affected;
+    copyNotice.textContent = affected
+      ? 'My Decks is no longer connected. Copied summaries are snapshots and may be out of date. Review them before publishing.' : '';
+    return affected;
+  }
+  function removePicker() {
+    deckPicker?.querySelector('select')?.replaceChildren();
+    deckPicker?.remove();
+    deckPicker = undefined;
+  }
+  function retireDeckChoices() {
+    if (choicesRetired || closed) return;
+    choicesRetired = true;
+    deckChoices = [];
+    removePicker();
+    // Keep the editor and any in-flight or unconfirmed change intact.
+    if (updateCopyNotice() && preview && current() && !busy && !uncertain && !conflict) {
+      preview = false;
+      render();
+    }
+  }
   function controls() {
     for (const el of body.querySelectorAll('button,input,textarea,select')) {
       if (el.tagName === 'BUTTON' || el.tagName === 'SELECT' || el.type === 'checkbox') el.disabled = busy || !!uncertain || (conflict && el === visibilityToggle);
@@ -63,8 +92,9 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     finally { busy = false; if (current()) controls(); }
   }
   async function save(change, retrying = false) {
-    if (!current() || busy || conflict || !change) return;
+    if (!current() || busy || conflict || !change || !!uncertain !== retrying) return;
     const withdrawing = base.discoverable && !change.discoverable && !preview;
+    const hadChoices = !choicesRetired;
     const previous = uncertain; busy = true; controls(); message.textContent = 'Saving…';
     try {
       const data = await (retrying ? handle.retry() : podId ? handle.savePodProfile(podId, change) : handle.saveProfile(change));
@@ -85,7 +115,9 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       uncertain = error.code === 'NEARBY_UNKNOWN' ? change : previous;
       if (withdrawing) draft.discoverable = base.discoverable;
       conflict = error.code === 'NEARBY_CONFLICT' && !uncertain;
-      if (withdrawing || conflict || uncertain) render();
+      const reReview = hadChoices && preview && !conflict && !uncertain && updateCopyNotice();
+      if (reReview) preview = false;
+      if (withdrawing || conflict || uncertain || reReview) render();
       message.textContent = conflict ? (withdrawing ? 'Withdrawal unconfirmed.' : 'Your changes were not saved.')
         : (withdrawing ? 'Withdrawal unconfirmed. Your listing may still be visible. ' : '') + error.message;
       message.focus();
@@ -169,7 +201,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       });
       return control;
     }
-    function append(commander = '', source = {}) {
+    function append(commander = '', source = {}, copied = false) {
       if (matching.roster?.length >= 6) return;
       // Copy only the reviewed summary fields. Keep the private selection,
       // card list, calculated minimum and library metadata off the listing.
@@ -182,10 +214,13 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       if (typeof source.playstyle === 'string' && Object.hasOwn(playstyleLabels, source.playstyle)) {
         row.playstyle = source.playstyle;
       }
+      if (copied) copiedRows.add(row);
       (matching.roster ??= []).push(row);
       draw(row);
     }
     function draw(open) {
+      removePicker();
+      updateCopyNotice();
       const rows = matching.roster ?? [];
       section.replaceChildren(node('h4', 'Public deck summaries · ' + rows.length + ' of 6'),
         node('p', 'Optional. Nearby players can see the commanders and estimates you add. Newer versions match these decks instead of the general estimate above. Your card lists stay private.'));
@@ -235,17 +270,21 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       });
       picker.value = '';
       label.append(picker);
-      section.append(label, node('p', 'Copy a snapshot to review. Later changes in My Decks won’t update your listing.'),
+      deckPicker = node('div');
+      section.append(deckPicker);
+      deckPicker.append(label, node('p', 'Copy a snapshot to review. Later changes in My Decks won’t update your listing.'),
         action('Copy to draft', () => {
           const choice = deckChoices[picker.value];
           if (!choice) return showError('Choose a deck to copy first.');
           message.textContent = '';
-          append(choice.commander, choice.matching);
+          append(choice.commander, choice.matching, true);
         }));
     }
     draw();
   }
   function render() {
+    removePicker();
+    updateCopyNotice();
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
     const confirmed = !conflict && !uncertain;
@@ -385,6 +424,8 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       holder.append(toggle, doc.createTextNode('Allow mutual matching'));
       form.append(holder, node('p', 'Interest stays private until you both choose it. For matches only, turn off Receive new challenges. Editing or withdrawing your listing clears matches.'), preferences);
       function editMatching() {
+        removePicker();
+        updateCopyNotice();
         preferences.replaceChildren();
         if (!draft.matching) return;
         preferences.append(node('p', 'Optional public deck estimates. Leave any unknown.'));
@@ -473,7 +514,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     appendNearbyPreferences(form, draft);
     let composing = false; form.addEventListener('compositionstart', () => { composing = true; }); form.addEventListener('compositionend', () => { composing = false; });
     form.addEventListener('submit', event => {
-      event.preventDefault(); if (composing || busy || uncertain || !current()) return;
+      event.preventDefault(); if (composing || busy || uncertain || !current() || !body.contains(form)) return;
       draft.displayName = clean(draft.displayName); draft.introduction = clean(draft.introduction);
       if (draft.discoverable && (!draft.displayName || !areas.some(area => area.id === draft.areaId) || !manual && !locationReady)) { showError(!draft.displayName ? 'Enter a public name before Preview.' : 'Choose a playing area before Preview.'); return; }
       if (/[\p{Cc}\p{Cf}]/u.test(draft.displayName + draft.introduction)) { showError('Use plain text without hidden formatting in public fields.'); return; }
@@ -496,7 +537,14 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       preview = true; locationEpoch++; locationPending = false; render();
     });
     const submit = node('button', 'Preview listing'); submit.type = 'submit'; form.append(submit);
-    if (!conflict && base.discoverable) body.append(button('Withdraw listing', () => { locationEpoch++; void save({ expectedRevision: base.revision, ...desired(base), discoverable: false }); }));
+    if (!conflict && base.discoverable) {
+      const withdraw = button('Withdraw listing', () => {
+        if (!current() || busy || uncertain || !body.contains(withdraw)) return;
+        locationEpoch++;
+        void save({ expectedRevision: base.revision, ...desired(base), discoverable: false });
+      });
+      body.append(withdraw);
+    }
     controls();
   }
   function canClose() {
@@ -505,7 +553,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     message.textContent = uncertain ? 'This change may have worked. Retry the same change, or discard this device’s draft and leave.' : postDraft ? 'Your public post draft is still here. Return to editing, or discard it.' : 'Your listing draft is still here. Return to editing, or discard it.';
     leave.hidden = false; leave.focus({ preventScroll: true }); return false;
   }
-  function close() { if (closed) return; closed = true; locationEpoch++; uncertain = null; postDraft = null; draft = null; base = null; panel.remove(); }
+  function close() { if (closed) return; closed = true; removePicker(); deckChoices = []; locationEpoch++; uncertain = null; postDraft = null; draft = null; base = null; panel.remove(); }
   const ready = (async () => {
     try {
       const playerCapability = await handle.opened;
@@ -520,5 +568,5 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       await reload();
     } catch (error) { if (!retired(error)) { message.textContent = error.message; onUnavailable?.(); } }
   })();
-  return { ready, close, canClose, back() { if (postDraft?.preview && !busy && !uncertain) { postDraft.preview = false; composePost(); } else if (preview && !busy && !uncertain) { preview = false; render(); } else if (canClose()) onBack?.(); return true; }, isDirty: changed };
+  return { ready, close, canClose, retireDeckChoices, back() { if (postDraft?.preview && !busy && !uncertain) { postDraft.preview = false; composePost(); } else if (preview && !busy && !uncertain) { preview = false; render(); } else if (canClose()) onBack?.(); return true; }, isDirty: changed };
 }
