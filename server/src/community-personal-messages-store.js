@@ -1,0 +1,202 @@
+import { isDeepStrictEqual } from 'node:util';
+import { digest } from './competition-values.js';
+import { exact, friendId, hex } from './community-friendship-store.js';
+import { beginReadInvalidation, updateWithInvalidation, watchPendingRead } from './pending-read.js';
+
+export const messageError = (suffix = 'UNAVAILABLE', status = 503) =>
+  Object.assign(new Error('Private messages unavailable.'), { code: 'COMMUNITY_SOCIAL_' + suffix, status });
+export const messageConflict = () => messageError('CONFLICT', 409);
+export const validReceive = value => ['matches', 'friends', 'off'].includes(value);
+export const validMessage = text => typeof text === 'string' && text.length > 0 && text.length <= 500
+  && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
+const limit = () => messageError('LIMIT', 409);
+const closed = { state: 'closed' };
+export const actorKey = account => digest(['message-participant-v1', account]);
+const indexPath = id => 'account-history/message-contacts-v1/' + id + '.json';
+const pairPath = (a, b) => 'account-history/personal-messages-v1/' + digest([a, b].sort()) + '.json';
+const notify = (a, b) => [pairPath(a, b), indexPath(a), indexPath(b)];
+export const preferenceKey = account => indexPath(actorKey(account)) + '/receive';
+const revision = value => Number.isSafeInteger(value) && value >= 0;
+const contacts = row => Object.entries(row?.peers ?? {});
+
+function index(raw) {
+  if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
+  if (!exact(raw, ['state', 'generation', 'receive', 'revision', ...(raw?.peers ? ['peers'] : [])])
+    || !['active', 'closing'].includes(raw.state) || !revision(raw.generation) || !raw.generation
+    || !validReceive(raw.receive) || !revision(raw.revision) || contacts(raw).length > 49
+    || raw.peers && !exact(raw.peers, Object.keys(raw.peers)) || contacts(raw).some(([id, ref]) => !hex(id) || !hex(ref))) throw messageError();
+  return raw;
+}
+function record(row, peers) {
+  return index({ state: 'active', generation: (row?.generation ?? 0) + 1,
+    receive: row?.receive ?? 'matches', revision: row?.revision ?? 0, ...(Object.keys(peers).length ? { peers } : {}) });
+}
+function active(raw) {
+  const row = index(raw);
+  if (row && row.state !== 'active') throw messageConflict();
+  return row;
+}
+function pair(raw, a, b) {
+  if (raw === null || isDeepStrictEqual(raw, closed)) return raw;
+  if (a === b || !exact(raw, ['state', 'pair', 'messages']) || raw.state !== 'active'
+    || raw.pair !== digest([a, b].sort()) || !Array.isArray(raw.messages) || !raw.messages.length || raw.messages.length > 128) throw messageError();
+  let previous = 0;
+  const ids = new Set();
+  for (const message of raw.messages) {
+    if (!exact(message, ['messageId', 'from', 'text', 'createdAt']) || !hex(message.messageId) || ids.has(message.messageId)
+      || ![a, b].includes(message.from) || !validMessage(message.text) || !revision(message.createdAt)
+      || message.createdAt > 8640000000000000 || message.createdAt < previous) throw messageError();
+    previous = message.createdAt;
+    ids.add(message.messageId);
+  }
+  return raw;
+}
+
+// The pair is authoritative. Reciprocal keys let either participant erase
+// the whole conversation without consulting today's pilot roster.
+export class PersonalMessageStore {
+  constructor(store) { this.store = store; }
+  async pending(account) {
+    const row = index(await this.store.read(indexPath(actorKey(account))));
+    return Boolean(row && row.state !== 'closed');
+  }
+  async read(account, watch) {
+    const location = indexPath(actorKey(account));
+    watch?.([location]);
+    return active(await this.store.read(location));
+  }
+  async history(viewer, peer, watch) {
+    const a = actorKey(viewer), b = actorKey(peer), location = pairPath(a, b);
+    watch?.([location]);
+    const row = pair(await this.store.read(location), a, b);
+    if (row?.state === 'closed') throw messageConflict();
+    return (row?.messages ?? []).map(({ messageId, from, text, createdAt }) =>
+      ({ messageId, mine: from === a, text, createdAt }));
+  }
+  async retained(account, peer) {
+    const [left, right] = await Promise.all([this.read(account), this.read(peer)]);
+    return left?.peers?.[actorKey(peer)] === friendId(account, peer) && right?.peers?.[actorKey(account)] === friendId(peer, account);
+  }
+  async receive(account, value, expected, confirm) {
+    const location = indexPath(actorKey(account));
+    const result = await updateWithInvalidation(this.store, location, () => [location, preferenceKey(account)], raw => {
+      const row = active(raw), prior = row?.revision ?? 0;
+      if (prior === expected + 1 && row?.receive === value) return raw;
+      if (prior !== expected || !revision(prior + 1)) throw messageConflict();
+      return { ...record(row, row?.peers ?? {}), revision: prior + 1, receive: value };
+    }, { beforeWrite: confirm });
+    if (active(result)?.revision !== expected + 1 || result.receive !== value) throw messageError();
+  }
+  async #link(a, b, ref, confirm) {
+    const result = await this.store.update(indexPath(a), raw => {
+      const row = index(raw);
+      if (row && row.state !== 'active') {
+        if (ref) throw messageConflict();
+        return raw;
+      }
+      const peers = { ...row?.peers };
+      if (ref) {
+        if (peers[b] === ref) return raw;
+        if (Object.keys(peers).length >= 49) throw limit();
+        peers[b] = ref;
+      } else delete peers[b];
+      // Advancing an absent reference also fences an in-flight first link.
+      return record(row, peers);
+    }, { beforeWrite: confirm });
+    const saved = index(result);
+    if (!saved || saved.state === 'active' && saved.peers?.[b] !== ref) throw messageError();
+  }
+  async register(viewer, peer, confirm) {
+    const a = actorKey(viewer), b = actorKey(peer);
+    await this.#link(a, b, friendId(viewer, peer), confirm);
+    try {
+      await this.#link(b, a, friendId(peer, viewer), async () => {
+        if (!(await this.read(viewer))?.peers?.[b]) throw messageConflict();
+        await confirm();
+      });
+    } catch (cause) {
+      const other = index(await this.store.read(indexPath(b)));
+      if (other && other.state !== 'active') await this.#link(a, b);
+      throw cause;
+    }
+  }
+  async append(viewer, peer, { text, requestId }, now, confirm) {
+    const a = actorKey(viewer), b = actorKey(peer), location = pairPath(a, b);
+    const messageId = digest(['personal-message-v1', a, b, requestId]);
+    let expected, inserted;
+    const releases = [];
+    const change = raw => {
+      inserted = false;
+      const row = pair(raw, a, b);
+      if (row?.state === 'closed') throw messageConflict();
+      const messages = row?.messages ?? [];
+      const prior = messages.find(message => message.messageId === messageId);
+      if (prior) {
+        if (prior.from !== a || prior.text !== text) throw messageConflict();
+        expected = row;
+        return raw;
+      }
+      if (messages.length >= 128) throw limit();
+      const createdAt = Math.max(now, messages.at(-1)?.createdAt ?? 0);
+      inserted = true;
+      expected = pair({ state: 'active', pair: digest([a, b].sort()), messages: [...messages, { messageId, from: a, text, createdAt }] }, a, b);
+      return expected;
+    };
+    try {
+      const result = await this.store.update(location, change, { beforeWrite: async () => {
+        if (!await this.retained(viewer, peer)) throw messageConflict();
+        await confirm();
+        if (!releases.length) for (const key of notify(a, b)) releases.push(beginReadInvalidation(this.store, key));
+      } });
+      if (!expected || !isDeepStrictEqual(result, expected)) throw messageError();
+      // Keep readers fenced through the acknowledgement. If a recipient
+      // paused delivery while the pair write was held, withdraw only this
+      // attempt, preserving concurrent messages and previous acknowledgements.
+      if (inserted) {
+        try { await confirm(); }
+        catch (error) {
+          await this.store.update(location, raw => {
+            const row = pair(raw, a, b);
+            if (!row?.messages) return raw;
+            const messages = row.messages.filter(item => item.messageId !== messageId);
+            return messages.length ? { ...row, messages } : null;
+          });
+          throw error;
+        }
+      }
+    } finally { for (const finish of releases) finish(); }
+  }
+  async export(account) {
+    const owner = actorKey(account), guards = [], personalMessages = [];
+    const watch = keys => guards.push(watchPendingRead(this.store, keys));
+    try {
+      watch([account]);
+      const row = await this.read(account, watch);
+      for (const [peer, ref] of contacts(row)) {
+        const location = pairPath(owner, peer);
+        watch([location]);
+        const current = pair(await this.store.read(location), owner, peer);
+        const messages = (current?.messages ?? []).filter(item => item.from === owner)
+          .map(({ messageId, text, createdAt }) => ({ messageId, text, createdAt }));
+        if (messages.length) personalMessages.push({ friendId: ref, messages });
+      }
+      return { ...(row?.revision ? { personalMessageReceive: row.receive } : {}),
+        ...(personalMessages.length ? { personalMessages } : {}) };
+    } finally { if (guards.map(finish => finish()).some(Boolean)) throw messageConflict(); }
+  }
+  async erase(account) {
+    const owner = actorKey(account), location = indexPath(owner);
+    const row = index(await updateWithInvalidation(this.store, location, () => [account, location, preferenceKey(account)], raw => {
+      const current = index(raw);
+      return current?.state === 'active' ? { ...current, state: 'closing' } : current ?? closed;
+    }));
+    if (!row || row.state === 'active') throw messageError();
+    for (const [peer] of contacts(row)) {
+      const saved = await updateWithInvalidation(this.store, pairPath(owner, peer), () => notify(owner, peer), () => closed);
+      if (!isDeepStrictEqual(saved, closed)) throw messageError();
+      await this.#link(peer, owner);
+    }
+    if (!isDeepStrictEqual(await this.store.update(location, () => closed), closed)) throw messageError();
+    return { erased: true };
+  }
+}

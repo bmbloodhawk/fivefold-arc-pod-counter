@@ -384,3 +384,19 @@ test('switching back to ordinary text omits the topic and a discarded uncertain 
   assert.equal(view.canClose(), true);
   assert.equal(state.back, 1);
 });
+
+test('only an accepted friendship opens a message target and retirement removes that action', async () => {
+  const f = fixture(), opened = [];
+  f.options.onMessage = source => opened.push(source);
+  f.state.rows = ['incoming', 'outgoing', 'friends'].map((status, i) => ({
+    status, friendId: String(i).repeat(64), displayName: 'Other ' + i, revision: 1,
+  }));
+  const view = await f.open('friends');
+  const buttons = f.root.tree().filter(el => el.tag === 'button' && el.textContent === 'Message');
+  assert.equal(buttons.length, 1);
+  buttons[0].fire();
+  f.state.watches.at(-1).retire();
+  buttons[0].fire();
+  assert.deepEqual(opened, [{ friendId: '2'.repeat(64) }]);
+  view.close();
+});

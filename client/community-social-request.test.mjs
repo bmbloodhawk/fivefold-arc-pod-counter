@@ -21,6 +21,7 @@ function fixture(t) {
       calls.push({ url, options });
       const action = url.split('/').at(-1);
       if (!replies[action]) throw new Error('Lost acknowledgement');
+      if (replies[action] instanceof Response) return replies[action];
       const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
       if (['read', 'list', 'following', 'thread'].includes(action) && !replies.jsonOnly) {
         assert.equal(options.headers.accept, 'text/event-stream');
@@ -249,4 +250,13 @@ test('lost block acknowledgement cannot be replayed after unblock or a session c
   lease.viewGeneration++;
   await assert.rejects(handle.block(target), { code: 'COMMUNITY_SOCIAL_STALE' });
   assert.equal(calls.length, 1);
+});
+
+test('a full block list is a definitive refusal with the correct settings path', async t => {
+  const { handle, replies } = fixture(t);
+  replies.block = Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Private detail' } }, { status: 409 });
+  await assert.rejects(handle.block({ postId, authorRef: ref }), {
+    code: 'COMMUNITY_SOCIAL_BLOCK_FULL', message: /block list is full.*Blocked players and game hosts/i,
+  });
+  assert.equal(handle.hasUncertain(), false);
 });

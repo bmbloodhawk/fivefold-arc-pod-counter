@@ -2815,7 +2815,7 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/community/social/') || req.url.startsWith('/api/community/social/')) {
         const handleSocial = watchAccess => communitySocialRoute({ req, url, service: communitySocial, watchAccess,
           verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitSocial });
-        if (communitySocial && req.method === 'POST' && ['/api/community/social/review', '/api/community/social/thread', '/api/community/social/following', '/api/community/social/read', '/api/community/social/list'].includes(req.url)
+        if (communitySocial && req.method === 'POST' && ['/api/community/social/inbox', '/api/community/social/messages', '/api/community/social/review', '/api/community/social/thread', '/api/community/social/following', '/api/community/social/read', '/api/community/social/list'].includes(req.url)
           && req.headers.accept === 'text/event-stream') {
           const result = await podLive.openFeed(req, res, handleSocial);
           if (result !== true) sendPublicResponse(result);

@@ -10,7 +10,7 @@ const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
+export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
   isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
@@ -320,6 +320,9 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
           if (type === 'player' && matched && openSocial) {
             const target = { kind: 'player', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
             const choice = row.choice;
+            if (onMessage) actions.append(button('Message', () => {
+              if (currentRead() && !locked()) onMessage({ target, choiceToken: choice.choiceVersion });
+            }, 'secondary-action'));
             if (row.friendship) {
               const label = { friends: 'Friends', incoming: 'Friend request received · Open Friends to respond', outgoing: 'Friend request sent' };
               card.append(node('p', label[row.friendship], 'nearby-help'));

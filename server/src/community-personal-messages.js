@@ -1,0 +1,150 @@
+import { digest } from './competition-values.js';
+import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
+import { captureNearbyTarget } from './community-nearby-request-values.js';
+import { watchPendingRead } from './pending-read.js';
+import { actorKey, messageConflict as conflict, messageError, PersonalMessageStore, preferenceKey,
+  validMessage, validReceive } from './community-personal-messages-store.js';
+
+const invalid = () => messageError('INPUT', 400);
+const forbidden = () => messageError('FORBIDDEN', 403);
+const validRequest = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
+
+function capture(body) {
+  if (exact(body, ['friendId']) && hex(body.friendId)) return { friendId: body.friendId };
+  if (!exact(body, ['target', 'choiceToken']) || body.target?.kind !== 'player' || !hex(body.choiceToken)) throw invalid();
+  return { target: captureNearbyTarget(body.target), choiceToken: body.choiceToken };
+}
+
+export class CommunityPersonalMessages {
+  constructor(discovery, now = Date.now) {
+    this.discovery = discovery;
+    this.store = discovery.history.store;
+    this.repository = new PersonalMessageStore(this.store);
+    this.friends = new CommunityFriendshipStore(this.store);
+    this.now = now;
+  }
+  async #run(subject, target, watchAccess, operation) {
+    if (!this.discovery.allowsSubject(subject)) throw forbidden();
+    const guards = [], track = finish => guards.push(finish);
+    const watch = keys => {
+      track(watchPendingRead(this.store, keys));
+      watchAccess?.(this.store, keys);
+    };
+    const { authority } = this.discovery;
+    try {
+      return await authority.run(subject, target, {}, async viewer => {
+        if (!this.discovery.allowsPair(subject, viewer)) throw forbidden();
+        watch([viewer]);
+        return operation({ viewer, track, watch, watchAccess, confirm: () => authority.confirm(subject, viewer) });
+      });
+    } finally { if (guards.map(finish => finish()).some(Boolean)) throw conflict(); }
+  }
+  #resolve(viewer, id) {
+    const peer = [...this.discovery.manifest.accounts].find(actor => actor !== viewer && friendId(viewer, actor) === id);
+    if (!peer) throw conflict();
+    return peer;
+  }
+  async #access(scope, peer, start) {
+    const { viewer, watch, track, watchAccess } = scope;
+    const { history, blocks } = this.discovery;
+    watch([peer, preferenceKey(peer), digest(viewer + ':' + peer), digest(peer + ':' + viewer)]);
+    if (peer === viewer || !this.discovery.manifest.accounts.has(peer) || await history.isAccountAvailable(peer) !== true) throw conflict();
+    const id = friendId(viewer, peer);
+    const [a, b] = await Promise.all([blocks.matchingVersion(viewer, peer), blocks.matchingVersion(peer, viewer)]);
+    const neutral = { friendId: id, displayName: 'Player ' + id.slice(0, 8), canSend: false, sendToken: null, related: false };
+    if (a === null || b === null) {
+      if (start) throw conflict();
+      return neutral;
+    }
+    const [row, settings, match] = await Promise.all([
+      this.friends.read(viewer, peer, track, watchAccess), this.repository.read(peer),
+      this.discovery.currentFriendMatch(viewer, peer, start?.choiceToken, track, watchAccess),
+    ]);
+    if (start && (!match || match.other.listingId !== start.target.listingId || match.other.revision !== start.target.publicationRevision
+      || match.other.browseAreaId !== start.target.areaId)) throw conflict();
+    const accepted = row?.state === 'friends' && await this.friends.current(row) && await this.friends.retained(viewer, peer);
+    const receive = settings?.receive ?? 'matches';
+    const consent = accepted ? ['friend', row.revision] : match
+      ? ['mutual', match.own.revision, match.other.revision, match.own.choiceVersion, match.other.choiceVersion] : null;
+    const sendToken = digest(['message-access-v1', viewer, peer, a, b, consent, settings?.revision ?? 0]);
+    return { ...neutral, displayName: match?.other.displayName ?? neutral.displayName, sendToken,
+      related: Boolean(consent), canSend: receive !== 'off' && (accepted || receive === 'matches' && Boolean(match)) };
+  }
+
+  async inbox(subject, target, body, watchAccess) {
+    if (!exact(body, [])) throw invalid();
+    return this.#run(subject, target, watchAccess, async scope => {
+      const { viewer, watch } = scope;
+      const index = await this.repository.read(viewer, watch);
+      const conversations = [];
+      for (const peer of this.discovery.manifest.accounts) {
+        if (peer === viewer || !index?.peers?.[actorKey(peer)]) continue;
+        const history = await this.repository.history(viewer, peer, watch);
+        if (!history.length) continue;
+        if (!await this.repository.retained(viewer, peer)) throw conflict();
+        const { friendId, displayName } = await this.#access(scope, peer);
+        conversations.push({ friendId, displayName, updatedAt: history.at(-1).createdAt });
+      }
+      conversations.sort((a, b) => b.updatedAt - a.updatedAt || a.friendId.localeCompare(b.friendId));
+      return { receive: index?.receive ?? 'matches', revision: index?.revision ?? 0, conversations };
+    });
+  }
+
+  async messages(subject, target, body, watchAccess) {
+    const input = capture(body);
+    return this.#run(subject, target, watchAccess, async scope => {
+      const { viewer, watch } = scope;
+      const peer = input.target ? (await this.discovery.resolveForRequest(viewer, input.target)).accountId
+        : this.#resolve(viewer, input.friendId);
+      const { related, ...access } = await this.#access(scope, peer, input.target ? input : undefined);
+      const messages = await this.repository.history(viewer, peer, watch);
+      if (messages.length ? !await this.repository.retained(viewer, peer) : !related) throw conflict();
+      return { ...access, canSend: access.canSend && messages.length < 128, messages };
+    });
+  }
+
+  async receive(subject, target, body) {
+    if (!exact(body, ['receive', 'revision']) || !validReceive(body.receive)
+      || !Number.isSafeInteger(body.revision) || body.revision < 0) throw invalid();
+    const { receive, revision } = body;
+    return this.#run(subject, target, undefined, async ({ viewer, confirm }) => {
+      await this.repository.receive(viewer, receive, revision, confirm);
+      return { saved: true };
+    });
+  }
+
+  async send(subject, target, body) {
+    if (!exact(body, ['friendId', 'sendToken', 'text', 'requestId']) || !hex(body.friendId) || !hex(body.sendToken)
+      || !validMessage(body.text) || !validRequest(body.requestId)) throw invalid();
+    const input = structuredClone(body);
+    return this.#run(subject, target, undefined, async scope => {
+      const peer = this.#resolve(scope.viewer, input.friendId);
+      const confirm = async () => {
+        await scope.confirm();
+        const current = await this.#access(scope, peer);
+        if (!current.canSend || current.sendToken !== input.sendToken) throw conflict();
+      };
+      await confirm();
+      await this.repository.register(scope.viewer, peer, confirm);
+      await this.repository.append(scope.viewer, peer, input, this.now(), confirm);
+      return { saved: true };
+    });
+  }
+
+  async block(subject, target, body) {
+    if (!exact(body, ['friendId', 'sendToken']) || !hex(body.friendId) || !hex(body.sendToken)) throw invalid();
+    const { friendId: id, sendToken } = body;
+    const { blocks, authority } = this.discovery;
+    const { accountId, data } = await this.#run(subject, target, undefined, async scope => {
+      const peer = this.#resolve(scope.viewer, id);
+      const { blockVersion = 0 } = await blocks.publicVersion(scope.viewer);
+      const access = await this.#access(scope, peer);
+      if (access.sendToken !== sendToken || !access.related && (!(await this.repository.history(scope.viewer, peer, scope.watch)).length
+        || !await this.repository.retained(scope.viewer, peer))) throw conflict();
+      return { peer, blockVersion };
+    });
+    await blocks.block(accountId, data.peer, 'Player ' + id.slice(0, 8), data.blockVersion);
+    await authority.confirm(subject, accountId);
+    return { accountId, data: { blocked: true } };
+  }
+}

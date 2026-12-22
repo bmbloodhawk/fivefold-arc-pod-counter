@@ -971,3 +971,25 @@ test('Show more focuses a visible suggestion when the first new player is outsid
   assert.equal(root.ownerDocument.activeElement.dataset.listingId, 'nl_2');
   view.close();
 });
+
+test('Message uses only the current mutual listing and choice without requiring an invitation', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = ['available', 'interested', 'matched'].map((state, i) => ({
+    matching, reasons: [], introduction: '', displayName: 'Player ' + i, listingId: 'nl_' + i, publicationRevision: 8,
+    choice: { state, choiceVersion: String(i).repeat(64) },
+  }));
+  const opened = [];
+  const view = mountNearbyView({ root, openSocial() {}, onMessage: input => opened.push(input), handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players }; }
+  } });
+  await view.ready;
+  const buttons = root.querySelectorAll('button').filter(el => el.textContent === 'Message');
+  assert.equal(buttons.length, 1);
+  buttons[0].click();
+  view.close();
+  buttons[0].click();
+  assert.deepEqual(opened, [{ target: { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_2', publicationRevision: 8 },
+    choiceToken: '2'.repeat(64) }]);
+});

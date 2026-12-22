@@ -430,3 +430,51 @@ test('a discussion block closes private views on both sides and removes Nearby e
   assert.deepEqual(after.posts, []);
   await after.cancel();
 });
+
+test('private conversation honors current receipt preferences and block while preserving participant history', async t => {
+  const f = await fixture(t), app = await f.open();
+  const otherRef = await app.connect();
+  const friends = await app.snapshot('alice', 'list');
+  const [{ friendId }] = friends.friendships;
+  await friends.cancel();
+  assert.equal((await app.request('alice', social + 'messages', { friendId: otherRef }, 'POST', { accept: 'text/event-stream' })).status, 409);
+  const inbox = await app.snapshot('bob', 'inbox');
+  assert.equal(inbox.receive, 'matches');
+  const a = await app.snapshot('alice', 'messages', { friendId });
+  assert.equal(a.canSend, true);
+  const send = { friendId, sendToken: a.sendToken, text: 'Private Saturday plan', requestId: 'message_first' };
+  assert.deepEqual(await app.mutate('alice', 'send', send), { saved: true });
+  await Promise.all([a.retired(), inbox.retired()]);
+  const b = await app.snapshot('bob', 'inbox');
+  const [conversation] = b.conversations;
+  assert.ok(conversation.friendId);
+  assert.doesNotMatch(JSON.stringify(b), /Private Saturday plan/);
+  const thread = await app.snapshot('bob', 'messages', { friendId: conversation.friendId });
+  assert.deepEqual(thread.messages.map(row => [row.mine, row.text]), [[false, send.text]]);
+  const current = await app.snapshot('alice', 'messages', { friendId });
+  await app.mutate('bob', 'receive', { receive: 'off', revision: b.revision });
+  await Promise.all([current.retired(), b.retired()]);
+  await thread.cancel();
+  const stale = await app.request('alice', social + 'send', { ...send, requestId: 'later_message', text: 'Do not send' });
+  assert.equal(stale.status, 409);
+  const off = await app.snapshot('alice', 'messages', { friendId });
+  assert.equal(off.canSend, false);
+  await app.mutate('alice', 'block', { friendId, sendToken: off.sendToken });
+  await off.retired();
+  const blocked = await app.snapshot('bob', 'messages', { friendId: conversation.friendId });
+  assert.equal(blocked.canSend, false);
+  assert.deepEqual(blocked.messages.map(row => row.text), [send.text]);
+  await blocked.cancel();
+  const disabled = await f.open(false);
+  async function preferencesFor(subject) {
+    const receipt = await disabled.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences;
+  }
+  assert.ok(JSON.stringify((await preferencesFor('alice')).personalMessages).includes(send.text));
+  const bob = await preferencesFor('bob');
+  assert.equal(bob.personalMessageReceive, 'off');
+  assert.ok(!JSON.stringify(bob).includes(send.text));
+  assert.ok(!JSON.stringify([...f.store.values]).includes('Do not send'));
+});

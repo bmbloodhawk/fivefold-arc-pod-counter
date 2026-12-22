@@ -90,7 +90,7 @@ function change(body) {
 
 export function createCommunitySocialRequest(options) {
   const transport = createPublicCardRequest(options, { route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
-    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
+    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT', 'GROUP_CONTENT_LIMIT'], resolveRetryConflict: true });
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
     let uncertainBlock = false;

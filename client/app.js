@@ -1,3 +1,4 @@
+import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=1';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=3';
 import { clearDeckSelection } from './deck-selection.mjs?v=2';
@@ -18,15 +19,15 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=66';
+import { createCompetitionHub } from './competition-ui.js?v=67';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=18';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=6';
-import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=4';
-import { mountNearbyView } from './nearby-view.mjs?v=34';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=7';
+import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=5';
+import { mountNearbyView } from './nearby-view.mjs?v=35';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -165,6 +166,8 @@ let pendingIntroductionLink = null, introductionRestoreReady = false, startupInt
 const competitionHub = createCompetitionHub({
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
   mountDeckTable, mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
+  openPersonalMessages: options => mountPersonalMessages({ ...options,
+    handle: createPersonalMessagesRequest(privateChallengeOptions).open() }),
   openPersonalModeration: options => mountPersonalModeration({ ...options,
     handle: createCommunityPersonalModerationRequest(privateChallengeOptions).open() }),
   async checkPersonalReviewer() {

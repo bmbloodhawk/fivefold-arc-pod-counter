@@ -261,20 +261,25 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
-  function socialScreen(mode, source) {
+  function socialScreen(mode, source, previous = communityScreen) {
     if (!socialEnabled) return;
-    const label = { table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
-    draw(label, '<div id="socialSurface"></div>', communityScreen);
+    const label = { messages: 'Messages', table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
+    draw(label, '<div id="socialSurface"></div>', previous);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
     const current = () => conversation === owner && owner.isScreenCurrent();
-    const owner = { label, surface: 'social', back: communityScreen,
+    const owner = { label, surface: 'social', back: previous,
       isScreenCurrent: () => stamp === viewStamp && dialog.open,
       close() { mounted?.close(); root.replaceChildren(); },
       canClose: () => mounted?.canClose?.() !== false,
       handleBack: () => current() && mounted?.back() === true };
     conversation = owner;
-    const returnToFeed = () => { if (current()) void run(communityScreen); };
+    const returnToFeed = () => { if (current()) void run(previous); };
+    if (mode === 'messages') {
+      mounted = adapter.openPersonalMessages({ root, source, isCurrent: current, onBack: returnToFeed,
+        onUnavailable: () => { if (current()) retireConversation(); } });
+      return;
+    }
     if (mode === 'table') {
       mounted = adapter.mountDeckTable({ root, onBack: returnToFeed });
       return;
@@ -287,22 +292,26 @@ export function createCompetitionHub(adapter) {
     const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } };
     mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, openReport: adapter.openPersonalModeration })
-      : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed });
+      : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed,
+          onMessage: adapter.openPersonalMessages && (peer => {
+            if (current()) void run(() => socialScreen('messages', peer, () => socialScreen('friends')));
+          }) });
   }
   async function communityScreen(sourcePodId) {
     const lease = accountAccess(), navigation = navigationEpoch;
     if (lease?.status === 'guest') return signInThen(communityScreen);
     checkAccountAccess(lease);
     const available = id => document.querySelector('#' + id)?.hidden === false;
-    const withSocial = socialEnabled && !sourcePodId;
+    let withSocial = socialEnabled && !sourcePodId, partialFeed = false;
     let social, reviewer = false, changingPost = false, retiredDuringChange = false;
-    const nav = `<nav class="community-tabs" aria-label="Community">
+    const nav = () => `<nav class="community-tabs" aria-label="Community">
       ${button('feedRefresh', 'Feed', true)}
       ${withSocial && adapter.mountDeckTable ? button('feedTable', 'Compare decks') : ''}
       ${available('nearbyButton') ? button('feedPlayers', 'Find players') : ''}
       ${button('feedPods', 'Pods')}
       ${withSocial ? button('feedFriends', 'Friends') + button('feedFollowing', 'Manage follows') : ''}
-      ${communityUpdatesEnabled ? button('feedInbox', 'Inbox') : ''}
+      ${withSocial && adapter.openPersonalMessages ? button('feedMessages', 'Messages') : ''}
+      ${communityUpdatesEnabled ? button('feedInbox', withSocial ? 'Updates' : 'Inbox') : ''}
       ${available('comePlayBrowseButton') ? button('feedGames', 'Open games') : ''}
       ${available('privateChallengesButton') ? button('feedChallenges', 'Challenges') : ''}
     </nav>`;
@@ -321,7 +330,7 @@ export function createCompetitionHub(adapter) {
     } };
     const shell = html => {
       redrawing = true;
-      try { draw('Community', nav + html); } finally { redrawing = false; }
+      try { draw('Community', nav() + (partialFeed ? '<p role="status">Personal posts are unavailable. Tap Feed to retry.</p>' : '') + html); } finally { redrawing = false; }
       addReviewerAction();
       bind('#feedTable', () => socialScreen('table'));
       bind('#feedCompose', () => socialScreen('compose'));
@@ -330,6 +339,7 @@ export function createCompetitionHub(adapter) {
       bind('#feedRefresh', () => communityScreen(sourcePodId));
       bind('#feedPlayers', () => nearbyScreen(communityScreen));
       bind('#feedPods', () => home('pod', communityScreen));
+      bind('#feedMessages', () => socialScreen('messages'));
       bind('#feedInbox', () => updatesScreen(communityScreen));
       bind('#feedGames', () => document.querySelector('#comePlayBrowseButton').click());
       bind('#feedChallenges', () => document.querySelector('#privateChallengesButton').click());
@@ -365,7 +375,15 @@ export function createCompetitionHub(adapter) {
       if (withSocial) social = adapter.openCommunitySocial();
       const [podFeed, personal] = await Promise.all([
         request('community/feed', { watch, body: { targetAccountId: lease.targetAccountId, ...scope } }),
-        social?.read(watch),
+        social?.read({ signal: watch.signal, retire() { if (!partialFeed) watch.retire(); } }).catch(error => {
+          if (!social.isCurrent() || controller.signal.aborted || !adapter.isAccountAccessCurrent(lease)) throw error;
+          // A separate, still-authorized Pod snapshot can remain available.
+          partialFeed = true;
+          withSocial = false;
+          social.close();
+          social = undefined;
+          return null;
+        }),
       ]);
       result = podFeed;
       if (personal) result.personal = personal.posts;
@@ -675,7 +693,11 @@ export function createCompetitionHub(adapter) {
       canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
     conversation = owner;
     try {
-      mounted = adapter.mountNearby({ root, openSocial: socialEnabled ? adapter.openCommunitySocial : undefined, isForeground: current, onBack: returnHome,
+      mounted = adapter.mountNearby({ root,
+        onMessage: socialEnabled && adapter.openPersonalMessages ? peer => {
+          if (current() && owner.canClose()) void run(() => socialScreen('messages', peer, () => nearbyScreen(returnHome)));
+        } : undefined,
+        openSocial: socialEnabled ? adapter.openCommunitySocial : undefined, isForeground: current, onBack: returnHome,
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Nearby is unavailable. Use Back to return.'); }

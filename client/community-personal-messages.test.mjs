@@ -1,0 +1,239 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs';
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const friendId = 'a'.repeat(64), sendToken = 'b'.repeat(64), displayName = 'Kim';
+const match = { choiceToken: 'c'.repeat(64), target: { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_match', publicationRevision: 3 } };
+const original = { messageId: 'd'.repeat(64), mine: false, text: '<img> Friday?', createdAt: 40 };
+const conversation = { friendId, displayName, sendToken, canSend: true, messages: [original] };
+const send = { friendId, sendToken, text: 'Count me in', requestId: 'request_id' };
+function fixture(t) {
+  const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const replies = { inbox: { receive: 'matches', revision: 0, conversations: [{ friendId, displayName, updatedAt: 40 }] },
+    messages: structuredClone(conversation), send: { saved: true }, receive: { saved: true }, block: { blocked: true } };
+  const calls = [], streams = [];
+  const handle = createPersonalMessagesRequest({
+    getAccountAccess: () => lease, getAccountToken: async () => 'local-test', isAccountAccessCurrent: value => lease === value,
+    async fetchImpl(url, options) {
+      assert.ok(url.startsWith('/api/community/social/'));
+      assert.equal(options.headers['x-account-target'], 'acct_self');
+      assert.equal(options.cache, 'no-store');
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      const operation = url.split('/').at(-1);
+      calls.push({ operation, body: JSON.parse(options.body), signal: options.signal });
+      const result = replies[operation];
+      if (!result) throw new Error('Lost acknowledgement');
+      if (result instanceof Response) return result;
+      const payload = { targetAccountId: lease.targetAccountId, data: result };
+      if (['inbox', 'messages'].includes(operation) && !replies.plain) {
+        assert.equal(options.headers.accept, 'text/event-stream');
+        const body = new ReadableStream({ start(controller) {
+          streams.push(controller);
+          controller.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(payload) + '\n\n'));
+        } });
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      return Response.json(payload);
+    },
+  }).open();
+  const watch = { signal: new AbortController().signal, retire() {} };
+  t.after(handle.close);
+  return { handle, watch, lease, calls, replies, streams };
+}
+
+test('private snapshots pin the peer and reject stale identifiers, unexpected data and unguarded reads', async t => {
+  const { handle, watch, replies, calls } = fixture(t);
+  assert.deepEqual(await handle.messages(match, watch), conversation);
+  assert.deepEqual(calls[0].body, match);
+  assert.throws(() => handle.messages({ friendId }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  for (const bad of [{ friendId: 'acct_private' }, { friendId, accountId: 'private' }, { ...match, choiceToken: null },
+    { ...match, target: { ...match.target, kind: 'pod' } }]) assert.throws(() => handle.messages(bad, watch));
+  for (const patch of [{ friendId: sendToken }, { sendToken: null }, { accountId: 'private' }, { messages: [original, original] },
+    { messages: [{ ...original, senderId: 'priv' }] }, { messages: [{ ...original, text: 'a'.repeat(501) }] }]) {
+    replies.messages = { ...conversation, ...patch };
+    await assert.rejects(handle.messages({ friendId }, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.inbox.conversations[0].preview = 'private';
+  await assert.rejects(handle.inbox(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  replies.messages = conversation;
+  replies.plain = true;
+  await assert.rejects(handle.messages({ friendId }, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});
+
+test('mutations reject unauthorized fields, replay only the frozen request and stop on account change', async t => {
+  const { handle, replies, calls, lease } = fixture(t);
+  for (const patch of [{ sendToken: 'bad' }, { text: ' ' }, { requestId: 'bad' }, { alias: 'peer' }]) {
+    assert.throws(() => handle.send({ ...send, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.throws(() => handle.receive({ receive: 'everyone', revision: 0 }));
+  assert.throws(() => handle.block({ friendId }));
+  replies.send = null;
+  const input = { ...send };
+  await assert.rejects(handle.send(input), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  input.text = 'Do not send';
+  await assert.rejects(handle.block({ friendId, sendToken }), { code: 'COMMUNITY_SOCIAL_BUSY' });
+  replies.send = { saved: true };
+  await handle.retry();
+  assert.deepEqual(calls.map(call => call.body), [send, send]);
+  replies.block = Response.json({ error: { code: 'GROUP_CONTENT_LIMIT', message: 'Full' } }, { status: 409 });
+  await assert.rejects(handle.block({ friendId, sendToken }), { code: 'COMMUNITY_SOCIAL_BLOCK_FULL' });
+  lease.profileEpoch++;
+  await assert.rejects(handle.send(send), { code: 'COMMUNITY_SOCIAL_STALE' });
+});
+
+async function screen(t, source) {
+  const f = fixture(t);
+  const doc = { defaultView: { crypto: { randomUUID: () => 'request_id' } }, createElement(tag) {
+    const listeners = {};
+    return { ownerDocument: doc, tag, textContent: '', children: [], value: '',
+      append(...items) { items.forEach(item => { item.parent = this; this.children.push(item); }); },
+      replaceChildren(...items) { this.children = []; this.append(...items); },
+      remove() { this.parent.children = this.parent.children.filter(row => row !== this); },
+      focus() { doc.focus = this; }, setAttribute(key, value) { this[key] = value; },
+      addEventListener(type, fn) { listeners[type] = fn; },
+      fire(type = 'click') { listeners[type]({ preventDefault() {} }); },
+      tree() { return [this, ...this.children.flatMap(item => item.tree())]; },
+      contains(item) { return this.tree().includes(item); },
+      find(tag) { return this.tree().find(item => item.tag === tag); },
+      button(name) { return this.tree().find(item => item.tag === 'button' && item.textContent === name); },
+      text() { return this.tree().map(item => item.textContent).join(' '); },
+    };
+  } };
+  const root = doc.createElement('div'), state = { back: 0, retired: 0 };
+  const view = mountPersonalMessages({ root, handle: f.handle, source, onBack: () => state.back++, onUnavailable: () => state.retired++ });
+  await view.ready;
+  t.after(view.close);
+  const type = text => { const field = root.find('textarea'); field.value = text; field.fire('input'); };
+  return { ...f, root, view, state, type };
+}
+
+test('receive controls submit the current revision and history stays inside the same Community view', async t => {
+  const { root, view, calls, replies, state } = await screen(t);
+  const policy = root.find('select');
+  assert.equal(policy.value, 'matches');
+  policy.value = 'friends'; policy.fire('change');
+  replies.inbox.receive = 'friends';
+  root.find('form').fire('submit');
+  await settle();
+  assert.equal(calls[0].signal.aborted, true);
+  assert.deepEqual(calls[1].body, { receive: 'friends', revision: 0 });
+  assert.equal(root.find('select').value, 'friends');
+  root.button('Kim').fire();
+  await settle();
+  assert.equal(root.find('img'), undefined);
+  assert.match(root.text(), /<img> Friday/);
+  assert.deepEqual(calls.at(-1).body, { friendId });
+  view.back(); await settle();
+  assert.equal(state.back, 0);
+  assert.ok(root.find('select'));
+  view.back();
+  assert.equal(state.back, 1);
+});
+
+test('revocation retires the original stream, preserves the draft only on this device and disables stale sends', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { root, type, view, replies, streams, calls, state } = await screen(t, match);
+  const form = root.find('form');
+  type('Private draft');
+  assert.equal(view.canClose(), false);
+  replies.messages = { ...conversation, displayName: 'Player 12345678', canSend: false, sendToken: null };
+  streams[0].close();
+  await settle();
+  assert.doesNotMatch(root.text(), /Kim|Friday/);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(100);
+  await settle();
+  assert.deepEqual(calls.at(-1).body, { friendId });
+  assert.doesNotMatch(root.text(), /Kim/);
+  assert.match(root.text(), /Friday.*Sending is unavailable/);
+  assert.equal(root.find('textarea').readOnly, true);
+  assert.equal(root.find('textarea').value, 'Private draft');
+  assert.equal(root.button('Send'), undefined);
+  form.fire('submit');
+  await settle();
+  assert.equal(calls.length, 2);
+  view.back();
+  assert.equal(state.back, 0);
+  root.button('Discard draft').fire();
+  await settle();
+  assert.equal(view.canClose(), true);
+  assert.equal(root.find('textarea'), undefined);
+  view.close();
+  assert.ok(calls.at(-1).signal.aborted);
+  assert.equal(root.text(), '');
+});
+
+test('retries a lost send without duplicating it, then confirms a bilateral block', async t => {
+  const { root, view, replies, calls, type } = await screen(t, { friendId });
+  type(send.text);
+  replies.send = null;
+  const form = root.find('form');
+  form.fire('submit'); form.fire('submit');
+  await settle();
+  assert.equal(calls.length, 2);
+  assert.equal(view.canClose(), false);
+  replies.send = { saved: true };
+  replies.messages.messages.push({ ...original, mine: true, text: send.text, messageId: friendId, createdAt: 50 });
+  root.button('Retry same action').fire();
+  await settle();
+  assert.deepEqual(calls.slice(1, 3).map(call => call.body), [send, send]);
+  assert.equal(root.find('textarea').value, '');
+  root.button('Block player').fire();
+  const old = root.button('Confirm block');
+  view.back(); old.fire();
+  assert.equal(calls.length, 4);
+  root.button('Block player').fire();
+  replies.messages.canSend = false;
+  replies.messages.sendToken = null;
+  root.button('Confirm block').fire();
+  await settle();
+  assert.deepEqual(calls[4].body, { friendId, sendToken });
+  assert.match(root.text(), /Count me in/);
+  assert.equal(root.button('Send'), undefined);
+});
+
+test('stream retirement retries a racing 409 only once, then restores a draft against fresh history', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { root, type, replies, streams, calls } = await screen(t, { friendId });
+  type('Unsent text');
+  replies.messages = Response.json({ error: { code: 'COMMUNITY_SOCIAL_CONFLICT', message: 'Saving' } }, { status: 409 });
+  streams[0].close();
+  await settle();
+  assert.doesNotMatch(root.text(), /Kim|Friday/);
+  t.mock.timers.tick(99);
+  assert.equal(calls.length, 1);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, 2);
+  assert.equal(root.find('textarea'), undefined);
+  replies.messages = { ...conversation, messages: [{ ...original, text: 'A fresh message' }] };
+  t.mock.timers.tick(199);
+  assert.equal(calls.length, 2);
+  t.mock.timers.tick(1);
+  await settle();
+  assert.equal(calls.length, 3);
+  assert.match(root.text(), /A fresh message/);
+  assert.equal(root.find('textarea').value, 'Unsent text');
+  t.mock.timers.tick(5000);
+  assert.equal(calls.length, 3);
+});
+
+test('persistent revocation conflicts stop after two attempts and closing cancels a scheduled refresh', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const close of [false, true]) {
+    const { root, view, replies, streams, calls } = await screen(t, { friendId });
+    const conflict = () => Response.json({ error: { code: 'COMMUNITY_SOCIAL_CONFLICT', message: 'Conflict' } }, { status: 409 });
+    streams[0].close();
+    await settle();
+    if (close) view.close();
+    for (const delay of [100, 200, 5000]) {
+      replies.messages = conflict();
+      t.mock.timers.tick(delay);
+      await settle();
+    }
+    assert.equal(calls.length, close ? 1 : 3);
+    assert.doesNotMatch(root.text(), /Kim|Friday/);
+    if (!close) assert.ok(root.button('Refresh messages'));
+  }
+});

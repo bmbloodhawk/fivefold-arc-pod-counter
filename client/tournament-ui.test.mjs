@@ -64,7 +64,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, openCommunitySocial } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -172,7 +172,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease), waitForInitialAccount,
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -1510,5 +1510,34 @@ test('Pod visibility acknowledgement cannot change a replacement account or reop
     assert.equal(f.calls.length, action === 'replace' ? 0 : 1);
     assert.notEqual(f.elements.get('#competitionTitle').textContent, 'Old account response');
     if (action === 'close') assert.equal(f.hub.isOpen(), false);
+  }
+});
+
+test('Community can keep an authorized Pod snapshot when the personal stream fails, but never after account retirement', async () => {
+  for (const changed of [false, true]) {
+    let privateWatch, closes = 0;
+    const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_alice' },
+      currentSession: { code: null }, tokenProvider: async () => 'fixture',
+      openCommunitySocial: () => ({ isCurrent: () => !changed, close: () => { closes++; }, async read(watch) {
+        privateWatch = watch;
+        if (changed) f.setAccess({ status: 'guest' });
+        throw new Error('Offline');
+      } }),
+      responseFor(url) {
+        const ok = value => ({ ok: true, json: async () => value });
+        if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+        if (url === '/api/community/feed') return ok({ targetAccountId: 'acct_alice', data: { entries: [
+          { podId: 'pod_game', podName: 'Game Pod', entry: { id: 'post_one', kind: 'post',
+            author: { label: 'Host' }, createdAt: 123, content: { text: 'Private gathering' } } },
+        ] } });
+        assert.fail(url);
+      } });
+    await f.hub.init();
+    f.elements.get('#communityButton').click(); await f.settle();
+    privateWatch.retire();
+    assert.ok(closes > 0);
+    assert.equal(f.content.innerHTML.includes('Private gathering'), !changed);
+    assert.equal(f.content.innerHTML.includes('Personal posts are unavailable'), !changed);
+    assert.doesNotMatch(f.content.innerHTML, /feedCompose/);
   }
 });

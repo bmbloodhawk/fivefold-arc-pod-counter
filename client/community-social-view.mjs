@@ -33,7 +33,7 @@ function elements(root) {
   return { make, button, status, requestId: () => doc.defaultView.crypto.randomUUID() };
 }
 
-export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onUnavailable, isCurrent = () => true }) {
+export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
   if (!['compose', 'friends', 'following'].includes(mode)) throw new TypeError('Unknown Community screen.');
   const { make, button, status, requestId } = elements(root);
   const following = mode === 'following';
@@ -204,6 +204,9 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
         if (state === 'incoming') article.append(actions(button('Accept', () => change('accept'), 'primary-action'),
           button('Decline', () => change('decline'))));
         if (state === 'outgoing') article.append(actions(button('Cancel request', () => change('cancel'))));
+        if (state === 'friends' && onMessage) article.append(button('Message', () => {
+          if (current() && !writing && !pending) onMessage({ friendId });
+        }));
         if (state === 'friends') article.append(actions(button('Remove friend', () => {
           confirmation = () => renderFriends(friendships);
           const cancel = button('Keep friend', confirmation);
