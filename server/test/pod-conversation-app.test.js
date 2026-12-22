@@ -3036,6 +3036,86 @@ test('Pod moderator can handle post reports but cannot change membership or reta
   assert.equal((await decision()).data.data.report.state, 'removed');
 });
 
+for (const [surface, action] of [['queue', 'demotion'], ['detail', 'removal']]) {
+  test('cross-instance Pod report ' + surface + ' closes on remote moderator ' + action, { timeout: 30000 }, async t => {
+    const f = await fixture(t), writer = await f.open({ podFeedEnabled: true });
+    const pod = '/api/competitions/pod/' + f.pod, group = '/api/competitions/pods/' + f.pod;
+    const reports = group + '/discussions/reports';
+    const post = (path, input) => writer(path, { method: 'POST', input });
+    const targetId = (await writer(pod, { token: 'bob' })).data.me;
+    const moderator = { action: 'moderator', targetId, enabled: true };
+    assert.equal((await post(pod + '/members', moderator)).status, 200);
+    const text = 'Synthetic private report evidence';
+    const created = await post(group + '/feed/posts', { targetAccountId: f.alice, createRequestId: randomUUID(), content: { text } });
+    assert.equal(created.status, 201);
+    const submitted = await post(reports, { targetAccountId: f.alice, id: created.data.data.entry.id,
+      observedRevision: 1, requestId: randomUUID(), reason: 'privacy' });
+    assert.equal(submitted.status, 200);
+    const id = submitted.data.data.report.id;
+    const path = reports + (surface === 'queue' ? '/review' : '/' + id + '/open');
+    const input = { targetAccountId: f.bob };
+    const expected = await writer(path, { method: 'POST', token: 'bob', input });
+    assert.equal(expected.status, 200);
+    if (surface === 'queue') assert.ok(JSON.stringify(expected.data).includes(id));
+    else assert.equal(expected.data.data.report.source.text, text);
+
+    // The local REST fixture is shared, but neither store identity nor the
+    // process-local membership watchers are shared between the servers.
+    const store = competitionStoreForEnvironment(f.ledger, 'staging');
+    const accounts = accountHistoryStoreForEnvironment(f.ledger, 'staging');
+    const registry = new PodGroupRegistry({ store });
+    const competitions = new Competitions({ store, podOwnershipEnabled: true, podContentEraser: registry });
+    const setups = new TrackerSetupStore({ store: accounts, authorize: () => false });
+    const interval = 75, read = store.read;
+    let checks = 0, scopeReads = 0;
+    store.read = key => {
+      if (key === 'competitions/pods/' + f.pod + '.json') scopeReads++;
+      return read(key);
+    };
+    const observer = await f.open({
+      appEnv: 'test', podFeedEnabled: true, podReportRecheckMs: interval,
+      accountHistory: new AccountHistory({ store: accounts }), competitionStore: store, competitions, competitionEraser: competitions,
+      podContentPrivacy: { registry, setups },
+      accountVerifier: { async verify(token) { assert.equal(token, 'bob'); checks++; return { providerSubject: token }; } },
+    });
+    const controller = new AbortController();
+    try {
+      const response = await fetch(observer.origin + path, {
+        method: 'POST', headers: { authorization: 'Bearer bob', accept: 'text/event-stream', 'content-type': 'application/json' },
+        body: JSON.stringify(input), signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+      });
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('content-type'), 'text/event-stream');
+      const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buffer = '';
+      async function frame() {
+        while (!buffer.includes('\n\n')) {
+          const { done, value } = await reader.read();
+          assert.equal(done, false, 'stream ended before the expected frame');
+          buffer += value;
+        }
+        const end = buffer.indexOf('\n\n'), data = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        assert.ok(data.startsWith('data: '));
+        return JSON.parse(data.slice(6));
+      }
+      assert.deepEqual(await frame(), expected.data);
+      // Starting a second tick requires the first unchanged read to succeed.
+      const initialReads = scopeReads, targetChecks = checks + 2, deadline = Date.now() + 5000;
+      while (checks < targetChecks && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+      assert.ok(checks >= targetChecks && scopeReads > initialReads, 'unchanged report must survive an authenticated recheck');
+      const revoke = action === 'demotion' ? { ...moderator, enabled: false } : { action: 'remove', targetId };
+      assert.equal((await post(pod + '/members', revoke)).status, 200);
+      assert.deepEqual(await frame(), { type: 'closed' });
+      assert.equal(buffer, '');
+      assert.equal((await reader.read()).done, true);
+      const final = [checks, scopeReads];
+      await new Promise(resolve => setTimeout(resolve, interval * 3));
+      assert.deepEqual([checks, scopeReads], final);
+    } finally { controller.abort(); }
+  });
+}
+
 test('banning a Pod member retires their feed and Discussions and a lift needs a fresh invitation', { timeout: 60000 }, async t => {
   const f = await fixture(t), app = await f.open({ podFeedEnabled: true });
   const path = '/api/competitions/pod/' + f.pod, personal = '/api/community/feed';

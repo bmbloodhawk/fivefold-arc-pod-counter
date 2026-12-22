@@ -2609,6 +2609,7 @@ export function createRealtimeServer(options = {}) {
     readJson, admit: admitPodConversation });
   const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
     ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
+  const recheckPodReport = createSocialRechecks({ interval: options.podReportRecheckMs });
   const recheckSocial = communitySocial && createSocialRechecks({ interval: options.communitySocialRecheckMs });
   if (communitySocial) {
     nearbyDiscovery.availability = communitySocial.availability;
@@ -2920,12 +2921,15 @@ export function createRealtimeServer(options = {}) {
         // A scoped event viewer keeps the same denial as the ordinary competition router.
         if (req.headers['x-event-viewer-token'] === undefined) {
           if (await friendlyLive.route(req, res, url) || await podLive.route(req, res, url)) return;
-          const handleGroup = watchAccess => podGroupRoute({ req, url, watchAccess, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
+          let reportCheck;
+          const handleGroup = watchAccess => podGroupRoute({ req, url, watchAccess,
+            onReportCheck: check => { reportCheck = check; }, enabled: conversationEnabled, feedEnabled, challengeEnabled, scopedChallengeAccess,
             friendlyChallenges, playerToPodChallenges, podToPodChallenges, podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled,
             verifySubject: verifyPodSubject,
             readBody: limit => readJson(req, limit), admit: admitPodConversation, service: podConversation });
           if (wantsPodSnapshot(req, url)) {
-            const result = await podLive.openFeed(req, res, handleGroup);
+            const result = await podLive.openFeed(req, res, handleGroup, retire =>
+              reportCheck && recheckPodReport(reportCheck, retire));
             if (result !== true) json(res, result.status, result.data, result.headers);
             return;
           }

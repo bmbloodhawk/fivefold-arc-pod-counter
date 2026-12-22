@@ -843,8 +843,8 @@ export class PodGroupService {
   async openDiscussions(subject, input, preference) { return this.#discussions(subject, undefined, input, true, preference); }
   async discussions(subject, target, input, preference) { return this.#discussions(subject, target, input, false, preference); }
 
-  async #runReport(subject, target, podId, moderationRequired, operation, prepare = data => data, confirm = data => data, watchAccess) {
-    let viewer, finish;
+  async #runReport(subject, target, podId, moderationRequired, operation, prepare = data => data, confirm = data => data, review) {
+    let viewer, finish, seat, receipt;
     const observe = async account => {
       const { member } = await this.#member(account, podId, undefined, moderationRequired);
       finish ??= watchPendingRead(this.competitions.store ?? this.competitions, [account, podId + '/' + member.id]);
@@ -853,12 +853,18 @@ export class PodGroupService {
       if (member.identityId !== viewer.identity || member.id !== viewer.id || revision !== viewer.revision) {
         throw safeFailure({ code: 'COMPETITION_ACCESS' });
       }
+      if (review) {
+        const current = digest(['pod-report-review-seat-v1', podId, account, member.id, member.identityId,
+          revision, member.role, member.moderator === true]);
+        seat ??= current;
+        if (seat !== current) throw safeFailure({ code: 'COMPETITION_ACCESS' });
+      }
       return member;
     };
     try {
       const result = await this.authority.run(subject, target, { capture: false }, async account => {
         const member = await observe(account);
-        if (moderationRequired) this.#watchSeat(watchAccess, account, podId, member);
+        if (moderationRequired) this.#watchSeat(review?.watchAccess, account, podId, member);
         try { return await prepare(await operation(account, () => observe(account), member)); }
         finally { await observe(account); }
       });
@@ -866,9 +872,12 @@ export class PodGroupService {
       // Report reads finish before the trailing account and membership gates.
       // Only an exact, payload-free source revision proof may follow them.
       const data = await confirm(result.data);
-      return { targetAccountId: result.accountId, data: { podId, ...data } };
+      receipt = { targetAccountId: result.accountId, data: { podId, ...data } };
     } catch (error) { throw safeFailure(error); }
     finally { if (finish?.()) throw safeFailure({ code: 'COMPETITION_ACCESS' }); }
+    // Publish the witness only after the final pending-read guard succeeds.
+    review?.captureSeat?.(seat);
+    return receipt;
   }
 
   async submitReport(subject, account, input) {
@@ -898,7 +907,7 @@ export class PodGroupService {
     return { id, kind, reason: saved.reason, state: saved.state, createdAt: saved.createdAt, observedRevision };
   }
 
-  async reviewReports(subject, account, input, { watchAccess } = {}) {
+  async reviewReports(subject, account, input, { watchAccess, captureSeat } = {}) {
     fields(input, ['podId'], ['cursor']);
     const { podId, cursor = null } = input;
     if (cursor !== null && !isPodReportId(cursor)) throw invalid();
@@ -906,7 +915,7 @@ export class PodGroupService {
       async ({ keys, nextCursor }) => {
         const rows = await this.registry.finalizeReportPage(podId, keys);
         return { reports: rows.map(({ key, row }) => this.#reportSummary(key, row)), nextCursor };
-      }, undefined, watchAccess);
+      }, undefined, { watchAccess, captureSeat });
   }
 
   async #prepareReportDetail(podId, { reportId, found }) {
@@ -924,14 +933,14 @@ export class PodGroupService {
       revision: entry.revision, text: entry.kind === 'meetup' ? entry.content.title : entry.content.text } } };
   }
 
-  async openReport(subject, account, input, { watchAccess } = {}) {
+  async openReport(subject, account, input, { watchAccess, captureSeat } = {}) {
     fields(input, ['podId', 'reportId']);
     const { podId, reportId } = input;
     if (!isPodReportId(reportId)) throw invalid();
     return this.#runReport(subject, account, podId, true, async () => {
       const saved = await this.registry.readReport(podId, reportId);
       return { reportId, found: await this.registry.reportSource(podId, saved.target) };
-    }, detail => this.#prepareReportDetail(podId, detail), detail => this.#confirmReportDetail(detail), watchAccess);
+    }, detail => this.#prepareReportDetail(podId, detail), detail => this.#confirmReportDetail(detail), { watchAccess, captureSeat });
   }
 
   async decideReport(subject, account, input) {

@@ -2,7 +2,7 @@ import { assertFollowingDiscussionCursor, captureGroupComments, captureGroupFeed
 import { captureFriendlyReply, captureFriendlyReplies, friendlyChallengeId, friendlyPlanId, friendlyPlanRevision,
   friendlyPodId, friendlyRequestId, friendlyRole, friendlyTime, playerToPodApprovalCode, playerToPodRequestCode, podToPodRequestCode, podToPodApprovalCode, capturePodToPodCursor } from './pod-friendly-challenge-values.js';
 import { challengeMemberId, challengeRevision } from './pod-scoped-challenge-values.js';
-import { cleanText } from './competition-values.js';
+import { cleanText, digest } from './competition-values.js';
 import { captureStoryIntent, capturePublicStory, captureStorySourcePage, validateStorySourcePage, wantsStoryRepresentation, storyEntryRepresentation } from './pod-game-story.js';
 import { captureDeckNotePage, validateDeckNotePage } from '../../client/deck-field-note-values.mjs';
 import { captureAttendanceChange, validateAttendanceResult } from '../../client/pod-attendance-values.mjs';
@@ -514,10 +514,26 @@ function publicResult(route, { target, podId, id, expectedEntry, challenge, frie
   return result;
 }
 
+// Keep only the validated read coordinates, original authority and a digest.
+// The existing stream watches local changes. A remote change may only close
+// the stream, never send replacement evidence or repeat a moderation action.
+function reportCheck({ route, handler, verifySubject, authorization, subject, target, input, expected }) {
+  const request = Object.freeze({ headers: Object.freeze({ authorization }) });
+  return async () => {
+    if (await verifySubject(request) !== subject) return false;
+    let seat;
+    const value = await handler[route.serviceMethod](subject, target, { ...input }, {
+      captureSeat: proof => { seat = proof; },
+    });
+    const checked = publicResult(route, { target, podId: input.podId, id: input.reportId, cursor: input.cursor }, value);
+    return typeof seat === 'string' && digest([seat, checked]) === expected;
+  };
+}
+
 // Feed and Conversation share transport gates. Their route-specific captures
 // and receipt checks keep their kinds and physical pages separate.
 export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeEnabled, scopedChallengeAccess, friendlyChallenges, playerToPodChallenges, podToPodChallenges,
-  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess }) {
+  podToPodHandoffEnabled, playerToPodHandoffEnabled, playerToPodFactoryEnabled, gameStoriesEnabled, verifySubject, readBody, admit, service, watchAccess, onReportCheck }) {
   const path = prefix.exec(url.pathname);
   const personal = url.pathname === '/api/community/feed';
   if (!personal && !path && !prefix.test(req.url ?? '')) return null;
@@ -549,6 +565,7 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   if (!jsonType.test(String(req.headers?.['content-type'] ?? '').trim())) {
     return error(415, 'GROUP_HTTP_MEDIA_TYPE', 'Send the conversation request as JSON.');
   }
+  const authorization = req.headers.authorization;
   let subject;
   try { subject = await verifySubject(req); }
   catch (cause) { return failureField(cause, 'status') === 401 ? unauthenticated() : unavailable(); }
@@ -583,12 +600,16 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
   const mutation = !['open', 'history', 'reportQueue', 'reportOpen', 'scopedChallengePolicy', 'openFriendlyChallenge', 'listFriendlyChallenges'].includes(route.operation)
     && ![participation, attendance, crossOpen, crossPending, handoffReview, handoffDestination, handoffPreflight].includes(route)
     && (route !== crossContact || Object.hasOwn(captured.input, 'enabled'));
-  let value;
+  let value, seat;
+  const monitored = watchAccess && onReportCheck && (route === reportQueue || route === reportOpen);
+  const reportInput = monitored && Object.freeze({ ...captured.input });
   try {
     if (personal) {
       value = await handler.communityFeed(subject, captured.target, captured.input, { watchAccess });
     } else if (watchAccess && (route === reportQueue || route === reportOpen)) {
-      value = await handler[route.serviceMethod](subject, captured.target, captured.input, { watchAccess });
+      value = await handler[route.serviceMethod](subject, captured.target, captured.input, {
+        watchAccess, ...(monitored ? { captureSeat: proof => { seat = proof; } } : {}),
+      });
     } else if (route === discussionOpen && captured.input.limit === 1 && req.headers['x-pod-first-readable'] === '1') {
       context.includeFollowing = true;
       value = await handler.openDiscussions(subject, captured.input, { includeFollowing: true });
@@ -621,6 +642,11 @@ export async function podGroupRoute({ req, url, enabled, feedEnabled, challengeE
       return response(200, saved);
     }
     const saved = publicResult(route, context, value);
+    if (monitored) {
+      if (typeof seat !== 'string' || !/^[a-f0-9]{64}$/.test(seat)) return unavailable();
+      onReportCheck(reportCheck({ route, handler, verifySubject, authorization, subject,
+        target: captured.target, input: reportInput, expected: digest([seat, saved]) }));
+    }
     if (saved.data.entry) saved.data.entry = storyEntryRepresentation(saved.data.entry, includeStory);
     if (saved.data.entries) saved.data.entries = saved.data.entries.map(entry => storyEntryRepresentation(entry, includeStory));
     if (context.includeFollowing && saved.data.following) {

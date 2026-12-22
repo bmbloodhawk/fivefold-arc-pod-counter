@@ -631,3 +631,52 @@ test('only read-only Pod report queue and detail negotiate snapshot retirement',
     assert.deepEqual(result.data.data, { podId: 'pod_test', ...data });
   }
 });
+
+test('Pod report monitors pin the original target, cursor, identity and seat without replaying a request', async () => {
+  const podId = 'pod_test', targetAccountId = 'acct_alice', cursor = 'report_' + '1'.repeat(64);
+  const req = { method: 'POST', url: '/api/competitions/pods/pod_test/discussions/reports/review',
+    headers: { authorization: 'Bearer fixture', 'content-type': 'application/json', accept: 'text/event-stream' } };
+  const body = { targetAccountId, cursor };
+  let check, calls = 0, reads = 0, subject = 'alice', seat = 'a'.repeat(64), reports = [];
+  const options = { req, url: new URL(req.url, 'http://fixture'), enabled: true, feedEnabled: true,
+    verifySubject: async request => {
+      assert.equal(request.headers.authorization, 'Bearer fixture');
+      return subject;
+    },
+    readBody: async () => { reads++; return body; }, admit: async () => true,
+    watchAccess() {}, onReportCheck(fn) { check = fn; },
+    service: { async reviewReports(identity, target, input, hooks) {
+      assert.equal(identity, 'alice');
+      assert.equal(target, targetAccountId);
+      assert.deepEqual(input, { podId, cursor });
+      calls++;
+      if (reads === 1 && calls > 1) assert.equal(hooks.watchAccess, undefined);
+      input.cursor = null;
+      if (seat) hooks.captureSeat(seat);
+      return { targetAccountId, data: { podId, reports, nextCursor: null } };
+    } } };
+  const result = await podGroupRoute(options);
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.data, { targetAccountId, data: { podId, reports: [], nextCursor: null } });
+  req.headers.authorization = 'Bearer changed';
+  body.targetAccountId = 'acct_other';
+  body.cursor = null;
+  assert.equal(await check(), true);
+  subject = 'other';
+  assert.equal(await check(), false);
+  assert.equal(calls, 2);
+  subject = 'alice';
+  seat = 'b'.repeat(64);
+  assert.equal(await check(), false);
+  seat = 'a'.repeat(64);
+  reports = [{ id: 'report_' + '2'.repeat(64), kind: 'message', reason: 'privacy',
+    state: 'open', createdAt: 123, observedRevision: 1 }];
+  assert.equal(await check(), false);
+  assert.equal(reads, 1);
+  req.headers.authorization = 'Bearer fixture';
+  body.targetAccountId = targetAccountId;
+  body.cursor = cursor;
+  seat = check = undefined;
+  assert.equal((await podGroupRoute(options)).status, 503);
+  assert.equal(check, undefined);
+});

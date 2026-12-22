@@ -2666,3 +2666,64 @@ test('report queue and detail watches retire on role loss without watching decis
     for (const finish of cleanup) finish();
   }
 });
+
+test('report review captures one private seat digest across queue and detail without extra reads', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const reportId = (await f.service.submitReport('alice', f.accounts.alice, { podId, id: message.id,
+    requestId: 'seat_snapshot', observedRevision: 1, reason: 'privacy' })).data.report.id;
+  await removalAdmin(f);
+  const seats = [], options = { captureSeat: digest => seats.push(digest) };
+  const original = f.store.read.bind(f.store);
+  let reads = 0;
+  f.store.read = key => { reads++; return original(key); };
+  const queue = opts => f.service.reviewReports('carol', f.accounts.carol, { podId }, opts);
+  const data = await queue();
+  const baseline = reads;
+  reads = 0;
+  assert.deepEqual(await queue(options), data);
+  assert.equal(reads, baseline);
+  await f.service.openReport('carol', f.accounts.carol, { podId, reportId }, options);
+  await f.service.reviewReports('alice', f.accounts.alice, { podId }, options);
+  assert.equal(seats.length, 3);
+  assert.match(seats[0], /^[a-f0-9]{64}$/);
+  assert.equal(seats[1], seats[0]);
+  assert.notEqual(seats[2], seats[0]);
+  assert.ok(!JSON.stringify(data).includes(seats[0]));
+  await f.leave('carol');
+  await f.competitions.joinPod(f.accounts.carol, f.invite.token, { displayName: 'Carol' });
+  await removalAdmin(f);
+  assert.deepEqual(await queue(options), data);
+  assert.notEqual(seats[3], seats[0]);
+});
+
+test('report review refuses a different authorized role at the last observation without a local invalidation', async () => {
+  const f = await fixture(), podId = f.pod.id;
+  await removalAdmin(f);
+  const member = f.competitions.member.bind(f.competitions);
+  let calls = 0;
+  f.competitions.member = (...args) => {
+    const current = member(...args);
+    return ++calls === 3 ? { ...current, role: 'member', moderator: true } : current;
+  };
+  const seats = [];
+  await assert.rejects(f.service.reviewReports('carol', f.accounts.carol, { podId },
+    { captureSeat: seat => seats.push(seat) }), denied);
+  assert.equal(calls, 3);
+  assert.deepEqual(seats, []);
+});
+
+test('report detail never captures a seat invalidated during final source proof', { timeout: 5000 }, async () => {
+  const f = await fixture(), podId = f.pod.id;
+  const message = (await f.create('bob')).data.entry;
+  const reportId = (await f.service.submitReport('alice', f.accounts.alice, { podId, id: message.id,
+    requestId: 'seat_final_guard', observedRevision: 1, reason: 'privacy' })).data.report.id;
+  await removalAdmin(f);
+  const held = holdOnce(f.registry, 'reportSourceRevision'), seats = [];
+  const pending = assert.rejects(f.service.openReport('carol', f.accounts.carol, { podId, reportId },
+    { captureSeat: seat => seats.push(seat) }), denied);
+  await held.entered;
+  try { await removalAdmin(f, 'carol', false); } finally { held.release(); }
+  await pending;
+  assert.deepEqual(seats, []);
+});
