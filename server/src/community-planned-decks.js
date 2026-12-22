@@ -219,12 +219,14 @@ export class CommunityPlannedDecks {
   async #prepare(scope, plan) {
     const { token } = await this.#proof(scope, plan, false);
     const prior = await this.repository.read(scope.account, plan);
-    const request = digest([plan.token, plan.revision, plan.listSource?.deckId ?? null, plan.listSource?.revision ?? null]);
+    const request = plan.replaceLinked
+      ? digest(['planned-deck-replace-linked-v1', plan.token, plan.revision])
+      : digest([plan.token, plan.revision, plan.listSource?.deckId ?? null, plan.listSource?.revision ?? null]);
     if (prior?.revision === plan.revision + 1) {
       // An acknowledgement retry must use the same explicit or inherited
       // source. A prior receipt cannot authorize a superseded list.
       if (prior.token !== token || !isDeepStrictEqual(prior.deck, plan.deck)
-        || (prior.receipt ? prior.receipt !== request : plan.listSource || plan.token !== token)
+        || (prior.receipt ? prior.receipt !== request : plan.replaceLinked || plan.listSource || plan.token !== token)
         || !await this.#available(scope, scope.account, prior.listSource)) throw conflict();
       return { ...plan, token, listSource: prior.listSource, receipt: prior.receipt };
     }
@@ -232,12 +234,21 @@ export class CommunityPlannedDecks {
     const previous = prior?.token === token ? prior.listSource : undefined;
     const stale = previous && !await this.#available(scope, scope.account, previous);
     if (plan.token !== (stale ? restart(token, plan.revision) : token)) throw conflict();
+    if (plan.replaceLinked) {
+      if (!previous || stale) throw conflict();
+      // Fence the previous list until the replacement write. Only the receipt
+      // survives, so later list changes cannot undo or invalidate the retry.
+      return { ...plan, token, receipt: request, replacing: previous };
+    }
     const listSource = plan.listSource ?? (stale ? undefined : previous);
     if (plan.listSource && !await this.#available(scope, scope.account, plan.listSource)) throw conflict();
     return { ...plan, token, listSource, receipt: listSource || stale ? request : undefined };
   }
   async ['planned-deck'](subject, accountTarget, input) {
-    if (!exact(input, ['podId', 'postId', 'token', 'revision', 'deck', ...sourceFields(input)]) || !target(input)
+    const replace = Object.hasOwn(input ?? {}, 'replaceLinked');
+    if (!exact(input, ['podId', 'postId', 'token', 'revision', 'deck', ...sourceFields(input),
+      ...(replace ? ['replaceLinked'] : [])]) || !target(input)
+      || replace && (input.replaceLinked !== true || input.deck === null || sourceFields(input).length)
       || sourceFields(input).length && (input.deck === null || !source(input.listSource))
       || !hex(input.token) || !version(input.revision) || !version(input.revision + 1)) throw invalid();
     const captured = { ...input, deck: input.deck === null ? null : summary(input.deck),
@@ -249,7 +260,7 @@ export class CommunityPlannedDecks {
       const confirm = async () => {
         await scope.confirm();
         if (plan.deck && ((await this.#proof(scope, plan, false)).token !== plan.token
-          || !await this.#available(scope, scope.account, plan.listSource))) throw conflict();
+          || !await this.#available(scope, scope.account, plan.replacing ?? plan.listSource))) throw conflict();
       };
       await this.repository.set(scope.account, plan, confirm);
       return { saved: true };

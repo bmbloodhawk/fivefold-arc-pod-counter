@@ -50,7 +50,10 @@ export function createPlannedDecksRequest(options) {
       },
       update(body) {
         const linked = Object.hasOwn(body ?? {}, 'listSource');
-        if (!exact(body, ['podId', 'postId', 'token', 'revision', 'deck', ...(linked ? ['listSource'] : [])]) || !scoped(body)
+        const replacing = Object.hasOwn(body ?? {}, 'replaceLinked');
+        if (!exact(body, ['podId', 'postId', 'token', 'revision', 'deck', ...(linked ? ['listSource'] : []),
+          ...(replacing ? ['replaceLinked'] : [])]) || !scoped(body)
+          || replacing && (body.replaceLinked !== true || linked || !body.deck)
           || linked && (!body.deck || !validSource(body.listSource))
           || !watched(body) || body.deck !== null && !summary(body.deck)) throw fail('INPUT');
         return call('planned-deck', body, data => {
@@ -70,7 +73,8 @@ const linkNotice = 'Changing or clearing that saved list removes this plan from 
 function privateEstimate({ minimum }) {
   return minimum ? 'Only you · Your private list suggests bracket ' + minimum + ' or higher. Check your estimate before sharing.' : '';
 }
-function linkExplanation(source, ownLinked) {
+function linkExplanation(source, ownLinked, replaceLinked = false) {
+  if (replaceLinked) return 'Sharing replaces your linked plan. This new summary stands alone. Changes to your old list won’t remove it. Your saved decks stay unchanged.';
   if (source) return 'Sharing this summary links it to the selected saved list. ' + linkNotice;
   if (ownLinked) return 'Editing keeps the existing saved list link. ' + linkNotice;
   return '';
@@ -248,12 +252,12 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     select.addEventListener('change', () => {
       if (!current() || !body.contains(select)) return;
       const row = choices[select.value];
-      notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked)].filter(Boolean).join(' ') : '';
+      notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked, snapshot.ownLinked && !row.listSource)].filter(Boolean).join(' ') : '';
     });
     privatePanel.append(label, notice, button('Copy to draft', () => {
       const row = choices[select.value];
       if (!row) { status.textContent = 'Choose a deck first.'; return; }
-      draft = { ...structuredClone(row), copied: true };
+      draft = { ...structuredClone(row), copied: true, replaceLinked: snapshot.ownLinked && !row.listSource };
       editor();
     }));
   }
@@ -328,6 +332,10 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       draft = { deck: own ? structuredClone(own) : declaration(), minimum: snapshot.ownMinimum };
       editor();
     }, true));
+    if (snapshot.ownLinked) body.append(button('Plan a different deck', () => {
+      draft = { deck: declaration(), replaceLinked: true };
+      editor();
+    }));
     if (own) body.append(button('Withdraw my plan', withdraw));
     privatePanel = node('div', '', 'social-compose');
     body.append(privatePanel);
@@ -379,7 +387,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   function editor() {
     screen('editor', 'Your planned deck');
     const { deck } = draft;
-    const link = linkExplanation(draft.listSource, snapshot.ownLinked);
+    const link = linkExplanation(draft.listSource, snapshot.ownLinked, draft.replaceLinked);
     if (draft.minimum) body.append(node('p', privateEstimate(draft)));
     if (link) body.append(node('p', link));
     const form = node('form', '', 'social-compose');
@@ -438,7 +446,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       if (draft.minimum) body.append(node('p', privateEstimate(draft)));
       body.append(node('h4', deck.commander), node('p', description(deck)), node('p', audience),
         node('p', link || 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
-        button('Keep editing', editor), button('Share my plan', () => save(deck), true));
+        button('Keep editing', editor), button(draft.replaceLinked ? 'Replace linked plan' : 'Share my plan', () => save(deck), true));
     });
     body.append(form);
   }
@@ -455,6 +463,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     const source = row ?? snapshot;
     const change = retry ? undefined : { podId: row?.podId ?? podId, postId: row?.postId ?? postId,
       revision: source.revision, token: source.token, deck,
+      ...(deck && draft?.replaceLinked ? { replaceLinked: true } : {}),
       ...(deck && draft?.copied && draft.listSource ? { listSource: draft.listSource } : {}) };
     busy = true;
     clear();

@@ -420,3 +420,45 @@ test('only a linked owner receipt may include a recognized private estimate', as
   }
   assert.throws(() => f.handle.update({ ...saved, ownMinimum: 4 }));
 });
+
+test('a copied independent alternative replaces the link only after explicit review and retries the same instruction', async t => {
+  const table = { ...snapshot, own: deck, ownLinked: true, ownMinimum: 4 };
+  const { root, state } = await screen(t, table, { deckChoices: alternatives });
+  root.set('Copy a summary', '0');
+  assert.match(root.text(), /new summary stands alone/);
+  root.button('Copy to draft').fire();
+  assert.doesNotMatch(root.text(), /private list suggests|Editing keeps/);
+  root.submit();
+  assert.match(root.text(), /Changes to your old list won’t remove it/);
+  assert.deepEqual(state.receipts, []);
+  state.lost = true;
+  root.button('Replace linked plan').fire(); await settle();
+  state.lost = false;
+  root.button('Retry same change').fire(); await settle();
+  const expected = { ...saved, deck: { ...deck, commander: 'Private option' }, replaceLinked: true };
+  assert.deepEqual(state.receipts, [expected, expected]);
+});
+
+test('a fresh independent plan starts blank and cannot replace a linked deck on cancellation', async t => {
+  const { root, state, view } = await screen(t, { ...snapshot, own: deck, ownLinked: true, ownMinimum: 5 });
+  root.button('Plan a different deck').fire();
+  assert.equal(root.field('Commander').value, '');
+  assert.doesNotMatch(root.text(), /private list suggests/);
+  root.set('Commander', 'Azusa');
+  root.submit();
+  const stale = root.button('Replace linked plan');
+  view.back(); stale.fire();
+  assert.deepEqual(state.receipts, []);
+  root.submit();
+  root.button('Replace linked plan').fire(); await settle();
+  assert.equal(state.receipts[0].deck.commander, 'Azusa');
+  assert.equal(state.receipts[0].replaceLinked, true);
+  assert.equal(state.receipts[0].deck.bracket, 0);
+});
+
+test('independent replacement rejects ambiguous writes before dispatch', t => {
+  const { state, handle } = harness(t);
+  for (const patch of [{ replaceLinked: false }, { replaceLinked: 1 }, { replaceLinked: true, listSource },
+    { replaceLinked: true, deck: null }]) assert.throws(() => handle.update({ ...saved, ...patch }));
+  assert.deepEqual(state.receipts, []);
+});

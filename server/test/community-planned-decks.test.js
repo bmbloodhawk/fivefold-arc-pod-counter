@@ -353,3 +353,88 @@ test('estimate is read-only, requires exact true and never applies to standalone
   f.update('guest');
   await assert.rejects(f.call('guest', { ...plan, ownEstimate: true }), conflict);
 });
+
+test('explicit replacement stops inheriting the linked list, persists only a receipt and retries independently', async () => {
+  const f = await linkedFixture();
+  await f.set('guest', f.linked);
+  const before = await f.call('guest', plan, f.watch);
+  assert.equal(before.ownLinked, true);
+  const edit = await f.input('guest', { ...deck, commander: 'Alela' });
+  const replace = { ...edit, replaceLinked: true };
+  assert.deepEqual(await f.set('guest', replace), { saved: true });
+  assert.equal(f.retired(), true);
+  const after = await f.call('guest', { ...plan, ownEstimate: true });
+  assert.deepEqual(after.own, edit.deck);
+  assert.equal(after.revision, 2);
+  assert.equal(Object.hasOwn(after, 'ownLinked'), false);
+  const stored = await f.service.repository.read(f.ids.guest, plan);
+  assert.match(stored.receipt, /^[a-f0-9]{64}$/);
+  assert.deepEqual(Object.keys(stored).sort(), ['deck', 'podId', 'postId', 'receipt', 'revision', 'token']);
+  assert.doesNotMatch(JSON.stringify([after, await f.call('guest', { mine: true }), await f.call('host'),
+    await f.service.repository.export(f.ids.guest)]), /receipt|replaceLinked|listSource|ownMinimum|deckId/);
+  await assert.rejects(f.set('guest', edit), conflict);
+  await assert.rejects(f.set('guest', { ...edit, listSource: f.linked.listSource }), conflict);
+  await assert.rejects(f.set('guest', { ...replace, deck }), conflict);
+  assert.deepEqual(await f.set('guest', replace), { saved: true });
+  await f.call('host', plan, f.watch);
+  await f.edit(1, '1 Mana Vault');
+  assert.equal(f.retired(), false);
+  assert.deepEqual(await f.set('guest', replace), { saved: true });
+  assert.deepEqual(await f.call('guest', { ...plan, ownEstimate: true }), after);
+  assert.deepEqual((await f.call('host')).others, [edit.deck]);
+  await assert.rejects(f.set('guest', { ...replace, revision: 2 }), conflict);
+  await f.set('guest', await f.input('guest'));
+  await assert.rejects(f.set('guest', replace), conflict);
+});
+
+test('replacement cannot substitute for an independent write, inherited edit, stale link or new seat', async () => {
+  const f = await linkedFixture();
+  const independent = await f.input('guest');
+  const replace = { ...independent, replaceLinked: true };
+  await assert.rejects(f.set('guest', replace), conflict);
+  await f.set('guest', independent);
+  await assert.rejects(f.set('guest', replace), conflict);
+  await f.set('guest', { ...await f.input('guest'), listSource: f.linked.listSource });
+  const inherited = await f.input('guest');
+  await f.set('guest', inherited);
+  await assert.rejects(f.set('guest', { ...inherited, replaceLinked: true }), conflict);
+  const linked = await f.input('guest');
+  await f.edit(1, '1 Island');
+  await assert.rejects(f.set('guest', linked), conflict);
+  await assert.rejects(f.set('guest', { ...linked, replaceLinked: true }), conflict);
+  const restart = await f.input('guest');
+  await assert.rejects(f.set('guest', { ...restart, replaceLinked: true }), conflict);
+  await f.set('guest', { ...restart, listSource: { deckId: f.deckId, revision: 2 } });
+  const priorSeat = await f.input('guest');
+  f.update('guest', 2);
+  for (const body of [priorSeat, await f.input('guest')]) {
+    await assert.rejects(f.set('guest', { ...body, replaceLinked: true }), conflict);
+  }
+});
+
+test('replacement is exact, non-null, source-free and revalidates the prior link before commit', async () => {
+  const f = await linkedFixture();
+  await f.set('guest', f.linked);
+  const current = await f.input('guest');
+  for (const replaceLinked of [false, null, undefined, 'true', 1, {}]) {
+    await assert.rejects(f.set('guest', { ...current, replaceLinked }), { status: 400 });
+  }
+  const replace = { ...current, replaceLinked: true };
+  for (const extra of [{ deck: null }, { listSource: f.linked.listSource }, { replacing: f.linked.listSource }]) {
+    await assert.rejects(f.set('guest', { ...replace, ...extra }), { status: 400 });
+  }
+  await assert.rejects(f.call('guest', { ...plan, replaceLinked: true }), { status: 400 });
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change, options) => {
+    if (path.includes('/planned-decks-v1/')) {
+      f.store.update = update;
+      await f.edit(1, '1 Island');
+    }
+    return update(path, change, options);
+  };
+  await assert.rejects(f.set('guest', replace), conflict);
+  const row = await f.service.repository.read(f.ids.guest, plan);
+  assert.equal(row.revision, 1);
+  assert.deepEqual(row.listSource, f.linked.listSource);
+  assert.deepEqual((await f.call('host')).others, []);
+});
