@@ -319,3 +319,17 @@ test('joint odds require a complete opening, a recognized pair and consistent no
     assert.equal(Object.hasOwn(report, 'pairLandDraws'), false);
   }
 });
+
+test('Tainted Pact warning counts repeated library names without changing draw odds or claiming a failed combo', () => {
+  const pair = "1 Thassa's Oracle\n1 Tainted Pact\n";
+  const hint = text => inspectDeckList(text).pactWarning;
+  assert.match(hint(pair + '2 Island'), /One card name appears/);
+  assert.match(hint(pair + '1 Island (ABC) 1\n1 ISLAND (XYZ) 2\n2 Swamp'), /2 card names appear/);
+  assert.equal(hint(pair + '1 Island\n1 Snow-Covered Island\nSideboard\n2 Island'), undefined);
+  assert.equal(hint('Commander\n1 Leader\nDeck\n' + pair + '1 Leader'), undefined);
+  assert.equal(hint('1 Tainted Pact\n2 Swamp'), undefined);
+  assert.equal(hint(pair.replace('Tainted Pact', 'Demonic Consultation') + '2 Swamp'), undefined);
+  const report = inspectDeckList(pairList([oracle, 'Tainted Pact']), pairIndex);
+  assert.match(report.pactWarning, /can stop early/);
+  assert.equal(report.pairDraws[0].chances[0].probability, 90 / (99 * 98));
+});

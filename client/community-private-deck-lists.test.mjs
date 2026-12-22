@@ -192,6 +192,7 @@ test('private pair odds show one combined chance for overlapping pairs, then cle
   type(list);
   await tick();
   const odds = () => root.tree().find(el => el.tag === 'details' && el.text().includes('combo pieces'));
+  assert.match(root.text(), /Tainted Pact can stop early/);
   assert.ok(!odds().open);
   assert.match(odds().text(), /Counts commanders as available/);
   assert.match(odds().text(), /At least one recognized pair By turn 3 · 1.8% \/ By turn 6 · 3.0% \/ By turn 9 · 4.6%/);
@@ -200,7 +201,7 @@ test('private pair odds show one combined chance for overlapping pairs, then cle
   type(list.replace('1 Tainted Pact', '1 Swamp'));
   await tick();
   assert.match(odds().text(), /Draw both pieces/);
-  assert.doesNotMatch(root.text(), /At least one recognized pair/);
+  assert.doesNotMatch(root.text(), /At least one recognized pair|Tainted Pact can stop early/);
   type(list);
   await tick();
   state.watches.at(-1).retire();

@@ -183,6 +183,7 @@ export function inspectDeckList(text, index, catalog) {
   if (typeof text !== 'string' || text.length > limit || /[\0\uFFFD]/.test(text)) {
     throw new Error('Use a plain text deck list up to 64 KB.');
   }
+  const libraryNames = new Map();
   const recognized = catalog ? new Set() : null;
   const names = new Set(), commandZone = new Set(), nonlands = new Set();
   let matched = 0, lands = 0, mana = 0;
@@ -209,6 +210,7 @@ export function inspectDeckList(text, index, catalog) {
     const id = key(name);
     const front = id.split(' // ')[0];
     if (inCommandZone) { commanders += quantity; commandZone.add(front); }
+    else libraryNames.set(front, quantity + (libraryNames.get(front) ?? 0));
     // The index has no copy-limit exceptions. Withhold odds on unusual
     // repeats rather than assume an accidental double paste was intentional.
     if ((quantity > 1 || names.has(front)) && !basics.test(front)) ambiguous = true;
@@ -236,7 +238,16 @@ export function inspectDeckList(text, index, catalog) {
   }
   const foundPairs = pairs.filter(pair => pair.every(card => names.has(key(card))));
   for (const pair of foundPairs) hits.push(['Possible combo to discuss', pair]);
-  if (!index) return { count, skipped, hits };
+  // Drawing both pieces and clearing the library are different events.
+  // https://mtg.wtf/card/sta/33/Tainted-Pact
+  let pactWarning;
+  if (names.has(key('Tainted Pact')) && names.has(key('Thassa’s Oracle'))) {
+    const repeated = [...libraryNames.values()].filter(copies => copies > 1).length;
+    if (repeated) pactWarning = 'Tainted Pact can stop early. ' +
+      (repeated === 1 ? 'One card name appears' : repeated + ' card names appear') +
+      ' more than once in the starting library. Exiling a second card with the same name can leave cards in the library when Thassa’s Oracle resolves.';
+  }
+  if (!index) return { count, skipped, hits, ...(pactWarning ? { pactWarning } : {}) };
   const average = matched > lands ? (mana / (matched - lands)).toFixed(2) : null;
   const opening = count === 100 && matched === count && !skipped && !ambiguous && [1, 2].includes(commanders)
     ? openingHand(count - commanders, lands) : null;
@@ -252,7 +263,7 @@ export function inspectDeckList(text, index, catalog) {
   const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
   const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
   const references = referencePairs(catalog, recognized);
-  return { count, skipped, hits, matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+  return { count, skipped, hits, ...(pactWarning ? { pactWarning } : {}), matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
     ...(pairDraws.length && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))))
       ? { pairLandDraws: pairLandDraws(opening, requirements) } : {}),
     ...(tutorDraws ? { tutorDraws } : {}),
@@ -304,7 +315,7 @@ export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {
       const index = await import('./deck-match-index.mjs?v=1').catch(() => null);
       if (current !== version) return;
       result.replaceChildren();
-      const { count, skipped, hits, matched, lands, average, signals, opening, references } = inspectDeckList(paste.value, index?.cards, index?.spellbook);
+      const { count, skipped, hits, matched, lands, average, signals, opening, references, pactWarning } = inspectDeckList(paste.value, index?.cards, index?.spellbook);
       result.append(node('p', 'Estimated cards from the list • ' + count + (skipped ? ' · Lines skipped • ' + skipped : '')));
       if (index) {
         const { cards, fast, minimum } = signals;
@@ -331,6 +342,7 @@ export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {
           result.append(node('p', 'For opening odds, use 100 recognized cards. Put Commander on its own line before one or two commanders and Deck before the library. Skipped lines and repeats other than basic lands disable odds.'));
         }
       } else result.append(node('p', 'Card index unavailable. Checking a small built-in sample only.'));
+      if (pactWarning) result.append(node('p', pactWarning));
       for (const [label, names] of hits) {
         const row = node('p');
         row.append(node('strong', label), node('br'), node('span', names.slice(0, 8).join(', ') + (names.length > 8 ? ' and ' + (names.length - 8) + ' more' : '')));

@@ -4,7 +4,7 @@ import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckTextExport } from './community-deck-text-export.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=10';
+import { inspectDeckList } from './deck-match.mjs?v=11';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -245,6 +245,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         table, node('small', 'Illustration using front-face lands only. Ignores mana colors, tapped lands, acceleration and extra draws. It does not rate power or predict wins.'));
       result.append(odds);
     }
+    if (report.pactWarning) result.append(node('p', report.pactWarning));
     appendReferencePairs(result, node, report.references);
     if (report.pairDraws?.length) {
       const odds = node('details');
