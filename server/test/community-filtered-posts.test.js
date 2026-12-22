@@ -344,3 +344,26 @@ test('cursor feed accepts only an exact bounded ordering key on the supported pa
   assert.deepEqual(await f.read({ limit: 32, before }), { posts: [], hasMore: false });
   assert.deepEqual(f.store.values, snapshot);
 });
+
+test('only the initial timeline scan widens to twelve, keeping scoped rechecks at six', async () => {
+  const peers = Array.from({ length: 25 }, (_, i) => 'peer' + i);
+  const f = await fixture(peers);
+  for (const peer of peers) await f.publish(peer, 'Public');
+  let active = 0, peak = 0;
+  const read = f.store.read.bind(f.store);
+  f.store.read = async path => {
+    if (!path.includes('/personal-posts-v1/')) return read(path);
+    peak = Math.max(peak, ++active);
+    try { return await read(path); }
+    finally { --active; }
+  };
+  for (const limit of [12, 32]) {
+    let contributors;
+    peak = 0;
+    const first = await f.read({ limit }, { captureContributors: value => { contributors = value; } });
+    assert.equal(peak, 12);
+    peak = 0;
+    assert.deepEqual(await f.read({ limit }, { contributors, hasMore: first.hasMore }), first);
+    assert.equal(peak, 6);
+  }
+});

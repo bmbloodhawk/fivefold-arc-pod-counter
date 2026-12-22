@@ -351,8 +351,7 @@ export class CommunityPersonalPosts {
       }
     };
     // Keep guards alive until all work in a failed batch has finished.
-    async function batches(items, visit, done) {
-      const size = 6;
+    async function batches(items, visit, done, size = 6) {
       for (let i = 0; i < items.length; i += size) {
         const batch = await Promise.allSettled(items.slice(i, i + size).map(visit));
         const failed = batch.find(result => result.status === 'rejected');
@@ -366,6 +365,8 @@ export class CommunityPersonalPosts {
     if (limit && !scope && !peer) {
       // Inspect only unblocked timelines. Each newest candidate is an upper
       // bound, even when friendship checks later rule out a private post.
+      // This scan issues one timeline read per owner. Keep the eligibility
+      // checks and scoped rechecks at six since they fan out to other reads.
       const pending = [], deferred = [];
       await batches(initial.filter(owner => !blocked.has(owner)), async owner => {
         const candidates = await candidatesFor(owner);
@@ -377,7 +378,7 @@ export class CommunityPersonalPosts {
           .filter(row => !before || order(row, before) > 0).sort(order)[0];
         if (newest) pending.push({ owner, candidates, newest });
         else deferred.push({ owner, candidates });
-      });
+      }, undefined, 12);
       pending.sort((a, b) => order(a.newest, b.newest));
       let visited = 0;
       await batches(pending, ({ owner, candidates }) => {
