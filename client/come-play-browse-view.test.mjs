@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mountComePlayBrowse } from './come-play-browse-view.mjs';
 
 const event = (title, utc, timeZone = 'UTC') => ({ title, id: title, startsAt: Date.parse(utc), timeZone });
-async function setup(t, cards) {
+async function setup(t, cards, venueFavorites) {
   const doc = { createElement(tag) {
     const events = {};
     return { tag, children: [], ownerDocument: doc, hidden: false, textContent: '',
@@ -22,7 +22,7 @@ async function setup(t, cards) {
   } };
   const root = doc.createElement('div'), requests = [];
   let child;
-  const view = mountComePlayBrowse({ root, handle: {
+  const view = mountComePlayBrowse({ root, venueFavorites, handle: {
     opened: Promise.resolve({ areas: [{ id: 'area', label: 'Area' }] }), isCurrent: () => true,
     async list(...args) { requests.push(args); return { cards }; }, close() {},
   }, mountCard(options) { child = options; return { close() {} }; } });
@@ -118,4 +118,58 @@ test('device time applies the same day to simultaneous events across midnight wi
   assert.equal(f.matches().length, 1);
   assert.equal(visible().length, 0);
   assert.deepEqual(f.requests, [['area']]);
+});
+
+test('favorite public venues track the current area, repeated cards and withdrawn events without any extra fetch', async t => {
+  const venueCaption = 'Community game room', instant = '2027-03-15T01:00:00Z';
+  const saved = new Set();
+  let changed, released = false;
+  const f = await setup(t, [{ ...event('Sunday', instant), venueCaption }, { ...event('Other', instant), venueCaption }, event('No caption', instant)], {
+    identify: async (area, label) => area + label, read: () => saved,
+    set(id, enabled) { if (enabled) saved.add(id); else saved.delete(id); return true; },
+    clear() { saved.clear(); return true; },
+    onChange(fn) { changed = fn; return () => { released = true; }; },
+  });
+  const button = label => f.root.tree().find(el => el.tag === 'button' && el.textContent === label && !el.hidden);
+  const favorites = () => f.articles().filter(el => el.tree().some(item => item.textContent === 'Favorite venue' && !item.hidden));
+  const first = button('Save venue on this device');
+  first.fire('click');
+  assert.equal(favorites().length, 2);
+  assert.equal(saved.size, 1);
+  assert.deepEqual(f.requests, [['area']]);
+  f.articles()[0].querySelector('button').fire('click');
+  f.child().onBack(true);
+  assert.equal(favorites().length, 1);
+  first.fire('click');
+  assert.equal(saved.size, 1);
+  f.set('Area', 'another'); await f.browse();
+  assert.equal(favorites().length, 0);
+  saved.add('another' + venueCaption); changed();
+  assert.equal(favorites().length, 2);
+  button('Remove favorite venue').fire('click');
+  assert.equal(favorites().length, 0);
+  const details = f.root.tree().find(el => el.tag === 'details' && el.children[0].textContent.startsWith('Favorite venues'));
+  details.open = true;
+  button('Forget all favorite venues').fire('click');
+  button('Cancel').fire('click');
+  assert.equal(saved.size, 1);
+  button('Forget all favorite venues').fire('click');
+  button('Confirm removal').fire('click');
+  assert.equal(saved.size, 0);
+  f.view.close();
+  assert.equal(released, true);
+});
+
+test('favorite public venue lookup cannot restore a card after leaving its area', async t => {
+  let resolve, writes = 0;
+  const f = await setup(t, [{ ...event('Old', '2027-03-15T01:00:00Z'), venueCaption: 'Old venue' }], {
+    identify: () => new Promise(done => { resolve = done; }), read: () => new Set(),
+    set() { writes++; }, onChange() { return () => {}; },
+  });
+  const button = f.articles()[0].tree().filter(el => el.tag === 'button').at(-1);
+  f.set('Area', 'next'); resolve('late'); await new Promise(done => setImmediate(done));
+  assert.ok(button.hidden);
+  button.fire('click');
+  assert.equal(writes, 0);
+  assert.deepEqual(f.articles(), []);
 });

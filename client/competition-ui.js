@@ -907,7 +907,8 @@ export function createCompetitionHub(adapter) {
       close() { if (retired) return; retired = true; mounted?.close(); root.replaceChildren(); },
       canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
     const current = () => !retired && conversation === owner && isScreenCurrent(); conversation = owner;
-    try { mounted = mount({ root, ...(surface === 'come-play' ? { id: reference } : { reference }), isCurrent: current,
+    try { mounted = mount({ root, ...(surface === 'come-play-browse' && socialEnabled ? { enableFavorites: true } : {}),
+      ...(surface === 'come-play' ? { id: reference } : { reference }), isCurrent: current,
       onBack: returnHome, onUnavailable: () => { if (current()) retireConversation(); } }); }
     catch { if (current()) retireConversation(); }
     if (!current()) owner.close();

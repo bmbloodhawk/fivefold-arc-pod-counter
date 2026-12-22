@@ -25,7 +25,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=79';
+import { createCompetitionHub } from './competition-ui.js?v=80';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -47,7 +47,8 @@ import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=13';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=12';
-import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=8';
+import { createVenueFavorites, forgetVenueFavorites } from './come-play-venue-favorites.mjs?v=1';
+import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=9';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=9';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=56';
@@ -226,8 +227,12 @@ const competitionHub = createCompetitionHub({
       'nearby-player': mountNearbyPlayerReport, 'nearby-pod': mountNearbyPodReport } }),
   mountExternalAttendance: options => mountExternalAttendance({ ...options, handle: externalAttendanceRequests.open() }),
   mountPublicComePlay: mountComePlayCard,
-  mountComePlayBrowse: options => mountComePlayBrowse({ ...options, handle: comePlayBrowseRequests.open(),
-    mountCard: mountComePlayCard }),
+  mountComePlayBrowse: options => {
+    const lease = options.enableFavorites && currentPersonalAccess();
+    const venueFavorites = lease?.status === 'authorized' ? createVenueFavorites(window, lease.targetAccountId,
+      () => options.isCurrent() && isPersonalLeaseCurrent(lease)) : undefined;
+    return mountComePlayBrowse({ ...options, venueFavorites, handle: comePlayBrowseRequests.open(), mountCard: mountComePlayCard });
+  },
   mountComePlayReport,
   mountNearbyPlayerReport,
   mountNearbyPodReport,
@@ -2111,6 +2116,7 @@ function applyAccountDeletionResult(view, result) {
     clearDeckReviewReceipts(view.targetAccountId);
     clearCommunityAvailability(view.targetAccountId);
     forgetRequestActivity(window, view.targetAccountId);
+    forgetVenueFavorites(window, view.targetAccountId);
   }
   if (!result.appliesToView) {
     if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {

@@ -3,7 +3,7 @@ import { nearbyFixtureAreas } from './nearby-areas.mjs?v=3';
 const weekdays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 const periods = ['Night · 00:00–05:59', 'Morning · 06:00–11:59', 'Afternoon · 12:00–17:59', 'Evening · 18:00–23:59'];
 
-export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
+export function mountComePlayBrowse({ root, handle, mountCard, venueFavorites, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };
   const panel = node('section'), form = node('form'), field = node('div'), label = node('label', 'Area'), area = node('select');
   const status = node('p'), results = node('div'), submit = node('button', 'Find events'), child = node('div');
@@ -28,10 +28,70 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   const zone = preference('comePlayBrowseZone', 'Compare using', 'Event time', ['Device time']);
   const day = preference('comePlayBrowseDay', 'Preferred day', 'Any day', weekdays);
   const period = preference('comePlayBrowseTime', 'Preferred start time', 'Any time', periods);
-  panel.append(form, compare, status, results); root.append(panel, child);
+  const venues = node('details'), venueSummary = node('summary'), venueStatus = node('p');
+  const forget = node('button', 'Forget all favorite venues'), confirm = node('button', 'Confirm removal'), cancel = node('button', 'Cancel');
+  for (const control of [forget, confirm, cancel]) control.type = 'button';
+  venues.hidden = true;
+  venueStatus.setAttribute('role', 'status');
+  venues.append(venueSummary, node('p', 'Save a public venue from an event card. Favorites match the exact label in the same area on this device. A label can refer to more than one place.'),
+    forget, confirm, cancel, venueStatus);
+  panel.append(form, compare, ...(venueFavorites ? [venues] : []), status, results); root.append(panel, child);
   let closed = false, available = false, busy = false, shownArea, opened;
   const attached = () => !closed && isCurrent(), current = () => attached() && handle.isCurrent();
   const focus = element => { if (!doc.hidden) element.focus({ preventScroll: true }); };
+  function updateVenues(message = '') {
+    if (!venueFavorites || !current()) return;
+    const saved = venueFavorites.read();
+    let matches = 0, available = false;
+    for (const { venue } of times.values()) {
+      if (!venue?.id) continue;
+      available = true;
+      const favorite = saved.has(venue.id);
+      venue.marker.hidden = !favorite;
+      venue.toggle.hidden = false;
+      venue.toggle.textContent = favorite ? 'Remove favorite venue' : 'Save venue on this device';
+      venue.favorite = favorite;
+      if (favorite) matches++;
+    }
+    venueSummary.textContent = 'Favorite venues · ' + saved.size + (matches ? ' · ' + matches + (matches === 1 ? ' event' : ' events') + ' here' : '');
+    venues.hidden = !available && !saved.size && !message;
+    confirm.hidden = cancel.hidden = true;
+    forget.hidden = !saved.size;
+    venueStatus.textContent = message;
+  }
+  const editable = () => current() && !busy && !opened && !doc.hidden;
+  forget.addEventListener('click', () => {
+    if (!editable() || forget.hidden) return;
+    forget.hidden = true;
+    confirm.hidden = cancel.hidden = false;
+    venueStatus.textContent = 'Forget favorite venues in every area for this account on this device?';
+  });
+  cancel.addEventListener('click', () => { if (editable()) updateVenues(); });
+  confirm.addEventListener('click', () => {
+    if (!editable() || confirm.hidden || !venues.open) return;
+    updateVenues(venueFavorites.clear() ? 'Favorite venues forgotten.' : 'Could not remove favorites.');
+  });
+  venues.addEventListener('toggle', () => { if (!venues.open) updateVenues(); });
+  const unsubscribe = venueFavorites?.onChange(() => updateVenues());
+  function attachVenue(article, caption) {
+    const venue = { marker: node('strong', 'Favorite venue'), toggle: node('button'), error: node('p') };
+    venue.marker.hidden = venue.toggle.hidden = true;
+    venue.toggle.type = 'button'; venue.toggle.className = 'text-action';
+    venue.error.setAttribute('role', 'status');
+    times.get(article).venue = venue;
+    article.append(venue.marker, venue.toggle, venue.error);
+    venue.toggle.addEventListener('click', () => {
+      if (!editable() || !venue.id || !times.has(article)) return;
+      const saved = venueFavorites.set(venue.id, !venue.favorite);
+      venue.error.textContent = saved ? '' : 'Could not update favorite venues on this device.';
+      updateVenues();
+    });
+    void venueFavorites.identify(shownArea, caption).then(id => {
+      if (!id || !current() || !times.has(article)) return;
+      venue.id = id;
+      updateVenues();
+    }).catch(() => { /* Favorites are optional. Keep the public event usable. */ });
+  }
   function preference(id, title, any, options) {
     const group = node('div'), select = node('select'), label = node('label', title);
     group.className = 'select-field'; select.autocomplete = 'off';
@@ -48,6 +108,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
     return select;
   }
   function compareTimes() {
+    updateVenues();
     compare.hidden = !times.size;
     const active = !!(day.value || period.value);
     let count = 0;
@@ -64,14 +125,14 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   }
   function close() {
     if (closed) return;
-    closed = true; times.clear(); opened?.close(); handle.close(); panel.remove(); child.remove();
+    closed = true; unsubscribe?.(); times.clear(); opened?.close(); handle.close(); panel.remove(); child.remove();
   }
   function fail(error) {
     if (!attached()) return;
     if (['COME_PLAY_AUTH', 'COME_PLAY_STALE'].includes(error?.code) || !handle.isCurrent()) { close(); onUnavailable?.(); return; }
     status.textContent = 'Could not open upcoming events. Try again.';
   }
-  function clear() { times.clear(); compare.hidden = true; results.replaceChildren(); shownArea = undefined; status.textContent = ''; }
+  function clear() { times.clear(); compare.hidden = true; results.replaceChildren(); shownArea = undefined; status.textContent = ''; updateVenues(); }
   function open(card, trigger, article) {
     if (!current() || opened || busy) return;
     const scrollTop = scroller?.scrollTop;
@@ -119,6 +180,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
       const caption = node('p', card.venueCaption); caption.className = 'pod-group-text'; article.append(caption);
     }
     article.append(openButton); results.append(article);
+    if (venueFavorites && card.venueCaption) attachVenue(article, card.venueCaption);
   }
   area.addEventListener('change', () => { if (area.value !== shownArea) clear(); });
   form.addEventListener('submit', event => { event.preventDefault(); void browse(); });
@@ -144,6 +206,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
         const option = node('option', choice.label); option.value = choice.id; area.append(option);
       }
       form.hidden = !available;
+      if (available) updateVenues();
       status.textContent = available ? '' : 'Upcoming event browsing is unavailable.';
     } catch (error) { fail(error); }
   })();
