@@ -462,3 +462,35 @@ test('independent replacement rejects ambiguous writes before dispatch', t => {
     { replaceLinked: true, deck: null }]) assert.throws(() => handle.update({ ...saved, ...patch }));
   assert.deepEqual(state.receipts, []);
 });
+
+test('private candidate preview counts all peers and unknown seats and tracks preference changes without a write', async t => {
+  const others = [{ ...deck, disruption: ['control'] }, second];
+  const { root, state } = await screen(t, { ...snapshot, others }, { deckChoices: alternatives });
+  root.set('Copy a summary', '0');
+  assert.match(root.text(), /With this deck · Unrated/);
+  assert.match(root.text(), /1 other plan[s]? unknown/);
+  assert.match(root.text(), /Deck 1 · Krenko · Good fit/);
+  assert.match(root.text(), /Deck 2 · Tatyova · Good fit/);
+  root.set('Control', 'avoid');
+  assert.match(root.text(), /Deck 1 · Krenko · Talk first · Outside your preferences/);
+  root.set('Copy a summary', '');
+  assert.doesNotMatch(root.text(), /With this deck/);
+  assert.deepEqual(state.receipts, []);
+});
+
+test('private candidate preview preserves peer gaps and recalculates on manual draft edits', async t => {
+  const others = [deck, { ...second, pace: 12 }];
+  const { root, state } = await screen(t, { ...snapshot, others, unknown: 0 });
+  root.button('Add my plan').fire();
+  root.set('Commander', 'Blue');
+  root.set('Usual win threat', '10');
+  root.submit();
+  assert.match(root.text(), /With this deck · Likely power gap/);
+  assert.match(root.text(), /A power gap remains between other decks/);
+  assert.doesNotMatch(root.text(), /Krenko · Likely power gap/);
+  root.button('Keep editing').fire();
+  root.set('Usual win threat', '12');
+  root.submit();
+  assert.match(root.text(), /Krenko · Likely power gap/);
+  assert.deepEqual(state.receipts, []);
+});

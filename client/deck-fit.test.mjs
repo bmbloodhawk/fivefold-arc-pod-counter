@@ -141,3 +141,27 @@ test('unspecified disruption types need discussion only for an active avoid pref
   assert.match(deckFit(mine, { ...mine, disruptionLevel: 'light' }).reasons.join(' '), /light disruption/);
   assert.equal(compareDecks(mine, { ...deck, disruption: ['stax'] }, prefs).eligible, false);
 });
+
+test('a wider range keeps pairs eligible but cannot trade two existing gaps for a new one', () => {
+  const wide = { range: 'wide' };
+  const slow = { ...mine, pace: 11 };
+  const table = [{ deck: mine, alternatives: [slow], preferences: wide },
+    ...[mine, slow, slow, {}].map(deck => ({ deck, preferences: wide }))];
+  const result = tableFit(table);
+  assert.equal(result.eligible, true);
+  assert.equal(result.pairs.length, 10);
+  assert.deepEqual(result.suggestions, []);
+  table[0].alternatives.push({ ...mine, pace: 9 });
+  assert.deepEqual(tableFit(table).suggestions, [{ seat: 0, alternative: 1, label: 'Likely power gap' }]);
+});
+
+test('an alternative must address a measured gap without hiding that estimate, even beside an unknown seat', () => {
+  for (const [field, from, to] of [['pace', 8, 5], ['bracket', 3, 5], ['power', 50, 70]]) {
+    const deck = { ...mine, [field]: from };
+    const match = { ...mine, [field]: to };
+    const table = [{ deck, alternatives: [{ ...deck, [field]: 0 }] }, { deck: match }, { deck: {} }];
+    assert.deepEqual(tableFit(table).suggestions, [], field);
+    table[0].alternatives.push(match);
+    assert.deepEqual(tableFit(table).suggestions, [{ seat: 0, alternative: 1, label: 'Unrated' }], field);
+  }
+});

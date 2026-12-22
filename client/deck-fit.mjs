@@ -4,6 +4,7 @@ export const similarExperience = (a, b) => !known(a, 5) || !known(b, 5) || Math.
 const levels = ['low', 'medium', 'high'];
 const intensity = ['light', 'moderate', 'heavy'];
 const categories = ['chaos', 'control', 'stax', 'resource-denial'];
+const gapSize = { bracket: 2, pace: 3, power: 20 };
 const gaps = ['Good fit', 'Talk first', 'Unrated', 'Likely power gap'];
 const byRank = (a, b) => {
   for (let i = 0; i < a.rank.length; i++) if (a.rank[i] !== b.rank[i]) return a.rank[i] - b.rank[i];
@@ -26,7 +27,7 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
     if (!values.every(value => known(value, max))) return;
     comparable++;
     const difference = Math.abs(values[0] - values[1]);
-    gap ||= difference >= (field === 'bracket' ? 2 : 3);
+    gap ||= difference >= gapSize[field];
     discuss ||= difference >= (field === 'bracket' ? 1 : 2);
     distance += difference * (field === 'bracket' ? 2 : 1);
     reasons.push(title + ' • you ' + unit + values[0] + ', them ' + unit + values[1]);
@@ -92,10 +93,10 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
   const power = known(mine?.power, 100) && known(theirs?.power, 100);
   if (power) {
     const difference = Math.abs(mine.power - theirs.power);
-    gap ||= difference >= 20;
+    gap ||= difference >= gapSize.power;
     discuss ||= difference >= 10;
     distance += Math.floor(difference / 5);
-    reasons.push(difference >= 20 ? 'Estimated power differs substantially.' :
+    reasons.push(difference >= gapSize.power ? 'Estimated power differs substantially.' :
       difference >= 10 ? 'Discuss the difference in estimated power.' : 'Estimated power is similar.');
   } else if (mine?.power !== undefined || theirs?.power !== undefined) caution('Power estimates are incomplete.');
 
@@ -168,6 +169,13 @@ function evaluate(seats) {
   return { rank, pairs, label, eligible: !blocked };
 }
 
+// Omitting an estimate that exposed a gap does not resolve that gap.
+function hidesGap(before, after, other) {
+  const missing = (field, max) => known(before?.[field], max) && known(other?.[field], max)
+    && Math.abs(before[field] - other[field]) >= gapSize[field] && !known(after?.[field], max);
+  return missing('bracket', 5) || missing('pace', 20) || missing('power', 100);
+}
+
 export function tableFit(seats) {
   const current = evaluate(seats);
   const suggestions = [];
@@ -175,10 +183,15 @@ export function tableFit(seats) {
     let best = current, choice;
     row.alternatives?.forEach((deck, alternative) => {
       const next = evaluate(seats.map((entry, i) => i === seat ? { ...entry, deck } : entry));
-      // Never cure a mismatch by substituting an unrated deck or creating
-      // a new conflict with a previously compatible seat.
-      if (next.pairs.some((pair, i) => !pair.eligible && current.pairs[i].eligible
-        || pair.label === 'Unrated' && current.pairs[i].label !== 'Unrated')) return;
+      // Widening permits a gap, but a suggested swap should never move
+      // that gap onto another seat or hide it behind a missing estimate.
+      if (next.pairs.some((pair, i) => {
+        if (pair.a !== seat && pair.b !== seat) return false;
+        const prior = current.pairs[i];
+        if (!pair.eligible && prior.eligible) return true;
+        if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
+        return prior.label === 'Likely power gap' && hidesGap(row.deck, deck, seats[pair.a === seat ? pair.b : pair.a].deck);
+      })) return;
       if (byRank(next, best) >= 0) return;
       best = next;
       choice = { seat, alternative, label: next.label };

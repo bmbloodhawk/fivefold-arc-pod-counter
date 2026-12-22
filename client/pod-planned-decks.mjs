@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { disruptionLevels, disruptionLimits, playstyleLabels, validMatching } from './nearby-matching.mjs?v=7';
-import { compareDecks, tableFit } from './deck-fit.mjs?v=7';
+import { compareDecks, tableFit } from './deck-fit.mjs?v=8';
 
 const messages = {
   AUTH: 'Sign in to see meetup plans.', STALE: 'Reopen the meetup to check access.',
@@ -109,7 +109,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   panel.append(status, body);
   root.append(panel);
   let closed = false, busy = false, pending = false, watch, library, snapshot, draft, page;
-  let choices = [], privatePanel, suggestion;
+  let choices = [], privatePanel, suggestion, refreshChoice;
   const preferences = { maxDisruption: 'any', earliest: 4, early: 'warn', combos: 'allow', disruption: {} };
   const current = () => !closed && isCurrent() && handle.isCurrent();
   const hasDrafts = () => busy || pending || !!draft;
@@ -122,7 +122,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   }
   function screen(name, title) {
     page = name;
-    privatePanel = suggestion = undefined;
+    privatePanel = suggestion = refreshChoice = undefined;
     status.textContent = '';
     const heading = node('h3', title);
     heading.tabIndex = -1;
@@ -131,7 +131,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   }
   function clear() {
     const old = watch, local = library;
-    watch = library = snapshot = draft = page = privatePanel = suggestion = undefined;
+    watch = library = snapshot = draft = page = privatePanel = suggestion = refreshChoice = undefined;
     choices = [];
     body.replaceChildren();
     old?.abort(); local?.abort();
@@ -198,7 +198,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       library = undefined;
       controller.abort();
       choices = [];
-      suggestion = undefined;
+      suggestion = refreshChoice = undefined;
       privatePanel?.replaceChildren();
       if (draft?.copied) {
         compare();
@@ -247,25 +247,49 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       option.value = String(i); select.append(option);
     });
     select.value = ''; label.append(select);
-    const notice = node('small');
+    const notice = node('small'), preview = node('div');
+    refreshChoice = () => {
+      preview.replaceChildren();
+      if (choices[select.value]) preview.append(candidatePreview(choices[select.value]));
+    };
     notice.setAttribute('aria-live', 'polite');
     select.addEventListener('change', () => {
       if (!current() || !body.contains(select)) return;
       const row = choices[select.value];
+      refreshChoice();
       notice.textContent = row ? [privateEstimate(row), linkExplanation(row.listSource, snapshot.ownLinked, snapshot.ownLinked && !row.listSource)].filter(Boolean).join(' ') : '';
     });
-    privatePanel.append(label, notice, button('Copy to draft', () => {
+    privatePanel.append(label, notice, preview, button('Copy to draft', () => {
       const row = choices[select.value];
       if (!row) { status.textContent = 'Choose a deck first.'; return; }
       draft = { ...structuredClone(row), copied: true, replaceLinked: snapshot.ownLinked && !row.listSource };
       editor();
     }));
   }
-  function evaluate(options) {
+  function candidatePreview(candidate) {
+    const result = evaluate([], candidate);
+    const preview = node('section');
+    preview.append(node('strong', 'With this deck · ' + result.label),
+      node('p', 'Private preview · ' + snapshot.unknown + (snapshot.unknown === 1 ? ' other plan' : ' other plans') + ' unknown. Nothing has changed.'));
+    if (result.pairs.some(pair => pair.a > 0 && pair.label === 'Likely power gap')) {
+      preview.append(node('p', 'A power gap remains between other decks.'));
+    }
+    for (const pair of result.pairs) {
+      if (pair.a !== 0 || pair.b > snapshot.others.length) continue;
+      const details = node('details');
+      details.append(node('summary', seat(pair.b) + ' · ' + snapshot.others[pair.b - 1].commander + ' · ' + pair.label
+        + (compareDecks({}, snapshot.others[pair.b - 1], preferences).eligible ? '' : ' · Outside your preferences')));
+      for (const reason of pair.reasons) details.append(node('p', reason));
+      preview.append(details);
+    }
+    return preview;
+  }
+  function evaluate(options, candidate) {
     const { own, others, unknown } = snapshot;
     // Only the local comparison sees this hint. The shared draft and list reference stay separate.
     const alternatives = options.map(({ deck, minimum }) => minimum ? { ...deck, minimum } : deck);
-    const mine = snapshot.ownMinimum ? { ...own, minimum: snapshot.ownMinimum } : own ?? {};
+    const { deck, minimum } = candidate ?? { deck: own, minimum: snapshot.ownMinimum };
+    const mine = minimum ? { ...deck, minimum } : deck ?? {};
     return tableFit([{ deck: mine, alternatives, preferences }, ...others.map(deck => ({ deck })),
       ...Array.from({ length: unknown }, () => ({ deck: {} }))]);
   }
@@ -322,7 +346,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     body.append(estimate,
       node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
       node('p', 'Unknown plans · ' + missing + (own ? '' : ' (including yours)')),
-      opponentPreferences(() => { update(evaluate([])); updateSuggestion(); }), conflicts);
+      opponentPreferences(() => { update(evaluate([])); updateSuggestion(); refreshChoice?.(); }), conflicts);
     update(fit);
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
     if (snapshot.ownMinimum) body.append(node('p', 'Only you · Your private list suggests bracket ' + snapshot.ownMinimum
@@ -444,7 +468,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       }
       screen('preview', 'Review your plan');
       if (draft.minimum) body.append(node('p', privateEstimate(draft)));
-      body.append(node('h4', deck.commander), node('p', description(deck)), node('p', audience),
+      body.append(node('h4', deck.commander), node('p', description(deck)), candidatePreview(draft), node('p', audience),
         node('p', link || 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
         button('Keep editing', editor), button(draft.replaceLinked ? 'Replace linked plan' : 'Share my plan', () => save(deck), true));
     });
