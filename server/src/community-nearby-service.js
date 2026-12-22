@@ -228,7 +228,15 @@ class NearbyDiscovery {
     const row = matching ? await this.#browseCandidate(viewer, candidate, own, friends, deckDetails, deckRoster, playerSkill, playMode, levels)
       : await this.#candidate(viewer, candidate);
     if (!row || !this.availability) return row;
-    const mode = await this.availability.mode(row.accountId, candidate.guards);
+    const { mode, deckWindow } = await this.availability.status(row.accountId, candidate.guards);
+    // Apply the owner's temporary choice only to this response. A different
+    // listing revision must never inherit positions from a previous roster.
+    const summary = row.contact?.matching;
+    if (summary?.roster && deckWindow?.publicationRevision === row.point.revision) {
+      const selected = deckWindow.positions.map(i => summary.roster[i]);
+      if (selected.some(entry => !entry)) throw failure('NEARBY_STORAGE');
+      summary.roster = selected;
+    }
     const state = row.contact?.choice?.state;
     if (state !== 'matched' && (mode === 'unavailable' || viewerMode === 'unavailable' && state !== 'interested')) return null;
     if (status && mode !== 'normal') row.contact = { ...row.contact, availabilityMode: mode };

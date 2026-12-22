@@ -1772,3 +1772,36 @@ test('alternate pairing explanations stay private and a scratch list never chang
   assert.equal(card.querySelector('strong').textContent, 'Good fit');
   assert.equal(searches, 1);
 });
+
+test('owner matching follows active published deck positions when private selections are disabled', async t => {
+  const root = createRoot();
+  const general = { bracket: 3, pace: 8, consistency: 'medium' };
+  const deck = (commander, pace) => ({ ...general, commander, pace, earliest: pace, combo: 'none', disruption: [] });
+  const profile = { areaId: 'fixture-salem', revision: 2, deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...general, roster: [deck('Best normally', 8), deck('Available today', 9)] } };
+  const players = [{ matching: { ...general, roster: [deck('Peer', 8)] }, reasons: [], introduction: '',
+    displayName: 'Opponent', listingId: 'nl_peer', choice: { state: 'available' } }];
+  let deckWindow = { publicationRevision: 2, positions: [1] }, refresh;
+  const reloaded = Promise.withResolvers();
+  const view = mountNearbyView({ root, openSocial() {}, openAvailability(options) {
+    assert.equal(options.publicationRevision, profile.revision);
+    assert.deepEqual(options.publicRoster, profile.matching.roster);
+    refresh = options.onChange;
+    return { ready: Promise.resolve(), close() {}, canClose: () => true,
+      current: () => ({ availability: [], mode: 'ready', deckWindow }) };
+  }, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {},
+    async browse() { if (!deckWindow) reloaded.resolve(); return { players }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const text = () => root.querySelectorAll('article')[0].querySelectorAll('p').map(row => row.textContent).join(' ');
+  assert.match(text(), /Available today vs Peer/);
+  assert.doesNotMatch(text(), /Best normally/);
+  deckWindow = undefined;
+  refresh({ mode: 'ready' });
+  await reloaded.promise;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(text(), /Best normally vs Peer/);
+});

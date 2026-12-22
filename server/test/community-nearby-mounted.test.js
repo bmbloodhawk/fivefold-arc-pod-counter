@@ -760,3 +760,46 @@ test('playstyle rejects malformed or partial declarations and remains outside st
     await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
   }
 });
+
+test('temporary deck selection narrows only projected summaries and preserves matches across expiry', async t => {
+  let now = 1000;
+  const f = await fixture(t), app = await f.open({ communitySocialTestEnabled: true, podConversationEnabled: true, podFeedEnabled: true, now: () => now });
+  const save = (subject, entries = roster, expectedRevision = 0) => app.call(prefix + '/profile', {
+    method: 'PUT', subject, headers: rosterHeaders, body: { ...profile, expectedRevision, matching: { ...extended, roster: entries } },
+  });
+  const read = async (subject, headers = rosterHeaders) => ok(await app.call(prefix + '/browse', { method: 'POST', subject, headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data.players[0];
+  const status = (revision, positions) => app.call('/api/community/social/set-availability', {
+    method: 'POST', subject: 'player', body: { mode: 'ready', durationMinutes: 60, revision,
+      deckWindow: { publicationRevision: 1, positions } },
+  });
+  ok(await save('player'));
+  ok(await save('viewer'));
+  for (const subject of ['viewer', 'player']) {
+    const { choice, listingId, publicationRevision } = await read(subject);
+    ok(await app.call(prefix + '/interest', { method: 'POST', subject, headers: matchingHeaders, body: {
+      revision: choice.revision, choiceVersion: choice.choiceVersion, interested: true,
+      target: { kind: 'player', areaId: profile.areaId, listingId, publicationRevision },
+    } }));
+  }
+  const prior = await read('viewer');
+  assert.equal(prior.choice.state, 'matched');
+  const receipt = ok(await status(0, [1])).data;
+  assert.deepEqual(receipt.deckWindow, { publicationRevision: 1, positions: [1] });
+  const narrowed = await read('viewer');
+  assert.deepEqual(narrowed, { ...prior, matching: { ...extended, roster: [roster[1]] } });
+  assert.doesNotMatch(JSON.stringify(narrowed), /Madison|deckWindow|positions|expiresAt/);
+  assert.deepEqual((await read('viewer', detailHeaders)).matching, extended);
+  assert.deepEqual((await read('viewer', matchingHeaders)).matching, general);
+  const owner = ok(await app.call(prefix + '/profile', { subject: 'player', headers: rosterHeaders })).data.profile;
+  assert.deepEqual(owner.matching.roster, roster);
+  assert.equal(owner.revision, 1);
+  now = receipt.expiresAt;
+  assert.deepEqual(await read('viewer'), prior);
+  ok(await status(1, [0]));
+  assert.deepEqual((await read('viewer')).matching.roster, [roster[0]]);
+  const reversed = [...roster].reverse();
+  ok(await save('player', reversed, 1));
+  assert.deepEqual((await read('viewer')).matching.roster, reversed);
+  assert.equal((await status(2, [0])).status, 409);
+});

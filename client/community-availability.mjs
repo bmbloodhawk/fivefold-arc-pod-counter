@@ -16,8 +16,18 @@ const fail = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_S
 const revision = value => Number.isSafeInteger(value) && value >= 0;
 const time = value => revision(value) && value <= 8_640_000_000_000_000;
 const mode = value => typeof value === 'string' && Object.hasOwn(labels, value);
-function verify(row) {
-  if (!exact(row, ['mode', 'revision', 'expiresAt', 'now']) || !mode(row.mode) || !revision(row.revision)
+const canChoose = value => ['ready', 'planning', 'connections'].includes(value);
+function validWindow(value) {
+  if (!exact(value, ['publicationRevision', 'positions']) || !revision(value.publicationRevision) || !value.publicationRevision) return false;
+  const ids = value.positions;
+  return Array.isArray(ids) && ids.length >= 1 && ids.length <= 6 && Reflect.ownKeys(ids).length === ids.length + 1
+    && Array.from(ids).every((id, i) => Number.isInteger(id) && id >= 0 && id < 6 && (!i || id > ids[i - 1]));
+}
+function verify(row, optedIn = false) {
+  const included = Object.hasOwn(row ?? {}, 'deckWindow');
+  if (!exact(row, ['mode', 'revision', 'expiresAt', 'now', ...(included ? ['deckWindow'] : [])])
+    || included && (!optedIn || !canChoose(row.mode) || !validWindow(row.deckWindow))
+    || !mode(row.mode) || !revision(row.revision)
     || !time(row.now) || (row.mode === 'normal' ? row.expiresAt !== null
       : !row.revision || !time(row.expiresAt) || row.expiresAt <= row.now || row.expiresAt - row.now > 86_400_000)) throw fail('UNAVAILABLE');
 }
@@ -28,16 +38,25 @@ export function createCommunityAvailabilityRequest(options) {
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
     return { ...handle,
-      availability: () => call('availability', {}, verify),
+      availability(input = {}) {
+        const optedIn = exact(input, ['deckWindow']) && input.deckWindow === true;
+        if (!optedIn && !exact(input, [])) throw fail('INPUT');
+        return call('availability', input, data => verify(data, optedIn));
+      },
       setAvailability(input) {
-        if (!exact(input, ['mode', 'revision', 'durationMinutes']) || !mode(input.mode)
+        const included = Object.hasOwn(input ?? {}, 'deckWindow');
+        if (!exact(input, ['mode', 'revision', 'durationMinutes', ...(included ? ['deckWindow'] : [])]) || !mode(input.mode)
+          || included && (!canChoose(input.mode) || input.deckWindow !== null && !validWindow(input.deckWindow))
           || !revision(input.revision) || input.revision >= Number.MAX_SAFE_INTEGER
           || (input.mode === 'normal' ? input.durationMinutes !== 0 : !durations.includes(input.durationMinutes))) throw fail('INPUT');
         const { mode: desired, revision: previous, durationMinutes } = input;
+        const expected = input.deckWindow ? structuredClone(input.deckWindow) : null;
         return call('set-availability', input, data => {
-          verify(data);
+          verify(data, !!expected);
           if (data.revision !== previous + 1 || data.mode !== 'normal'
-            && (data.mode !== desired || data.expiresAt - data.now > durationMinutes * 60_000)) throw fail('UNAVAILABLE');
+            && (data.mode !== desired || data.expiresAt - data.now > durationMinutes * 60_000
+              || expected && (data.deckWindow?.publicationRevision !== expected.publicationRevision
+                || data.deckWindow.positions.join() !== expected.positions.join()))) throw fail('UNAVAILABLE');
         }, true);
       },
     };
@@ -57,7 +76,8 @@ const ordered = values => availabilityIds.filter(id => values.includes(id));
 
 // Device overrides and account copies are independent of the public listing
 // and temporary status. Account reads never write times to device storage.
-export function mountCommunityAvailability({ root, handle, scheduleHandle, accountId, isCurrent, onChange = () => {}, listingAvailability = [] }) {
+export function mountCommunityAvailability({ root, handle, scheduleHandle, accountId, isCurrent, onChange = () => {},
+  listingAvailability = [], publicRoster, publicationRevision }) {
   if (!account(accountId) || !isCurrent() || !handle.isCurrent()) throw fail('STALE');
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, busy = false, writing = false, pending = false, point, deadline, timer, availability = null, storageError = false;
@@ -65,10 +85,25 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   const active = () => !closed && isCurrent() && handle.isCurrent() && (!scheduleHandle || scheduleHandle.isCurrent());
   const autoWeek = () => scheduleHandle && availability === null && !listingOnly;
   const searchWeek = () => autoWeek() ? week ? week.slots : [] : availability;
-  const current = () => !active() ? { availability: [], mode: 'unavailable' } : {
-    availability: searchWeek()?.slice() ?? null,
-    ...(autoWeek() && !week ? { scheduleUnavailable: true } : {}),
-    mode: !point || deadline && deadline <= Date.now() ? 'unavailable' : point.mode === 'normal' ? null : point.mode,
+  const commanders = revision(publicationRevision) && publicationRevision && Array.isArray(publicRoster)
+    && publicRoster.length >= 1 && publicRoster.length <= 6
+    && Array.from(publicRoster).every(row => typeof row?.commander === 'string' && row.commander.trim())
+    ? publicRoster.map(row => {
+      if (publicRoster.filter(other => other.commander === row.commander).length === 1) return row.commander;
+      const details = [row.bracket && 'bracket ' + row.bracket, row.pace && 'turn ' + row.pace].filter(Boolean);
+      return [row.commander, ...details].join(' · ');
+    }) : [];
+  const matchesListing = () => point?.deckWindow && canChoose(point.mode)
+    && point.deckWindow.publicationRevision === publicationRevision && point.deckWindow.positions.every(i => i < commanders.length);
+  const current = () => {
+    if (!active()) return { availability: [], mode: 'unavailable' };
+    const expired = !point || deadline !== null && deadline <= Date.now();
+    return {
+      availability: searchWeek()?.slice() ?? null,
+      ...(autoWeek() && !week ? { scheduleUnavailable: true } : {}),
+      ...(!expired && matchesListing() ? { deckWindow: structuredClone(point.deckWindow) } : {}),
+      mode: expired ? 'unavailable' : point.mode === 'normal' ? null : point.mode,
+    };
   };
   function node(tag, text, style) {
     const el = doc.createElement(tag);
@@ -276,17 +311,61 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     wrapper.append(field); controls.append(wrapper);
     return field;
   }
+  function deckPicker(choice, apply) {
+    const panel = node('div'), list = node('div'), hint = node('p', '', 'nearby-help');
+    hint.setAttribute('role', 'status');
+    function check(parent, title, checked) {
+      const label = node('label', '', 'nearby-check'), field = node('input');
+      field.type = 'checkbox';
+      field.autocomplete = 'off';
+      field.checked = checked;
+      field.addEventListener('change', update);
+      label.append(field, doc.createTextNode(title));
+      parent.append(label);
+      return field;
+    }
+    const existing = matchesListing() ? point.deckWindow.positions : [];
+    const enabled = check(panel, 'Choose published decks for this status', existing.length > 0);
+    list.append(node('p', 'In new Nearby searches, other players see only the selected published summaries until this status ends or you edit your listing. Your general estimate stays visible. Existing matches and private Tonight choices stay unchanged.', 'nearby-help'));
+    const options = commanders.map((name, i) => check(list, (i + 1) + '. ' + name, existing.includes(i)));
+    panel.append(list, hint);
+    controls.append(panel);
+    const positions = () => options.flatMap((option, i) => option.checked ? [i] : []);
+    function update() {
+      panel.hidden = !canChoose(choice.value);
+      list.hidden = !enabled.checked;
+      apply.disabled = !panel.hidden && enabled.checked && !positions().length;
+      hint.textContent = apply.disabled ? 'Choose at least one deck.' : !enabled.checked ? 'All published decks will appear in new searches.' : '';
+    }
+    choice.addEventListener('change', update);
+    update();
+    return () => enabled.checked ? { publicationRevision, positions: positions() } : null;
+  }
   function render() {
     controls.replaceChildren();
     const expiry = point.expiresAt === null ? '' : ' until ' + new Date(point.expiresAt).toLocaleString() + ' (device time)';
     status.textContent = labels[point.mode] + expiry + '.';
     controls.append(node('p', 'Players who can see your Nearby listing can see your status. This status does not share your weekly search times or its end time.', 'nearby-help'),
       node('p', 'Unavailable pauses new introductions and game invites. Existing matches and conversations stay available.', 'nearby-help'));
+    const clear = button('Clear status', () => sync({ mode: 'normal', revision: point.revision, durationMinutes: 0 }));
+    if (point.deckWindow && !matchesListing()) {
+      controls.append(node('p', 'This selection doesn’t match the listing here. Reopen Nearby to check the latest published decks.', 'nearby-help'), clear);
+      return;
+    }
     const choice = select('Status', Object.entries(labels).filter(([id]) => id !== 'normal'), point.mode === 'normal' ? 'ready' : point.mode);
     const duration = select('Duration', durations.map(n => [n, n === 60 ? '1 hour' : n / 60 + ' hours']), 120);
     const actions = node('div', '', 'nearby-actions');
-    actions.append(button('Set temporary status', () => sync({ mode: choice.value, revision: point.revision, durationMinutes: Number(duration.value) }), 'secondary-action'));
-    if (point.mode !== 'normal') actions.append(button('Clear status', () => sync({ mode: 'normal', revision: point.revision, durationMinutes: 0 })));
+    const apply = button('Set temporary status', () => {
+      const change = { mode: choice.value, revision: point.revision, durationMinutes: Number(duration.value) };
+      if (selection && canChoose(choice.value)) {
+        change.deckWindow = selection();
+        if (change.deckWindow && !validWindow(change.deckWindow)) return;
+      }
+      sync(change);
+    }, 'secondary-action');
+    const selection = commanders.length ? deckPicker(choice, apply) : null;
+    actions.append(apply);
+    if (point.mode !== 'normal') actions.append(clear);
     controls.append(actions);
   }
   async function sync(change, initial = false) {
@@ -295,12 +374,14 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     busy = true;
     writing = !!change || pending;
     const before = point?.mode === 'normal' ? null : point?.mode ?? 'unavailable';
+    const previousWindow = JSON.stringify(point?.deckWindow);
     clearTimeout(timer);
     controls.replaceChildren();
     status.textContent = change ? 'Saving status…' : 'Checking status…';
     const started = Date.now();
     try {
-      const next = await (pending ? handle.retry() : change ? handle.setAvailability(change) : handle.availability());
+      const next = await (pending ? handle.retry() : change ? handle.setAvailability(change)
+        : commanders.length ? handle.availability({ deckWindow: true }) : handle.availability());
       if (!active()) return close();
       pending = false;
       point = next;
@@ -310,14 +391,16 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
         timer = setTimeout(expire, deadline - Date.now());
       }
       render();
-    } catch {
+    } catch (error) {
       if (!active()) return close();
       point = undefined;
       pending = handle.hasUncertain();
-      status.textContent = pending ? messages.UNKNOWN : 'Could not verify status. New contact is paused here until you refresh.';
+      status.textContent = pending ? messages.UNKNOWN : change?.deckWindow && error?.code === 'COMMUNITY_SOCIAL_CONFLICT'
+        ? 'Your listing or status changed. Reopen Nearby before choosing decks again.'
+        : 'Could not verify status. New contact is paused here until you refresh.';
       controls.replaceChildren(button(pending ? 'Retry same change' : 'Refresh status', () => sync(change && pending ? change : null)));
     } finally { busy = writing = false; }
-    if (!initial && active() && (change || before !== current().mode)) onChange(current());
+    if (!initial && active() && (change || before !== current().mode || previousWindow !== JSON.stringify(point?.deckWindow))) onChange(current());
   }
   function expire() {
     if (!active()) return close();

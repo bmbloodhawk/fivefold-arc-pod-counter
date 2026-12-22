@@ -249,6 +249,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         title.textContent = label ? 'Availability · ' + label : 'Availability';
       };
       view.availability = openAvailability({ root: scheduleRoot, listingAvailability: [...profile.availability],
+        publicRoster: profile.discoverable ? profile.matching?.roster : undefined, publicationRevision: profile.revision,
         isCurrent: () => current(view), onChange({ mode }) {
           describe(mode);
           if (!current(view) || doc.hidden || !areaId || childView) return;
@@ -536,7 +537,11 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
             function updateFit() {
               // Use a public summary only if local choices are disabled.
               // An empty active selection never falls back to the public listing.
-              const mine = selectedDecks ?? profile.matching?.roster?.map(matching => ({ label: matching.commander, matching }));
+              const activeWindow = schedule?.deckWindow;
+              const published = profile.matching?.roster;
+              const available = published && activeWindow && activeWindow.publicationRevision === profile.revision
+                ? activeWindow.positions.map(i => published[i]) : published;
+              const mine = selectedDecks ?? available?.map(matching => ({ label: matching.commander, matching }));
               const theirs = row.matching.roster ?? [row.matching];
               const pairs = mine || row.matching.roster
                 ? rankDeckPairs(mine ? mine.map(item => item.matching) : [profile.matching], theirs, deckRules) : null;

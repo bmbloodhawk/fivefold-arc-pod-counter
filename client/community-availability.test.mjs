@@ -58,7 +58,7 @@ function storage() {
   return { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
     removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
 }
-function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal, scheduleHandle) {
+function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal, scheduleHandle, publication = {}) {
   const state = { active: true, changes: [], writes: [], result: starting, reads: 0 };
   const listeners = {};
   const doc = {
@@ -80,11 +80,11 @@ function mount(t, localStorage = storage(), accountId = 'acct_a', starting = nor
   const root = doc.createElement('main');
   const handle = {
     isCurrent: () => !state.closed, close() { state.closed = true; }, hasUncertain: () => !!state.pending,
-    async availability() { state.reads++; return state.result; },
+    async availability(input) { state.reads++; state.input = input; return state.result; },
     async setAvailability(input) { state.writes.push(input); if (state.pending) throw Error('Lost'); return state.result; },
     async retry() { state.retried = true; return state.result; },
   };
-  const view = mountCommunityAvailability({ root, handle, scheduleHandle, accountId, listingAvailability: ['sun-evening'],
+  const view = mountCommunityAvailability({ root, handle, scheduleHandle, accountId, ...publication, listingAvailability: ['sun-evening'],
     isCurrent: () => state.active, onChange: value => state.changes.push(value) });
   t.after(view.close);
   const get = text => root.tree().find(el => el.textContent === text);
@@ -94,6 +94,105 @@ function mount(t, localStorage = storage(), accountId = 'acct_a', starting = nor
   return { ...view, check, select, slot, get, click: label => get(label).click(), state, root,
     text: () => root.tree().map(el => el.textContent).join(' '), listeners };
 }
+
+const publication = { publicRoster: [{ commander: 'Rin' }, { commander: 'Jax' }, { commander: 'Rin' }], publicationRevision: 12 };
+const subset = { publicationRevision: 12, positions: [0, 2] };
+const opt = 'Choose published decks for this status';
+const toggle = (view, text, checked) => {
+  const box = view.get(text).parent.children[0];
+  box.checked = checked;
+  box.change();
+};
+
+test('published status windows require opt-in, exact sorted positions and a matching active receipt', async t => {
+  const { handle, calls, results } = transport(t);
+  const request = { deckWindow: true };
+  results.availability = { ...active, deckWindow: subset };
+  await assert.rejects(handle.availability(), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  assert.deepEqual(await handle.availability(request), results.availability);
+  assert.deepEqual(calls.at(-1).body, request);
+  for (const invalid of [{ deckWindow: false }, { ...request, positions: [] }]) assert.throws(() => handle.availability(invalid));
+  for (const deckWindow of [{ ...subset, publicationRevision: 0 }, { ...subset, commander: 'Rin' },
+    ...[[], [1, 0], [1, 1], [-1], [6], [1.5], ['1'], Array(1)].map(positions => ({ ...subset, positions }))]) {
+    assert.throws(() => handle.setAvailability({ ...change, deckWindow }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+    results.availability = { ...active, deckWindow };
+    await assert.rejects(handle.availability(request), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  for (const state of [{ ...normal, deckWindow: subset }, { ...active, deckWindow: null },
+    { ...active, mode: 'unavailable', deckWindow: subset }]) {
+    results.availability = state;
+    await assert.rejects(handle.availability(request), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  assert.throws(() => handle.setAvailability({ ...change, mode: 'unavailable', deckWindow: subset }));
+  await handle.setAvailability({ ...change, deckWindow: null });
+  assert.equal(calls.at(-1).body.deckWindow, null);
+  results['set-availability'] = { ...active, deckWindow: { ...subset, positions: [1] } };
+  const payload = structuredClone({ ...change, deckWindow: subset });
+  await assert.rejects(handle.setAvailability(payload), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  payload.deckWindow.positions.pop();
+  results['set-availability'] = { ...active, deckWindow: subset };
+  assert.deepEqual((await handle.retry()).deckWindow, subset);
+  assert.deepEqual(calls.at(-1), calls.at(-2));
+});
+
+test('published choices are explicit, ordered and separate from private Tonight and weekly settings', async t => {
+  const local = storage(), view = mount(t, local, 'acct_a', normal, undefined, publication);
+  await view.ready;
+  assert.deepEqual(view.state.input, { deckWindow: true });
+  assert.match(view.text(), /private Tonight/);
+  assert.equal(view.get(opt).parent.children[0].checked, false);
+  toggle(view, opt, true);
+  view.click('Set temporary status');
+  assert.equal(view.state.writes.length, 0);
+  toggle(view, '3. Rin', true);
+  toggle(view, '1. Rin', true);
+  view.state.result = { ...active, deckWindow: subset };
+  view.click('Set temporary status'); await settle();
+  assert.deepEqual(view.state.writes.pop(), { ...change, deckWindow: subset });
+  assert.deepEqual(view.current().deckWindow, subset);
+  assert.equal(view.get('3. Rin').parent.children[0].checked, true);
+  view.current().deckWindow.positions.pop();
+  assert.deepEqual(view.current().deckWindow, subset);
+  toggle(view, opt, false);
+  view.state.result = { ...active, revision: 2, mode: 'connections' };
+  view.select('Status', 'connections');
+  view.click('Set temporary status'); await settle();
+  assert.deepEqual(view.state.writes.pop(), { ...change, revision: 1, mode: 'connections', deckWindow: null });
+  assert.equal(view.current().deckWindow, undefined);
+  toggle(view, opt, true);
+  view.select('Status', 'unavailable');
+  view.get('Status').children[0].change();
+  view.state.result = { ...active, revision: 3, mode: 'unavailable' };
+  view.click('Set temporary status'); await settle();
+  assert.deepEqual(view.state.writes.pop(), { ...change, revision: 2, mode: 'unavailable' });
+  assert.equal(local.dump(), '[]');
+});
+
+test('same-mode updates and expiry retire published choices, stale listings never reuse positions', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 9000000000 });
+  const view = mount(t, storage(), 'acct_a', active, undefined, publication);
+  await view.ready;
+  for (const deckWindow of [subset, { ...subset, publicationRevision: 13 }, { ...subset, positions: [3] }, subset]) {
+    view.state.result = { ...active, deckWindow };
+    view.listeners.visibilitychange(); await settle();
+    assert.deepEqual(view.current().deckWindow, deckWindow === subset ? subset : undefined);
+    if (deckWindow !== subset) {
+      assert.match(view.text(), /Reopen Nearby/);
+      assert.equal(view.get('Set temporary status'), undefined);
+      assert.ok(view.get('Clear status'));
+    }
+  }
+  assert.deepEqual(view.state.changes[0].deckWindow, subset);
+  view.state.result = normal;
+  t.mock.timers.tick(7200000);
+  assert.equal(view.current().deckWindow, undefined);
+  await settle();
+  assert.deepEqual(view.state.changes.at(-1), { availability: null, mode: null });
+  assert.deepEqual(view.state.writes, []);
+  const legacy = mount(t); await legacy.ready;
+  assert.equal(legacy.state.input, undefined);
+  assert.equal(legacy.get(opt), undefined);
+});
 
 test('the shared 21-slot weekly grid stays separate from status, listing and other accounts', async t => {
   const local = storage(), view = mount(t, local);
@@ -358,4 +457,15 @@ test('weekly clock preview is local only, tracks selected days and clears when h
   view.root.ownerDocument.hidden = true;
   view.listeners.visibilitychange();
   assert.doesNotMatch(view.text(), /Area · Mon,/);
+});
+
+test('same commander summaries show their published estimates and keep the original positions', async t => {
+  const view = mount(t, storage(), 'acct_a', normal, undefined, { publicationRevision: 12,
+    publicRoster: [{ commander: 'Rin', bracket: 2, pace: 9 }, { commander: 'Rin', bracket: 4, pace: 5 }] });
+  await view.ready;
+  toggle(view, opt, true);
+  toggle(view, '2. Rin · bracket 4 · turn 5', true);
+  view.state.result = { ...active, deckWindow: { publicationRevision: 12, positions: [1] } };
+  view.click('Set temporary status'); await settle();
+  assert.deepEqual(view.current().deckWindow.positions, [1]);
 });
