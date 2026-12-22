@@ -4,7 +4,7 @@ import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=4';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=11';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=4';
-import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=18';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=19';
 import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=16';
 import { mountDeckMatch } from './deck-match.mjs?v=15';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
@@ -31,7 +31,7 @@ import { createNearbyRequest } from './nearby-request.mjs?v=26';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=3';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=26';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=11';
-import { mountNearbyView } from './nearby-view.mjs?v=71';
+import { mountNearbyView } from './nearby-view.mjs?v=72';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=21';
@@ -175,7 +175,7 @@ const competitionHub = createCompetitionHub({
     canShow: () => requestActivityReady && activeTableRecoveryEpoch === null && !awaitingConfirmedResync
       && !(state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing') }),
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
-  mountDeckTable: lazyScreen(() => import('./deck-table-view.mjs?v=13'),
+  mountDeckTable: lazyScreen(() => import('./deck-table-view.mjs?v=14'),
     ({ mountDeckTable }, options) => mountDeckTable({ ...options,
       openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
         handle: createPlannedDecksRequest(privateChallengeOptions).open() }) })),

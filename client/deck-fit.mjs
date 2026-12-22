@@ -226,9 +226,11 @@ function safeSolo(seats, current, next, seat, deck) {
   return !next.pairs.some((pair, i) => {
     if (pair.a !== seat && pair.b !== seat) return false;
     const prior = current.pairs[i];
-    if (!pair.eligible && prior.eligible) return true;
-    if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
     const other = seats[pair.a === seat ? pair.b : pair.a];
+    // A prior power gap can already make this pair ineligible. Check the
+    // proposed deck alone against the other seat's explicit exclusions.
+    if (!pair.eligible && (prior.eligible || !compareDecks({}, deck, other.preferences).eligible)) return true;
+    if (pair.label !== prior.label && (pair.label === 'Unrated' || pair.label === 'Likely power gap')) return true;
     return prior.label === 'Likely power gap' && hidesGap(seats[seat].deck, deck, other.deck)
       || !prior.eligible && hidesAvoidance(seats[seat].deck, deck, other.preferences);
   });

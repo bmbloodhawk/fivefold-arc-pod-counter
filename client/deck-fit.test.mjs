@@ -301,3 +301,29 @@ test('requested details stay separate from exclusions and explicit none is an an
     disruption: ['none'], combo: 'none' }, prefs), []);
   assert.equal(compareDecks(mine, mine, prefs).eligible, true);
 });
+
+
+test('a solo swap cannot replace a power gap with an explicit opponent exclusion', () => {
+  const preferences = { combos: 'avoid-all', early: 'avoid', earliest: 5,
+    disruption: { stax: 'avoid' }, maxDisruption: 'light' };
+  const close = { ...mine, earliest: 6, combo: 'none', disruption: ['none'], disruptionLevel: 'light' };
+  for (const conflict of [{ disruption: ['stax'] }, { combo: 'incidental' }, { earliest: 3 }, { disruptionLevel: 'heavy' }]) {
+    for (const seat of [0, 1]) {
+      const seats = [{ deck: close, preferences }];
+      const alternatives = [{ ...close, ...conflict }];
+      seats.splice(seat, 0, { deck: { ...close, bracket: 5 }, alternatives });
+      assert.equal(tableFit(seats).label, 'Likely power gap');
+      assert.deepEqual(tableFit(seats).suggestions, [], JSON.stringify(conflict));
+      alternatives.push(close);
+      assert.deepEqual(tableFit(seats).suggestions, [{ seat, alternative: 1, label: 'Good fit' }]);
+    }
+  }
+});
+
+test('an unrelated preference conflict does not prevent a safe solo improvement elsewhere', () => {
+  const preferences = { disruption: { stax: 'avoid' } };
+  const close = { ...mine, disruption: ['none'] };
+  const seats = [{ deck: close, preferences }, { deck: { ...close, disruption: ['stax'] } },
+    { deck: { ...close, bracket: 5 }, alternatives: [{ ...close, disruption: ['stax'] }, close] }];
+  assert.deepEqual(tableFit(seats).suggestions, [{ seat: 2, alternative: 1, label: 'Talk first' }]);
+});
