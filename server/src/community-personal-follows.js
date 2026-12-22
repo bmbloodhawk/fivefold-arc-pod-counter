@@ -67,7 +67,10 @@ export class CommunityPersonalFollowStore {
     return row;
   }
   async epochs(viewer, owner) {
-    const pair = await Promise.all([this.blocks.matchingVersion(viewer, owner), this.blocks.matchingVersion(owner, viewer)]);
+    const checks = await Promise.allSettled([this.blocks.matchingVersion(viewer, owner), this.blocks.matchingVersion(owner, viewer)]);
+    const failed = checks.find(check => check.status === 'rejected');
+    if (failed) throw failed.reason;
+    const pair = checks.map(check => check.value);
     return pair.includes(null) ? null : pair;
   }
   async current(viewer, ref, entry, track, watchAccess) {
@@ -184,10 +187,16 @@ export class CommunityPersonalFollows {
   async selected(viewer, track, watchAccess, ownerSet) {
     const row = await this.repository.read(viewer, track, watchAccess);
     const result = new Set();
-    for (const [ref, entry] of Object.entries(row?.outgoing ?? {})) {
-      if (ownerSet && !ownerSet.has(entry.owner)) continue;
-      if (!this.discovery.manifest.accounts.has(entry.owner)) continue;
-      if (await this.repository.current(viewer, ref, entry, track, watchAccess)) result.add(ref);
+    const candidates = Object.entries(row?.outgoing ?? {}).filter(([, { owner }]) =>
+      (!ownerSet || ownerSet.has(owner)) && this.discovery.manifest.accounts.has(owner));
+    // Finish every started guard before the caller can release its snapshot.
+    for (let i = 0; i < candidates.length; i += 6) {
+      const batch = await Promise.allSettled(candidates.slice(i, i + 6).map(async ([ref, entry]) =>
+        await this.repository.current(viewer, ref, entry, track, watchAccess) ? ref : null));
+      for (const check of batch) {
+        if (check.status === 'rejected') throw check.reason;
+        if (check.value) result.add(check.value);
+      }
     }
     return result;
   }

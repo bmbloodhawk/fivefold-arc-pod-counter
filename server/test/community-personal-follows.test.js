@@ -6,6 +6,7 @@ import { createCommunityFriendships } from '../src/community-friendships.js';
 import { CommunityPersonalPosts } from '../src/community-personal-posts.js';
 import { CommunityPersonalFollows, CommunityPersonalFollowStore } from '../src/community-personal-follows.js';
 import { watchPendingRead } from '../src/pending-read.js';
+import { friendId } from '../src/community-friendship-store.js';
 
 async function fixture() {
   const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
@@ -121,4 +122,35 @@ test('author erasure clears follower controls and retires their management and f
   for (const [path, value] of f.store.values) {
     if (path.includes('personal-follows-v1')) assert.ok(!JSON.stringify(value).includes(f.author));
   }
+});
+
+test('follow selection batches only scoped owners in order and drains both block checks on error', async () => {
+  const viewer = 'acct_viewer', owners = Array.from({ length: 10 }, (_, i) => 'acct_owner' + i);
+  const discovery = { history: { store: new MemoryAccountHistoryStore() }, manifest: { accounts: new Set(owners.slice(0, 9)) } };
+  const follows = new CommunityPersonalFollows({ discovery });
+  const outgoing = Object.fromEntries(owners.map(owner => [friendId(viewer, owner), { owner, epochs: [0, 0] }]));
+  follows.repository.read = async () => ({ outgoing });
+  const scope = new Set(owners.slice(1)), watched = [], guards = [];
+  let active = 0, peak = 0, fail = false;
+  follows.repository.blocks.matchingVersion = async (a, b) => {
+    if (fail && a === viewer) throw new Error('blocked read');
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    if (a === owners[1]) await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return a === owners[2] ? null : 0;
+  };
+  const select = () => follows.selected(viewer, finish => guards.push(finish), (_, [owner]) => watched.push(owner), scope);
+  try {
+    const result = await select();
+    assert.equal(peak, 12);
+    assert.deepEqual(watched, owners.slice(1, 9));
+    assert.deepEqual([...result], watched.filter(owner => owner !== owners[2]).map(owner => friendId(viewer, owner)));
+    assert.equal(guards.length, 16);
+    fail = true;
+    watched.length = 0;
+    await assert.rejects(select(), /blocked read/);
+    assert.equal(active, 0);
+    assert.deepEqual(watched, owners.slice(1, 7));
+  } finally { guards.forEach(finish => finish()); }
 });

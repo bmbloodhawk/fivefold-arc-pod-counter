@@ -3,6 +3,9 @@ import test from 'node:test';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { createCommunitySocial } from '../src/community-social-http.js';
+import { digest } from '../src/competition-values.js';
+import { friendId } from '../src/community-friendship-store.js';
+import { CommunityPersonalSaves } from '../src/community-personal-saves.js';
 
 async function fixture() {
   const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
@@ -91,4 +94,40 @@ test('a save racing either account erasure cannot restore a reference after regi
     const stored = JSON.stringify([...f.store.values].filter(([path]) => path.includes('personal-saves')));
     assert.ok(!stored.includes(row.postId));
   }
+});
+
+test('saved marks reuse guarded proofs per owner, bound concurrency and drain errors before decorating', async () => {
+  const viewer = 'acct_viewer', saved = {}, guards = [];
+  const posts = Array.from({ length: 32 }, (_, i) => {
+    const owner = 'acct_owner' + (i % 8), postId = 'personal_post_' + digest(i.toString());
+    saved[postId] = { owner, proof: digest([viewer, owner, postId, 'public', 0, 0, 0]) };
+    return { postId, authorRef: friendId(viewer, owner), audience: 'public' };
+  });
+  const store = new MemoryAccountHistoryStore();
+  store.read = async () => ({ state: 'active', generation: 1, saved });
+  const saves = new CommunityPersonalSaves(store);
+  let active = 0, peak = 0, calls = 0, fail = false;
+  saves.pairs.blocks.matchingVersion = async a => {
+    calls++;
+    if (fail && a === viewer) throw new Error('proof read failed');
+    peak = Math.max(peak, ++active);
+    await new Promise(resolve => setImmediate(resolve));
+    active--;
+    return 0;
+  };
+  const decorate = rows => saves.decorate(viewer, rows, finish => guards.push(finish));
+  try {
+    const page = structuredClone(posts);
+    await decorate(page);
+    assert.equal(peak, 12);
+    assert.equal(calls, 16);
+    assert.equal(guards.length, 1 + 32 + 8);
+    assert.deepEqual(page, posts.map(post => ({ ...post, saved: true })));
+    fail = true;
+    calls = 0;
+    await assert.rejects(decorate(posts), /proof read failed/);
+    assert.equal(active, 0);
+    assert.equal(calls, 12);
+    assert.ok(posts.every(post => !Object.hasOwn(post, 'saved')));
+  } finally { guards.forEach(finish => finish()); }
 });

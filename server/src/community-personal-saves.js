@@ -78,7 +78,10 @@ export class CommunityPersonalSaves {
     if (cache?.has(scope)) return digest([viewer, owner, postId, mode, ...cache.get(scope)]);
     const { blocks } = this.pairs;
     track(blocks.watchBetween(viewer, owner));
-    const [a, b] = await Promise.all([blocks.matchingVersion(viewer, owner), blocks.matchingVersion(owner, viewer)]);
+    const checks = await Promise.allSettled([blocks.matchingVersion(viewer, owner), blocks.matchingVersion(owner, viewer)]);
+    const failed = checks.find(check => check.status === 'rejected');
+    if (failed) throw failed.reason;
+    const [a, b] = checks.map(check => check.value);
     if (a === null || b === null) return null;
     let revision = 0;
     if (mode === 'friends') {
@@ -96,11 +99,26 @@ export class CommunityPersonalSaves {
   }
   async decorate(viewer, posts, track, watchAccess) {
     const row = await this.#read(viewer, track, watchAccess), cache = new Map();
+    const groups = new Map(), verified = new Set();
     for (const post of posts) {
       const item = row?.saved?.[post.postId];
-      if (item && ref(viewer, item.owner) === post.authorRef
-        && item.proof === await this.#proof(viewer, item.owner, post.postId, track, post.audience, cache)) post.saved = true;
+      if (!item || ref(viewer, item.owner) !== post.authorRef) continue;
+      if (!groups.has(item.owner)) groups.set(item.owner, []);
+      groups.get(item.owner).push(post);
     }
+    // Serialize each owner's posts to reuse guarded consent across matching audiences.
+    const owners = [...groups];
+    for (let i = 0; i < owners.length; i += 6) {
+      const batch = await Promise.allSettled(owners.slice(i, i + 6).map(async ([owner, candidates]) => {
+        for (const post of candidates) {
+          const proof = await this.#proof(viewer, owner, post.postId, track, post.audience, cache);
+          if (proof === row.saved[post.postId].proof) verified.add(post);
+        }
+      }));
+      const failed = batch.find(check => check.status === 'rejected');
+      if (failed) throw failed.reason;
+    }
+    for (const post of posts) if (verified.has(post)) post.saved = true;
   }
   async export(viewer) {
     const guards = [], track = finish => guards.push(finish), rows = [], cache = new Map();
