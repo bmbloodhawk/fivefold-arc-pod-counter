@@ -1,5 +1,32 @@
 // Throttle only opt-in automatic visits in this document. Never cache counts.
 const lastChecks = new WeakMap();
+const unsaved = new WeakMap();
+
+function rememberFailure(win, key, failed) {
+  if (failed) {
+    if (!unsaved.has(win)) unsaved.set(win, new Set());
+    unsaved.get(win).add(key);
+  } else unsaved.get(win)?.delete(key);
+  try {
+    if (failed) win.sessionStorage.setItem(key + ':muted', '1');
+    else win.sessionStorage.removeItem(key + ':muted');
+  } catch { /* The current document still remembers a failed save. */ }
+}
+
+function muted(win, key) {
+  if (unsaved.get(win)?.has(key)) return true;
+  try { return win.sessionStorage?.getItem(key + ':muted') != null; }
+  catch { return true; }
+}
+
+function mayCheck(doc, key, now) {
+  let recent = lastChecks.get(doc);
+  if (!recent) lastChecks.set(doc, recent = new Map());
+  for (const [account, at] of recent) if (now < at || now - at >= 60000) recent.delete(account);
+  if (recent.has(key)) return false;
+  recent.set(key, now);
+  return true;
+}
 const labels = { friends: 'Friend requests', requests: 'Pod message requests', permissions: 'Chat invitations' };
 const kinds = Object.keys(labels);
 const validAccount = id => typeof id === 'string' && /^acct_[A-Za-z0-9_-]{1,100}$/.test(id);
@@ -16,7 +43,12 @@ function quiet(hours, now) {
 
 export function forgetRequestActivity(win, accountId) {
   if (!validAccount(accountId)) return false;
-  try { win.localStorage.removeItem(keyFor(accountId)); return true; } catch { return false; }
+  const key = keyFor(accountId);
+  try { win.localStorage.removeItem(key); }
+  catch { rememberFailure(win, key, true); return false; }
+  rememberFailure(win, key, false);
+  lastChecks.get(win.document)?.delete(key);
+  return true;
 }
 
 export function mountRequestActivity({ root, accountId, openSocial, canShow, isCurrent, onOpen }) {
@@ -92,7 +124,8 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     if (!current()) return;
     notice.textContent = '';
     let saved;
-    try { saved = JSON.parse(win.localStorage.getItem(key)); } catch { /* Start muted. */ }
+    if (muted(win, key)) notice.textContent = 'Activity checks are muted here. Choose settings again to replace an unsaved change.';
+    else try { saved = JSON.parse(win.localStorage.getItem(key)); } catch { /* Start muted. */ }
     const valid = Array.isArray(saved?.kinds) && saved.kinds.every(kind => kinds.includes(kind))
       && (saved.hours === null || validHours(saved.hours));
     choices.forEach((el, i) => { el.checked = valid && saved.kinds.includes(kinds[i]); });
@@ -111,14 +144,19 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     hours.hidden = !useHours.checked;
     const value = { kinds: selected(), hours: schedule(), ...(auto.checked ? { auto: true } : {}) };
     if (value.hours && !validHours(value.hours)) {
+      rememberFailure(win, key, true);
       notice.textContent = 'Choose different start and end times in device time.';
       return;
     }
     try {
       if (!value.kinds.length && !value.hours && !value.auto) win.localStorage.removeItem(key);
       else win.localStorage.setItem(key, JSON.stringify(value));
+      rememberFailure(win, key, false);
       notice.textContent = '';
-    } catch { notice.textContent = 'Could not save these choices. They apply only while this screen is open.'; }
+    } catch {
+      rememberFailure(win, key, true);
+      notice.textContent = 'Could not save these choices. They apply only on this screen. Check settings after reloading.';
+    }
   }
   function paused() {
     if (!canShow()) return 'Counts pause during play and reconnecting.';
@@ -133,9 +171,7 @@ export function mountRequestActivity({ root, accountId, openSocial, canShow, isC
     if (attempt || !current() || doc.hidden) return;
     if (automatic) {
       if (!auto.checked || !selected().length || paused()) return;
-      const last = lastChecks.get(doc);
-      if (last?.key === key && Date.now() - last.at < 60000) return;
-      lastChecks.set(doc, { key, at: Date.now() });
+      if (muted(win, key) || !mayCheck(doc, key, Date.now())) return;
     } else if (!visible()) return;
     clear();
     const requested = selected();

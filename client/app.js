@@ -34,7 +34,7 @@ import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=26';
 import { mountContributions } from './community-contributions.mjs?v=1';
-import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=2';
+import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=3';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=25';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=10';
 import { mountNearbyView } from './nearby-view.mjs?v=70';

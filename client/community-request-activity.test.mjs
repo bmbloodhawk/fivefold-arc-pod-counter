@@ -260,3 +260,44 @@ test('automatic checks stay silent across quiet hours, play, recovery, late resp
   await visit.checkOnOpen();
   assert.equal(f.state.calls.length, 3);
 });
+
+test('switching between two opted-in accounts does not reset the one-minute check for either', async t => {
+  const f = fixture(t);
+  f.close();
+  for (const id of ['acct_one', 'acct_two', 'acct_one', 'acct_two']) {
+    const view = f.mount(id);
+    view.toggle(true);
+    view.set('Friend requests', true);
+    view.set('Check when I open Community', true);
+    view.toggle(false);
+    await view.checkOnOpen();
+    view.close();
+  }
+  assert.equal(f.state.calls.length, 2);
+  t.mock.timers.tick(60000);
+  await f.mount('acct_one').checkOnOpen();
+  assert.equal(f.state.calls.length, 3);
+});
+
+test('an unsaved mute cannot revive an earlier automatic check in this tab', async t => {
+  const f = fixture(t);
+  f.toggle(true);
+  f.set('Friend requests', true);
+  f.set('Check when I open Community', true);
+  const original = f.win.localStorage.setItem;
+  f.win.localStorage.setItem = () => { throw new Error('Storage full'); };
+  f.set('Check when I open Community', false);
+  assert.match(f.text(), /Could not save/);
+  f.close();
+  f.win.localStorage.setItem = original;
+  const next = f.mount();
+  await next.checkOnOpen();
+  assert.equal(f.state.calls.length, 0);
+  next.toggle(true);
+  assert.match(next.text(), /muted/);
+  next.set('Friend requests', true);
+  next.set('Check when I open Community', true);
+  next.close();
+  await f.mount().checkOnOpen();
+  assert.equal(f.state.calls.length, 1);
+});
