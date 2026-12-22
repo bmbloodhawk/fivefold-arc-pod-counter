@@ -223,6 +223,9 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
   return { ready, close, canClose, back };
 }
 
+// Cards share one request handle and one live feed. Only the active card
+// should suspend refresh while its request settles.
+const changing = new WeakSet();
 export function renderPersonalPost({ root, entry, handle, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
   const { make, button, status, requestId } = elements(root);
   const article = make('article', undefined, 'community-card social-post');
@@ -231,51 +234,62 @@ export function renderPersonalPost({ root, entry, handle, isCurrent = () => true
     make('p', audiences[entry.audience] + ' · ' + new Date(entry.createdAt).toLocaleString(), 'social-post-meta'),
     make('p', entry.text, 'pod-group-text'));
   root.append(article);
-  if (entry.mine || entry.audience === 'public') {
-    const current = () => root.contains(article) && isCurrent() && handle.isCurrent();
-    const label = entry.following ? 'Unfollow' : 'Follow';
-    function show() {
-      if (!entry.mine) {
-        const toggle = button(label, () => save(false));
-        toggle.setAttribute('aria-label', label + ' ' + entry.author);
-        controls.replaceChildren(toggle);
-        return;
-      }
-      controls.replaceChildren(button('Delete post', () => {
-        if (!current()) return;
-        const cancel = button('Cancel', show);
-        controls.replaceChildren(make('p', 'Delete this post for everyone who can see it?'), cancel,
-          button('Confirm delete', () => save(false)));
-        cancel.focus();
-      }, 'text-action'));
+  const current = () => root.contains(article) && isCurrent() && handle.isCurrent();
+  function show() {
+    const save = button(entry.saved ? 'Unsave' : 'Save', () => submit('save'));
+    save.setAttribute('aria-label', entry.saved ? 'Unsave post' : 'Save post privately');
+    controls.replaceChildren(save);
+    if (!entry.mine && entry.audience === 'public') {
+      const label = entry.following ? 'Unfollow' : 'Follow';
+      const toggle = button(label, () => submit('follow'));
+      toggle.setAttribute('aria-label', label + ' ' + entry.author);
+      controls.append(toggle);
     }
-    async function save(retry) {
+    if (entry.mine) controls.append(button('Delete post', () => {
       if (!current()) return;
-      controls.replaceChildren();
-      status.textContent = entry.mine ? 'Deleting…' : 'Saving…';
-      const settled = onBeforeRemove?.();
-      try {
-        if (retry) await handle.retry();
-        else if (entry.mine) await handle.remove({ postId: entry.postId });
-        else await handle.follow({ action: entry.following ? 'unfollow' : 'follow', authorRef: entry.authorRef,
-          ...(!entry.following ? { postId: entry.postId } : {}), requestId: requestId() });
-      } catch (error) {
-        if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
-        status.textContent = error.message || 'Could not save this change.';
-        if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
-          controls.append(button(entry.mine ? 'Retry delete' : 'Retry same action', () => save(true)));
-        } else show();
-        return;
-      } finally {
-        if (typeof settled === "function") settled();
-      }
-      if (!current()) return;
-      if (entry.mine) article.remove();
-      else status.textContent = entry.following ? 'Unfollowed.' : 'Following public posts.';
-      onChange?.();
-    }
-    show();
-    article.append(status, controls);
+      const cancel = button('Cancel', show);
+      controls.replaceChildren(make('p', 'Delete this post for everyone who can see it?'), cancel,
+        button('Confirm delete', () => submit('remove')));
+      cancel.focus();
+    }, 'text-action'));
   }
+  async function submit(operation, retry = false) {
+    if (!current()) return;
+    if (changing.has(handle) || !retry && handle.hasUncertain()) {
+      status.textContent = 'Finish the current action first.';
+      return;
+    }
+    const deleting = operation === 'remove';
+    controls.replaceChildren();
+    status.textContent = deleting ? 'Deleting…' : 'Saving…';
+    changing.add(handle);
+    let settled;
+    try {
+      settled = onBeforeRemove?.();
+      if (retry) await handle.retry();
+      else if (deleting) await handle.remove({ postId: entry.postId });
+      else if (operation === 'save') await handle.save({ action: entry.saved ? 'unsave' : 'save',
+        authorRef: entry.authorRef, postId: entry.postId, requestId: requestId() });
+      else await handle.follow({ action: entry.following ? 'unfollow' : 'follow', authorRef: entry.authorRef,
+        ...(!entry.following ? { postId: entry.postId } : {}), requestId: requestId() });
+    } catch (error) {
+      if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
+      status.textContent = error.message || 'Could not save this change.';
+      if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
+        controls.append(button(deleting ? 'Retry delete' : 'Retry same action', () => submit(operation, true)));
+      } else show();
+      return;
+    } finally {
+      changing.delete(handle);
+      if (typeof settled === 'function') settled();
+    }
+    if (!current()) return;
+    if (deleting) article.remove();
+    else if (operation === 'save') status.textContent = entry.saved ? 'Removed from Saved.' : 'Saved privately.';
+    else status.textContent = entry.following ? 'Unfollowed.' : 'Following public posts.';
+    onChange?.();
+  }
+  show();
+  article.append(status, controls);
   return article;
 }

@@ -21,7 +21,9 @@ const audience = value => ['friends', 'only-me', 'public'].includes(value);
 
 function post(row) {
   const friend = Object.hasOwn(row ?? {}, 'friend'), following = Object.hasOwn(row ?? {}, 'following');
-  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : [])])
+  const saved = Object.hasOwn(row ?? {}, 'saved');
+  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : []),
+    ...(saved ? ['saved'] : [])]) && (!saved || row.saved === true)
     && postId(row.postId) && label(row.author, 100) && reference(row.authorRef) && typeof row.mine === 'boolean'
     && (!following || row.following === true && !row.mine && row.audience === 'public')
     && (!friend || row.friend === true && !row.mine) && audience(row.audience)
@@ -60,9 +62,16 @@ export function createCommunitySocialRequest(options) {
       }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
     }
     return { ...handle,
-      read: watch => snapshot('read', watch, 'posts', 'postId', 32, post),
+      read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row) && (index < 32 || row.saved === true)),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
+      save(body) {
+        if (!exact(body, ['action', 'authorRef', 'postId', 'requestId']) || !['save', 'unsave'].includes(body.action)
+          || !reference(body.authorRef) || !postId(body.postId) || !requestId(body.requestId)) throw failure('INPUT');
+        return call('save', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
       follow(body) {
         const start = body?.action === 'follow';
         if (!exact(body, ['action', 'authorRef', 'requestId', ...(start ? ['postId'] : [])])

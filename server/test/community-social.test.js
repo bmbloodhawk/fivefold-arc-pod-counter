@@ -190,3 +190,65 @@ test('following grants public updates only and account cleanup removes the edge 
   await Promise.all([after.retired(), list.retired()]);
   assert.equal(await follows('bob'), undefined);
 });
+
+test('private saves retire only the viewer snapshot and export authorized references with the pilot off', async t => {
+  const f = await fixture(t), app = await f.open(), off = await f.open(false);
+  const own = async subject => {
+    const receipt = await off.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences.personalSaves;
+  };
+  const { post } = await app.mutate('alice', 'publish', { ...draft, audience: 'public' });
+  const privatePost = await app.mutate('alice', 'publish', { ...draft, audience: 'only-me', createRequestId: 'only_mine' });
+  const before = await app.snapshot('bob', 'read');
+  const [{ authorRef, postId }] = before.posts;
+  const input = { action: 'save', authorRef, postId, requestId: 'save_public' };
+  assert.equal((await off.request('bob', social + 'save', input)).status, 404);
+  for (const change of [{ authorRef: post.authorRef }, { postId: privatePost.post.postId }]) {
+    assert.equal((await app.request('bob', social + 'save', { ...input, ...change })).status, 409);
+  }
+  assert.equal((await app.request('bob', social + 'save', { ...input, text: 'injected' })).status, 400);
+  const author = await app.snapshot('alice', 'read');
+  assert.deepEqual(await app.mutate('bob', 'save', input), { saved: true });
+  await before.retired();
+  const after = await app.snapshot('bob', 'read');
+  assert.deepEqual(after.posts, [{ ...before.posts[0], saved: true }]);
+  assert.deepEqual(await own('bob'), [{ authorRef, postId }]);
+  assert.equal(await own('alice'), undefined);
+  const result = await off.request('alice', '/api/account', {
+    targetAccountId: f.ids.alice, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  await Promise.all([after.retired(), author.retired()]);
+  assert.equal(await own('bob'), undefined);
+  const stored = JSON.stringify([...f.store.values].filter(([path]) => path.includes('personal-saves')));
+  assert.ok(!stored.includes(postId) && !stored.includes(f.ids.alice));
+});
+
+test('renewed friendship never restores a private save from an earlier friendship', async t => {
+  const f = await fixture(t), app = await f.open();
+  const { post: { postId } } = await app.mutate('alice', 'publish', draft);
+  const friendId = await app.connect();
+  const save = { action: 'save', authorRef: friendId, postId, requestId: 'save_friends' };
+  await app.mutate('bob', 'save', save);
+  const feed = await app.snapshot('bob', 'read');
+  assert.equal(feed.posts[0].saved, true);
+  const list = await app.snapshot('bob', 'list');
+  const [{ revision }] = list.friendships;
+  await app.mutate('bob', 'change', { action: 'unfriend', friendId, revision, requestId: 'unfriend_request' });
+  await Promise.all([list.retired(), feed.retired()]);
+  assert.equal((await app.request('bob', social + 'save', save)).status, 409);
+  const { data: { players: [{ listingId, publicationRevision, choice }] } } = await app.json('alice', nearby + 'browse',
+    { areaId, preferences }, 'POST', { 'x-nearby-matching': '1' });
+  const target = { kind: 'player', areaId, listingId, publicationRevision };
+  await app.mutate('alice', 'change', { action: 'offer', target, choiceToken: choice.choiceVersion, requestId: 'offer_again' });
+  const pending = await app.snapshot('bob', 'list');
+  await app.mutate('bob', 'change', { action: 'accept', friendId, revision: pending.friendships[0].revision, requestId: 'accept_again' });
+  await pending.retired();
+  const reopened = await app.snapshot('bob', 'read');
+  assert.equal(reopened.posts[0].postId, postId);
+  assert.equal(reopened.posts[0].saved, undefined);
+  assert.equal((await app.request('bob', social + 'save', save)).status, 409);
+  await reopened.cancel();
+});

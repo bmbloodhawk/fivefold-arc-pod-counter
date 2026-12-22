@@ -122,3 +122,41 @@ test('following snapshots and changes use opaque public references only', async 
     await assert.rejects(handle.read(watch));
   }
 });
+
+test('private saves accept visible rows of any audience and retry only the exact post reference', async t => {
+  const { handle, replies, calls, watch } = fixture(t);
+  for (const patch of [{ audience: 'only-me' }, { mine: false, friend: true }, { mine: false, audience: 'public', following: true }]) {
+    replies.read = { posts: [{ ...row, ...patch, saved: true }] };
+    assert.deepEqual(await handle.read(watch), replies.read);
+  }
+  for (const saved of [false, null, 'yes', ['account']]) {
+    replies.read = { posts: [{ ...row, saved }] };
+    await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  const input = { action: 'save', authorRef: ref, postId, requestId: 'save_request' };
+  for (const patch of [{ action: 'follow' }, { authorRef: 'acct_id' }, { postId: 'bad' }, { requestId: 'short' }, { text: 'copy' }]) {
+    assert.throws(() => handle.save({ ...input, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  replies.save = { saved: false };
+  await assert.rejects(handle.save(input), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  const start = calls.at(-1);
+  assert.equal(start.url, '/api/community/social/save');
+  assert.deepEqual(JSON.parse(start.options.body), input);
+  input.action = 'unsave';
+  await assert.rejects(handle.save(input), { code: 'COMMUNITY_SOCIAL_BUSY' });
+  replies.save = { saved: true };
+  await handle.retry();
+  assert.equal(calls.at(-1).options.body, start.options.body);
+  await handle.save({ ...input, requestId: 'unsave_request' });
+  assert.equal(JSON.parse(calls.at(-1).options.body).action, 'unsave');
+});
+
+test('the feed permits only saved posts beyond its latest 32 items', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const posts = Array.from({ length: 64 }, (_, i) => ({ ...row,
+    postId: 'personal_post_' + i.toString(16).padStart(64, '0'), ...(i >= 32 ? { saved: true } : {}) }));
+  replies.read = { posts };
+  assert.equal((await handle.read(watch)).posts.length, 64);
+  delete posts[32].saved;
+  await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});

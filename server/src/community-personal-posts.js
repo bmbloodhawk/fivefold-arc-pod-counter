@@ -18,6 +18,7 @@ const validText = text => typeof text === 'string' && text.length > 0 && text.le
   && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
 const order = (a, b) => b.createdAt - a.createdAt || (a.postId < b.postId ? -1 : a.postId > b.postId ? 1 : 0);
 const binding = account => digest(['personal-post-author-v1', account]);
+export const personalPostAuthor = binding;
 function path(account) {
   if (!nearbyAccountId(account)) throw failure();
   return 'account-history/personal-posts-v1/' + binding(account) + '.json';
@@ -86,16 +87,24 @@ export async function erasePersonalPosts(store, account) {
   return { erased: true };
 }
 
+export async function personalPostAudience(store, owner, postId, cache) {
+  if (!validId(postId)) return undefined;
+  const location = path(owner);
+  const row = cache?.get(location) ?? await load(store, owner);
+  cache?.set(location, row);
+  return row.posts?.[postId]?.audience;
+}
 export async function isPublicPersonalPost(store, owner, postId) {
-  return validId(postId) && (await load(store, owner)).posts?.[postId]?.audience === 'public';
+  return await personalPostAudience(store, owner, postId) === 'public';
 }
 
 export class CommunityPersonalPosts {
-  constructor({ discovery, friends, follows, now = Date.now }) {
+  constructor({ discovery, friends, follows, saves, now = Date.now }) {
     this.discovery = discovery;
     this.store = discovery.history.store;
     this.friends = friends;
     this.follows = follows;
+    this.saves = saves;
     this.now = now;
   }
 
@@ -153,12 +162,19 @@ export class CommunityPersonalPosts {
     });
   }
 
-  async read(subject, target, input, watchAccess) {
-    if (!exact(input, [])) throw invalid();
-    return this.#run(subject, target, async (viewer, track) => ({ posts: await this.feed(viewer, track, watchAccess) }));
+  async save(subject, target, input) {
+    if (!this.saves) throw conflict();
+    const fixed = this.saves.capture(input);
+    return this.#run(subject, target, (viewer, track) =>
+      this.saves.save(viewer, fixed, this.discovery, () => this.discovery.authority.confirm(subject, viewer), track));
   }
 
-  async feed(viewer, track, watchAccess) {
+  async read(subject, target, input, watchAccess) {
+    if (!exact(input, [])) throw invalid();
+    return this.#run(subject, target, async (viewer, track) => ({ posts: await this.feed(viewer, track, watchAccess, true) }));
+  }
+
+  async feed(viewer, track, watchAccess, includeSaved = false) {
     const { manifest, blocks, history } = this.discovery;
     if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
     const peers = [...manifest.accounts].filter(owner => owner !== viewer);
@@ -186,7 +202,8 @@ export class CommunityPersonalPosts {
           ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...post });
       }
     }
-    const posts = rows.sort(order).slice(0, maxLive);
+    if (includeSaved) await this.saves?.decorate(viewer, rows, track, watchAccess);
+    const posts = rows.sort(order).filter((post, index) => index < maxLive || post.saved);
     if (posts.length) watchAccess?.(this.store, posts.map(post => post.postId));
     return posts;
   }

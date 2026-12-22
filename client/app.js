@@ -1,3 +1,4 @@
+import { clearDeckSelection } from './deck-selection.mjs?v=1';
 import { mountDeckTable } from './deck-table-view.mjs?v=1';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
@@ -15,15 +16,15 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=62';
+import { createCompetitionHub } from './competition-ui.js?v=63';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=18';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=2';
-import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=2';
-import { mountNearbyView } from './nearby-view.mjs?v=32';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=3';
+import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=3';
+import { mountNearbyView } from './nearby-view.mjs?v=33';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -170,6 +171,7 @@ const competitionHub = createCompetitionHub({
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open({ visit: true }),
+    loadMatchingDecks: options.openSocial ? matchingDeckReader(currentPersonalAccess()) : undefined,
     mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
     mountPlayerReport: mountNearbyPlayerReport, probePlayerReport: () => createNearbyPlayerReportRequest(privateChallengeOptions).open(),
     mountPodReport: mountNearbyPodReport, probePodReport: () => createNearbyPodReportRequest(privateChallengeOptions).open(),
@@ -1538,6 +1540,20 @@ let deckEditorOpen = false;
 let libraryCheck;
 let decksDialogOpening = 0;
 let deckLibraryRequest = 0;
+function matchingDeckReader(lease) {
+  return async () => {
+    const token = await personalAccountToken(lease);
+    requirePersonalLease(lease);
+    const response = await personalFetch(lease, '/api/account/decks', {
+      headers: { authorization: 'Bearer ' + token, 'x-account-target': lease.targetAccountId },
+    });
+    if (!response.ok) throw new Error('Could not load My Decks.');
+    const { decks } = await response.json();
+    requirePersonalLease(lease);
+    return { accountId: lease.targetAccountId, isCurrent: () => isPersonalLeaseCurrent(lease),
+      decks: decks.map(({ deckId, name, commanderName, archived, updatedAt }) => ({ deckId, name, commanderName, archived, updatedAt })) };
+  };
+}
 function renderDeckLibrary() {
   renderSavedDeckLibrary({ content: myDecksContent, status: myDecksStatus }, {
     decks: savedDecks, query: deckSearch.value, editorOpen: deckEditorOpen, escapeHtml,
@@ -2032,7 +2048,10 @@ function applyAccountDeletionResult(view, result) {
   }
   if ((view.deletionId && result.intent?.deletionId !== view.deletionId)
     || result.intent?.targetAccountId !== view.targetAccountId) return;
-  if (result.status === 'complete') competitionHub.clearFeedPreferences?.(view.targetAccountId);
+  if (result.status === 'complete') {
+    competitionHub.clearFeedPreferences?.(view.targetAccountId);
+    clearDeckSelection(view.targetAccountId);
+  }
   if (!result.appliesToView) {
     if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {
       retireAccountView(view, { keepProfile: true }); renderAccountRecovery();

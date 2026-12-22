@@ -915,3 +915,18 @@ test('private deck preferences hide known conflicts without losing matches or di
   assert.equal(reads, 1);
   view.close();
 });
+
+test('a failed My Decks check cannot widen the search or remove a current match', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = ['available', 'matched'].map((state, i) => ({ matching, reasons: [], introduction: '',
+    displayName: 'Player ' + i, listingId: 'nl_' + i, choice: { state } }));
+  const view = mountNearbyView({ root, async loadMatchingDecks() { throw new Error('offline'); }, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players }; }
+  } });
+  await view.ready;
+  assert.deepEqual(root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId), ['nl_1']);
+  assert.ok(root.querySelectorAll('button').some(button => button.textContent === 'Retry My Decks'));
+  view.close();
+});

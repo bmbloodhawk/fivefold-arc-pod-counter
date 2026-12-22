@@ -237,3 +237,69 @@ test('only the card with a lost follow acknowledgement can retry the original ac
   assert.equal(state.writes.length, 1);
   assert.equal(state.changes, 1);
 });
+
+test('Save and Unsave send only references on every personal card, including private posts by the owner', async () => {
+  for (const patch of [{ mine: true, audience: 'only-me' }, { friend: true, audience: 'friends' }, { following: true, saved: true }]) {
+    const { options, state, handle, root } = fixture();
+    const events = [];
+    handle.save = async input => { events.push('request'); state.writes.push(input); };
+    const card = renderPersonalPost({ ...options, entry: { ...publicPost, ...patch },
+      onBeforeRemove: () => { events.push('start'); return () => events.push('settled'); },
+      onChange: () => events.push('refresh') });
+    const toggle = card.button(patch.saved ? 'Unsave' : 'Save');
+    toggle.fire(); toggle.fire();
+    await settle();
+    assert.deepEqual(state.writes, [{ action: patch.saved ? 'unsave' : 'save', authorRef: publicPost.authorRef,
+      postId: publicPost.postId, requestId: 'request_1' }]);
+    assert.deepEqual(events, ['start', 'request', 'settled', 'refresh']);
+    assert.equal(root.contains(card), true);
+    assert.match(card.text(), patch.saved ? /Removed from Saved/ : /Saved privately/);
+  }
+});
+
+test('a pending save and an uncertain save cannot be stolen by another card or refresh too soon', async () => {
+  const { options, state, handle } = fixture();
+  const gate = Promise.withResolvers(), events = [];
+  handle.save = async input => {
+    state.writes.push(input);
+    await gate.promise;
+    state.unknown = true;
+    throw Object.assign(new Error('Check again'), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  };
+  options.onBeforeRemove = () => { events.push('start'); return () => events.push('settled'); };
+  const first = renderPersonalPost({ ...options, entry: { ...publicPost, mine: true } });
+  const second = renderPersonalPost({ ...options, entry: { ...publicPost, postId: 'second' } });
+  first.button('Save').fire();
+  second.button('Save').fire();
+  assert.deepEqual(events, ['start']);
+  gate.resolve();
+  await settle();
+  second.button('Save').fire();
+  await settle();
+  assert.deepEqual(events, ['start', 'settled']);
+  assert.equal(second.button('Retry same action'), undefined);
+  assert.equal(first.button('Retry delete'), undefined);
+  assert.equal(state.changes, 0);
+  first.button('Retry same action').fire();
+  await settle();
+  assert.equal(state.retried, true);
+  assert.equal(state.writes.length, 1);
+  assert.deepEqual(events, ['start', 'settled', 'start', 'settled']);
+  assert.equal(state.changes, 1);
+  assert.equal(options.root.contains(first), true);
+});
+
+test('a retiring save releases the refresh guard without writing to detached cards', async () => {
+  const { options, handle, state, root } = fixture();
+  let finished = 0;
+  const gate = Promise.withResolvers();
+  handle.save = () => gate.promise;
+  const first = renderPersonalPost({ ...options, entry: publicPost, onBeforeRemove: () => () => { finished++; } });
+  first.button('Save').fire();
+  root.replaceChildren();
+  gate.resolve();
+  await settle();
+  assert.equal(finished, 1);
+  assert.equal(state.changes, 0);
+  assert.equal(root.text(), '');
+});

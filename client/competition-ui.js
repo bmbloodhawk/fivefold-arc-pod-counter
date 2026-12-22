@@ -361,7 +361,7 @@ export function createCompetitionHub(adapter) {
     }
     const rows = result.data.entries.filter(({ entry }) => !entry.removed);
     if (withSocial) {
-      for (const personal of result.personal) rows.push({ personal });
+      result.personal.forEach((personal, index) => rows.push({ personal, savedOnly: index >= 32 }));
       const time = row => (row.personal ?? row.entry).createdAt;
       rows.sort((a, b) => time(b) - time(a));
     }
@@ -374,8 +374,10 @@ export function createCompetitionHub(adapter) {
     function render(filter, focus) {
       checkAccountAccess(lease);
       if (navigation !== navigationEpoch || document.hidden || !dialog.open) return;
-      const filters = withSocial ? ['All', 'Friends', 'Following', 'Mine', 'Pods', 'Discussions', 'Meetups'] : ['All', 'Discussions', 'Meetups'];
-      const visible = rows.filter(({entry, personal}) => {
+      const filters = withSocial ? ['All', 'Friends', 'Following', 'Saved', 'Mine', 'Pods', 'Discussions', 'Meetups'] : ['All', 'Discussions', 'Meetups'];
+      const visible = rows.filter(({entry, personal, savedOnly}) => {
+        if (filter === 'Saved') return personal?.saved;
+        if (savedOnly) return false;
         if (filter === 'All') return true;
         if (personal) return filter === 'Mine' ? personal.mine : filter === 'Following' ? personal.following : filter === 'Friends' && personal.friend;
         return filter === 'Pods' || (filter === 'Discussions' || filter === 'Meetups') && (entry.kind === 'meetup') === (filter === 'Meetups');

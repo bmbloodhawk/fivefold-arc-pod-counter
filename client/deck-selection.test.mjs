@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { clearDeckSelection, mountDeckSelection } from './deck-selection.mjs';
+
+const decks = [
+  { deckId: 'deck_a', updatedAt: 100, name: 'Private One', commanderName: 'Blue', notes: 'Secret' },
+  { deckId: 'deck_b', updatedAt: 110, name: 'Private Two', commanderName: 'Green', list: 'Commander list' },
+  { deckId: 'deck_c', updatedAt: 100, archived: true, commanderName: 'Archived' },
+];
+function storage() {
+  const data = new Map();
+  return { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
+}
+const stores = () => ({ localStorage: storage(), sessionStorage: storage() });
+function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks) {
+  let current = true, changes = 0;
+  const listeners = {};
+  const doc = {
+    defaultView: win,
+    addEventListener(event, fn) { listeners[event] = fn; },
+    removeEventListener(event) { delete listeners[event]; },
+    createTextNode(text) { return this.createElement('text', text); },
+    createElement(tag, textContent = '') {
+      return { tag, textContent, children: [], ownerDocument: doc,
+        append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } },
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+        remove() { this.parent.children = this.parent.children.filter(row => row !== this); },
+        setAttribute() {}, addEventListener(event, fn) { this[event] = fn; },
+        tree() { return [this, ...this.children.flatMap(el => el.tree())]; },
+        contains(node) { return this.tree().includes(node); },
+      };
+    },
+  };
+  const root = doc.createElement('main');
+  const tool = mountDeckSelection({ root, accountId, decks: snapshot, isCurrent: () => current, onChange: () => changes++ });
+  t.after(tool.close);
+  const get = text => root.tree().find(el => el.textContent === text);
+  function check(name, checked) { const input = get(name).parent.children[0]; input.checked = checked; input.change(); }
+  function select(name, value) { const field = get(name).children[0]; field.value = String(value); field.change(); return field; }
+  return { ...tool, check, select, get, click: name => get(name).click(), retire() { current = false; },
+    text: () => root.tree().map(el => el.textContent).join(' '), changes: () => changes, listeners };
+}
+
+const first = 'Private One / Blue', second = 'Private Two / Green';
+test('matching uses only opted-in active decks, keeps unknown estimates and never stores labels, notes or lists', t => {
+  const win = stores(), view = mount(t, win);
+  assert.equal(view.selected(), null);
+  assert.doesNotMatch(view.text(), /Archived|Secret|Commander list/);
+  view.check(first, true);
+  assert.deepEqual(view.selected(), [{ label: first, matching: { bracket: 0, pace: 0, consistency: 'unknown',
+    earliest: 0, combo: 'unknown', disruption: [] } }]);
+  view.select('Commander bracket', 3);
+  view.select('Usual win threat (turn)', 8);
+  assert.equal(view.select('Earliest win threat (turn)', 9).value, '0');
+  assert.match(view.text(), /cannot be later/);
+  view.select('Earliest win threat (turn)', 3);
+  view.select('Consistency', 'medium');
+  view.select('Infinite combo plan', 'incidental');
+  view.check('Chaos', true);
+  const expected = { bracket: 3, pace: 8, earliest: 3, consistency: 'medium', combo: 'incidental', disruption: ['chaos'] };
+  assert.deepEqual(view.selected()[0].matching, expected);
+  view.selected()[0].matching.disruption.push('control');
+  assert.deepEqual(view.selected()[0].matching, expected);
+  assert.doesNotMatch(win.localStorage.dump(), /Private|Blue|Green|Secret|Commander list/);
+  view.close();
+  assert.equal(mount(t, win, 'acct_2').selected(), null);
+  const restored = mount(t, win);
+  assert.deepEqual(restored.selected()[0].matching, expected);
+  restored.check(first, false);
+  assert.deepEqual(restored.selected(), []);
+  restored.click('Clear deck choices');
+  assert.equal(restored.selected(), null);
+  assert.equal(win.localStorage.dump(), '[]');
+});
+
+test('Tonight narrows the eligible pool in this tab and expires while mounted', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  const win = stores(), view = mount(t, win);
+  view.check(first, true); view.check(second, true);
+  const previous = win.localStorage.dump();
+  view.click('Choose for tonight');
+  view.check(first, false);
+  assert.deepEqual(view.selected().map(el => el.label), [second]);
+  assert.equal(win.localStorage.dump(), previous);
+  assert.doesNotMatch(win.sessionStorage.dump(), /Private|Blue|Green|Secret|Commander list/);
+  view.close();
+  assert.equal(mount(t, { ...win, sessionStorage: storage() }).selected().length, 2);
+  const restored = mount(t, win);
+  assert.equal(restored.selected().length, 1);
+  t.mock.timers.tick(8 * 60 * 60 * 1000);
+  assert.equal(restored.changes(), 1);
+  assert.equal(restored.selected().length, 2);
+  assert.equal(win.sessionStorage.dump(), '[]');
+  restored.click('Choose for tonight');
+  restored.check(second, false);
+  restored.click('End tonight');
+  assert.equal(restored.selected().length, 2);
+});
+
+test('deck updates reset estimates, withdrawn decks drop out, and stale controls cannot change storage', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.select('Commander bracket', 5);
+  view.check(second, true);
+  const stale = view.get('Choose for tonight');
+  view.retire();
+  const before = win.localStorage.dump();
+  stale.click(); view.check(first, false);
+  assert.equal(win.localStorage.dump(), before);
+  assert.equal(win.sessionStorage.dump(), '[]');
+  assert.deepEqual(view.selected(), []);
+  view.close();
+  assert.equal(view.text(), '');
+  assert.equal(view.listeners.visibilitychange, undefined);
+  const changed = mount(t, win, 'acct_1', [{ ...decks[0], updatedAt: 120 }]);
+  assert.equal(changed.selected().length, 1);
+  assert.equal(changed.selected()[0].matching.bracket, 0);
+  assert.match(changed.text(), /cleared older estimates/);
+  assert.doesNotMatch(win.localStorage.dump(), /deck_b|"bracket":5/);
+  changed.close();
+  const reopened = mount(t, win);
+  assert.equal(reopened.selected()[0].matching.bracket, 0);
+});
+
+test('unavailable device storage keeps explicit choices local to this screen', t => {
+  const view = mount(t, {});
+  view.check(first, true);
+  assert.match(view.text(), /Storage unavailable/);
+  assert.equal(view.selected().length, 1);
+  view.click('Choose for tonight');
+  view.check(first, false);
+  assert.deepEqual(view.selected(), []);
+  view.click('Clear deck choices');
+  assert.equal(view.selected(), null);
+});
+
+test('malformed saved estimates and an invalid tonight expiration cannot inject extra fields or scores', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.select('Commander bracket', 4);
+  view.close();
+  const [key] = JSON.parse(win.localStorage.dump())[0];
+  const saved = JSON.parse(win.localStorage.getItem(key));
+  saved[0].matching.power = 99;
+  saved[0].matching.skill = 5;
+  saved[0].matching.deckName = 'Untrusted label';
+  win.localStorage.setItem(key, JSON.stringify(saved));
+  win.sessionStorage.setItem(key, JSON.stringify({ ids: [], until: Date.now() + 24 * 60 * 60 * 1000 }));
+  const restored = mount(t, win);
+  assert.deepEqual(restored.selected(), [{ label: first, matching: { bracket: 0, pace: 0, consistency: 'unknown',
+    earliest: 0, combo: 'unknown', disruption: [] } }]);
+  assert.equal(win.sessionStorage.dump(), '[]');
+  assert.doesNotMatch(win.localStorage.dump() + restored.text(), /Untrusted|power|skill/);
+});
+
+test('confirmed account removal clears only this account’s matching choices and tonight override', () => {
+  const win = stores();
+  for (const storage of Object.values(win)) {
+    for (const id of ['acct_1', 'acct_2']) storage.setItem('fivefold-arc:deck-selection:v1:' + id, '[]');
+  }
+  clearDeckSelection('acct_1', win);
+  for (const storage of Object.values(win)) {
+    assert.doesNotMatch(storage.dump(), /acct_1/);
+    assert.match(storage.dump(), /acct_2/);
+  }
+});

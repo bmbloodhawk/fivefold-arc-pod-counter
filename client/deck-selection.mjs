@@ -1,0 +1,219 @@
+import { validMatching } from './nearby-matching.mjs?v=2';
+
+const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
+export function clearDeckSelection(accountId, win = window) {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    try { win[storage].removeItem(selectionKey(accountId)); } catch { /* Storage unavailable. */ }
+  }
+}
+
+const duration = 8 * 60 * 60 * 1000;
+const unknown = () => ({ bracket: 0, pace: 0, consistency: 'unknown', earliest: 0, combo: 'unknown', disruption: [] });
+const turns = Array.from({ length: 21 }, (_, i) => i);
+const categories = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-denial': 'Resource denial' };
+const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.test(value);
+
+// The caller supplies a current My Decks snapshot. Never persist or return
+// the original records, private notes or lists. Labels are for local display.
+export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange = () => {} }) {
+  if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)
+    || !Array.isArray(decks) || !isCurrent()) throw new TypeError('Open My Decks with the current account.');
+  const doc = root.ownerDocument, win = doc.defaultView;
+  const key = selectionKey(accountId);
+  const pool = new Map();
+  for (const { deckId, archived, name, commanderName, updatedAt } of decks) {
+    if (archived || !id(deckId) || !Number.isSafeInteger(updatedAt) || updatedAt < 0) continue;
+    const label = [name, commanderName].filter(value => typeof value === 'string' && value.trim()).join(' / ');
+    if (label) pool.set(deckId, { label, updatedAt });
+  }
+  let closed = false, temporary = false, timer, tonight, enabled = false, revised = false;
+  const choices = new Map();
+  const current = () => !closed && isCurrent();
+  function read(storage) {
+    try { return JSON.parse(win[storage].getItem(key) || 'null'); }
+    catch { temporary = true; return null; }
+  }
+  function write(storage, value) {
+    try {
+      if (value === null) win[storage].removeItem(key);
+      else win[storage].setItem(key, JSON.stringify(value));
+    } catch { temporary = true; }
+  }
+  function persist() {
+    write('localStorage', enabled ? Array.from(choices, ([deckId, matching]) =>
+      ({ deckId, updatedAt: pool.get(deckId).updatedAt, matching })) : null);
+  }
+  function persistTonight() {
+    write('sessionStorage', tonight ? { until: tonight.until, ids: [...tonight.ids] } : null);
+  }
+  const saved = read('localStorage');
+  if (Array.isArray(saved)) {
+    enabled = true;
+    for (const item of saved) {
+      const deck = pool.get(item?.deckId);
+      if (!deck) continue;
+      const valid = deck.updatedAt === item.updatedAt && validMatching(item.matching, true)
+        && Object.hasOwn(item.matching, 'disruption');
+      if (!valid) revised = true;
+      choices.set(item.deckId, valid ? item.matching : unknown());
+    }
+    if (revised || choices.size !== saved.length) persist();
+  }
+  const override = read('sessionStorage');
+  if (enabled && Number.isSafeInteger(override?.until) && override.until > Date.now()
+    && override.until <= Date.now() + duration && Array.isArray(override.ids)) {
+    tonight = { until: override.until, ids: new Set(override.ids.filter(value => choices.has(value))) };
+    if (tonight.ids.size !== override.ids.length) persistTonight();
+  } else if (override !== null) write('sessionStorage', null);
+
+  function node(tag, text, style) {
+    const el = doc.createElement(tag);
+    if (text) el.textContent = text;
+    if (style) el.className = style;
+    return el;
+  }
+  const panel = node('details', '', 'deck-selection'), summary = node('summary');
+  const status = node('p', '', 'nearby-help'), controls = node('div'), rows = node('div');
+  status.setAttribute('role', 'status');
+  panel.append(summary, node('p', 'Private on this device. Choose decks for your own suggestions. This does not change your public listing.', 'nearby-help'),
+    status, controls, rows);
+  root.append(panel);
+  function selected() {
+    if (!current()) return [];
+    if (!enabled) return null;
+    const filter = tonight?.until > Date.now() ? tonight.ids : null;
+    return Array.from(choices).filter(([deckId]) => !filter || filter.has(deckId))
+      .map(([deckId, matching]) => ({ label: pool.get(deckId).label, matching: structuredClone(matching) }));
+  }
+  function describe(message = '') {
+    const selection = selected();
+    summary.textContent = 'My decks for matching' + (selection ? ' (' + selection.length + ')' : '');
+    status.textContent = [message, temporary && 'Storage unavailable. Changes may only last on this screen.',
+      revised && 'Deck changes cleared older estimates.',
+      !tonight && choices.size > 0 && 'Unchecking a deck clears its estimates. Choose for tonight to narrow the list temporarily.',
+      !pool.size ? 'Add a deck in My Decks to choose it here.'
+        : !enabled ? 'Using your listing estimates until you choose decks.'
+        : !selection.length ? 'No decks selected for matching.'
+        : 'Use your own estimates. Leave anything uncertain as Unknown.',
+      tonight && 'Tonight only in this tab until ' + new Date(tonight.until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) + '.']
+      .filter(Boolean).join(' ');
+  }
+  function schedule() {
+    clearTimeout(timer);
+    if (tonight) timer = setTimeout(expire, Math.max(0, tonight.until - Date.now()));
+  }
+  function expire() {
+    if (!current()) return close();
+    if (!tonight) return;
+    if (tonight.until > Date.now()) return schedule();
+    tonight = undefined;
+    persistTonight();
+    render();
+    onChange();
+  }
+  function listen(el, event, action) {
+    el.addEventListener(event, () => {
+      if (!current() || !panel.contains(el)) return;
+      if (tonight && tonight.until <= Date.now()) return expire();
+      action();
+    });
+  }
+  function button(label, action) {
+    const el = node('button', label, 'text-action');
+    el.type = 'button';
+    listen(el, 'click', () => { action(); render(); onChange(); });
+    return el;
+  }
+  function checkbox(label, checked, action) {
+    const holder = node('label', '', 'nearby-check'), input = node('input');
+    input.type = 'checkbox'; input.checked = checked; input.autocomplete = 'off';
+    listen(input, 'change', () => action(input.checked));
+    holder.append(input, doc.createTextNode(label));
+    return holder;
+  }
+  function estimates(matching) {
+    const details = node('details');
+    details.append(node('summary', 'Deck estimates'));
+    function select(key, title, options, labels = {}) {
+      const field = node('select'), label = node('label', title, 'select-field');
+      field.autocomplete = 'off';
+      for (const option of options) {
+        const el = node('option', labels[option] ?? String(option || 'Unknown'));
+        el.value = String(option); field.append(el);
+      }
+      field.value = String(matching[key]);
+      listen(field, 'change', () => {
+        const value = options.find(option => String(option) === field.value);
+        if (!validMatching({ ...matching, [key]: value }, true)) {
+          field.value = String(matching[key]);
+          describe('The earliest win threat cannot be later than the usual turn. Choose Unknown to reset one.');
+          return;
+        }
+        matching[key] = value;
+        persist(); describe(); onChange();
+      });
+      label.append(field); details.append(label);
+    }
+    select('bracket', 'Commander bracket', [0, 1, 2, 3, 4, 5]);
+    select('pace', 'Usual win threat (turn)', turns);
+    select('consistency', 'Consistency', ['unknown', 'low', 'medium', 'high']);
+    select('earliest', 'Earliest win threat (turn)', turns);
+    select('combo', 'Infinite combo plan', ['unknown', 'none', 'incidental', 'supported'], { supported: 'Built to find it' });
+    details.append(node('p', 'Disruption this deck uses'));
+    for (const [key, title] of Object.entries(categories)) {
+      details.append(checkbox(title, matching.disruption.includes(key), checked => {
+        matching.disruption = Object.keys(categories).filter(tag => tag === key ? checked : matching.disruption.includes(tag));
+        persist(); describe(); onChange();
+      }));
+    }
+    return details;
+  }
+  function renderControls() {
+    controls.replaceChildren();
+    if (tonight) controls.append(button('End tonight', () => { tonight = undefined; persistTonight(); }));
+    else if (choices.size) controls.append(button('Choose for tonight', () => {
+      tonight = { until: Date.now() + duration, ids: new Set(choices.keys()) };
+      persistTonight();
+    }));
+    if (enabled) controls.append(button('Clear deck choices', () => {
+      choices.clear(); enabled = revised = false; tonight = undefined;
+      persist(); persistTonight();
+    }));
+  }
+  function render() {
+    schedule(); describe(); renderControls();
+    rows.replaceChildren();
+    for (const [deckId, deck] of pool) {
+      if (tonight && !choices.has(deckId)) continue;
+      const row = node('div'), editor = node('div');
+      const checkedNow = tonight ? tonight.ids.has(deckId) : choices.has(deckId);
+      row.append(checkbox(deck.label, checkedNow, checked => {
+        if (tonight) {
+          if (checked) tonight.ids.add(deckId);
+          else tonight.ids.delete(deckId);
+          persistTonight();
+        } else {
+          enabled = true;
+          if (checked) choices.set(deckId, unknown());
+          else choices.delete(deckId);
+          editor.replaceChildren();
+          if (checked) editor.append(estimates(choices.get(deckId)));
+          persist(); renderControls();
+        }
+        describe(); onChange();
+      }), editor);
+      if (checkedNow && !tonight) editor.append(estimates(choices.get(deckId)));
+      rows.append(row);
+    }
+  }
+  function close() {
+    if (closed) return;
+    closed = true; clearTimeout(timer);
+    doc.removeEventListener('visibilitychange', expire);
+    panel.remove(); panel.replaceChildren();
+    choices.clear(); pool.clear(); tonight = undefined;
+  }
+  doc.addEventListener('visibilitychange', expire);
+  render();
+  return { selected, close };
+}

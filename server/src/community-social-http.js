@@ -1,3 +1,4 @@
+import { CommunityPersonalSaves } from './community-personal-saves.js';
 import { CommunityPersonalFollows, CommunityPersonalFollowStore } from './community-personal-follows.js';
 import { createCommunityFriendships, CommunityFriendshipStore } from './community-friendships.js';
 import { CommunityPersonalPosts, exportPersonalPosts, hasPersonalPosts, erasePersonalPosts } from './community-personal-posts.js';
@@ -9,14 +10,18 @@ const failure = (status, suffix) => reply(status, { error: { code: 'COMMUNITY_SO
 export function socialAccountData(store) {
   const friends = new CommunityFriendshipStore(store);
   const follows = new CommunityPersonalFollowStore(store);
+  const saves = new CommunityPersonalSaves(store);
   return {
-    cleanup: [friends, follows, {
+    cleanup: [friends, follows, saves, {
       pending: account => hasPersonalPosts(store, account),
       erase: account => erasePersonalPosts(store, account),
     }],
     async export(account) {
-      const [friendships, personalFollows, { posts }] = await Promise.all([friends.export(account), follows.export(account), exportPersonalPosts(store, account)]);
-      return { ...(friendships.length ? { friendships } : {}), ...(personalFollows.length ? { personalFollows } : {}), ...(posts.length ? { personalPosts: posts } : {}) };
+      const [friendships, personalFollows, personalSaves, { posts }] = await Promise.all([
+        friends.export(account), follows.export(account), saves.export(account), exportPersonalPosts(store, account),
+      ]);
+      return { ...(friendships.length ? { friendships } : {}), ...(personalFollows.length ? { personalFollows } : {}),
+        ...(personalSaves.length ? { personalSaves } : {}), ...(posts.length ? { personalPosts: posts } : {}) };
     },
   };
 }
@@ -24,8 +29,9 @@ export function socialAccountData(store) {
 export function createCommunitySocial(discovery, now) {
   const friends = createCommunityFriendships(discovery);
   const follows = new CommunityPersonalFollows({ discovery, friends });
-  const posts = new CommunityPersonalPosts({ discovery, friends, follows, now });
-  return { discovery, friends, follows, posts };
+  const saves = new CommunityPersonalSaves(discovery.history.store, discovery.history);
+  const posts = new CommunityPersonalPosts({ discovery, friends, follows, saves, now });
+  return { discovery, friends, follows, saves, posts };
 }
 
 export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess }) {
@@ -33,7 +39,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const capability = operation === 'capability';
   const stream = operation === 'following' || operation === 'read' || operation === 'list';
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || stream || ['follow', 'change', 'publish', 'remove'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || stream || ['follow', 'change', 'publish', 'remove', 'save'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
