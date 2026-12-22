@@ -1,0 +1,197 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { communitySocialRoute, createCommunitySocial } from '../src/community-social-http.js';
+
+const eligible = { messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
+  'planned-decks': 'plannedDecks', 'deck-list': 'deckLists', 'message-review': 'messageReports',
+  thread: 'discussion', review: 'moderation' };
+function route(operation, body, service, account = 'acct_reader') {
+  const url = new URL('http://local/api/community/social/' + operation);
+  const req = { url: url.pathname, method: 'POST', headers: {
+    'content-type': 'application/json', 'x-account-target': account, accept: 'text/event-stream',
+  } };
+  const state = { subject: 'reader', verified: 0, admitted: 0, bodyReads: 0, checks: [], watches: 0 };
+  const options = { req, url, service,
+    verifySubject: async () => { state.verified++; return state.subject; },
+    admit: () => { state.admitted++; return true; },
+    readBody: async () => { state.bodyReads++; return body; },
+    watchAccess: () => { state.watches++; },
+    onRecheck: callback => state.checks.push(callback),
+  };
+  return { req, state, open: extra => communitySocialRoute({ ...options, ...extra }) };
+}
+
+const cohort = () => ({ allowsSubject: name => name === 'reader',
+  allowsPair: (name, target) => name === 'reader' && target === 'acct_reader' });
+
+test('only selected successful streams register rechecks, preserving lookup and admission without adding subscriptions', async () => {
+  for (const [operation, key] of Object.entries(eligible)) {
+    const lookup = { original: { id: 'first' } };
+    let calls = 0, content = 'private';
+    const handler = { async [operation](subject, target, input, watch) {
+      assert.equal(this, handler);
+      assert.equal(subject, 'reader');
+      assert.equal(target, 'acct_reader');
+      assert.deepEqual(input, { original: { id: 'first' } });
+      watch({}, ['sample']);
+      input.original.id = 'changed';
+      calls++;
+      return { accountId: target, data: { content } };
+    } };
+    const f = route(operation, lookup, { discovery: cohort(), [key]: handler });
+    const result = await f.open();
+    assert.equal(result.status, 200, operation);
+    assert.equal(f.state.checks.length, 1);
+    const [check] = f.state.checks;
+    result.data.data.content = 'modified after dispatch';
+    lookup.original.id = 'another';
+    assert.equal(await check(), true);
+    assert.equal(await check(), true);
+    content = 'replaced';
+    assert.equal(await check(), false);
+    assert.equal(calls, 4);
+    assert.equal(f.state.verified, 4);
+    assert.equal(f.state.admitted, 1);
+    assert.equal(f.state.bodyReads, 1);
+    assert.equal(f.state.watches, 1);
+    assert.equal((await f.open({ admit: () => false })).status, 429);
+    assert.equal(f.state.checks.length, 1);
+    assert.equal(calls, 4);
+  }
+});
+
+test('writes, excluded streams, failed reads and missing watchers cannot install a callback', async () => {
+  for (const [operation, key] of Object.entries({ send: 'messages', receive: 'messages', 'message-reviewed': 'messageReports',
+    'set-deck-list': 'deckLists', 'planned-deck': 'plannedDecks', 'share-deck': 'deckShares', decide: 'moderation',
+    discuss: 'discussion', 'set-mentions': 'discussion', inbox: 'messages', 'deck-versions': 'deckLists',
+    read: 'posts', mentions: 'discussion', list: 'friends', following: 'follows' })) {
+    const f = route(operation, {}, { discovery: cohort(), [key]: {
+      async [operation]() { return { accountId: 'acct_reader', data: {} }; },
+    } });
+    assert.equal((await f.open()).status, 200, operation);
+    assert.equal(f.state.checks.length, 0);
+  }
+  const f = route('messages', {}, { discovery: cohort(), messages: { async messages() { throw new Error(); } } });
+  assert.equal((await f.open()).status, 503);
+  assert.equal((await f.open({ watchAccess: undefined })).status, 400);
+  assert.equal(f.state.checks.length, 0);
+});
+
+test('rechecks fail closed on subject, target, cohort, account receipt or storage changes', async () => {
+  let accountId = 'acct_reader', fail = false, calls = 0;
+  const discovery = cohort();
+  const f = route('messages', {}, { discovery, messages: { async messages() {
+    calls++;
+    if (fail) throw new Error('transient');
+    return { accountId, data: { same: true } };
+  } } });
+  await f.open();
+  const [check] = f.state.checks;
+  f.state.subject = 'other';
+  assert.equal(await check(), false);
+  f.state.subject = 'reader';
+  f.req.headers['x-account-target'] = 'acct_other';
+  assert.equal(await check(), false);
+  f.req.headers['x-account-target'] = 'acct_reader';
+  discovery.allowsPair = () => false;
+  assert.equal(await check(), false);
+  assert.equal(calls, 1);
+  discovery.allowsPair = cohort().allowsPair;
+  accountId = 'acct_other';
+  assert.equal(await check(), false);
+  accountId = 'acct_reader';
+  fail = true;
+  assert.equal(await check(), false);
+});
+
+test('anonymous planned deck comparisons tolerate order changes but preserve duplicate counts', async () => {
+  let others = [{ commander: 'One' }, { commander: 'Two' }, { commander: 'One' }];
+  const f = route('planned-decks', {}, { discovery: cohort(), plannedDecks: {
+    async ['planned-decks']() { return { accountId: 'acct_reader', data: { others, unknown: 1 } }; },
+  } });
+  await f.open();
+  const [check] = f.state.checks;
+  others = [others[0], others[2], others[1]];
+  assert.equal(await check(), true);
+  others = others.slice(1);
+  assert.equal(await check(), false);
+});
+
+test('an actual thread recheck observes an out-of-process withdrawal without storage writes or live watcher growth', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [];
+  for (const providerSubject of ['reader', 'author']) accounts.push({ providerSubject, accountId: await accountHistory.ensureAccount(providerSubject) });
+  const [reader, author] = accounts.map(entry => entry.accountId);
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
+  const service = createCommunitySocial(discovery);
+  const { data: { post } } = await service.posts.publish('author', author, {
+    createRequestId: 'public_item', audience: 'public', text: 'Read once',
+  });
+  const f = route('thread', { postId: post.postId, authorRef: service.friends.friendId(reader, author) }, service, reader);
+  assert.equal((await f.open()).status, 200);
+  const [check] = f.state.checks, count = f.state.watches;
+  const [location, row] = [...store.values].find(([path]) => path.includes('personal-posts-v1'));
+  store.update = store.write = () => assert.fail('A recheck attempted a write');
+  assert.equal(await check(), true);
+  store.values.set(location, { ...row, posts: { [post.postId]: false } });
+  assert.equal(await check(), false);
+  assert.equal(f.state.watches, count);
+});
+
+test('thread rechecks read only original contributors, including parent and reaction authors, and always verify the root', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [], ids = {};
+  const names = ['reader', 'author', 'parent', 'child', 'reactor', 'later', ...Array.from({ length: 44 }, (_, i) => 'other' + i)];
+  for (const providerSubject of names) {
+    const accountId = await accountHistory.ensureAccount(providerSubject);
+    ids[providerSubject] = accountId;
+    accounts.push({ providerSubject, accountId });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
+  const service = createCommunitySocial(discovery);
+  const { data: { post } } = await service.posts.publish('author', ids.author, {
+    createRequestId: 'thread_source', audience: 'public', text: 'Discussion',
+  });
+  const source = name => ({ postId: post.postId, authorRef: service.friends.friendId(ids[name], ids.author) });
+  const act = (name, action, fields) => service.discussion.discuss(name, ids[name],
+    { ...source(name), action, requestId: 'reaction_' + name + '_' + action, ...fields });
+  await act('parent', 'reply', { text: 'Parent' });
+  const [{ replyId: parentId }] = (await service.discussion.thread('reader', ids.reader, source('reader'))).data.replies;
+  await act('child', 'reply', { parentId, text: 'Child' });
+  await act('reactor', 'like');
+  const injected = route('thread', { ...source('reader'), contributors: [] }, service, ids.reader);
+  assert.equal((await injected.open()).status, 400);
+  assert.equal(injected.state.checks.length, 0);
+  const reads = [], read = store.read.bind(store);
+  store.read = key => { reads.push(key); return read(key); };
+  const f = route('thread', source('reader'), service, ids.reader);
+  const first = await f.open();
+  assert.equal(first.status, 200);
+  assert.equal(first.data.data.replies.length, 2);
+  assert.equal(first.data.data.likes, 1);
+  const contributors = () => reads.filter(path => path.includes('/personal-discussion-v1/')).length;
+  assert.equal(contributors(), 50);
+  const [check] = f.state.checks;
+  reads.length = 0;
+  assert.equal(await check(), true);
+  assert.equal(contributors(), 3);
+  assert.equal(reads.filter(path => path.includes('/personal-posts-v1/')).length, 1);
+  // A remote newcomer waits for refresh; local thread notifications still
+  // retire the original subscription through its existing thread guard.
+  await act('later', 'reply', { text: 'New participant' });
+  assert.equal(await check(), true);
+  discovery.manifest.accounts.delete(ids.child);
+  assert.equal(await check(), false);
+  discovery.manifest.accounts.add(ids.child);
+  assert.equal(await check(), true);
+  await act('parent', 'remove', { replyId: parentId });
+  assert.equal(await check(), false);
+  const refreshed = await service.discussion.thread('reader', ids.reader, source('reader'));
+  assert.deepEqual(refreshed.data.replies.map(row => row.text), ['New participant']);
+  const updated = route('thread', source('reader'), service, ids.reader);
+  await updated.open();
+  await act('reactor', 'unlike');
+  assert.equal(await updated.state.checks[0](), false);
+});

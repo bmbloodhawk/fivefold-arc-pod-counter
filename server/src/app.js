@@ -49,6 +49,7 @@ import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { createNearbyPodPosts, resolveNearbyPodPost } from './community-nearby-pod-posts.js';
+import { createSocialRechecks } from './community-social-rechecks.js';
 import { createCommunitySocial, communitySocialRoute, isCommunitySocialStream, socialAccountData } from './community-social-http.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
@@ -2608,6 +2609,7 @@ export function createRealtimeServer(options = {}) {
     readJson, admit: admitPodConversation });
   const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
     ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
+  const recheckSocial = communitySocial && createSocialRechecks({ interval: options.communitySocialRecheckMs });
   if (communitySocial) {
     nearbyDiscovery.availability = communitySocial.availability;
     if (nearbyRequests) nearbyRequests.players.availability = communitySocial.availability;
@@ -2817,11 +2819,14 @@ export function createRealtimeServer(options = {}) {
         if (introduction) return sendPublicResponse(introduction);
       }
       if (url.pathname.startsWith('/api/community/social/') || req.url.startsWith('/api/community/social/')) {
+        let check;
         const handleSocial = watchAccess => communitySocialRoute({ req, url, service: communitySocial, watchAccess,
+          onRecheck: read => { check = read; },
           verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitSocial });
         if (communitySocial && req.method === 'POST' && isCommunitySocialStream(req.url)
           && req.headers.accept === 'text/event-stream') {
-          const result = await podLive.openFeed(req, res, handleSocial);
+          const result = await podLive.openFeed(req, res, handleSocial, retire =>
+            check && recheckSocial(check, retire));
           if (result !== true) sendPublicResponse(result);
           return;
         }

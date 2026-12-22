@@ -324,12 +324,17 @@ export class CommunityPersonalDiscussion {
     });
   }
 
-  async thread(subject, target, body, watchAccess) {
+  // Server-only rechecks can restrict the actor reads to the prior snapshot.
+  // Always reauthorize the post. New contributors in another process become
+  // visible on refresh, never by expanding the current viewer's snapshot.
+  async thread(subject, target, body, watchAccess, { captureContributors, contributors } = {}) {
     const input = capture(body, false);
     return this.#run(subject, target, input, watchAccess, async (scope, source) => {
       const { viewer, owner, postId } = scope;
       scope.watch([threadKey(postId)]);
-      const entries = await this.#entries(scope, source);
+      if (contributors?.some(actor => !this.discovery.manifest.accounts.has(actor))) throw conflict();
+      const entries = await this.#entries(scope, source, contributors);
+      captureContributors?.(entries.map(entry => entry.actor));
       const parents = new Map(), children = [];
       const reactions = { mana: 0, combo: 0, gg: 0 };
       let likes = 0, reaction = null;

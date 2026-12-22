@@ -145,7 +145,7 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
   // A lost grant sends only a generic close, never a new source or role.
   // Register revocation before reading the first private frame. Never trust
   // client-supplied Pod or account IDs to decide which membership to watch.
-  async function openFeed(req, res, read) {
+  async function openFeed(req, res, read, monitor) {
     if (subscribers.size + pending.size >= MAX_CONNECTIONS) return json(res, 503, 'GROUP_HTTP_UNAVAILABLE');
     const subscriber = attach(req, res, { invalidated: new Set() });
     pending.add(subscriber);
@@ -158,6 +158,12 @@ export function createPodGroupLive({ service, verifySubject, readJson, admit, en
       pending.delete(subscriber);
       delete subscriber.invalidated;
       watchFeed(req, res, result.data, subscriber);
+      if (monitor && subscribers.has(subscriber)) {
+        try {
+          const stop = monitor(() => close(subscriber));
+          if (stop) subscriber.guards.push(stop);
+        } catch { close(subscriber); }
+      }
       return true;
     } finally {
       pending.delete(subscriber);

@@ -1,3 +1,4 @@
+import { digest } from './competition-values.js';
 import { PersonalMentionStore } from './community-personal-mentions.js';
 import { MessagePermissionStore } from './community-message-permissions.js';
 import { CommunityPlannedDecks, PlannedDeckStore } from './community-planned-decks.js';
@@ -17,6 +18,37 @@ import { CommunityPersonalPosts, exportPersonalPosts, hasPersonalPosts, erasePer
 // The live dispatcher and the route must agree on every guarded snapshot.
 const streamPaths = new Set(['mentions', 'planned-decks', 'message-permissions', 'message-requests', 'message-review', 'deck-shares', 'shared-decks', 'deck-versions', 'deck-list', 'inbox', 'messages', 'review', 'thread', 'following', 'read', 'list'].map(name => '/api/community/social/' + name));
 export const isCommunitySocialStream = path => streamPaths.has(path);
+
+// Only these snapshot handlers may replay a read. Never redispatch the
+// request through a general route, or include a mutation in this set.
+const recheckedReads = new Set(['messages', 'shared-decks', 'deck-shares', 'planned-decks',
+  'deck-list', 'message-review', 'thread', 'review']);
+const noSubscription = () => {};
+function fingerprint(operation, { accountId, data }) {
+  // Peers resolve concurrently. Their anonymous summaries are a multiset,
+  // including duplicate decks. Preserve ordering for transcripts and replies.
+  if (operation === 'planned-decks' && Array.isArray(data.others)) {
+    data = { ...data, others: data.others.map(deck => JSON.stringify(deck)).sort() };
+  }
+  return digest([accountId, data]);
+}
+
+// Keep the immutable lookup and receipt digest, never the original snapshot
+// (which may include a private conversation, list or moderation evidence).
+function recheckRead({ req, verifySubject, discovery, subject, target, read, operation, input, contributors, expected }) {
+  return async () => {
+    try {
+      if (await verifySubject(req) !== subject || req.headers['x-account-target'] !== target
+        || !discovery.allowsSubject(subject) || !discovery.allowsPair(subject, target)) return false;
+      // The handler revalidates the target and current source under its
+      // temporary read guards. Keep the initial stream's live watchers only.
+      const result = await read(subject, target, structuredClone(input), noSubscription,
+        contributors ? { contributors } : undefined);
+      return result.accountId === target && discovery.allowsPair(subject, target)
+        && fingerprint(operation, result) === expected;
+    } catch { return false; }
+  };
+}
 
 const reply = (status, data) => ({ status, data, headers: { 'cache-control': 'no-store' } });
 const failure = (status, suffix) => reply(status, { error: { code: 'COMMUNITY_SOCIAL_' + suffix, message: 'Community is unavailable.' } });
@@ -76,7 +108,7 @@ export function createCommunitySocial(discovery, now, competitions = null, podCo
   return { discovery, friends, follows, saves, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, deckLists, deckShares };
 }
 
-export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess }) {
+export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess, onRecheck }) {
   const operation = url.pathname.slice('/api/community/social/'.length);
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
@@ -109,7 +141,19 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
       : ['mentions', 'set-mentions', 'thread', 'discuss', 'block'].includes(operation) ? service.discussion
       : ['follow', 'following'].includes(operation) ? service.follows
       : operation === 'list' || operation === 'change' ? service.friends : service.posts;
-    const result = await handler[operation](subject, req.headers['x-account-target'], body, watchAccess);
+    const target = req.headers['x-account-target'];
+    const recheck = stream && typeof onRecheck === 'function' && recheckedReads.has(operation);
+    const input = recheck ? structuredClone(body) : undefined;
+    const invoke = handler[operation].bind(handler);
+    let contributors;
+    const threadCapture = recheck && operation === 'thread'
+      ? { captureContributors: actors => { contributors = Object.freeze([...actors]); } } : undefined;
+    const result = await invoke(subject, target, body, watchAccess, threadCapture);
+    if (recheck) {
+      if (result.accountId !== target) return failure(409, 'CONFLICT');
+      onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
+        operation, input, contributors, expected: fingerprint(operation, result) }));
+    }
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (error) {
     if (error?.status === 401) return reply(401, { error: { code: 'ACCOUNT_AUTH_REQUIRED', message: 'Sign in again.' } });
