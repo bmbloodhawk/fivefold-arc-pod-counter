@@ -52,15 +52,21 @@ export function clearCommunityAvailability(accountId, win = window) {
 const slots = value => Array.isArray(value) && value.length <= availabilityIds.length
   && new Set(value).size === value.length && value.every(id => availabilityIds.includes(id));
 
-// Weekly slots remain search preferences. Only a deliberately applied
-// temporary status goes to the status endpoint.
-export function mountCommunityAvailability({ root, handle, accountId, isCurrent, onChange = () => {}, listingAvailability = [] }) {
+const ordered = values => availabilityIds.filter(id => values.includes(id));
+
+// Device overrides and account copies are independent of the public listing
+// and temporary status. Account reads never write times to device storage.
+export function mountCommunityAvailability({ root, handle, scheduleHandle, accountId, isCurrent, onChange = () => {}, listingAvailability = [] }) {
   if (!account(accountId) || !isCurrent() || !handle.isCurrent()) throw fail('STALE');
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, busy = false, writing = false, pending = false, point, deadline, timer, availability = null, storageError = false;
-  const active = () => !closed && isCurrent() && handle.isCurrent();
+  let week, readingWeek = false, writingWeek = false, pendingWeek, listingOnly = false;
+  const active = () => !closed && isCurrent() && handle.isCurrent() && (!scheduleHandle || scheduleHandle.isCurrent());
+  const autoWeek = () => scheduleHandle && availability === null && !listingOnly;
+  const searchWeek = () => autoWeek() ? week ? week.slots : [] : availability;
   const current = () => !active() ? { availability: [], mode: 'unavailable' } : {
-    availability: availability === null ? null : [...availability],
+    availability: searchWeek()?.slice() ?? null,
+    ...(autoWeek() && !week ? { scheduleUnavailable: true } : {}),
     mode: !point || deadline && deadline <= Date.now() ? 'unavailable' : point.mode === 'normal' ? null : point.mode,
   };
   function node(tag, text, style) {
@@ -79,13 +85,15 @@ export function mountCommunityAvailability({ root, handle, accountId, isCurrent,
     return el;
   }
   const panel = node('section', '', 'community-availability'), weekly = node('div', '', 'nearby-filters');
+  const accountPanel = node('div'), accountNotice = node('p', '', 'nearby-help');
+  accountNotice.setAttribute('role', 'status');
   const notice = node('p', '', 'nearby-help'), status = node('p', '', 'nearby-help'), controls = node('div');
   status.setAttribute('role', 'status');
   notice.setAttribute('role', 'status');
   panel.append(node('h4', 'Private weekly schedule'),
     node('p', 'Nearby uses these times to search. Saving them on this device does not change your public listing.', 'nearby-help'),
     node('p', 'Choose local times in the area you’re browsing. Weekly slots do not convert between time zones.', 'nearby-help'),
-    weekly, notice, node('h4', 'Temporary status'), status, controls);
+    weekly, notice, ...(scheduleHandle ? [accountNotice, accountPanel] : []), node('h4', 'Temporary status'), status, controls);
   root.append(panel);
   try {
     const saved = win.localStorage.getItem(key(accountId));
@@ -94,14 +102,28 @@ export function mountCommunityAvailability({ root, handle, accountId, isCurrent,
       if (!slots(value)) throw fail('INPUT');
       availability = value;
     }
-  } catch { availability = []; storageError = true; }
+  } catch { availability = scheduleHandle ? null : []; storageError = true; }
   function describeWeek() {
+    if (autoWeek() && !week) {
+      notice.textContent = 'Suggestions are paused until a weekly schedule is available or you choose times here.';
+      return;
+    }
+    if (autoWeek() && week.slots !== null) {
+      notice.textContent = (week.slots.length ? 'Using your private account schedule.' : 'Your private account schedule allows any time.')
+        + (storageError ? ' Could not verify device storage.' : '');
+      return;
+    }
+    if (listingOnly) {
+      notice.textContent = 'Using listing times for this visit.';
+      return;
+    }
     notice.textContent = storageError ? 'Could not verify device storage. Changes may only last on this screen.'
       : availability === null ? 'Using your listing preferences for searches.'
       : availability.length ? 'Weekly search times saved on this device.' : 'No weekly time preference.';
   }
-  function saveWeek(next) {
+  function saveWeek(next, useListing = false) {
     if (!active()) return close();
+    listingOnly = useListing;
     availability = next;
     try {
       if (next === null) win.localStorage.removeItem(key(accountId));
@@ -109,15 +131,87 @@ export function mountCommunityAvailability({ root, handle, accountId, isCurrent,
       storageError = false;
     } catch { storageError = true; }
     describeWeek();
+    if (scheduleHandle) weekControls();
     onChange(current());
   }
+  const visibleSlots = () => searchWeek() ?? (slots(listingAvailability) ? listingAvailability : []);
   function grid() {
-    const container = node('div'), prefs = { availability: [...(availability ?? (slots(listingAvailability) ? listingAvailability : []))] };
+    const container = node('div'), prefs = { availability: [...visibleSlots()] };
     appendNearbyPreferences(container, prefs, () => {
       if (weekly.contains(container)) saveWeek([...prefs.availability]);
     }, ['availability']);
-    weekly.replaceChildren(container, button('Use listing times', () => { saveWeek(null); if (active()) grid(); }));
+    weekly.replaceChildren(container, button('Use listing times', () => {
+      saveWeek(null, !!scheduleHandle && week?.slots !== null);
+      if (active()) grid();
+    }));
+    if (scheduleHandle) weekly.append(button('Use any time', () => { saveWeek([]); if (active()) grid(); }));
     describeWeek();
+  }
+  function weekControls(message = '') {
+    accountPanel.replaceChildren();
+    const actions = node('div', '', 'nearby-actions');
+    accountPanel.append(actions);
+    accountNotice.textContent = message;
+    if (readingWeek || writingWeek) {
+      accountNotice.textContent = writingWeek ? 'Saving account schedule…' : 'Checking account schedule…';
+      return;
+    }
+    if (pendingWeek) {
+      accountNotice.textContent = 'The account copy may have changed. Retry to check the same change.';
+      actions.append(button('Retry schedule change', () => syncWeek(pendingWeek)));
+      return;
+    }
+    if (week) {
+      const revision = week.revision;
+      const hasCopy = week.slots !== null;
+      if (!message && (!hasCopy || !autoWeek())) accountNotice.textContent = hasCopy
+        ? 'A private account copy is available. Saving replaces that copy.'
+        : 'Save these search times privately to use them on other devices.';
+      if (hasCopy && !autoWeek()) {
+        accountPanel.append(node('p', 'Using your account schedule removes this device’s override.', 'nearby-help'));
+        actions.append(button('Use account schedule', () => { saveWeek(null); if (active()) grid(); }));
+      }
+      if (!hasCopy || !autoWeek()) actions.append(button('Save to account',
+        () => syncWeek({ revision, slots: ordered(visibleSlots()) }), 'secondary-action'));
+      if (hasCopy) actions.append(button('Clear account copy', () => {
+        accountNotice.textContent = 'Clear your private account schedule? Devices without their own choices will use listing times. Device choices stay saved.';
+        actions.replaceChildren(button('Cancel', () => weekControls()),
+          button('Confirm clear', () => syncWeek({ revision, slots: null })));
+      }));
+    }
+    actions.append(button('Refresh account schedule', () => syncWeek()));
+  }
+  async function syncWeek(change, initial = false) {
+    if (!active()) return close();
+    if (readingWeek || writingWeek || pendingWeek && pendingWeek !== change) return;
+    readingWeek = !change;
+    writingWeek = !!change;
+    weekControls();
+    let message = '';
+    // Edits can happen while a request is in flight. Compare the active
+    // search immediately before applying the result, never its old grid.
+    let result;
+    try {
+      result = await (pendingWeek ? scheduleHandle.retry() : change ? scheduleHandle.setWeek(change) : scheduleHandle.week());
+      if (!active()) return close();
+      if (!exact(result, ['revision', 'slots']) || !revision(result.revision)
+        || result.slots !== null && (!result.revision || !slots(result.slots) || !ordered(result.slots).every((id, i) => result.slots[i] === id))
+        || change && (result.revision !== change.revision + 1 || JSON.stringify(result.slots) !== JSON.stringify(change.slots))) throw fail('UNAVAILABLE');
+      pendingWeek = undefined;
+      if (change) message = result.slots === null ? 'Account schedule cleared.' : 'Account schedule saved.';
+    } catch (error) {
+      if (!active()) return close();
+      result = undefined;
+      pendingWeek = change && scheduleHandle.hasUncertain() ? change : undefined;
+      message = error?.code === 'COMMUNITY_SOCIAL_CONFLICT' || error?.status === 409
+        ? 'Your account schedule changed elsewhere. Refresh it before saving again.'
+        : 'Could not verify your account schedule. Refresh to try again.';
+    } finally { writingWeek = readingWeek = false; }
+    const before = current();
+    week = result;
+    grid();
+    weekControls(message);
+    if (!initial && JSON.stringify(before) !== JSON.stringify(current())) onChange(current());
   }
   function select(label, choices, value) {
     const wrapper = node('label', label, 'select-field'), field = node('select');
@@ -178,16 +272,21 @@ export function mountCommunityAvailability({ root, handle, accountId, isCurrent,
     if (!active()) return close();
     if (!doc.hidden && !pending && !busy) void sync();
   }
+  function foreground() {
+    expire();
+    if (scheduleHandle && !doc.hidden && !pendingWeek && active()) void syncWeek();
+  }
   function close() {
     if (closed) return;
     closed = true;
     clearTimeout(timer);
-    doc.removeEventListener('visibilitychange', expire);
+    doc.removeEventListener('visibilitychange', foreground);
+    scheduleHandle?.close();
     handle.close();
     panel.remove();
   }
   grid();
-  doc.addEventListener('visibilitychange', expire);
-  const ready = sync(null, true);
-  return { ready, current, close, canClose: () => !writing };
+  doc.addEventListener('visibilitychange', foreground);
+  const ready = scheduleHandle ? Promise.all([sync(null, true), syncWeek(null, true)]) : sync(null, true);
+  return { ready, current, close, canClose: () => !writing && !writingWeek };
 }

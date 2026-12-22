@@ -1284,3 +1284,20 @@ test('private play mode stays local, keeps both and existing contacts, and never
   assert.equal(profile.matching.playMode, 'remote');
   view.close();
 });
+
+test('a private week read failure pauses Nearby without a broader search using listing times', async () => {
+  const root = createRoot(), queries = [];
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: ['sat-evening'], discoverable: true };
+  const view = mountNearbyView({ root, openSocial() {}, openAvailability() {
+    return { ready: Promise.resolve(), close() {}, canClose: () => true,
+      current: () => ({ scheduleUnavailable: true, availability: [], mode: null }) };
+  }, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {},
+    async browse(type, area, query) { queries.push(query); return { players: [] }; },
+  } });
+  await view.ready;
+  assert.deepEqual(queries, []);
+  assert.ok(root.querySelectorAll('p').some(row => row.textContent.includes('Search paused')));
+  view.close();
+});

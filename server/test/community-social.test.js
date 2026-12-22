@@ -100,7 +100,7 @@ async function fixture(t, extras = []) {
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'weekly-schedule', 'set-weekly-schedule', 'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -1130,4 +1130,81 @@ test('mounted planned decks keep private list links owner-only and stop showing 
   assert.equal(list.revision, 2);
   assert.match(list.text, /Arcane Signet/);
   await list.cancel();
+});
+
+test('mounted private weekly schedules synchronize across sessions without changing Nearby listings or temporary status', async t => {
+  const f = await fixture(t), first = await f.open(), second = await f.open();
+  await first.connect();
+  const read = (app, subject = 'alice') => app.mutate(subject, 'weekly-schedule', {});
+  const save = (app, revision, slots) => app.mutate('alice', 'set-weekly-schedule', { revision, slots });
+  const empty = { revision: 0, slots: null };
+  assert.deepEqual(await read(first), empty);
+  assert.deepEqual(await read(second), empty);
+  const headers = { 'x-nearby-matching': '1' };
+  const profile = () => second.json('alice', nearby + 'profile', undefined, 'GET', headers);
+  const browse = () => first.json('bob', nearby + 'browse', { areaId, preferences }, 'POST',
+    { ...headers, 'x-community-availability': '1' });
+  const temporary = await first.mutate('alice', 'set-availability', { mode: 'ready', durationMinutes: 120, revision: 0 });
+  const ownBefore = await profile(), publicBefore = await browse();
+  assert.equal(publicBefore.data.players[0].availabilityMode, 'ready');
+  const slots = ['mon-morning', 'wed-evening', 'sat-afternoon'];
+  assert.deepEqual(await save(first, 0, [...slots].reverse()), { revision: 1, slots });
+  assert.deepEqual(await save(first, 0, slots), { revision: 1, slots });
+  assert.deepEqual(await read(second), { revision: 1, slots });
+  assert.deepEqual(await read(second, 'bob'), empty);
+  const stale = await second.request('alice', social + 'set-weekly-schedule', { revision: 0, slots: [] });
+  assert.equal(stale.status, 409);
+  assert.doesNotMatch(await stale.text(), /mon-morning|wed-evening|sat-afternoon/);
+  assert.deepEqual(await read(first), { revision: 1, slots });
+  for (const [op, input] of [['weekly-schedule', {}], ['set-weekly-schedule', { revision: 1, slots: [] }]]) {
+    const mismatch = await second.request('bob', social + op, input, 'POST', { 'x-account-target': f.ids.alice });
+    assert.equal(mismatch.status, 409);
+    assert.doesNotMatch(await mismatch.text(), /mon-morning|wed-evening|sat-afternoon/);
+  }
+  assert.deepEqual(await profile(), ownBefore);
+  assert.deepEqual(await browse(), publicBefore);
+  const current = await second.mutate('alice', 'availability', {});
+  assert.equal(current.mode, temporary.mode);
+  assert.equal(current.expiresAt, temporary.expiresAt);
+  assert.equal(current.revision, temporary.revision);
+  await second.mutate('alice', 'set-availability', { mode: 'unavailable', durationMinutes: 60, revision: current.revision });
+  assert.deepEqual(await read(first), { revision: 1, slots });
+  assert.doesNotMatch(JSON.stringify(await browse()), /mon-morning|wed-evening|sat-afternoon/);
+  assert.deepEqual(await save(second, 1, []), { revision: 2, slots: [] });
+  assert.deepEqual(await read(first), { revision: 2, slots: [] });
+});
+
+test('mounted weekly schedule rejects malformed input, exports only owner choices, clears and erases with pilot disabled', async t => {
+  const f = await fixture(t), app = await f.open(), off = await f.open(false);
+  const exported = async subject => {
+    const receipt = await off.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences.personalWeeklySchedule;
+  };
+  const change = (revision, slots) => app.mutate('alice', 'set-weekly-schedule', { revision, slots });
+  assert.equal(await exported('alice'), undefined);
+  assert.equal((await app.request('alice', social + 'weekly-schedule', { accountId: f.ids.bob })).status, 400);
+  assert.equal((await app.request('outsider', social + 'weekly-schedule', {})).status, 403);
+  for (const invalid of [{ slots: ['fri-evening', 'fri-evening'] }, { slots: ['midnight'] }, { slots: 'fri-evening' },
+    { slots: [null] }, { revision: -1 }, { revision: 1.5 }, { location: 'private place' }, { user: 'bob' }]) {
+    const response = await app.request('alice', social + 'set-weekly-schedule', { revision: 0, slots: [], ...invalid });
+    assert.equal(response.status, 400);
+  }
+  const any = await change(0, []);
+  assert.deepEqual(any, { revision: 1, slots: [] });
+  assert.deepEqual(await exported('alice'), any);
+  assert.deepEqual(await change(1, null), { revision: 2, slots: null });
+  assert.deepEqual(await app.mutate('alice', 'weekly-schedule', {}), { revision: 2, slots: null });
+  assert.equal(await exported('alice'), undefined);
+  const slots = ['tue-afternoon', 'sun-evening'];
+  assert.deepEqual(await change(2, slots), { revision: 3, slots });
+  assert.deepEqual(await exported('alice'), { revision: 3, slots });
+  assert.equal(await exported('bob'), undefined);
+  assert.match(JSON.stringify([...f.store.values]), /tue-afternoon/);
+  const erased = await off.request('alice', '/api/account', {
+    targetAccountId: f.ids.alice, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(erased.status, 204, await erased.text());
+  assert.doesNotMatch(JSON.stringify([...f.store.values]), /tue-afternoon|sun-evening/);
 });

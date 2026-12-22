@@ -342,6 +342,13 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
         if (view.availability) await view.availability.ready;
         if (!currentRead()) return;
         const schedule = view.availability?.current();
+        if (schedule?.scheduleUnavailable) {
+          list.replaceChildren();
+          fitViews.length = 0;
+          more.hidden = true;
+          status.textContent = 'Search paused. Open Availability to retry your private week or choose times for this device.';
+          return;
+        }
         const query = structuredClone(preferences);
         if (schedule?.availability) query.availability = [...schedule.availability];
         const data = await handle.browse(type, area, query, limit, Boolean(openSocial), Boolean(view.availability));

@@ -1,6 +1,7 @@
+import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=1';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=1';
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=3';
-import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
+import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=2';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=5';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=5';
@@ -31,7 +32,7 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=22';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=12';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=7';
-import { mountNearbyView } from './nearby-view.mjs?v=44';
+import { mountNearbyView } from './nearby-view.mjs?v=45';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -199,6 +200,7 @@ const competitionHub = createCompetitionHub({
       requirePersonalLease(lease);
       return mountCommunityAvailability({ ...settings, accountId: lease.targetAccountId,
         isCurrent: () => settings.isCurrent() && isPersonalLeaseCurrent(lease),
+        scheduleHandle: createWeeklyScheduleRequest(privateChallengeOptions).open(),
         handle: createCommunityAvailabilityRequest(privateChallengeOptions).open() });
     } : undefined,
     loadMatchingDecks: options.openSocial ? matchingDeckReader(currentPersonalAccess()) : undefined,

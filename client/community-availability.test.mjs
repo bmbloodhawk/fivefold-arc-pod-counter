@@ -58,7 +58,7 @@ function storage() {
   return { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
     removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
 }
-function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal) {
+function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal, scheduleHandle) {
   const state = { active: true, changes: [], writes: [], result: starting, reads: 0 };
   const listeners = {};
   const doc = {
@@ -84,7 +84,7 @@ function mount(t, localStorage = storage(), accountId = 'acct_a', starting = nor
     async setAvailability(input) { state.writes.push(input); if (state.pending) throw Error('Lost'); return state.result; },
     async retry() { state.retried = true; return state.result; },
   };
-  const view = mountCommunityAvailability({ root, handle, accountId, listingAvailability: ['sun-evening'],
+  const view = mountCommunityAvailability({ root, handle, scheduleHandle, accountId, listingAvailability: ['sun-evening'],
     isCurrent: () => state.active, onChange: value => state.changes.push(value) });
   t.after(view.close);
   const get = text => root.tree().find(el => el.textContent === text);
@@ -208,4 +208,131 @@ test('invalid or inaccessible storage cannot insert arbitrary slots into a searc
     assert.match(view.text(), /only last on this screen/);
     assert.deepEqual(view.state.writes, []);
   }
+});
+
+function accountWeek(slots, revision = 1) {
+  const state = { row: { slots, revision }, writes: [], reads: 0, retries: 0 };
+  return {
+    state, isCurrent: () => !state.closed, close() { state.closed = true; },
+    hasUncertain: () => !!state.lost,
+    async week() {
+      state.reads++;
+      if (state.fail) throw Error('Cannot read');
+      return structuredClone(state.row);
+    },
+    async setWeek(change) {
+      state.writes.push(structuredClone(change));
+      if (change.revision !== state.row.revision) throw Object.assign(Error(), { code: 'COMMUNITY_SOCIAL_CONFLICT' });
+      state.row = { revision: change.revision + 1, slots: change.slots };
+      if (state.lost) throw Error('Lost');
+      return structuredClone(state.row);
+    },
+    async retry() { state.retries++; state.lost = false; return structuredClone(state.row); },
+  };
+}
+
+test('a private account week fills a fresh grid in memory and explicit device choices take priority', async t => {
+  const local = storage(), account = accountWeek(['mon-morning']);
+  const view = mount(t, local, 'acct_a', normal, account);
+  assert.equal(view.current().scheduleUnavailable, true);
+  await view.ready;
+  assert.deepEqual(view.current(), { availability: ['mon-morning'], mode: null });
+  assert.equal(view.slot('mon-morning').checked, true);
+  assert.equal(view.slot('sun-evening').checked, false);
+  assert.equal(local.dump(), '[]');
+  view.click('Use any time');
+  view.check('wed-afternoon', true);
+  assert.deepEqual(account.state.writes, []);
+  view.close();
+  assert.equal(account.state.closed, true);
+  const second = accountWeek(['mon-morning']);
+  const restored = mount(t, local, 'acct_a', normal, second);
+  await restored.ready;
+  assert.deepEqual(restored.current().availability, ['wed-afternoon']);
+  restored.click('Use account schedule');
+  assert.deepEqual(restored.current().availability, ['mon-morning']);
+  assert.equal(local.dump(), '[]');
+  restored.click('Use listing times');
+  assert.equal(restored.slot('sun-evening').checked, true);
+  assert.equal(restored.current().availability, null);
+  assert.deepEqual(second.state.writes, []);
+});
+
+test('saving any time is distinct from confirmed account clearing and neither changes status', async t => {
+  const account = accountWeek(null, 0);
+  const view = mount(t, storage(), 'acct_a', active, account);
+  await view.ready;
+  assert.equal(view.current().availability, null);
+  view.click('Use any time');
+  assert.deepEqual(account.state.writes, []);
+  view.click('Save to account');
+  assert.equal(view.canClose(), false);
+  await settle();
+  assert.deepEqual(account.state.writes, [{ revision: 0, slots: [] }]);
+  view.click('Use account schedule');
+  assert.deepEqual(view.current(), { availability: [], mode: 'ready' });
+  view.click('Clear account copy');
+  const stale = view.get('Confirm clear');
+  view.click('Cancel');
+  stale.click();
+  assert.equal(account.state.writes.length, 1);
+  view.click('Clear account copy');
+  view.click('Confirm clear');
+  await settle();
+  assert.deepEqual(account.state.writes[1], { revision: 1, slots: null });
+  assert.deepEqual(view.current(), { availability: null, mode: 'ready' });
+  assert.equal(view.slot('sun-evening').checked, true);
+  assert.deepEqual(view.state.writes, []);
+});
+
+test('failed reads pause suggestions until recovery or an explicit local choice', async t => {
+  const account = accountWeek(['mon-morning']);
+  account.state.fail = true;
+  const view = mount(t, storage(), 'acct_a', normal, account);
+  await view.ready;
+  assert.deepEqual(view.current(), { availability: [], scheduleUnavailable: true, mode: null });
+  assert.equal(view.slot('sun-evening').checked, false);
+  assert.equal(view.get('Save to account'), undefined);
+  account.state.fail = false;
+  view.listeners.visibilitychange();
+  await settle();
+  assert.deepEqual(view.state.changes.at(-1), { availability: ['mon-morning'], mode: null });
+  account.state.fail = true;
+  view.click('Refresh account schedule');
+  await settle();
+  assert.equal(view.current().scheduleUnavailable, true);
+  view.click('Use any time');
+  view.listeners.visibilitychange();
+  await settle();
+  assert.deepEqual(view.current(), { availability: [], mode: null });
+  assert.deepEqual(account.state.writes, []);
+});
+
+test('conflicts require refresh and uncertain retries preserve edits made on this device', async t => {
+  const account = accountWeek(null, 0);
+  const view = mount(t, storage(), 'acct_a', normal, account);
+  await view.ready;
+  view.check('mon-morning', true);
+  account.state.row = { revision: 1, slots: ['wed-afternoon'] };
+  view.click('Save to account');
+  await settle();
+  assert.match(view.text(), /changed elsewhere/);
+  assert.equal(view.get('Save to account'), undefined);
+  view.click('Refresh account schedule');
+  await settle();
+  assert.deepEqual(view.current().availability, ['mon-morning', 'sun-evening']);
+  account.state.lost = true;
+  view.click('Save to account');
+  view.check('sun-evening', false);
+  await settle();
+  view.listeners.visibilitychange();
+  await settle();
+  assert.equal(account.state.reads, 2);
+  view.click('Retry schedule change');
+  await settle();
+  assert.equal(account.state.retries, 1);
+  assert.equal(account.state.writes.length, 2);
+  assert.deepEqual(account.state.row, { revision: 2, slots: ['mon-morning', 'sun-evening'] });
+  assert.deepEqual(view.current().availability, ['mon-morning']);
+  assert.equal(view.canClose(), true);
 });

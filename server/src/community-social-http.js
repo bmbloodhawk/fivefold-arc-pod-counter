@@ -1,3 +1,4 @@
+import { CommunityWeeklySchedule } from './community-weekly-schedule.js';
 import { digest } from './competition-values.js';
 import { PersonalMentionStore } from './community-personal-mentions.js';
 import { MessagePermissionStore } from './community-message-permissions.js';
@@ -64,24 +65,26 @@ export function socialAccountData(store) {
   const permissions = new MessagePermissionStore(store);
   const mentions = new PersonalMentionStore(store);
   const availability = new CommunityAvailability(store);
+  const weekly = new CommunityWeeklySchedule(store);
   const deckLists = new CommunityPrivateDeckLists(store);
   const deckShares = new CommunityDeckShares(store);
   const plans = new PlannedDeckStore(store);
   return {
     reports, deckLists,
-    cleanup: [friends, follows, saves, reports, discussion, messages, permissions, mentions, availability, plans, deckShares, deckLists, {
+    cleanup: [friends, follows, saves, reports, discussion, messages, permissions, mentions, availability, weekly, plans, deckShares, deckLists, {
       pending: account => hasPersonalPosts(store, account),
       erase: account => erasePersonalPosts(store, account),
     }],
     async export(account, pages) {
       const [friendships, personalFollows, personalSaves, personalDiscussion, personalReports, privateMessages, personalAvailability,
-        personalDeckLists, personalDeckShares, plannedDecks, messagePermissions, personalMentionSettings, { posts }] = await Promise.all([
+        personalDeckLists, personalDeckShares, plannedDecks, messagePermissions, personalMentionSettings, personalWeeklySchedule, { posts }] = await Promise.all([
         friends.export(account), follows.export(account), saves.export(account), discussion.export(account),
         reports.export(account, pages && (cursor => { pages.personalReports = cursor; })), messages.export(account), availability.export(account),
         deckLists.export(account), deckShares.export(account), plans.export(account), permissions.export(account),
-        mentions.export(account), exportPersonalPosts(store, account),
+        mentions.export(account), weekly.export(account), exportPersonalPosts(store, account),
       ]);
-      return { ...privateMessages, ...(personalMentionSettings ? { personalMentionSettings } : {}),
+      return { ...privateMessages, ...(personalWeeklySchedule ? { personalWeeklySchedule } : {}),
+        ...(personalMentionSettings ? { personalMentionSettings } : {}),
         ...(messagePermissions.length ? { messagePermissions } : {}),
         ...(plannedDecks.length ? { plannedDecks } : {}), ...(personalDeckShares.length ? { personalDeckShares } : {}),
         ...(personalDeckLists.length ? { personalDeckLists } : {}), ...(personalAvailability ? { personalAvailability } : {}),
@@ -102,10 +105,11 @@ export function createCommunitySocial(discovery, now, competitions = null, podCo
   const messageReports = new CommunityMessageReports(discovery, now);
   const messages = new CommunityPersonalMessages(discovery, now, competitions);
   const availability = new CommunityAvailability(discovery.history.store, discovery, now);
+  const weekly = new CommunityWeeklySchedule(discovery.history.store, discovery);
   const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
   const deckShares = new CommunityDeckShares(discovery.history.store, discovery, deckLists);
   const plannedDecks = new CommunityPlannedDecks(discovery, podConversation);
-  return { discovery, friends, follows, saves, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, deckLists, deckShares };
+  return { discovery, friends, follows, saves, plannedDecks, posts, discussion, moderation, messageReports, messages, availability, weekly, deckLists, deckShares };
 }
 
 export async function communitySocialRoute({ req, url, service, verifySubject, readBody, admit, watchAccess, onRecheck }) {
@@ -113,6 +117,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const capability = operation === 'capability';
   const moderation = ['reviewer', 'queue', 'review', 'report', 'decide'].includes(operation);
   const messages = ['message-permissions', 'message-permission', 'message-requests', 'message-request', 'inbox', 'messages', 'send', 'receive'].includes(operation);
+  const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
   const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
   const planned = ['planned-decks', 'planned-deck'].includes(operation);
@@ -120,7 +125,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
   const stream = isCommunitySocialStream(req.url);
   if (!service || req.url !== '/api/community/social/' + operation || req.method !== (capability ? 'GET' : 'POST')
-    || !(capability || planned || messageReports || deckShares || deckLists || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
+    || !(capability || planned || messageReports || deckShares || deckLists || weekly || availability || moderation || messages || stream || ['set-mentions', 'follow', 'change', 'publish', 'remove', 'save', 'discuss', 'block'].includes(operation))) return failure(404, 'DISABLED');
   if (req.headers['x-event-viewer-token'] !== undefined || req.headers['x-event-token'] !== undefined) return failure(403, 'FORBIDDEN');
   if (capability && (req.headers['transfer-encoding'] !== undefined || Number(req.headers['content-length'] ?? 0) !== 0)
     || stream && !watchAccess || !capability && !/^application\/json(?:\s*;\s*charset\s*=\s*(?:utf-8|"utf-8"))?$/i.test(req.headers['content-type'] ?? ''))
@@ -128,13 +133,14 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   try {
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
-    if (!admit({ subject, operation: capability || stream || ['message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
+    if (!admit({ subject, operation: capability || stream || ['message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const body = await readBody(operation === 'set-deck-list' ? 35 * 1024 : 4096);
     const handler = planned ? service.plannedDecks
       : messageReports ? service.messageReports
       : deckShares ? service.deckShares
       : deckLists ? service.deckLists
+      : weekly ? service.weekly
       : availability ? service.availability
       : messages || operation === 'block' && Object.hasOwn(body ?? {}, 'friendId') ? service.messages
       : moderation ? service.moderation
