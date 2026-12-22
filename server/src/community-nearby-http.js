@@ -28,6 +28,10 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   if (req.headers['x-community-deck-roster'] !== undefined && (!deckDetails || !deckRoster)) return error(400, 'NEARBY_INPUT');
   const playerSkill = req.headers['x-community-player-skill'] === '1';
   if (req.headers['x-community-player-skill'] !== undefined && (!deckRoster || !playerSkill)) return error(400, 'NEARBY_INPUT');
+  const requestedMode = req.headers['x-community-play-mode'];
+  if (requestedMode !== undefined && (!playerSkill || requestedMode !== '1')) return error(400, 'NEARBY_INPUT');
+  // A new client may send this header against an older, non-social pilot.
+  const playMode = requestedMode === '1' && Boolean(friends);
   const availability = req.headers['x-community-availability'];
   if (browse && service.availability && availability !== undefined && availability !== '1') return error(400, 'NEARBY_INPUT');
   const friendships = req.headers['x-community-friendships'];
@@ -43,10 +47,10 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (!service.allowsSubject(subject)) return error(403, 'NEARBY_FORBIDDEN');
     if (!admit({ subject, operation: save || interest ? 'saveNearbyProfile' : 'open' })) return error(429, 'NEARBY_RATE_LIMIT', 'Too many requests. Try again later.');
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
-    const result = get ? await service.get(subject, target, deckDetails, deckRoster, playerSkill)
-      : save ? await service.save(subject, target, await readBody(8192), matching, deckDetails, deckRoster, playerSkill)
+    const result = get ? await service.get(subject, target, deckDetails, deckRoster, playerSkill, playMode)
+      : save ? await service.save(subject, target, await readBody(8192), matching, deckDetails, deckRoster, playerSkill, playMode)
       : interest ? await service.interest(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined, deckDetails, availability === '1', deckRoster, playerSkill);
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined, deckDetails, availability === '1', deckRoster, playerSkill, playMode);
     // A legacy editor could show a matching-only listing as hidden.
     if (get && !matching && result.data.profile.matching) return error(409, 'NEARBY_CONFLICT');
     const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;

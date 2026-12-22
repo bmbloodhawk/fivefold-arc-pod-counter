@@ -437,3 +437,27 @@ test('Nearby skill is an optional player choice independent of the selected deck
   assert.deepEqual(await handle.retry(), { profile: owned(privateChoice) });
   handle.close();
 });
+
+test('Nearby play mode accepts explicit choices only and never sends a private filter in browse', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  for (const playMode of ['in-person', 'remote', 'both']) {
+    const matching = { ...general, skill: 2, roster, playMode };
+    const body = { ...desired(), matching }, profile = owned(body);
+    reply({ profile });
+    assert.deepEqual(await handle.saveProfile(body), { profile });
+    assert.equal(f.calls.at(-1).init.headers['x-community-play-mode'], '1');
+    reply(peerRows(matching));
+    assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences), peerRows(matching));
+    assert.equal(f.calls.at(-1).init.headers['x-community-play-mode'], '1');
+    assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { areaId: target.areaId, preferences: discoveryPreferences });
+  }
+  for (const playMode of [null, 'constructor', '__proto__', 'everywhere', ['remote'], 1, { lat: 1 }]) {
+    const matching = { ...general, playMode }, before = f.calls.length;
+    await assert.rejects(handle.saveProfile({ ...desired(), matching }), { code: 'NEARBY_INPUT' });
+    assert.equal(f.calls.length, before);
+    reply(peerRows(matching));
+    await assert.rejects(handle.browse('player', target.areaId, discoveryPreferences), { code: 'NEARBY_UNAVAILABLE' });
+  }
+  handle.close();
+});

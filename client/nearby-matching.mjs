@@ -1,4 +1,5 @@
 // Zero means no deck declaration. Player skill is optional and never inferred from a deck.
+export const playModeLabels = Object.freeze({ 'in-person': 'In person', remote: 'Remote', both: 'In person or remote' });
 export const playerSkillLabels = ['New', 'Learning', 'Comfortable', 'Experienced', 'Expert'];
 const standard = ['bracket', 'pace', 'consistency'];
 const extended = [...standard, 'earliest', 'combo', 'disruption'];
@@ -11,8 +12,13 @@ export function validRosterCommander(value) {
     && !/(?:[a-z][a-z0-9+.-]*:\S|\/\/\S|www\.|[\p{L}\d-]+\.[\p{L}\d-]+)/iu.test(value);
 }
 
-export function validMatching(value, deckDetails = false, deckRoster = false, playerSkill = false) {
+export function validMatching(value, deckDetails = false, deckRoster = false, playerSkill = false, playMode = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.hasOwn(value, 'playMode')) {
+    const { playMode: mode, ...rest } = value;
+    return deckDetails && deckRoster && playerSkill && playMode && typeof mode === 'string'
+      && Object.hasOwn(playModeLabels, mode) && validMatching(rest, deckDetails, deckRoster, playerSkill);
+  }
   if (Object.hasOwn(value, 'skill')) {
     const { skill, ...summary } = value;
     return deckDetails && deckRoster && playerSkill && Number.isInteger(skill) && skill >= 1 && skill <= 5

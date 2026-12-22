@@ -1,4 +1,4 @@
-import { playerSkillLabels } from './nearby-matching.mjs?v=4';
+import { playerSkillLabels } from './nearby-matching.mjs?v=5';
 import { tableFit } from './deck-fit.mjs?v=5';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);

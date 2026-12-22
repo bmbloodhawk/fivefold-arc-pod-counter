@@ -1,9 +1,9 @@
-import { playerSkillLabels } from './nearby-matching.mjs?v=4';
-import { mountDeckSelection } from './deck-selection.mjs?v=6';
+import { playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=5';
+import { mountDeckSelection } from './deck-selection.mjs?v=7';
 import { mountDeckMatch } from './deck-match.mjs?v=4';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=5';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=13';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -21,7 +21,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
   let filtersExpanded = false, browseLimit = browseStep;
   const reportProbes = new Set(), reportEnabled = new Set();
   const passed = new Set();
-  const experience = { level: '' };
+  const playerFilters = { level: '', playMode: '' };
   const deckRules = { range: 'close', early: 'warn', combos: 'allow', disruption: {} };
   const replyDrafts = new Map();
   const node = (tag, value, className) => { const el = doc.createElement(tag); if (value !== undefined) el.textContent = value; if (className) el.className = className; return el; };
@@ -261,6 +261,10 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       const hidden = visible.filter(item => item.card.hidden).length;
       if (hidden && selectedDecks?.length === 0) excluded.textContent = 'Choose an available deck in Match preferences to see suggestions.';
       else if (hidden) excluded.textContent = hidden + ' outside your match preferences. Adjust Match preferences to include more players.';
+      if (playerFilters.playMode) {
+        excluded.textContent += (excluded.textContent ? ' ' : '') + 'Play mode · ' + playModeLabels[playerFilters.playMode]
+          + '. New suggestions exclude players who haven’t shared a play mode.';
+      }
       visible.sort((a, b) => {
         for (let i = 0; i < a.rank.length; i++) {
           const delta = a.rank[i] - b.rank[i];
@@ -271,10 +275,16 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       list.replaceChildren(...visible.map(item => item.card));
     }
     if (kind === 'player' && handle.interest) {
-      disclosure.append(deckPanel, node('p', 'Private for this visit. Missing details stay visible. Existing matches and pending interests stay accessible.', 'nearby-help'));
+      disclosure.append(deckPanel, node('p', 'Private for this visit. Existing matches and pending interests stay accessible.', 'nearby-help'));
       preference('Deck range', deckRules, 'range', [['close', 'Close fits first'], ['wide', 'Include likely power gaps']]);
       if (openSocial) {
-        preference('Player experience', experience, 'level', [
+        if (fictional) {
+          preference('Play mode', playerFilters, 'playMode', [
+            ['', 'Any'], ['in-person', playModeLabels['in-person']], ['remote', playModeLabels.remote],
+          ]);
+          disclosure.append(node('p', 'Filters this playing area only. Choosing a mode includes players open to both and hides new suggestions without a stated mode.', 'nearby-help'));
+        }
+        preference('Player experience', playerFilters, 'level', [
           ['', 'Any experience'], ...playerSkillLabels.map((label, index) => [String(index + 1), 'Similar to me · ' + label]),
         ]);
         disclosure.append(node('p', 'Choose your own level to include players within one level. Players who haven’t shared a level stay visible. This choice stays private.', 'nearby-help'));
@@ -349,13 +359,26 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
           if (!row.reasons.length && !row.matching) reasons.append(node('li', 'No shared preferences.'));
           card.append(reasons);
           const matched = row.choice?.state === 'matched';
+          const existing = matched || row.choice?.state === 'interested';
+          const mode = row.matching?.playMode;
+          const modeNotice = node('p', '', 'nearby-help');
+          if (type === 'player' && openSocial && fictional) {
+            if (mode) card.append(node('p', 'Play mode · ' + playModeLabels[mode], 'nearby-help'));
+            if (existing) card.append(modeNotice);
+          }
+          function outsideMode() {
+            const mismatch = !!playerFilters.playMode && mode !== 'both' && mode !== playerFilters.playMode;
+            modeNotice.textContent = !mismatch ? '' : mode ? 'Outside your selected play mode.' : 'Play mode not shared.';
+            modeNotice.hidden = !mismatch;
+            return mismatch;
+          }
           const paused = schedule?.mode === 'unavailable' || row.availabilityMode === 'unavailable';
           if (row.availabilityMode) {
             const labels = { ready: 'Ready now', planning: 'Planning a game', connections: 'Open to connections', unavailable: 'Unavailable' };
             card.append(node('p', labels[row.availabilityMode], 'nearby-help'));
           }
           if (type === 'player' && !row.matching) fitViews.push({ card, update() {
-            card.hidden = selectedDecks?.length === 0 && !matched && row.choice?.state !== 'interested';
+            card.hidden = (outsideMode() || selectedDecks?.length === 0) && !existing;
             return matched ? [0] : [1, 0, 2, 2, 0, 0];
           } });
           if (row.matching) {
@@ -371,14 +394,14 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
               const best = pairs?.[0];
               const fit = !pairs ? compareDecks(profile.matching, row.matching, deckRules)
                 : best ? { ...best, eligible: true } : { eligible: false, label: 'Talk first', reasons: ['No selected deck fits this listing.'] };
-              const existing = matched || row.choice?.state === 'interested';
               // Apply the player's private choice once, after ranking decks.
               const skill = row.matching.skill;
-              const outside = !similarExperience(Number(experience.level), skill);
-              card.hidden = Boolean(handle.interest && !existing && (!fit.eligible || outside));
+              const outside = !similarExperience(Number(playerFilters.level), skill);
+              const modeExcluded = outsideMode();
+              card.hidden = Boolean(handle.interest && !existing && (!fit.eligible || outside || modeExcluded));
               details.replaceChildren(...fit.reasons.map(reason => node('p', reason, 'nearby-help')));
               if (skill) details.append(node('p', 'Self-rated experience · ' + playerSkillLabels[skill - 1], 'nearby-help'));
-              else if (experience.level) details.append(node('p', 'Player experience not shared.', 'nearby-help'));
+              else if (playerFilters.level) details.append(node('p', 'Player experience not shared.', 'nearby-help'));
               if (outside && existing) details.append(node('p', 'Outside your selected experience range.', 'nearby-help'));
               const opponent = best ? theirs[best.theirs] : row.matching;
               const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');

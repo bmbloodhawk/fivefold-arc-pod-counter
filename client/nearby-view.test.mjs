@@ -1212,3 +1212,75 @@ test('private experience choice applies to people after comparing decks and keep
   assert.equal(profile.matching.skill, 5);
   view.close();
 });
+
+test('public play mode is omitted until chosen, previewed, and independently removed alongside experience', async t => {
+  const { field, submit, button, saved, matching, text, view } = await rosterEditor(t);
+  const mode = () => field('Public play mode');
+  assert.equal(mode().value, '');
+  assert.deepEqual(mode().options.map(option => option.textContent), ['Do not share', 'In person', 'Remote', 'In person or remote']);
+  assert.equal(view.isDirty(), false);
+  submit();
+  assert.doesNotMatch(text(), /Play mode/);
+  button('Back to edit').click();
+  const skill = field('Public player experience');
+  skill.value = '3'; skill.change();
+  mode().value = 'invalid'; mode().change(); submit();
+  assert.equal(button('Publish listing'), undefined);
+  mode().value = 'both'; mode().change(); submit();
+  assert.match(text(), /Play mode · In person or remote/);
+  assert.match(text(), /Player experience · Comfortable/);
+  assert.deepEqual(saved, []);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { ...matching, skill: 3, playMode: 'both' });
+  assert.equal(saved[0].areaId, 'fixture-salem');
+  assert.equal(mode().value, 'both');
+  mode().value = ''; mode().change(); submit();
+  assert.match(text(), /Play mode removed/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1].matching, { ...matching, skill: 3 });
+});
+
+test('public play mode requires both social access and a synthetic player listing', async t => {
+  for (const [synthetic, enabled] of [[false, true], [true, false]]) {
+    const { field } = await rosterEditor(t, [], synthetic, enabled);
+    assert.equal(field('Public play mode'), undefined);
+  }
+});
+
+test('private play mode stays local, keeps both and existing contacts, and never widens to unknowns', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching: { ...matching, playMode: 'remote' }, discoverable: true };
+  const players = ['in-person', 'remote', 'both', undefined, undefined, 'in-person', undefined].map((playMode, i) => ({
+    ...(i === 4 ? {} : { matching: { ...matching, ...(playMode ? { playMode } : {}) } }), reasons: [], introduction: '',
+    displayName: 'Player ' + i, listingId: 'nl_' + i, choice: { state: i === 5 ? 'matched' : i === 6 ? 'interested' : 'available' },
+  }));
+  const queries = [];
+  const view = mountNearbyView({ root, openSocial() {}, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {},
+    async browse(type, area, query) { queries.push({ area, query }); return { players }; },
+  } });
+  await view.ready;
+  const visible = () => root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId).sort();
+  const select = root.querySelectorAll('select').find(el => el.getAttribute('aria-label') === 'Play mode');
+  assert.deepEqual(select.options.map(option => option.textContent), ['Any', 'In person', 'Remote']);
+  assert.equal(select.value, '');
+  const all = visible();
+  assert.equal(all.length, 7);
+  select.value = 'remote'; select.change();
+  assert.deepEqual(visible(), ['nl_1', 'nl_2', 'nl_5', 'nl_6']);
+  const notices = root.querySelectorAll('p').map(row => row.textContent).join(' ');
+  assert.match(notices, /New suggestions exclude players who haven’t shared/);
+  assert.match(notices, /Outside your selected play mode/);
+  assert.match(notices, /Play mode not shared/);
+  assert.match(notices, /Play mode · In person or remote/);
+  select.value = 'in-person'; select.change();
+  assert.deepEqual(visible(), ['nl_0', 'nl_2', 'nl_5', 'nl_6']);
+  select.value = ''; select.change();
+  assert.deepEqual(visible(), all);
+  assert.deepEqual(queries, [{ area: 'fixture-salem', query: { deckExpectations: [], availability: [] } }]);
+  assert.equal(profile.matching.playMode, 'remote');
+  view.close();
+});

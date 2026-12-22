@@ -1,5 +1,5 @@
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
-import { validMatching } from './nearby-matching.mjs?v=4';
+import { validMatching } from './nearby-matching.mjs?v=5';
 import { availabilityIds } from './nearby-preferences.mjs?v=2';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
@@ -39,7 +39,7 @@ function visitData(data, response) {
 }
 function profile(value) {
   const optional = Object.hasOwn(value ?? {}, 'matching') ? ['matching'] : [];
-  if (optional.length && !validMatching(value.matching, true, true, true)) fail();
+  if (optional.length && !validMatching(value.matching, true, true, true, true)) fail();
   if (!exact(value, [...optional, 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
     || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
     || value.areaId !== null && !area(value.areaId) || !text(value.displayName, 64, true) || !text(value.introduction, 160, true)
@@ -63,7 +63,7 @@ function publicRows(value, limit, friendships, player, availability) {
       optional.push('availabilityMode');
     }
     if (Object.hasOwn(row ?? {}, 'matching')) {
-      if (!player || !validMatching(row.matching, true, true, true) || typeof row.direct !== 'boolean') fail();
+      if (!player || !validMatching(row.matching, true, true, true, true) || typeof row.direct !== 'boolean') fail();
       optional.push('matching', 'direct');
       if (Object.hasOwn(row, 'choice')) {
         const choice = row.choice;
@@ -141,7 +141,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
             ? { 'x-nearby-matching': '1' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse'].includes(call.path)
-            ? { 'x-community-deck-details': '1', 'x-community-deck-roster': '1', 'x-community-player-skill': '1' } : {}),
+            ? { 'x-community-deck-details': '1', 'x-community-deck-roster': '1', 'x-community-player-skill': '1', 'x-community-play-mode': '1' } : {}),
           ...(call.availability ? { 'x-community-availability': '1' } : {}),
           ...(call.friendships ? { 'x-community-friendships': '1' } : {}),
           ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),

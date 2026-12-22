@@ -544,3 +544,66 @@ test('player skill rejects malformed storage and nested scores and stays outside
   await profiles.close(owner);
   assert.deepEqual(await f.store.read(path), { state: 'closed' });
 });
+
+const playModeHeaders = { ...skillHeaders, 'x-community-play-mode': '1' };
+test('play mode is voluntary, social pilot only, withdrawable by old clients and removable by current ones', async t => {
+  const f = await fixture(t), path = prefix + '/profile';
+  const app = await f.open({ communitySocialTestEnabled: true, podConversationEnabled: true, podFeedEnabled: true });
+  const disabled = await f.open();
+  const save = (matching, expectedRevision = 0, headers = playModeHeaders, discoverable = true, server = app) =>
+    server.call(path, { method: 'PUT', subject: 'player', headers, body: { ...profile, discoverable, expectedRevision, matching } });
+  const read = async (headers = playModeHeaders, server = app) => ok(await server.call(prefix + '/browse', { method: 'POST', headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data.players[0];
+  const own = async (headers = playModeHeaders, server = app) => ok(await server.call(path, { subject: 'player', headers })).data.profile;
+  const remote = { ...general, playMode: 'remote' }, previous = { ...extended, skill: 3, roster };
+  const both = { ...previous, playMode: 'both' };
+  assert.equal((await save(remote, 0, skillHeaders)).status, 400);
+  assert.equal((await save(remote, 0, playModeHeaders, true, disabled)).status, 400);
+  assert.equal((await save(general, 0, { ...rosterHeaders, 'x-community-play-mode': '1' })).status, 400);
+  assert.equal((await save(general, 0, { ...skillHeaders, 'x-community-play-mode': 'true' })).status, 400);
+  for (const [revision, matching] of [general, remote, { ...extended, playMode: 'in-person' }, both].entries()) {
+    assert.deepEqual(ok(await save(matching, revision)).data.profile.matching, matching);
+    assert.deepEqual((await own()).matching, matching);
+    assert.deepEqual((await read()).matching, matching);
+  }
+  assert.equal(ok(await save(both, 3)).data.profile.revision, 4);
+  for (const [headers, server] of [[skillHeaders, app], [playModeHeaders, disabled]]) {
+    assert.deepEqual((await own(headers, server)).matching, previous);
+    assert.deepEqual((await read(headers, server)).matching, previous);
+    assert.equal((await save(previous, 4, headers, true, server)).status, 409);
+  }
+  assert.equal((await save({ ...previous, skill: 4 }, 4, skillHeaders, false)).status, 409);
+  assert.deepEqual(ok(await save(previous, 4, skillHeaders, false)).data.profile.matching, previous);
+  assert.equal(await read(), undefined);
+  assert.deepEqual((await own()).matching, both);
+  const exported = ok(await disabled.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  assert.deepEqual(captureAccountExportManifest(exported, f.accounts.player).export.preferences.nearby.matching, both);
+  assert.deepEqual(ok(await save(previous, 5)).data.profile.matching, previous);
+  assert.deepEqual((await read()).matching, previous);
+});
+
+test('play mode rejects location data, malformed storage and per-deck choices and remains absent on staging', async t => {
+  const f = await fixture(t), owner = f.accounts.viewer;
+  const profiles = new NearbyProfiles({ store: f.store });
+  const submit = matching => profiles.save(owner, { ...profile, expectedRevision: 0, matching }, true, true, true, true, true);
+  const mode = { ...general, playMode: 'in-person' };
+  const invalid = ['online', 'in_person', 'both ', null, true, 1, ['remote'], { latitude: 10, longitude: 20 }].map(playMode => ({ ...general, playMode }));
+  invalid.push({ ...mode, coordinates: [10, 20] }, { ...mode, roster: [{ ...roster[0], playMode: 'remote' }] });
+  for (const value of invalid) await assert.rejects(submit(value), { code: 'NEARBY_INPUT' });
+  await submit(mode);
+  const { createNearbyDiscovery } = await import('../src/community-nearby-service.js');
+  const service = createNearbyDiscovery({ appEnv: 'staging', cohortOnly: true, manifest: f.manifest, accountHistory: f.history });
+  assert.deepEqual((await service.get('viewer', owner, true, true, true, true)).data.profile.matching, general);
+  const browse = await service.browse('player', f.accounts.player, { areaId: profile.areaId,
+    preferences: { deckExpectations: [], availability: [] } }, undefined, true, undefined, true, false, true, true, true);
+  assert.deepEqual(browse.data.players[0].matching, general);
+  await assert.rejects(service.save('player', f.accounts.player, { ...profile, expectedRevision: 0, matching: mode },
+    true, true, true, true, true), { status: 400 });
+  const path = nearbyProfilePath(owner), canonical = await f.store.read(path);
+  for (const matching of invalid) {
+    await f.store.write(path, { ...canonical, matching });
+    await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
+  }
+});
