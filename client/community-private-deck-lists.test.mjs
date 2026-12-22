@@ -304,3 +304,18 @@ test('private cumulative land drops compare keeping and one conditional redraw o
   assert.equal(odds(), undefined);
   assert.deepEqual(state.writes, []);
 });
+
+test('a private tutor scenario keeps natural odds and disappears after removing the tutor', async t => {
+  const { root, state, type, tick } = await fixture(t);
+  const list = 'Commander\n1 Kess, Dissident Mage\nDeck\n96 Island\n1 Thassa’s Oracle\n1 Demonic Consultation\n1 Demonic Tutor';
+  type(list);
+  await tick();
+  assert.match(root.text(), /Draw both pieces By turn 3 · 0.9%/);
+  assert.match(root.text(), /What if each tutor.*By turn 3 · 2.6%.*Counted here · Demonic Tutor/);
+  assert.match(root.text(), /regardless of mana or other costs/);
+  type(list.replace('Demonic Tutor', 'Mystical Tutor'));
+  await tick();
+  assert.doesNotMatch(root.text(), /What if each tutor|Counted here/);
+  assert.match(root.text(), /Draw both pieces By turn 3 · 0.9%/);
+  assert.deepEqual(state.writes, []);
+});

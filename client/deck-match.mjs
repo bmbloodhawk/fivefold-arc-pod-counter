@@ -95,7 +95,7 @@ function combinations(n, k) {
 
 const drawTurns = [3, 6, 9];
 function combinedPairDraws(library, requirements) {
-  if (requirements.length < 2) return [];
+  if (!requirements.length) return [];
   // Inclusion-exclusion over at most 63 nonempty subsets. Intersections
   // require each distinct library piece once, even when two pairs share it.
   const coefficients = new Map();
@@ -114,6 +114,34 @@ function combinedPairDraws(library, requirements) {
     }
     return { turn, probability };
   });
+}
+
+// These four unrestricted searches put one card into hand. This scenario
+// measures draws only, before paying costs or actually resolving any spells.
+const flexibleTutors = ['Demonic Tutor', 'Grim Tutor', 'Diabolic Tutor', 'Dark Petition'];
+function avoidAll(library, targets, draws) {
+  let probability = 1;
+  for (let i = 0; i < draws; i++) probability *= (library - targets - i) / (library - i);
+  return probability;
+}
+
+function tutorScenario(library, requirements, names, commandZone) {
+  if (!requirements.length || requirements.some(cards => !cards.length)) return;
+  const tutors = flexibleTutors.filter(name => names.has(key(name)) && !commandZone.has(key(name)));
+  if (!tutors.length) return;
+  const count = tutors.length, pieces = new Set(requirements.flat()).size;
+  const single = requirements.some(cards => cards.length === 1);
+  // Partition hands by the number of tutors. With none, condition the
+  // natural draw calculation on a library without the tutors. One tutor
+  // needs any piece (or a commander). Two suffice for any of these pairs.
+  const chances = combinedPairDraws(library - count, requirements).map(({ turn, probability }) => {
+    const draws = 7 + turn;
+    const zero = avoidAll(library, count, draws);
+    const one = count * draws / library * avoidAll(library - 1, count - 1, draws - 1);
+    const missWithOne = single ? 0 : avoidAll(library - count, pieces, draws - 1);
+    return { turn, probability: 1 - zero * (1 - probability) - one * missWithOne };
+  });
+  return { tutors, chances };
 }
 
 function openingHand(library, lands) {
@@ -192,8 +220,10 @@ export function inspectDeckList(text, index) {
     }));
     return { pair: foundPairs[index], needed, chances };
   });
-  const anyPairDraws = opening ? combinedPairDraws(opening.library, requirements) : [];
+  const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
+  const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
   return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+    ...(tutorDraws ? { tutorDraws } : {}),
     ...(opening ? { landDraws: landDraws(opening.library, opening.lands) } : {}) };
 }
 

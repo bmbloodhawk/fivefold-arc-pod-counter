@@ -2,7 +2,7 @@ import { createPublicCardRequest, exactPublicObject as exact } from './public-ca
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=6';
+import { inspectDeckList } from './deck-match.mjs?v=7';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -248,7 +248,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       const byTurn = chances => node('p', chances.map(({ turn, probability }) =>
         'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / '));
       odds.append(node('summary', 'How often could I draw the combo pieces?'),
-        node('p', 'Assumes seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
+        node('p', 'Natural draws assume seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
       if (report.anyPairDraws?.length) {
         odds.append(node('strong', 'At least one recognized pair'), byTurn(report.anyPairDraws),
           node('p', 'Exact chance of drawing all remaining pieces for at least one pair. Shared cards count once. Percentages are rounded.'));
@@ -257,6 +257,13 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         odds.append(node('strong', pair.join(' + ')),
           node('p', needed === 2 ? 'Draw both pieces' : needed === 1 ? 'Draw the other piece' : 'Both in the command zone'),
           byTurn(chances));
+      }
+      if (report.tutorDraws) {
+        const { tutors, chances } = report.tutorDraws;
+        odds.append(node('strong', 'What if each tutor found one missing piece?'),
+          node('p', 'Chance of drawing enough pieces and tutors for at least one recognized pair. Includes natural draws.'),
+          byTurn(chances), node('p', 'Counted here · ' + tutors.join(', ')),
+          node('small', 'Only four unrestricted tutors are supported. Assumes each drawn tutor resolves, regardless of mana or other costs.'));
       }
       odds.append(node('small', 'Draw odds ignore mana, timing and opponents. They cannot predict a win or its timing.'));
       result.append(odds);
