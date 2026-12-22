@@ -1,5 +1,5 @@
 import { mountCommunityInboxView } from './community-inbox-view.mjs?v=17';
-import { mountPodGroupView } from './pod-group-view.mjs?v=65';
+import { mountPodGroupView } from './pod-group-view.mjs?v=66';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=8';
 

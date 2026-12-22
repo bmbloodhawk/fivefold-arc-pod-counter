@@ -1,3 +1,4 @@
+import { meetupTimes } from './meetup-clock.mjs?v=1';
 import { validateCommunityPodPage } from './pod-group-request.mjs?v=37';
 import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
@@ -669,12 +670,13 @@ export function createCompetitionHub(adapter) {
       const cards = visible.map(({ podId, podName, entry, personal }, i) => {
         if (personal) return `<div id="personal${i}"></div>`;
         const meetup = entry.kind === 'meetup', value = entry.content;
-        const body = meetup ? `${value.status === 'cancelled' ? 'Cancelled · ' : ''}${value.title} · ${new Date(value.startsAt).toLocaleString()}` : value.text;
+        const body = meetup ? `${value.status === 'cancelled' ? 'Cancelled · ' : ''}${value.title}` : value.text;
         return `<article class="community-card">
           <button type="button" class="text-action" id="source${i}">${escape(podName)}</button> · ${entry.kind === 'post' ? 'Pod post' : 'Members only'}
           <button type="button" class="text-action" id="favorite${i}" aria-pressed="${favorites.has(podId)}" aria-label="Favorite Pod ${escape(podName)}">${favorites.has(podId) ? '★ Favorite' : '☆ Favorite Pod'}</button>
           <p><strong>${escape(entry.author.label)}</strong> · ${escape(new Date(entry.createdAt).toLocaleDateString())}</p>
           <p>${escape(body.length > 320 ? body.slice(0, 320) + '…' : body)}</p>
+          ${meetup ? meetupTimes(value).map(label => `<p class="pod-group-text">${escape(label)}</p>`).join('') : ''}
           ${button('thread' + i, checkSeats(entry) ? 'Check seats and decks' : meetup ? 'View meetup' : 'Open discussion')}</article>`;
       }).join('');
       const sourceName = sourcePodId && rows[0]?.podName;

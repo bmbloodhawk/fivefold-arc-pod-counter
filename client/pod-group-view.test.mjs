@@ -1,3 +1,4 @@
+import { meetupTimes } from './meetup-clock.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountPodGroupView, resolveMeetupTime } from './pod-group-view.mjs';
@@ -9,6 +10,17 @@ import { mountExternalAttendance } from './external-attendance-view.mjs';
 
 const deferredView = () => { let resolve, reject; const promise = new Promise((done, fail) => { resolve = done; reject = fail; }); return { promise, resolve, reject }; };
 const settleView = async () => { for (let count = 0; count < 10; count++) await Promise.resolve(); };
+
+test('meetup times label both dates when necessary and preserve the offset on a repeated hour', () => {
+  const event = { timeZone: 'America/Los_Angeles', startsAt: Date.UTC(2026, 10, 1, 8, 30) };
+  assert.deepEqual(meetupTimes(event, 'America/Vancouver'), ['Meetup · 2026-11-01 01:30:00 America/Los_Angeles (GMT-7)']);
+  event.startsAt += 3600000;
+  assert.deepEqual(meetupTimes(event, 'Pacific/Honolulu'), [
+    'Meetup · 2026-11-01 01:30:00 America/Los_Angeles (GMT-8)',
+    'Device · 2026-10-31 23:30:00 Pacific/Honolulu (GMT-10)',
+  ]);
+  assert.deepEqual(meetupTimes(event, 'Unavailable'), meetupTimes(event, event.timeZone));
+});
 
 test('meetup time rejects a nonexistent US spring-forward civil time', () => {
   assert.throws(() => resolveMeetupTime('2026-03-08', '02:30', 'America/Los_Angeles'));

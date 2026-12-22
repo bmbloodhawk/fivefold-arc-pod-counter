@@ -27,7 +27,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=94';
+import { createCompetitionHub } from './competition-ui.js?v=95';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -54,9 +54,9 @@ import { createVenueFavorites, forgetVenueFavorites } from './come-play-venue-fa
 import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=9';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=9';
-import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=60';
+import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=61';
 import { createPodGroupRequest, createPodFeedRequest, createPodDiscussionsRequest } from './pod-group-request.mjs?v=37';
-import { mountPodGroupView } from './pod-group-view.mjs?v=65';
+import { mountPodGroupView } from './pod-group-view.mjs?v=66';
 import { mountMeetupInvitationSettings } from './meetup-invitation-settings.mjs?v=2';
 import { mountPodFeedView } from './pod-feed-view.mjs?v=7';
 import { HISTORY_OPEN_SIZE } from './pod-history-loading.mjs?v=4';

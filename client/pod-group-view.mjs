@@ -1,3 +1,4 @@
+import { formatter, wallFields, meetupTimes } from './meetup-clock.mjs?v=1';
 import { watchOlderBoundary, HISTORY_OPEN_SIZE, HISTORY_BATCH_SIZE, HISTORY_WINDOW_PAGES } from './pod-history-loading.mjs?v=4';
 import { createPodReplies } from './pod-replies-view.mjs?v=6';
 import { podReportKinds, podReportReasons } from './pod-report-values.mjs?v=3';
@@ -12,20 +13,6 @@ import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const mounted = new WeakMap();
 let composerSequence = 0;
 const places = { 'public-venue': 'Public venue or club', 'private-area': 'General area', remote: 'Remote service' };
-function formatter(zone) {
-  if (typeof zone !== 'string' || !/^[A-Za-z_]+(?:\/[A-Za-z0-9_+-]+)*$/.test(zone)) {
-    throw new Error('Enter an IANA time zone, such as America/Los_Angeles.');
-  }
-  try {
-    return new Intl.DateTimeFormat('en', { calendar: 'iso8601', numberingSystem: 'latn', timeZone: zone,
-      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-  } catch { throw new Error('Enter a recognized IANA time zone.'); }
-}
-function wallFields(format, instant) {
-  const parts = Object.fromEntries(format.formatToParts(instant).map(part => [part.type, part.value]));
-  return { date: parts.year.padStart(4, '0') + '-' + parts.month + '-' + parts.day,
-    time: parts.hour + ':' + parts.minute + ':' + parts.second };
-}
 function utcStamp(date, clock) {
   const [year, month, day] = date.split('-').map(Number);
   const [hour, minute, second] = clock.split(':').map(Number);
@@ -1130,12 +1117,13 @@ export function mountPodGroupView({ root, handle, onBack, onUnavailable, showBac
         { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })); stamp.dateTime = new Date(row.createdAt).toISOString(); item.append(stamp); }
       if (!row.removed && ['message', 'post'].includes(row.kind)) item.append(node('p', row.content.text, 'pod-group-text'));
       else if (!row.removed) {
-        const body = row.content, wall = wallFields(formatter(body.timeZone), body.startsAt);
-        const offset = new Intl.DateTimeFormat('en', { timeZone: body.timeZone, timeZoneName: 'shortOffset' })
-          .formatToParts(body.startsAt).find(part => part.type === 'timeZoneName').value;
-        const when = node('time', wall.date + ' ' + wall.time + ' ' + body.timeZone + ' (' + offset + ')');
-        when.dateTime = new Date(body.startsAt).toISOString();
-        item.append(node('h3', body.title), when, node('p', body.status === 'cancelled' ? 'Cancelled' : 'Scheduled'),
+        const body = row.content;
+        const times = meetupTimes(body).map(label => {
+          const when = node('time', label, 'pod-group-text');
+          when.dateTime = new Date(body.startsAt).toISOString();
+          return when;
+        });
+        item.append(node('h3', body.title), ...times, node('p', body.status === 'cancelled' ? 'Cancelled' : 'Scheduled'),
           node('p', places[body.place.kind] + ' · ' + body.place.label, 'pod-group-place'));
       }
       if (!row.removed && row.story) item.append(renderGameStory(doc, row.story));
