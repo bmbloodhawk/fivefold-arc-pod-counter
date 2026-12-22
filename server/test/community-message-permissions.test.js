@@ -280,3 +280,34 @@ test('erasure and lost consent during conditional writes cannot revive an invite
   await assert.rejects(f.send('reader', current), conflict);
   assert.deepEqual(await f.messages.repository.history(f.ids.reader, f.ids.author), []);
 });
+
+test('accepted explicit permission export preserves the exact invitation without peer status, source or contact rights', async () => {
+  const f = await fixture(), offline = socialAccountData(f.store);
+  const sent = async () => (await offline.export(f.ids.reader)).messagePermissions;
+  await f.start();
+  await f.action('reader', 'remove', 1);
+  await f.start({ ...f.invite, requestId: 'second_invite' });
+  const original = await sent();
+  assert.deepEqual(original, [{ friendId: f.ref('reader'), action: 'invite', revision: 3 }]);
+  await f.action('author', 'accept', 3);
+  assert.deepEqual(await sent(), original);
+  assert.deepEqual((await offline.export(f.ids.author)).messagePermissions,
+    [{ friendId: f.ref('author'), action: 'accept', revision: 4 }]);
+  await f.discovery.blocks.block(f.ids.author, f.ids.reader, 'Player');
+  assert.deepEqual(await sent(), original);
+  await f.records.erase(f.ids.author);
+  assert.equal(await sent(), undefined);
+});
+
+test('accepted explicit permission export omits impossible revisions and never reconstructs a peer removal', async () => {
+  const f = await fixture(), offline = socialAccountData(f.store);
+  await f.start();
+  await f.action('author', 'remove', 1);
+  assert.equal((await offline.export(f.ids.reader)).messagePermissions, undefined);
+  const path = [...f.store.values.keys()].find(key => key.includes('/message-permissions-v1/'));
+  const row = await f.store.read(path);
+  for (const revision of [1, 3]) {
+    await f.store.write(path, { ...row, action: 'accept', revision });
+    assert.equal((await offline.export(f.ids.reader)).messagePermissions, undefined);
+  }
+});

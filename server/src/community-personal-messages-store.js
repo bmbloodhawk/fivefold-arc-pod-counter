@@ -12,6 +12,16 @@ export const validMessage = text => typeof text === 'string' && text.length > 0 
   && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
 const limit = () => messageError('LIMIT', 409);
 const closed = { state: 'closed' };
+// Both two-party request models accept only the immediately preceding
+// offer. Each earlier start accounts for one to three transitions (start,
+// optional decision and possible disconnect). Skip inconsistent histories.
+export function acceptedRequestRevision(row) {
+  if (row?.action !== 'accept') return null;
+  const starts = row.starts.length;
+  if (new Set(row.starts).size !== starts || row.revision < starts + 1 || row.revision > 3 * starts - 1) return null;
+  return row.revision - 1;
+}
+
 export const actorKey = account => digest(['message-participant-v1', account]);
 const indexPath = id => 'account-history/message-contacts-v1/' + id + '.json';
 const pairPath = (a, b) => 'account-history/personal-messages-v1/' + digest([a, b].sort()) + '.json';
@@ -211,6 +221,9 @@ export class PersonalMessageStore {
         const request = await this.request(owner, peer, watch);
         if (request && request.state !== 'closed' && request.actor === owner) {
           personalMessageRequests.push({ friendId: ref, action: request.action, revision: request.revision });
+        } else if (request?.from === owner && request.to === peer && request.actor === peer) {
+          const revision = acceptedRequestRevision(request);
+          if (revision !== null) personalMessageRequests.push({ friendId: ref, action: 'request', revision });
         }
         const location = pairPath(owner, peer);
         watch([location]);

@@ -175,3 +175,34 @@ test('erasing a recipient fences a delayed first request even after proof valida
   assert.deepEqual(await f.list('alice'), []);
   assert.doesNotMatch(JSON.stringify([...f.store.values].filter(([path]) => path.includes('pod-message-requests-v1'))), /member_|pod_|Scout/);
 });
+
+test('accepted Pod request export preserves only the exact outgoing last request and no current access claim', async () => {
+  const f = await fixture(), offline = socialAccountData(f.store);
+  const sent = async () => (await offline.export(f.ids.alice)).personalMessageRequests;
+  await f.start();
+  await f.change('alice', 'cancel', 1);
+  await f.start({ ...f.input, requestId: 'second_request' });
+  const original = await sent();
+  assert.deepEqual(original, [{ friendId: f.ref('alice'), action: 'request', revision: 3 }]);
+  await f.change('bob', 'accept', 3);
+  assert.deepEqual(await sent(), original);
+  assert.deepEqual((await offline.export(f.ids.bob)).personalMessageRequests,
+    [{ friendId: f.ref('bob'), action: 'accept', revision: 4 }]);
+  await f.discovery.blocks.block(f.ids.bob, f.ids.alice, 'Player');
+  assert.deepEqual(await sent(), original);
+  await f.messages.repository.erase(f.ids.bob);
+  assert.equal(await sent(), undefined);
+});
+
+test('accepted Pod request export omits impossible revisions and never reconstructs a peer decline', async () => {
+  const f = await fixture(), offline = socialAccountData(f.store);
+  await f.start();
+  await f.change('bob', 'decline', 1);
+  assert.equal((await offline.export(f.ids.alice)).personalMessageRequests, undefined);
+  const path = [...f.store.values.keys()].find(key => key.includes('/pod-message-requests-v1/'));
+  const row = await f.store.read(path);
+  for (const revision of [1, 3]) {
+    await f.store.write(path, { ...row, action: 'accept', state: 'accepted', revision });
+    assert.equal((await offline.export(f.ids.alice)).personalMessageRequests, undefined);
+  }
+});

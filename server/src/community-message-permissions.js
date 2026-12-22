@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { exact, friendId, hex } from './community-friendship-store.js';
-import { actorKey, messageConflict as conflict, messageError, preferenceKey } from './community-personal-messages-store.js';
+import { acceptedRequestRevision, actorKey, messageConflict as conflict, messageError, preferenceKey } from './community-personal-messages-store.js';
 import { isPublicPersonalPost } from './community-personal-posts.js';
 import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 
@@ -113,6 +113,12 @@ export class MessagePermissionStore {
       for (const [b, ref] of entries(index(await this.store.read(indexPath(a))))) {
         const row = await this.read(a, b);
         if (row?.actor === a) rows.push({ friendId: ref, action: row.action, revision: row.revision });
+        else if (row?.actor === b) {
+          // Only the other participant can accept an invite. Export the
+          // sender's original action without disclosing the peer's decision.
+          const revision = acceptedRequestRevision(row);
+          if (revision !== null) rows.push({ friendId: ref, action: 'invite', revision });
+        }
       }
       return rows;
     } finally { if (finish()) throw conflict(); }
