@@ -53,6 +53,7 @@ import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { createNearbyPodPosts, resolveNearbyPodPost } from './community-nearby-pod-posts.js';
 import { createSocialRechecks } from './community-social-rechecks.js';
+import { CommunityAvailability } from './community-availability.js';
 import { createCommunitySocial, communitySocialRoute, isCommunitySocialStream, socialAccountData } from './community-social-http.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
@@ -2627,6 +2628,7 @@ export function createRealtimeServer(options = {}) {
     const pods = new Set(stagingNearby.pods);
     const plans = stagingNearby.plans;
     Object.defineProperty(nearbyDiscovery, 'socialScope', { value: Object.freeze({
+      extendedMatching: true,
       allowsPod: podId => pods.has(podId),
       allowsPlan: (podId, planId) => plans.some(plan => plan.podId === podId && plan.planId === planId),
     }) });
@@ -2641,6 +2643,18 @@ export function createRealtimeServer(options = {}) {
   if (communitySocial) {
     nearbyDiscovery.availability = communitySocial.availability;
     if (nearbyRequests) nearbyRequests.players.availability = communitySocial.availability;
+  } else if (pilotRetention && stagingNearby && nearbyDiscovery) {
+    // A privacy-only restart cannot restore a paused listing early. Suppress
+    // positive statuses and deck positions outside the active pilot.
+    const retained = new CommunityAvailability(accountHistory.store, nearbyDiscovery, options.now);
+    const availability = {
+      watch: account => retained.watch(account),
+      permits: accounts => retained.permits(accounts),
+      mode: async (account, guards) => await retained.mode(account, guards) === 'unavailable' ? 'unavailable' : 'normal',
+      status: async (account, guards) => ({ mode: await availability.mode(account, guards) }),
+    };
+    nearbyDiscovery.availability = availability;
+    if (nearbyRequests) nearbyRequests.players.availability = availability;
   }
   const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;

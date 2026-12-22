@@ -803,3 +803,33 @@ test('temporary deck selection narrows only projected summaries and preserves ma
   assert.deepEqual((await read('viewer')).matching.roster, reversed);
   assert.equal((await status(2, [0])).status, 409);
 });
+
+test('only the scoped synthetic trial exposes opted-in decks and a pause still honors Unavailable', async t => {
+  const f = await fixture(t), podId = 'pod_example';
+  const domain = new Competitions({ store: f.store, podContentEraser: f.registry, podOwnershipEnabled: true });
+  const opts = { appEnv: 'staging', competitions: domain, competitionEraser: domain,
+    podConversationEnabled: true, podFeedEnabled: true,
+    nearbyStagingCohort: { ...f.manifest, areas: [profile.areaId], pods: [podId], plans: [{ podId, planId: 'plan_' + 'c'.repeat(64) }] } };
+  const active = await f.open({ ...opts, communitySocialRehearsal: 'on' });
+  const paused = await f.open({ ...opts, communitySocialRehearsal: 'privacy' });
+  const headers = { ...traitHeaders, 'x-community-availability': '1' };
+  const matching = { ...extended, skill: 2, playMode: 'both', playstyle: 'aggro', roster };
+  const publish = server => server.call(prefix + '/profile', { method: 'PUT', subject: 'player',
+    headers, body: { ...profile, expectedRevision: 0, matching } });
+  const browse = (server, subject = 'viewer') => server.call(prefix + '/browse', { method: 'POST', subject,
+    headers, body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } });
+  const players = async server => ok(await browse(server)).data.players;
+  const status = (mode, revision) => active.call('/api/community/social/set-availability', { subject: 'player',
+    method: 'POST', body: { mode, durationMinutes: 60, revision } });
+  assert.equal((await publish(paused)).status, 400);
+  assert.deepEqual(ok(await publish(active)).data.profile.matching, matching);
+  assert.equal((await browse(active, 'unlisted')).status, 403);
+  assert.deepEqual((await players(active))[0].matching, matching);
+  assert.equal((await status('ready', 0)).status, 200);
+  assert.equal((await players(active))[0].availabilityMode, 'ready');
+  const [limited] = await players(paused);
+  assert.deepEqual(limited.matching, extended);
+  assert.equal(limited.availabilityMode, undefined);
+  assert.equal((await status('unavailable', 1)).status, 200);
+  assert.deepEqual(await players(paused), []);
+});
