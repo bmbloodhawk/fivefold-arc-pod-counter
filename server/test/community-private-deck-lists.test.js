@@ -88,9 +88,43 @@ test('canonical list changes increment once, lost acknowledgements replay, stale
   assert.equal((await f.offline.export(f.ids.alice)).personalDeckLists, undefined);
 });
 
-test('disabled pilot cleanup and first-write races cannot resurrect removed decks or closed accounts', async () => {
+test('an existing deck edit and replay read the bounded private collection just once each', async () => {
+  const f = await setup(), update = f.store.update.bind(f.store);
+  let reads = 0, writes = 0;
+  f.store.update = (path, change, options) => update(path, raw => {
+    const next = change(raw);
+    if (path.includes('/private-deck-lists-v1/')) {
+      reads++;
+      if (next !== raw) writes++;
+    }
+    return next;
+  }, options);
+  await f.save(0);
+  assert.deepEqual([reads, writes], [2, 2], 'the first save still reserves the root');
+  reads = writes = 0;
+  const text = '1 Summon: Bahamut\n36 Mountain';
+  const receipt = await f.save(1, text);
+  assert.deepEqual([reads, writes], [1, 1]);
+  assert.deepEqual(await f.save(1, text), receipt);
+  assert.deepEqual([reads, writes], [2, 1]);
+  assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 2, text });
+});
+
+test('editing a missing revision cannot create a reservation or restore a deleted list', async () => {
+  const f = await setup();
+  await assert.rejects(f.save(3), conflict);
+  assert.equal(await f.offline.deckLists.pending(f.ids.alice), false);
+  await f.save(0);
+  await f.clear(1);
+  await assert.rejects(f.save(1, '1 Forest'), conflict);
+  assert.equal((await f.read()).text, null);
+});
+
+for (const revision of [0, 1]) test((revision ? 'a delayed edit' : 'a first save')
+  + ' cannot restore a list after deletion during the conditional write', async () => {
   for (const event of ['deck', 'account']) {
     const f = await setup(), update = f.store.update.bind(f.store);
+    if (revision) await f.save(0);
     let held = false;
     f.store.update = async (path, change, options) => {
       if (path.includes('/private-deck-lists-v1/') && options?.beforeWrite && !held) {
@@ -103,9 +137,10 @@ test('disabled pilot cleanup and first-write races cannot resurrect removed deck
       }
       return update(path, change, options);
     };
-    await assert.rejects(f.save(0), conflict);
+    await assert.rejects(f.save(revision, '1 Replacement'), conflict);
     await assert.rejects(f.read(), conflict);
     assert.ok(held);
+    assert.equal(JSON.stringify([...f.store.values]).includes('Replacement'), false);
     assert.ok(!JSON.stringify([...f.store.values]).includes('Sol Ring'));
     assert.deepEqual(await f.offline.deckLists.export(f.ids.alice), []);
   }

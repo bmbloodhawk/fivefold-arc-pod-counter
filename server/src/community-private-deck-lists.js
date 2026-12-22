@@ -249,9 +249,10 @@ export class CommunityPrivateDeckLists {
     const { deckId, revision: expected } = input;
     const text = input.action === 'save' ? normalize(input.text) : undefined;
     return this.#run(subject, target, deckId, async (account, location, key, confirm) => {
-      // Reserve before reading ownership again. A delete racing registration
-      // either fences this root or leaves no owned deck for confirm().
-      if (text) await this.store.update(location, raw => raw ?? record(account, null, {}));
+      // Only the first save can need a reservation to fence a racing
+      // deletion. A positive revision already requires an existing list
+      // record in the conditional update below, even after clearing its text.
+      if (text && expected === 0) await this.store.update(location, raw => raw ?? record(account, null, {}));
       let wanted;
       const saved = await updateWithInvalidation(this.store, location, () => [location, key], raw => {
         const row = decode(raw, account), prior = row?.lists?.[deckId], current = prior?.revision ?? 0;
