@@ -1,6 +1,6 @@
 import { playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=5';
 import { mountDeckSelection } from './deck-selection.mjs?v=7';
-import { mountDeckMatch } from './deck-match.mjs?v=4';
+import { mountDeckMatch } from './deck-match.mjs?v=5';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=5';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';

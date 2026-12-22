@@ -83,13 +83,36 @@ const pairs = [
   ['Sanguine Bond', 'Exquisite Blood'], ['Walking Ballista', 'Heliod, Sun-Crowned'],
   ['Dualcaster Mage', 'Twinflame'], ['Kiki-Jiki, Mirror Breaker', 'Zealous Conscripts'],
 ];
-// Seven draws without replacement. These small binomial coefficients fit
-// safely in integer precision and avoid noise from repeated random hands.
+// Opening hands and up to 11 distinct pieces across the six curated pairs.
+// Even the intermediate products for C(99, 11) fit in safe integer precision.
 function combinations(n, k) {
   if (k > n) return 0;
   let count = 1;
   for (let i = 1; i <= k; i++) count = count * (n - i + 1) / i;
   return count;
+}
+
+const drawTurns = [3, 6, 9];
+function combinedPairDraws(library, requirements) {
+  if (requirements.length < 2) return [];
+  // Inclusion-exclusion over at most 63 nonempty subsets. Intersections
+  // require each distinct library piece once, even when two pairs share it.
+  const coefficients = new Map();
+  function include(start, required, sign) {
+    for (let i = start; i < requirements.length; i++) {
+      const cards = new Set([...required, ...requirements[i]]);
+      coefficients.set(cards.size, (coefficients.get(cards.size) ?? 0) + sign);
+      include(i + 1, cards, -sign);
+    }
+  }
+  include(0, new Set(), 1);
+  return drawTurns.map(turn => {
+    let probability = 0;
+    for (const [needed, coefficient] of coefficients) {
+      probability += coefficient * combinations(7 + turn, needed) / combinations(library, needed);
+    }
+    return { turn, probability };
+  });
 }
 
 function openingHand(library, lands) {
@@ -160,15 +183,16 @@ export function inspectDeckList(text, index) {
   const opening = count === 100 && matched === count && !skipped && !ambiguous && [1, 2].includes(commanders)
     ? openingHand(count - commanders, lands) : null;
   // Each required singleton occupies a distinct position in a shuffled library.
-  // Overlapping pairs are correlated. Keep each line separate.
-  const pairDraws = opening ? foundPairs.map(pair => {
-    const needed = pair.filter(card => !commandZone.has(key(card))).length;
-    const chances = [3, 6, 9].map(turn => ({
+  const requirements = opening ? foundPairs.map(pair => pair.map(key).filter(card => !commandZone.has(card))) : [];
+  const pairDraws = requirements.map((cards, index) => {
+    const needed = cards.length;
+    const chances = drawTurns.map(turn => ({
       turn, probability: combinations(7 + turn, needed) / combinations(opening.library, needed),
     }));
-    return { pair, needed, chances };
-  }) : [];
-  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws };
+    return { pair: foundPairs[index], needed, chances };
+  });
+  const anyPairDraws = opening ? combinedPairDraws(opening.library, requirements) : [];
+  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws };
 }
 
 export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {} }) {

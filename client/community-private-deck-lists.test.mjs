@@ -183,3 +183,25 @@ test('retirement clears the list, prompts to compare a newer revision, and never
   assert.ok(state.closed);
   assert.equal(root.text(), '');
 });
+
+test('private pair odds show one combined chance for overlapping pairs, then clear after edits and retirement', async t => {
+  const { root, state, type, tick } = await fixture(t);
+  const list = 'Commander\n1 Kess, Dissident Mage\nDeck\n96 Island\n1 Thassa’s Oracle\n1 Demonic Consultation\n1 Tainted Pact';
+  type(list);
+  await tick();
+  const odds = () => root.tree().find(el => el.tag === 'details' && el.text().includes('combo pieces'));
+  assert.ok(!odds().open);
+  assert.match(odds().text(), /Counts commanders as available/);
+  assert.match(odds().text(), /At least one recognized pair By turn 3 · 1.8% \/ By turn 6 · 3.0% \/ By turn 9 · 4.6%/);
+  assert.match(odds().text(), /Shared cards count once.*cannot predict a win/);
+  assert.equal(odds().text().match(/Draw both pieces/g).length, 2);
+  type(list.replace('1 Tainted Pact', '1 Swamp'));
+  await tick();
+  assert.match(odds().text(), /Draw both pieces/);
+  assert.doesNotMatch(root.text(), /At least one recognized pair/);
+  type(list);
+  await tick();
+  state.watches.at(-1).retire();
+  assert.doesNotMatch(root.text(), /At least one recognized pair|Demonic Consultation/);
+  assert.deepEqual(state.writes, []);
+});

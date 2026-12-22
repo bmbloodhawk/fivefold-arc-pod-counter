@@ -197,3 +197,60 @@ test('pair draws separate command zone access from two library pieces and suppre
   assert.deepEqual(check('1 Leader\nDeck\n96 Plains\n1 Unknown\n' + pair), []);
   assert.deepEqual(check('1 Leader\nDeck\n96 Plains\n1 Walking Ballista\n' + pair), []);
 });
+
+const oracle = "Thassa's Oracle";
+const overlap = [oracle, 'Demonic Consultation', 'Tainted Pact'];
+const disjoint = ['Sanguine Bond', 'Exquisite Blood', 'Walking Ballista', 'Heliod, Sun-Crowned'];
+const allPieces = [...overlap, ...disjoint, 'Dualcaster Mage', 'Twinflame', 'Kiki-Jiki, Mirror Breaker', 'Zealous Conscripts'];
+const pairIndex = Object.fromEntries(['Leader', ...allPieces].map(name => [name.toLowerCase(), [2, 0]]));
+pairIndex.island = [-1, 0];
+function pairList(cards, commanders = ['Leader']) {
+  return ['Commander', ...commanders, 'Deck', (100 - cards.length - commanders.length) + ' Island', ...cards].join('\n');
+}
+function checkCombined(report, expected) {
+  assert.deepEqual(report.anyPairDraws.map(row => row.turn), [3, 6, 9]);
+  for (const { turn, probability } of report.anyPairDraws) {
+    const wanted = expected(7 + turn);
+    assert.ok(Math.abs(probability - wanted) < 1e-14, 'turn ' + turn + ' got ' + probability + ', expected ' + wanted);
+  }
+}
+
+test('combined odds count a shared Oracle once when both partners are drawn', () => {
+  const report = inspectDeckList(pairList(overlap), pairIndex);
+  checkCombined(report, d => d / 99 * (1 - (99 - d) * (98 - d) / (98 * 97)));
+  for (const row of report.pairDraws) {
+    assert.deepEqual(row.chances, [3, 6, 9].map(turn => ({ turn, probability: (7 + turn) * (6 + turn) / (99 * 98) })));
+  }
+});
+
+test('disjoint pairs subtract the four-piece intersection without assuming independence', () => {
+  const report = inspectDeckList(pairList(disjoint), pairIndex);
+  checkCombined(report, d => d * (d - 1) / (99 * 98) * (2 - (d - 2) * (d - 3) / (97 * 96)));
+});
+
+test('command zone access removes pieces from each intersection and accounts for both commanders', () => {
+  const one = inspectDeckList(pairList(disjoint.slice(0, 3), [disjoint[3]]), pairIndex);
+  checkCombined(one, d => d / 99 + (99 - d) / 99 * d * (d - 1) / (98 * 97));
+  const two = inspectDeckList(pairList(disjoint.slice(0, 3), [disjoint[3], 'Leader']), pairIndex);
+  checkCombined(two, d => d / 98 + (98 - d) / 98 * d * (d - 1) / (97 * 96));
+  const shared = inspectDeckList(pairList(overlap.slice(1), [oracle]), pairIndex);
+  checkCombined(shared, d => 1 - (99 - d) * (98 - d) / (99 * 98));
+});
+
+test('all six recognized pairs agree with independently counted hands', () => {
+  // Hands missing every pair are coefficients of
+  // (1 + x)^88 (1 + 3x + x^2) (1 + 2x)^4 for 10, 13 and 16 draws.
+  const report = inspectDeckList(pairList(allPieces), pairIndex);
+  assert.equal(report.pairDraws.length, 6);
+  checkCombined(report, d => ({ 10: 0.05412959532911726, 13: 0.09208812641536487, 16: 0.1384373452677905 })[d]);
+});
+
+test('combined odds require an eligible opening and two complete recognized pairs', () => {
+  const valid = pairList(overlap);
+  for (const text of [pairList([]), pairList(overlap.slice(0, 2)), valid.replace('96 Island', '95 Island'),
+    valid.replace('Leader', 'Unknown'), valid.replace('Commander', 'Deck'), valid + '\n<script>',
+    valid.replace('96 Island', '95 Island\n' + oracle)]) {
+    assert.deepEqual(inspectDeckList(text, pairIndex).anyPairDraws, []);
+  }
+  assert.equal(inspectDeckList(valid).anyPairDraws, undefined);
+});

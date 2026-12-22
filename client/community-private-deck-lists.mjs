@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=4';
+import { inspectDeckList } from './deck-match.mjs?v=5';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -228,15 +228,20 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     }
     if (report.pairDraws?.length) {
       const odds = node('details');
+      const byTurn = chances => node('p', chances.map(({ turn, probability }) =>
+        'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / '));
       odds.append(node('summary', 'How often could I draw the combo pieces?'),
         node('p', 'Assumes seven opening cards and one draw each turn. Counts commanders as available. Excludes mulligans, tutors and extra draws.'));
+      if (report.anyPairDraws?.length) {
+        odds.append(node('strong', 'At least one recognized pair'), byTurn(report.anyPairDraws),
+          node('p', 'Exact chance of drawing all remaining pieces for at least one pair. Shared cards count once. Percentages are rounded.'));
+      }
       for (const { pair, needed, chances } of report.pairDraws) {
         odds.append(node('strong', pair.join(' + ')),
           node('p', needed === 2 ? 'Draw both pieces' : needed === 1 ? 'Draw the other piece' : 'Both in the command zone'),
-          node('p', chances.map(({ turn, probability }) =>
-            'By turn ' + turn + ' · ' + (100 * probability).toFixed(1) + '%').join(' / ')));
+          byTurn(chances));
       }
-      odds.append(node('small', 'Each pair is separate. These chances ignore mana, timing and opponents. They cannot predict a win.'));
+      odds.append(node('small', 'Draw odds ignore mana, timing and opponents. They cannot predict a win or its timing.'));
       result.append(odds);
     }
     if (hits.length) {
