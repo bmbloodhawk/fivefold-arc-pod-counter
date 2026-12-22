@@ -8,6 +8,7 @@ const comePlayId = value => typeof value === 'string' && /^come_play_[a-f0-9]{64
 const comePlayReportId = value => typeof value === 'string' && /^come_play_report_[a-f0-9]{64}$/.test(value);
 const nearbyListingId = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
 const nearbyReportId = value => typeof value === 'string' && /^nearby_player_report_[a-f0-9]{64}$/.test(value);
+const postRef = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const nearbyPodReportId = value => typeof value === 'string' && /^nearby_pod_report_[a-f0-9]{64}$/.test(value);
 import { validNearbyAreaId as areaId } from './nearby-areas.mjs?v=2';
 const requestId = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
@@ -78,7 +79,10 @@ function createReportRequest(options, kind) {
       ...(nearby ? { context(id) {
         if (!reportId(id)) throw fail('INPUT');
         return call('context', { reportId: id }, data => {
-          if (!exact(data, ['card', 'publicationRevision']) || !revision(data.publicationRevision)
+          const post = nearbyPod && Object.hasOwn(data ?? {}, 'post');
+          if (!exact(data, ['card', 'publicationRevision', ...(post ? ['post'] : [])]) || !revision(data.publicationRevision)
+            || post && (!exact(data.post, ['text', 'createdAt', 'postRef']) || !postRef(data.post.postRef)
+              || !timestamp(data.post.createdAt) || typeof data.post.text !== 'string' || !data.post.text.trim() || data.post.text.length > 500)
             || !exact(data.card, ['displayName', 'introduction'])
             || typeof data.card.displayName !== 'string' || !data.card.displayName || data.card.displayName.length > 64
             || typeof data.card.introduction !== 'string' || data.card.introduction.length > 160) throw fail('UNAVAILABLE');
@@ -92,7 +96,9 @@ function createReportRequest(options, kind) {
         });
       } } : {}),
       submit(body) {
-        if (!exact(body, [sourceField, 'publicationRevision', 'reason', 'requestId', ...(nearby ? ['areaId'] : [])]) || !sourceId(body[sourceField])
+        const post = nearbyPod && Object.hasOwn(body ?? {}, 'postRef');
+        if (!exact(body, [sourceField, 'publicationRevision', 'reason', 'requestId', ...(nearby ? ['areaId'] : []), ...(post ? ['postRef'] : [])])
+          || !sourceId(body[sourceField]) || post && !postRef(body.postRef)
           || nearby && !areaId(body.areaId)
           || !revision(body.publicationRevision) || !reason(body.reason) || !requestId(body.requestId)) throw fail('INPUT');
         return call('submit', body, data => read(data, ['reportId']), true);
@@ -103,9 +109,10 @@ function createReportRequest(options, kind) {
           const recovery = (comePlay || nearby) && Object.hasOwn(data?.report ?? {}, 'canFinishHide');
           const hide = nearby && Object.hasOwn(data?.report ?? {}, 'canHide');
           const pending = nearby && Object.hasOwn(data?.report ?? {}, 'hidePending');
-          const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state',
+          const post = nearbyPod && Object.hasOwn(data?.report ?? {}, 'postRef');
+          const report = read(data, ['reportId', sourceField, 'publicationRevision', 'reason', 'submittedAt', 'state', ...(post ? ['postRef'] : []),
             ...(recovery ? ['canFinishHide'] : []), ...(hide ? ['canHide'] : []), ...(pending ? ['hidePending'] : [])], id);
-          if (!sourceId(report[sourceField]) || !revision(report.publicationRevision) || !reason(report.reason)
+          if (!sourceId(report[sourceField]) || post && !postRef(report.postRef) || !revision(report.publicationRevision) || !reason(report.reason)
             || !timestamp(report.submittedAt) || !['open', 'hidden', 'declined'].includes(report.state)
             || recovery && (report.canFinishHide !== true || report.state === 'declined')
             || hide && (recovery || report.canHide !== true || report.state !== 'open')
@@ -114,8 +121,9 @@ function createReportRequest(options, kind) {
       },
       decide(body) {
         const finishing = body?.action === 'finish-hide';
+        const decisions = nearbyPod ? ['hide', 'decline', 'hide-listing'] : ['hide', 'decline'];
         if (!exact(body, ['reportId', 'action', ...(finishing ? [] : ['requestId'])]) || !reportId(body.reportId)
-          || !finishing && (!['hide', 'decline'].includes(body.action) || !requestId(body.requestId))) throw fail('INPUT');
+          || !finishing && (!decisions.includes(body.action) || !requestId(body.requestId))) throw fail('INPUT');
         return call('decide', body, data => {
           const report = read(data, ['reportId', 'state'], body.reportId);
           if (report.state !== (body.action === 'decline' ? 'declined' : 'hidden')) throw fail('UNAVAILABLE');

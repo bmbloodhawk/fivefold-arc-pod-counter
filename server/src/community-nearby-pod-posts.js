@@ -8,6 +8,51 @@ const conflict = () => failure('NEARBY_CONFLICT', 409);
 const version = value => Number.isSafeInteger(value) && value > 0;
 const audience = (point, publicFromVersion) => ({ publicFromVersion, listingLifetime: point.publicationLifetime ?? point.revision });
 
+function watch(discovery, viewer, id, point, track, watchAccess, listingWrite = false) {
+  const { accountId: owner, memberId } = point.ownerBinding;
+  const keys = [owner, id, id + '/' + memberId, id + '/visibility'];
+  const path = podListingPath(id);
+  // Moderation can hold the exact listing CAS while confirming the source.
+  // Its own pending update invalidates that revision, never the account guard.
+  if (listingWrite) track(watchPendingRead(discovery.blocks.store, [viewer, owner]));
+  else track(watchPublication(discovery.registry.store, path, point.revision, discovery.blocks, viewer, owner));
+  track(discovery.registry.watchPublicPodListing(id, owner));
+  track(watchPendingRead(discovery.competitions.store, keys));
+  if (!listingWrite) watchAccess?.(discovery.registry.store, [path + '/' + point.revision]);
+  watchAccess?.(discovery.blocks.store, [viewer, owner]);
+  watchAccess?.(discovery.competitions.store, keys);
+}
+
+// The caller authorizes the reporter or reviewer. Re-resolve the exact post
+// against current owner, listing and audience before returning any text.
+export async function resolveNearbyPodPost(discovery, podId, point, postRef, track, watchAccess, { listingWrite = false } = {}) {
+  if (typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef) || !point?.ownerBinding || !point.browseAreaId
+    || !discovery.manifest.pods.has(podId) || !discovery.manifest.areas.has(point.browseAreaId)) return null;
+  const owner = point.ownerBinding.accountId;
+  if (!discovery.manifest.accounts.has(owner)) return null;
+  const guards = [];
+  const bind = track ?? (finish => guards.push(finish));
+  let changed = false, result;
+  try {
+    watch(discovery, owner, podId, point, bind, watchAccess, listingWrite);
+    const current = await discovery.ownerWitness(owner, podId);
+    if (!version(current.publicFromVersion) || !isDeepStrictEqual(current.binding, point.ownerBinding)) return null;
+    const [row] = await discovery.registry.publicPodTexts(podId, owner, audience(point, current.publicFromVersion),
+      bind, watchAccess, { references: true, postRef });
+    if (row?.postRef !== postRef || !isDeepStrictEqual(await discovery.listings.read(podId), point)) return null;
+    await discovery.registry.confirmPublicPodListing({ kind: podListingKind, podId, ownerId: owner, ownerBinding: current.binding });
+    const final = await discovery.ownerWitness(owner, podId);
+    if (final.publicFromVersion !== current.publicFromVersion || !isDeepStrictEqual(final.binding, point.ownerBinding)
+      || await discovery.history.isAccountAvailable(owner) !== true) return null;
+    result = { text: row.text, createdAt: row.createdAt, postRef };
+  } catch (error) {
+    if (![403, 404, 409].includes(error?.status)) throw error;
+  } finally {
+    for (const finish of guards) if (finish()) changed = true;
+  }
+  return changed ? null : result ?? null;
+}
+
 export function createNearbyPodPosts(discovery, groups, notify) {
   // Hold the listing, membership and selected post guards through the final
   // account check. An optional snapshot keeps its own guards until disconnect.
@@ -23,32 +68,20 @@ export function createNearbyPodPosts(discovery, groups, notify) {
     return result;
   }
 
-  function watch(viewer, id, point, track, watchAccess) {
-    const { accountId: owner, memberId } = point.ownerBinding;
-    const keys = [owner, id, id + '/' + memberId, id + '/visibility'];
-    const path = podListingPath(id);
-    track(watchPublication(discovery.registry.store, path, point.revision, discovery.blocks, viewer, owner));
-    track(discovery.registry.watchPublicPodListing(id, owner));
-    track(watchPendingRead(discovery.competitions.store, keys));
-    watchAccess?.(discovery.registry.store, [path + '/' + point.revision]);
-    watchAccess?.(discovery.blocks.store, [viewer, owner]);
-    watchAccess?.(discovery.competitions.store, keys);
-  }
-
-  async function read(subject, target, input, watchAccess) {
+  async function read(subject, target, input, watchAccess, references = false) {
     const selected = captureNearbyTarget(input);
     return guarded(subject, target, async (viewer, track) => {
       const witness = await discovery.resolveForRequest(viewer, selected);
       const { id, accountId: owner, point } = witness;
-      watch(viewer, id, point, track, watchAccess);
+      watch(discovery, viewer, id, point, track, watchAccess);
       const current = await discovery.ownerWitness(owner, id);
       if (!isDeepStrictEqual(current.binding, point.ownerBinding)) throw conflict();
       const posts = current.publicFromVersion === undefined ? []
-        : await discovery.registry.publicPodTexts(id, owner, audience(point, current.publicFromVersion), track, watchAccess);
+        : await discovery.registry.publicPodTexts(id, owner, audience(point, current.publicFromVersion), track, watchAccess, { references });
       await discovery.confirmForRequest(viewer, witness);
       const final = await discovery.ownerWitness(owner, id);
       if (!isDeepStrictEqual(final.binding, point.ownerBinding) || current.publicFromVersion !== final.publicFromVersion) throw conflict();
-      return { posts: posts.slice(0, 3).map(({ text, createdAt }) => ({ text, createdAt })) };
+      return { posts: posts.slice(0, 3).map(({ text, createdAt, postRef }) => ({ text, createdAt, ...(references ? { postRef } : {}) })) };
     });
   }
 
@@ -61,7 +94,7 @@ export function createNearbyPodPosts(discovery, groups, notify) {
       const point = await discovery.listings.read(podId);
       if (!point?.browseAreaId || !discovery.manifest.areas.has(point.browseAreaId)
         || point.ownerBinding.accountId !== owner || point.revision !== publicationRevision) throw conflict();
-      watch(owner, podId, point, track);
+      watch(discovery, owner, podId, point, track);
       const confirm = async () => {
         const current = await discovery.ownerWitness(owner, podId);
         if (current.publicFromVersion !== publicFromVersion || !isDeepStrictEqual(current.binding, point.ownerBinding)

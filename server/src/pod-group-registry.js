@@ -1283,9 +1283,10 @@ export class PodGroupRegistry {
   }
   // Nearby checks the listing and current owner outside this boundary. Keep
   // invalidation guards active through those final authorization checks.
-  async publicPodTexts(podId, owner, publicAudience, track, watchAccess) {
+  async publicPodTexts(podId, owner, publicAudience, track, watchAccess, { references = false, postRef } = {}) {
     const key = pod(podId), audience = capturePublicAudience(publicAudience);
     if (!ownerId(owner) || track !== undefined && typeof track !== 'function') throw invalid();
+    if (postRef !== undefined && (typeof postRef !== 'string' || !/^[a-f0-9]{64}$/.test(postRef))) throw invalid();
     const guards = [this.watchPublicPodListing(key, owner)];
     let transferred = false;
     try {
@@ -1293,7 +1294,12 @@ export class PodGroupRegistry {
       await this.#available(key);
       await this.#available(author(owner));
       const { candidates } = await this.#point.publicPostCandidates(key, audience);
-      const chosen = candidates.filter(row => row.scope.ownerId === owner).slice(0, 3);
+      // Keep the internal post ID and owner out of responses. An exact
+      // report may still resolve within this page after a newer post arrives.
+      const ref = entry => hash(['nearby-public-post-v1', key, owner, audience.publicFromVersion, audience.listingLifetime,
+        entry.id, entry.revision, entry.createdAt, entry.content.text]);
+      const chosen = candidates.filter(row => row.scope.ownerId === owner && (postRef === undefined || ref(row.entry) === postRef))
+        .slice(0, postRef === undefined ? 3 : 1);
       if (chosen.length) {
         const ids = chosen.map(row => row.entry.id);
         guards.push(watchPendingRead(this.store, ids));
@@ -1303,7 +1309,7 @@ export class PodGroupRegistry {
       for (const { entry } of chosen) {
         const current = await this.resolvePublished(key, entry.id);
         if (current?.entry.revision === 1 && current.scope.ownerId === owner && current.entry.content.text === entry.content.text) {
-          texts.push({ text: entry.content.text, createdAt: entry.createdAt });
+          texts.push({ text: entry.content.text, createdAt: entry.createdAt, ...(references ? { postRef: ref(entry) } : {}) });
         }
       }
       if (track) {

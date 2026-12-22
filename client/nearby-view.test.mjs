@@ -51,7 +51,7 @@ function listingRoot(t, pod) {
 }
 
 for (const pod of [false, true]) for (const action of ['switch', 'button', 'retry', 'hidden retry', 'conflict']) {
-  test('Withdrawing a ' + (pod ? 'Pod' : 'player') + ' listing preserves private edits · ' + action, async t => {
+  test('Withdrawing a ' + (pod ? 'Pod' : 'player') + ' listing preserves private edits Â· ' + action, async t => {
     const root = listingRoot(t, pod), requests = [], saved = [];
     const retry = action.endsWith('retry');
     const base = { revision: 2, discoverable: true, acceptChallenges: action !== 'hidden retry', areaId: 'fixture-salem',
@@ -792,4 +792,44 @@ test('a public Pod post requires preview and separate consent, and retries the s
   assert.equal(calls[1], 'retry');
   assert.equal(view.canClose(), true);
   assert.ok(button('New public post'));
+});
+
+test('Public Pod reports select the exact post and close on withdrawal', async () => {
+  const root = createRoot();
+  let watch, selected, quote, closed = 0;
+  const view = mountNearbyView({ root, mountPodReport({ source, postText }) {
+    quote = postText;
+    selected = source;
+    return { close() { closed++; } };
+  }, handle: {
+    opened: Promise.resolve({ enabled: true, initial: {
+      profile: { areaId: 'fixture-salem', deckExpectations: [], availability: [] },
+      controls: { pods: true, podReports: true },
+    } }),
+    isCurrent: () => true, close() {},
+    browse: async () => ({ players: [], pods: [{ listingId: 'nl_group', publicationRevision: 2,
+      displayName: 'Friday games', introduction: '', reasons: [] }] }),
+    async publicPodPosts(target, access, enabled) {
+      assert.equal(enabled, true);
+      watch = access;
+      return { posts: ['a', 'b'].map(id => ({ text: 'Same text', createdAt: 1, postRef: id.repeat(64) })) };
+    },
+  } });
+  await view.ready;
+  const buttons = text => root.querySelectorAll('button').filter(b => b.textContent === text);
+  for (const label of ['Pods', 'Public posts']) {
+    buttons(label)[0].click();
+    await new Promise(setImmediate);
+  }
+  const report = buttons('Report post')[1];
+  report.click();
+  assert.equal(quote, 'Same text');
+  assert.deepEqual(selected, { areaId: 'fixture-salem', listingId: 'nl_group', publicationRevision: 2, postRef: 'b'.repeat(64) });
+  watch.retire();
+  assert.equal(closed, 1);
+  assert.equal(buttons('Report post').length, 0);
+  selected = null;
+  report.click();
+  assert.equal(selected, null);
+  view.close();
 });

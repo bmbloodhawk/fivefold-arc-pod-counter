@@ -383,3 +383,24 @@ test('an interrupted public reservation cannot accept private bytes, and editing
   };
   await assert.rejects(registry.publicPodTexts(post.podId, post.ownerId, audience), { code: 'GROUP_CONTENT_UNAVAILABLE' });
 });
+
+test('report references remain exact beyond the three preview rows inside one bounded page', async () => {
+  let now = 1000;
+  const store = new PublicTextStore();
+  const registry = new (await import('../src/pod-group-registry.js')).PodGroupRegistry({ store, now: () => now++ });
+  const audience = { publicFromVersion: 1, listingLifetime: 1 };
+  const publish = async i => {
+    const item = scope('post_report_' + i, { kind: 'post' });
+    await registry.stage(item, { text: 'same text' }, undefined, undefined, 3, audience);
+    await registry.publish(item, 1);
+  };
+  const read = postRef => registry.publicPodTexts('pod_group', 'acct_A', audience, undefined, undefined, { references: true, postRef });
+  await publish(0);
+  const [original] = await read();
+  for (let i = 1; i <= 3; i++) await publish(i);
+  const rows = await read();
+  assert.equal(rows.length, 3);
+  assert.equal(rows.some(row => row.postRef === original.postRef), false);
+  assert.deepEqual(await read(original.postRef), [original]);
+  assert.deepEqual(await read('0'.repeat(64)), []);
+});

@@ -17,6 +17,8 @@ export async function nearbyPodRoute({ req, url, service, posts, watchAccess, ve
   const readPosts = posts && req.method === 'POST' && url.pathname === base + '/posts';
   const publish = posts && req.method === 'POST' && url.pathname === base + '/post';
   if (req.url !== url.pathname || ![capability, own, save, browse, readPosts, publish].some(Boolean)) return error(404, 'NEARBY_UNAVAILABLE');
+  const postReports = req.headers['x-nearby-post-reports'];
+  if (readPosts && postReports !== undefined && postReports !== '1') return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
   if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if (!capability && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT');
@@ -30,7 +32,7 @@ export async function nearbyPodRoute({ req, url, service, posts, watchAccess, ve
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const input = await readBody(8192);
     const result = own ? await service.get(subject, target, input) : save ? await service.save(subject, target, input)
-      : readPosts ? await posts.read(subject, target, input, watchAccess) : publish ? await posts.publish(subject, target, input)
+      : readPosts ? await posts.read(subject, target, input, watchAccess, postReports === '1') : publish ? await posts.publish(subject, target, input)
       : await service.browse(subject, target, input, browseLimit === undefined ? undefined : Number(browseLimit));
     return reply(200, { targetAccountId: result.accountId, data: result.data });
   } catch (cause) {

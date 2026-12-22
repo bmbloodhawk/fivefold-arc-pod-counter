@@ -6,6 +6,8 @@ import { PodGroupRegistry } from '../src/pod-group-registry.js';
 import { FirebasePlaytestLedger } from '../src/playtest-ledger.js';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
 import { createRealtimeServer } from '../src/app.js';
+import { createNearbyPodDiscovery } from '../src/community-nearby-pod-service.js';
+import { resolveNearbyPodPost } from '../src/community-nearby-pod-posts.js';
 import { TrackerSetupStore } from '../src/tracker-setup-store.js';
 
 const desired = { discoverable: true, acceptChallenges: true, areaId: 'fixture-salem', displayName: 'Friday Pod',
@@ -48,7 +50,7 @@ async function fixture(t, options = {}) {
     assert.equal(response.status, 200); assert.equal(response.headers.get('cache-control'), 'no-store');
     const data = await response.json(); assert.equal(data.targetAccountId, viewer); return data.data;
   };
-  return { owner, viewer, registry, competitions, post, selected, request, save, read, visibility };
+  return { owner, viewer, registry, competitions, post, selected, request, save, read, visibility, accountHistory, accounts };
 }
 
 test('only a fresh owner publication reaches the authenticated listing, with a minimal receipt and no private posts', async t => {
@@ -128,4 +130,30 @@ test('owner transfer retires the prior snapshot and rejects the predecessor’s 
   assert.equal((await f.request('posts', f.selected, 'viewer')).status, 409);
   assert.equal((await f.request('post', f.post)).status, 403);
   assert.equal((await f.request('post', f.post, 'viewer')).status, 409);
+});
+
+test('post reports require negotiated opaque references and resolve only the exact current public post', async t => {
+  const f = await fixture(t), { accounts, accountHistory, competitions, registry, post } = f;
+  const { podId } = post;
+  const discovery = createNearbyPodDiscovery({ appEnv: 'test', podPrivacyReady: true, accountHistory, competitions, registry,
+    manifest: { accounts, pods: [podId], areas: [desired.areaId] } });
+  const point = await discovery.listings.read(podId);
+  const read = value => f.request('posts', f.selected, 'viewer', { 'x-nearby-post-reports': value });
+  assert.equal((await read('2')).status, 400);
+  assert.equal((await f.request('post', post)).status, 200);
+  assert.deepEqual((await f.read()).posts, [{ text: post.text, createdAt: 1000 }]);
+  const [row] = (await (await read('1')).json()).data.posts;
+  assert.match(row.postRef, /^[a-f0-9]{64}$/);
+  assert.deepEqual(row, { text: post.text, createdAt: 1000, postRef: row.postRef });
+  const resolve = ref => resolveNearbyPodPost(discovery, podId, point, ref);
+  assert.deepEqual(await resolve(row.postRef), row);
+  assert.equal(await resolve('0'.repeat(64)), null);
+  assert.equal((await f.request('post', { ...post, createRequestId: 'new_post_2' })).status, 200);
+  const pair = (await (await read('1')).json()).data.posts;
+  assert.equal(new Set(pair.map(r => r.postRef)).size, 2);
+  assert.ok(pair.some(r => r.postRef === row.postRef));
+  await f.visibility('private');
+  assert.equal(await resolve(row.postRef), null);
+  await f.visibility('public');
+  assert.equal(await resolve(row.postRef), null);
 });

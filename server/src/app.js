@@ -48,7 +48,7 @@ import { meetupInvitationBlocksRoute } from './meetup-invitation-blocks-http.js'
 import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
-import { createNearbyPodPosts } from './community-nearby-pod-posts.js';
+import { createNearbyPodPosts, resolveNearbyPodPost } from './community-nearby-pod-posts.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
@@ -2460,7 +2460,8 @@ export function createRealtimeServer(options = {}) {
     accountHistory, registry, publicIntroductions, nearbyPodDiscovery });
   const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store) : null;
   const nearbyPodReports = createNearbyPodReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPodReportTestManifest,
-    accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now });
+    accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now,
+    resolvePost: options.podConversationEnabled === true && options.podFeedEnabled === true ? resolveNearbyPodPost : undefined });
   const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const guests = publicGameGuests(appEnv, publicScope, options.publicGuestMode, accountHistory);

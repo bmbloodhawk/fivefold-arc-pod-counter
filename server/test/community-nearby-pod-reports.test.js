@@ -368,3 +368,61 @@ test('the canonical Pod terminal marker suppresses report detail, context and de
   assert.deepEqual(await f.deletePod(), { deleted: true });
   assert.deepEqual(await f.store.read(reportPath(reportId)), { state: 'closed' });
 });
+
+async function publishedPostFixture(t) {
+  const f = await fixture(t), app = await f.mount({ podConversationEnabled: true, podFeedEnabled: true });
+  const { publicFromVersion } = await f.competitions.podMemberAction(f.accounts.author, f.source.id, { action: 'visibility', visibility: 'public' });
+  const { listingId, revision: publicationRevision } = await publish(app, f, 0);
+  const target = { listingId, publicationRevision, areaId: profile.areaId };
+  for (const text of ['First public notice', 'Second public notice']) {
+    result(await app.call(pods + '/post', 'author', { podId: f.source.id, publicationRevision, publicFromVersion,
+      text, createRequestId: 'public_post_' + text[0] }));
+  }
+  const { posts } = result(await app.call(pods + '/posts', 'reporter', { ...target, kind: 'pod' }, { headers: { 'x-nearby-post-reports': '1' } }));
+  assert.equal(posts.length, 2);
+  const file = postRef => app.call(reports + '/submit', 'reporter', { ...target, reason: 'spam', requestId: 'submit_post_fixture', postRef });
+  return { f, app, posts, file, target };
+}
+
+test('post reports are source-specific, require fresh reviewer access and explicit listing-wide action', async t => {
+  const { f, app, posts, file, target } = await publishedPostFixture(t);
+  const [first, second] = posts;
+  result(await file('A'.repeat(64)), 400);
+  result(await file('0'.repeat(64)), 409);
+  const { reportId } = result(await file(first.postRef)).report;
+  assert.equal(reportId, nearbyPodReportIdFor(f.accounts.reporter, target.listingId, target.publicationRevision, first.postRef));
+  assert.equal(result(await file(first.postRef)).report.reportId, reportId);
+  const other = result(await file(second.postRef)).report.reportId;
+  assert.notEqual(other, reportId);
+  assert.notEqual(result(await submit(app, target, 'report_listing_1')).report.reportId, reportId);
+  const stored = f.db.read(reportPath(reportId));
+  assert.equal(stored.sourceBinding.postRef, first.postRef);
+  assert.ok(!JSON.stringify(stored).includes(first.text));
+  result(await app.call(reports + '/context', 'reporter', { reportId }), 403);
+  const report = result(await detail(app, reportId)).report;
+  assert.equal(report.postRef, first.postRef); assert.equal(report.canHide, true);
+  assert.deepEqual(result(await context(app, reportId)), { card: { displayName: profile.displayName, introduction: profile.introduction },
+    publicationRevision: target.publicationRevision, post: first });
+  result(await decide(app, reportId), 409);
+  assert.equal((await browse(app)).length, 1);
+  assert.equal(result(await decide(app, reportId, 'hide-listing')).report.state, 'hidden');
+  assert.deepEqual(await browse(app), []);
+  result(await context(app, other), 404);
+  await f.deletePod();
+  for (const id of [reportId, other]) assert.deepEqual(f.db.read(reportPath(id)), { state: 'closed' });
+});
+
+test('post reports cannot read, replay or hide a retired source after public visibility reopens', async t => {
+  const { f, app, posts, file } = await publishedPostFixture(t);
+  const { reportId } = result(await file(posts[0].postRef)).report;
+  for (const visibility of ['private', 'public']) {
+    await f.competitions.podMemberAction(f.accounts.author, f.source.id, { action: 'visibility', visibility });
+  }
+  result(await file(posts[0].postRef), 404);
+  result(await file(posts[1].postRef), 409);
+  result(await context(app, reportId), 404);
+  assert.equal(result(await detail(app, reportId)).report.canHide, undefined);
+  result(await decide(app, reportId, 'hide-listing'), 404);
+  assert.equal((await browse(app)).length, 1);
+  assert.equal(result(await decide(app, reportId, 'decline')).report.state, 'declined');
+});

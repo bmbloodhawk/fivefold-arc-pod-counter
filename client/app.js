@@ -19,16 +19,16 @@ import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pa
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=15';
-import { mountNearbyView } from './nearby-view.mjs?v=28';
+import { createNearbyRequest } from './nearby-request.mjs?v=16';
+import { mountNearbyView } from './nearby-view.mjs?v=29';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=9';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
-import { mountPublicIntroduction } from './public-introduction-view.mjs?v=14';
-import { mountPublicReportReview } from './public-report-review-view.mjs?v=3';
+import { mountPublicIntroduction } from './public-introduction-view.mjs?v=15';
+import { mountPublicReportReview } from './public-report-review-view.mjs?v=4';
 import { createPublicReviewRequest, createIntroductionReportRequest, parseIntroductionReportFragment, createComePlayReportRequest, parseComePlayReportFragment,
   createNearbyPlayerReportRequest, parseNearbyPlayerReportFragment,
-  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=14';
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=13';
+  createNearbyPodReportRequest, parseNearbyPodReportFragment } from './public-introduction-report-request.mjs?v=15';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=14';
 import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from './external-attendance-request.mjs?v=5';
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=12';

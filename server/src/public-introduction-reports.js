@@ -55,7 +55,7 @@ export function createBoundedPublicReportRepository({ base, scope, sourceField, 
     }
     const validActors = point => introductionAccount(point.reporterId) && introductionAccount(point.authorId)
       && point.reporterId !== point.authorId && validSource(point[sourceField], point.authorId)
-      && positive(point.publicationRevision) && idFor(point.reporterId, point[sourceField], point.publicationRevision) === id;
+      && positive(point.publicationRevision) && idFor(point.reporterId, point[sourceField], point.publicationRevision, point.sourceBinding) === id;
     if (erasing) {
       if (!validActors(raw) || typeof raw.pendingHide !== 'boolean' || raw.reporterSlot !== undefined && !hex(raw.reporterSlot)) throw corrupt();
       return raw;

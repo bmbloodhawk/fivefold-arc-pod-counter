@@ -310,12 +310,15 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
               content.append(posts, button('Back to Pods', back, 'secondary-action'));
               const watch = { signal: controller.signal, retire() {
                 if (screen !== page || controller.signal.aborted) return;
-                controller.abort(); posts.replaceChildren();
+                controller.abort(); closeChild();
+                nav.hidden = content.hidden = false;
+                posts.replaceChildren();
                 const heading = content.querySelector('h3');
                 if (heading) heading.textContent = 'Public posts';
                 status.textContent = 'Posts closed. Return to Pods to check again.';
               } };
-              void run({ send: () => handle.publicPodPosts(target, watch).catch(error => { controller.abort(); throw error; }), done: data => {
+              const canReport = Boolean(mountPodReport && reportEnabled.has('pod'));
+              void run({ send: () => handle.publicPodPosts(target, watch, canReport).catch(error => { controller.abort(); throw error; }), done: data => {
                 if (controller.signal.aborted) { status.textContent = 'Posts closed. Return to Pods to check again.'; return; }
                 posts.append(node('p', 'Recent public posts'));
                 for (const post of data.posts) {
@@ -323,6 +326,13 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
                   const copy = node('p', post.text);
                   copy.style.whiteSpace = 'pre-wrap';
                   card.append(node('small', new Date(post.createdAt).toLocaleDateString()), copy);
+                  if (canReport && post.postRef) {
+                    const source = { areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision, postRef: post.postRef };
+                    const report = button('Report post', () => {
+                      if (!controller.signal.aborted) showChild(page, report, options => mountPodReport({ ...options, source, postText: post.text }));
+                    }, 'secondary-action');
+                    card.append(report);
+                  }
                   posts.append(card);
                 }
                 if (!data.posts.length) posts.append(node('p', 'No recent public posts.'));

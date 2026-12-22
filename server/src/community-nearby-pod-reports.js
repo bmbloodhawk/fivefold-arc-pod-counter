@@ -4,23 +4,30 @@ import { capturePodPublisherBinding, exactPodListingShape, podListingId, PodPubl
 import { createBoundedPublicReportRepository } from './public-introduction-reports.js';
 
 export const nearbyPodReportId = value => typeof value === 'string' && /^nearby_pod_report_[a-f0-9]{64}$/.test(value);
-export const nearbyPodReportIdFor = (reporter, listingId, revision) => 'nearby_pod_report_' + digest([reporter, listingId, revision]);
+export const validPostRef = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+export const nearbyPodReportIdFor = (reporter, listingId, revision, postRef) =>
+  'nearby_pod_report_' + digest([reporter, listingId, revision, ...(postRef === undefined ? [] : [postRef])]);
 export const nearbyPodReportFailure = (suffix, status = 503) => Object.assign(new Error('Nearby Pod report is unavailable.'),
   { code: 'NEARBY_POD_REPORT_' + suffix, status });
-const sourceTag = binding => digest(binding);
+// All reports under one owner tenure share the erasure index, including
+// separate reports about individual posts on the same listing revision.
+const sourceTag = ({ podId, ownerBinding }) => digest({ podId, ownerBinding });
 const bindingFields = ['podId', 'ownerBinding'];
 
 const Repository = createBoundedPublicReportRepository({
   base: 'nearby-pod-report', scope: 'nearby-pod-listing', sourceField: 'listingId',
-  idFor: nearbyPodReportIdFor, validId: nearbyPodReportId, validSource: id => typeof id === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(id),
+  idFor: (reporter, listing, revision, binding) => nearbyPodReportIdFor(reporter, listing, revision, binding.postRef),
+  validId: nearbyPodReportId, validSource: id => typeof id === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(id),
   fail: nearbyPodReportFailure,
   sourceBinding: {
     tag: sourceTag,
     capture(binding, author) {
-      if (!exactPodListingShape(binding, bindingFields) || !podListingId(binding.podId)) throw nearbyPodReportFailure('STORAGE');
+      const post = Object.hasOwn(binding ?? {}, 'postRef');
+      if (!exactPodListingShape(binding, post ? [...bindingFields, 'postRef'] : bindingFields)
+        || post && !validPostRef(binding.postRef) || !podListingId(binding.podId)) throw nearbyPodReportFailure('STORAGE');
       const ownerBinding = capturePodPublisherBinding(binding.ownerBinding);
       if (author !== ownerBinding.accountId) throw nearbyPodReportFailure('STORAGE');
-      return { podId: binding.podId, ownerBinding };
+      return { podId: binding.podId, ownerBinding, ...(post ? { postRef: binding.postRef } : {}) };
     },
   },
 });

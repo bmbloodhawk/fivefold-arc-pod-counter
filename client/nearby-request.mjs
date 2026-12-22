@@ -125,6 +125,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         headers: { ...(call.watch ? { accept: 'text/event-stream' } : {}), authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
             ? { 'x-nearby-matching': '1' } : {}),
+          ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
       check(state);
@@ -234,14 +235,21 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
       saveProfile: input => saveProfile(input), savePodProfile: (podId, input) => saveProfile(input, podId),
       podFollowCapability: () => call('/api/community/follows/pod-capability', undefined, { capability: true }),
       podFollow,
-      publicPodPosts(target, watch) {
+      publicPodPosts(target, watch, postReports = false) {
         if (!exact(target, ['kind', 'areaId', 'listingId', 'publicationRevision']) || target.kind !== 'pod'
           || !area(target.areaId) || !listing(target.listingId) || !integer(target.publicationRevision) || target.publicationRevision < 1)
           throw failure('NEARBY_INPUT');
-        return call('/api/community/nearby/pods/posts', target, { watch, validate(data) {
-          if (!exact(data, ['posts']) || !Array.isArray(data.posts) || data.posts.length > 3
-            || data.posts.some(row => !exact(row, ['text', 'createdAt']) || !text(row.text, 500)
-              || !integer(row.createdAt) || row.createdAt > 8_640_000_000_000_000)) fail();
+        return call('/api/community/nearby/pods/posts', target, { watch, postReports, validate(data) {
+          if (!exact(data, ['posts']) || !Array.isArray(data.posts) || data.posts.length > 3) fail();
+          const refs = new Set();
+          for (const row of data.posts) {
+            if (!exact(row, ['text', 'createdAt'])) {
+              if (!postReports || !exact(row, ['text', 'createdAt', 'postRef'])
+                || typeof row.postRef !== 'string' || !/^[a-f0-9]{64}$/.test(row.postRef) || refs.has(row.postRef)) fail();
+              refs.add(row.postRef);
+            }
+            if (!text(row.text, 500) || !integer(row.createdAt) || row.createdAt > 8_640_000_000_000_000) fail();
+          }
         } });
       },
       createPublicPodPost(input) {

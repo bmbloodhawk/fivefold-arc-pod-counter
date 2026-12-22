@@ -1,4 +1,4 @@
-import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=13';
+import { mountIntroductionReport } from './public-introduction-report-view.mjs?v=14';
 
 let fieldId = 0;
 export function mountPublicIntroduction({ root, handle, introductionId, openReport, isCurrent = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {

@@ -255,6 +255,17 @@ test('Nearby Pod post reads accept only public text and time, and creation pins 
   assert.deepEqual(await handle.publicPodPosts(target), data);
   assert.equal(f.calls.at(-1).path, '/api/community/nearby/pods/posts');
   assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), target);
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-post-reports'], undefined);
+  data.posts[0].postRef = 'b'.repeat(64);
+  assert.deepEqual(await handle.publicPodPosts(target, undefined, true), data);
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-post-reports'], '1');
+  await assert.rejects(handle.publicPodPosts(target), { code: 'NEARBY_UNAVAILABLE' });
+  data.posts.push(data.posts[0]);
+  await assert.rejects(handle.publicPodPosts(target, undefined, true), { code: 'NEARBY_UNAVAILABLE' });
+  data.posts.pop();
+  data.posts[0].postRef = 'internal-id';
+  await assert.rejects(handle.publicPodPosts(target, undefined, true), { code: 'NEARBY_UNAVAILABLE' });
+  delete data.posts[0].postRef;
   data.posts[0].memberId = 'member_alice';
   await assert.rejects(handle.publicPodPosts(target), { code: 'NEARBY_UNAVAILABLE' });
   f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { published: true } }));

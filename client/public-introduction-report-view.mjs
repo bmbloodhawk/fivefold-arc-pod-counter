@@ -1,12 +1,13 @@
-import { introductionReportReasons } from './public-introduction-report-request.mjs?v=14';
+import { introductionReportReasons } from './public-introduction-report-request.mjs?v=15';
 
 const retired = error => ['INTRODUCTION_REPORT_AUTH', 'INTRODUCTION_REPORT_STALE', 'INTRODUCTION_AUTH', 'INTRODUCTION_STALE',
   'COME_PLAY_REPORT_AUTH', 'COME_PLAY_REPORT_STALE', 'NEARBY_PLAYER_REPORT_AUTH', 'NEARBY_PLAYER_REPORT_STALE',
   'NEARBY_POD_REPORT_AUTH', 'NEARBY_POD_REPORT_STALE'].includes(error?.code);
 
-export function mountIntroductionReport({ root, handle, source, reference, openIntroduction, comePlay = false, nearbyPlayer = false,
+export function mountIntroductionReport({ root, handle, source, postText, reference, openIntroduction, comePlay = false, nearbyPlayer = false,
   nearbyPod = false, isCurrent = () => true, onBack, onUnavailable }) {
   const nearby = nearbyPlayer || nearbyPod;
+  const postSource = nearbyPod && Object.hasOwn(source ?? {}, 'postRef');
   const [kind, sourceField, route, fragment, unknown] = nearby
     ? ['listing', 'listingId', nearbyPod ? 'nearby/pod-reports' : 'nearby/player-reports',
       nearbyPod ? '#nearby-pod-report=' : '#nearby-player-report=', nearbyPod ? 'NEARBY_POD_REPORT_UNKNOWN' : 'NEARBY_PLAYER_REPORT_UNKNOWN']
@@ -23,7 +24,7 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
   status.setAttribute('role', 'status');
   status.tabIndex = -1;
   if (source) {
-    const heading = node('h3', 'Report ' + kind);
+    const heading = node('h3', postSource ? 'Report public Pod post' : 'Report ' + kind);
     heading.tabIndex = -1;
     panel.append(heading);
   }
@@ -71,7 +72,8 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       event.preventDefault();
       if (!Object.hasOwn(introductionReportReasons, selectedReason)) return;
       void write('submit', Object.freeze({ [sourceField]: source[sourceField], publicationRevision: source.publicationRevision,
-        ...(nearby ? { areaId: source.areaId } : {}), reason: selectedReason, requestId: win.crypto.randomUUID() }));
+        ...(nearby ? { areaId: source.areaId } : {}), ...(postSource ? { postRef: source.postRef } : {}),
+        reason: selectedReason, requestId: win.crypto.randomUUID() }));
     });
     return form;
   }
@@ -94,18 +96,33 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       if (publicReview) {
         const details = node('details');
         details.append(node('summary', 'Review link'), label);
-        body.append(node('p', 'Designated moderators can find your report in the app. You don’t need to send the link.'), details);
+        body.append(node('p', postSource ? 'Fivefold Arc reviewers can find your report in the app. You don’t need to send them a link.'
+          : 'Designated moderators can find your report in the app. You don’t need to send the link.'), details);
       } else body.append(label);
     } else if (available && source) {
+      if (postSource) {
+        if (typeof postText === 'string' && postText.trim() && postText.length <= 500) {
+          const quote = node('blockquote', postText);
+          quote.className = 'pod-group-text';
+          body.append(quote);
+        }
+        body.append(node('p', 'Designated reviewers at Fivefold Arc can see your reason and the public post while it’s available. Pod admins don’t automatically see your report or who submitted it. Private Pod discussions stay private.'));
+      }
       body.append(submissionForm());
     } else if (report) {
+      const post = nearbyPod && !!report.postRef;
+      if (post) body.append(node('h4', 'Reported public Pod post'));
       body.append(node('p', 'Reason'), node('p', introductionReportReasons[report.reason]));
       if (report.canFinishHide && !loading) {
-        actions.append(button('Finish hide', () => decision('finish-hide')));
+        actions.append(button(post ? 'Finish hiding entire listing' : 'Finish hide', () => decision('finish-hide')));
       } else if (!report.hidePending && !stateMessage[report.state] && !loading) {
         if (publication) {
           const card = node('article'); card.className = 'nearby-card';
-          if (comePlay) {
+          if (post) {
+            const text = node('p', publication.text);
+            text.className = 'pod-group-text';
+            card.append(node('h4', publication.displayName), text);
+          } else if (comePlay) {
             if (publication.kind === 'tournament') card.append(node('p', 'Tournament'));
             const date = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: publication.timeZone }).format(publication.startsAt);
             card.append(node('h4', publication.title), node('p', date + ' · ' + publication.timeZone));
@@ -118,20 +135,21 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
             }
           }
           body.append(card);
-        } else body.append(node('p', 'The reported ' + kind + ' is unavailable.'));
+        } else body.append(node('p', post ? 'The reported post is unavailable.' : 'The reported ' + kind + ' is unavailable.'));
         if (confirming) {
-          body.append(node('p', nearby ? 'Hiding removes this listing from Nearby.' : comePlay
+          body.append(node('p', post ? 'This hides the entire Pod listing and all its public posts from Nearby. Pod membership and private discussions stay unchanged.'
+            : nearby ? 'Hiding removes this listing from Nearby.' : comePlay
             ? 'Hiding closes this public announcement.' : 'Hiding ends the reported publication and its current Follow links.'));
           const cancel = button('Cancel', back);
-          actions.append(cancel, button('Confirm hide', () => decision('hide')));
+          actions.append(cancel, button(post ? 'Confirm hide entire listing' : 'Confirm hide', () => decision(post ? 'hide-listing' : 'hide')));
         } else {
-          if (publication && (!nearby || report.canHide)) actions.append(button('Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
+          if (publication && (!nearby || report.canHide)) actions.append(button(post ? 'Hide entire listing' : 'Hide ' + kind, () => { confirming = true; render(); focus(body.querySelector('button')); }));
           actions.append(button('Decline report', () => decision('decline')));
         }
       }
     }
     if (!pending) {
-      if (source) actions.append(button(nearby ? 'Back to Nearby' : 'Back to ' + kind, back));
+      if (source) actions.append(button(postSource ? 'Back to public posts' : nearby ? 'Back to Nearby' : 'Back to ' + kind, back));
       else if (available && !loading && !confirming && !receipt) actions.append(button('Refresh report', () => void load()));
     }
     if (actions.childElementCount) body.append(actions);
@@ -150,7 +168,11 @@ export function mountIntroductionReport({ root, handle, source, reference, openI
       if (report.state !== 'open' || report.canFinishHide || report.hidePending) return;
       if (nearby || comePlay) {
         const context = await handle.context(nearby ? report.reportId : report.comePlayId);
-        if (current() && context.publicationRevision === report.publicationRevision) publication = context.card;
+        if (current() && context.publicationRevision === report.publicationRevision) {
+          if (nearbyPod && report.postRef) {
+            if (context.post?.postRef === report.postRef) publication = { displayName: context.card.displayName, text: context.post.text };
+          } else if (!context.post) publication = context.card;
+        }
       } else {
         reader = openIntroduction();
         if (!await reader.opened || !current()) return;

@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
+import { watchPendingRead } from './pending-read.js';
 import { ExistingAccountAuthority } from './existing-account-authority.js';
 import { NearbyProfiles } from './community-nearby-profiles.js';
 import { PodPublicListings, podListingKind } from './community-nearby-pod-listings.js';
@@ -6,31 +7,35 @@ import { captureNearbyTarget, requestConflict } from './community-nearby-request
 import { introductionShape as exact } from './public-introductions.js';
 import { reportDecisionKey } from './public-introduction-reports.js';
 import { nearbyPlayerReportFailure, nearbyPlayerReportId, nearbyPlayerReportIdFor } from './community-nearby-player-reports.js';
-import { nearbyPodReportFailure, nearbyPodReportId, nearbyPodReportIdFor } from './community-nearby-pod-reports.js';
+import { nearbyPodReportFailure, nearbyPodReportId, nearbyPodReportIdFor, validPostRef } from './community-nearby-pod-reports.js';
 
 const validRequest = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 const active = point => point && !['closed', 'erasing'].includes(point.state);
 const reportType = {
   player: { prefix: 'NEARBY_PLAYER_REPORT_', fail: nearbyPlayerReportFailure, validId: nearbyPlayerReportId, idFor: nearbyPlayerReportIdFor },
-  pod: { prefix: 'NEARBY_POD_REPORT_', fail: nearbyPodReportFailure, validId: nearbyPodReportId, idFor: nearbyPodReportIdFor },
+  pod: { postReports: true, prefix: 'NEARBY_POD_REPORT_', fail: nearbyPodReportFailure, validId: nearbyPodReportId, idFor: nearbyPodReportIdFor },
 };
 
 function captureSubmission(input, kind, fail) {
-  if (!exact(input, ['areaId', 'listingId', 'publicationRevision', 'reason', 'requestId'])
+  const post = kind === 'pod' && Object.hasOwn(input ?? {}, 'postRef');
+  if (!exact(input, ['areaId', 'listingId', 'publicationRevision', 'reason', 'requestId', ...(post ? ['postRef'] : [])])
+    || post && !validPostRef(input.postRef)
     || !['spam', 'harassment', 'other'].includes(input.reason) || !validRequest(input.requestId)) throw fail('INPUT', 400);
   try {
     const { areaId, listingId, publicationRevision, reason, requestId } = input;
     return { target: captureNearbyTarget({ kind, areaId, listingId, publicationRevision }),
-      listingId, publicationRevision, reason, requestId: areaId + ':' + requestId };
+      listingId, publicationRevision, reason, ...(post ? { postRef: input.postRef } : {}),
+      requestId: areaId + ':' + (post ? input.postRef + ':' : '') + requestId };
   } catch {
     throw fail('INPUT', 400);
   }
 }
 
-function captureReview(input, deciding, { validId, fail }) {
+function captureReview(input, deciding, { validId, fail, postReports }) {
+  const actions = postReports ? ['decline', 'hide', 'hide-listing'] : ['decline', 'hide'];
   const finishing = deciding && input?.action === 'finish-hide';
   if (!exact(input, ['reportId', ...(finishing ? ['action'] : deciding ? ['action', 'requestId'] : [])]) || !validId(input.reportId)
-    || deciding && !finishing && (!['decline', 'hide'].includes(input.action) || !validRequest(input.requestId))) throw fail('INPUT', 400);
+    || deciding && !finishing && (!actions.includes(input.action) || !validRequest(input.requestId))) throw fail('INPUT', 400);
   return structuredClone(input);
 }
 
@@ -144,6 +149,28 @@ class NearbyListingReportService {
     return { accountId: point.authorId, point: source, ...(this.podSource ? { id: point.sourceBinding.podId } : {}) };
   }
 
+  // Keep the exact canonical post under observation until the last visibility
+  // and reviewer checks. The listing CAS guards its own revision during Hide.
+  async #withPost(viewer, point, source, confirm, listingWrite = false) {
+    const postRef = point.sourceBinding?.postRef;
+    if (!postRef) { await confirm(); return; }
+    if (!this.podSource.resolvePost || !this.#applies(point, source)) throw this.#missing();
+    const guards = [];
+    let post, changed = false;
+    try {
+      guards.push(watchPendingRead(this.history.store, [viewer, point.reporterId]));
+      if (viewer !== point.authorId) guards.push(this.discovery.blocks.watchBetween(viewer, point.authorId));
+      post = await this.podSource.resolvePost(this.discovery, point.sourceBinding.podId, source, postRef,
+        finish => guards.push(finish), undefined, { listingWrite });
+      if (post?.postRef !== postRef) throw this.#missing();
+      await confirm();
+    } finally {
+      for (const finish of guards) if (finish()) changed = true;
+    }
+    if (changed) throw this.#missing();
+    return { postRef, text: post.text, createdAt: post.createdAt };
+  }
+
   async #visible(account, point, source) {
     try {
       await this.#confirmPublicSource(account, this.#witness(point, source));
@@ -156,7 +183,8 @@ class NearbyListingReportService {
   submit(subject, target, value) {
     const input = captureSubmission(value, this.kind, this.type.fail);
     return this.#run(subject, target, async reporter => {
-      const id = this.type.idFor(reporter, input.listingId, input.publicationRevision);
+      if (input.postRef && !this.podSource.resolvePost) throw this.#missing();
+      const id = this.type.idFor(reporter, input.listingId, input.publicationRevision, input.postRef);
       let point = await this.reports.read(id);
       if (point) {
         if (!active(point)) {
@@ -164,7 +192,13 @@ class NearbyListingReportService {
           throw this.#missing();
         }
         if (!this.reports.matchesSubmission(point, input)) throw this.#conflict();
-        return { data: { report: { reportId: id } }, release: () => this.#participants(id, point) };
+        return { data: { report: { reportId: id } }, release: async () => {
+          await this.#participants(id, point);
+          if (input.postRef) {
+            const source = await this.#source(point);
+            await this.#withPost(reporter, point, source, () => this.#visible(reporter, point, source));
+          }
+        } };
       }
       let captured;
       try {
@@ -175,12 +209,13 @@ class NearbyListingReportService {
         throw this.#conflict();
       }
       if (![...this.subjects.values()].includes(captured.accountId)) throw this.#missing();
-      const binding = this.podSource ? { podId: captured.id, ownerBinding: captured.point.ownerBinding } : undefined;
+      const binding = this.podSource ? { podId: captured.id, ownerBinding: captured.point.ownerBinding,
+        ...(input.postRef ? { postRef: input.postRef } : {}) } : undefined;
       point = this.reports.submission(id, input, reporter, captured.accountId, this.now(), binding);
       const confirmSource = async retained => {
-        try { await this.#confirmPublicSource(reporter, captured); }
+        try { await this.#withPost(reporter, point, captured.point, () => this.#confirmPublicSource(reporter, captured)); }
         catch (error) {
-          if (error?.code === 'NEARBY_REQUEST_CONFLICT') throw retained ? this.#conflict() : this.type.fail('SOURCE_CHANGED', 409);
+          if (error?.code === 'NEARBY_REQUEST_CONFLICT' || error?.code === this.#missing().code) throw retained ? this.#conflict() : this.type.fail('SOURCE_CHANGED', 409);
           throw error;
         }
       };
@@ -189,6 +224,7 @@ class NearbyListingReportService {
         await confirmSource(retained);
       };
       try {
+        if (input.postRef) await confirmSource(false);
         point = await this.reports.create(id, point, () => confirm(false), this.podSource ? () => confirmSource(false) : undefined);
       } catch (error) {
         if (error?.code === this.type.fail('SOURCE_CHANGED').code) throw this.#conflict();
@@ -209,15 +245,17 @@ class NearbyListingReportService {
       const canHide = point.state === 'open' && this.#applies(point, source) && !source.moderationReceipt;
       const report = { reportId, listingId: point.listingId, publicationRevision: point.publicationRevision,
         reason: point.reason, submittedAt: point.submittedAt, state,
+        ...(point.sourceBinding?.postRef ? { postRef: point.sourceBinding.postRef } : {}),
         ...(canHide ? { canHide: true } : {}) };
       return { data: { report }, release: async () => {
         let canFinishHide = canSettle;
-        if (unapplied && !source.moderationReceipt) {
+        if ((unapplied && !source.moderationReceipt) || (canHide && report.postRef)) {
           try {
-            await this.#visible(account, point, source);
-            canFinishHide = true;
+            await this.#withPost(account, point, source, () => this.#visible(account, point, source));
+            if (unapplied) canFinishHide = true;
           } catch (cause) {
             if (cause?.code !== this.#missing().code) throw cause;
+            delete report.canHide;
           }
         }
         await this.#review(reportId, point, account, grant, unapplied || canSettle || canHide ? source : undefined);
@@ -234,10 +272,15 @@ class NearbyListingReportService {
       const source = await this.#source(point);
       if (point.state !== 'open' || !this.#applies(point, source)) throw this.#missing();
       const card = { displayName: source.displayName, introduction: source.introduction };
-      return { data: { card, publicationRevision: point.publicationRevision }, release: async () => {
+      const data = { card, publicationRevision: point.publicationRevision };
+      return { data, release: async () => {
         await this.#participants(reportId, point);
         await this.#grant(account, grant);
-        await this.#visible(account, point, source);
+        const post = await this.#withPost(account, point, source, async () => {
+          await this.#visible(account, point, source);
+          if (point.sourceBinding?.postRef) await this.#grant(account, grant);
+        });
+        if (post) data.post = post;
       } };
     });
   }
@@ -247,6 +290,8 @@ class NearbyListingReportService {
     return this.#run(subject, target, async account => {
       const grant = await this.#grant(account), finishing = action === 'finish-hide';
       let point = await this.#point(reportId);
+      // A post report never turns an ordinary Hide into a listing-wide action.
+      if ((action === 'hide' && point.sourceBinding?.postRef) || (action === 'hide-listing' && !point.sourceBinding?.postRef)) throw this.#conflict();
       if (finishing && !['hiding', 'hidden'].includes(point.state)) throw this.#conflict();
       const key = finishing ? point.decisionKey : reportDecisionKey(account, action, requestId);
       const source = await this.#source(point);
@@ -261,15 +306,17 @@ class NearbyListingReportService {
       } else {
         if (!marked) {
           if (!exactPublication || source.moderationReceipt || point.state === 'hiding' && point.decisionKey !== key) throw this.#conflict();
-          const confirmVisible = async () => {
+          const confirmVisible = async (listingWrite = false) => {
             await confirm();
-            await this.#visible(account, point, source);
-            await this.#grant(account, grant);
+            await this.#withPost(account, point, source, async () => {
+              await this.#visible(account, point, source);
+              await this.#grant(account, grant);
+            }, listingWrite);
           };
           await confirmVisible();
           if (point.state === 'open') point = await this.reports.transition(reportId, point, 'hiding', key, confirmVisible);
           try {
-            await this.listings.hide(this.#key(point), source, reportId, confirmVisible);
+            await this.listings.hide(this.#key(point), source, reportId, () => confirmVisible(true));
           } catch (error) {
             if (error?.code === 'NEARBY_CONFLICT') throw this.#conflict();
             if (error?.code?.startsWith(this.type.prefix)) throw error;
@@ -307,5 +354,5 @@ function createNearbyReportService({ appEnv, cohortOnly = false, manifest, accou
   return new NearbyListingReportService({ history: accountHistory, discovery, reports, subjects, now, kind, podSource });
 }
 export const createNearbyPlayerReportService = (options = {}) => createNearbyReportService(options, 'player');
-export const createNearbyPodReportService = ({ registry, competitions, ...options } = {}) =>
-  createNearbyReportService(options, 'pod', { registry, competitions });
+export const createNearbyPodReportService = ({ registry, competitions, resolvePost, ...options } = {}) =>
+  createNearbyReportService(options, 'pod', { registry, competitions, resolvePost });
