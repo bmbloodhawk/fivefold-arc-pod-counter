@@ -1,5 +1,5 @@
 import { blockVersionFields, createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=6';
-import { nearbyFixtureAreas, validNearbyAreaId } from './nearby-areas.mjs?v=2';
+import { nearbyFixtureAreas, validNearbyAreaId } from './nearby-areas.mjs?v=3';
 
 const messages = { AUTH: 'Sign in to open this come-play card.', STALE: 'Your account changed. Reopen the card.',
   BUSY: 'Finish or retry the current change first.', INPUT: 'Refresh the meetup before continuing.',

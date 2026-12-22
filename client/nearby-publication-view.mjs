@@ -1,6 +1,6 @@
 import { disruptionLevels, playstyleLabels, playModeLabels, playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=7';
 import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
-import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
+import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=3';
 
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];
 const desired = profile => ({ ...Object.fromEntries(fields.map(key => [key, structuredClone(profile[key])])),

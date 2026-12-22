@@ -1,6 +1,6 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
-import { validNearbyAreaId } from './nearby-areas.mjs?v=2';
+import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 
 const messages = {
   AUTH: 'Sign in to use Community.', STALE: 'Your account changed. Reopen Community.',

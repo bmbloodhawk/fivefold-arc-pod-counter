@@ -41,17 +41,46 @@ export function findPlayingAreas(areas, value) {
   });
 }
 
+function distanceKmFrom(latitude, longitude) {
+  const radians = Math.PI / 180, cos = Math.cos(latitude * radians);
+  return (lat, lon) => {
+    const h = Math.sin((lat - latitude) * radians / 2) ** 2
+      + cos * Math.cos(lat * radians) * Math.sin((lon - longitude) * radians / 2) ** 2;
+    return 12742 * Math.asin(Math.sqrt(Math.min(1, h)));
+  };
+}
+
+// Distance to the nearest configured postal center in each playing area.
+// Never infer a player's location or guess which conflicting ZIP point to use.
+export function playingAreasWithinMiles(areas, zip, miles) {
+  if (![10, 25, 50].includes(miles) || typeof zip !== 'string' || !/^\d{5}$/.test(zip)
+    || !validNearbyAreas(areas, false)) return [];
+  let origin;
+  for (const area of areas) {
+    if (!area) return [];
+    for (const point of area.points) {
+      if (!point) return [];
+      if (point[0] !== zip) continue;
+      if (origin && (origin[1] !== point[1] || origin[2] !== point[2])) return [];
+      origin = point;
+    }
+  }
+  if (!origin) return [];
+  const distance = distanceKmFrom(origin[1], origin[2]);
+  return areas.map(area => ({
+    area, miles: Math.min(...area.points.map(([, lat, lon]) => distance(lat, lon))) / 1.609344,
+  })).filter(row => row.miles <= miles).sort((a, b) => a.miles - b.miles);
+}
+
 // Compare a one-time reading with nearby postal centers on this device. Do
 // not assign a distant town when the current region has no local coverage.
 export function nearestPlayingArea(areas, latitude, longitude) {
   if (!coordinates(latitude, longitude)) return null;
-  const radians = Math.PI / 180, cos = Math.cos(latitude * radians);
+  const distance = distanceKmFrom(latitude, longitude);
   let nearest = null, bestKm = 25;
   for (const area of areas) {
     for (const [, lat, lon] of area.points) {
-      const h = Math.sin((lat - latitude) * radians / 2) ** 2
-        + cos * Math.cos(lat * radians) * Math.sin((lon - longitude) * radians / 2) ** 2;
-      const km = 12742 * Math.asin(Math.sqrt(h));
+      const km = distance(lat, lon);
       if (km < bestKm) { bestKm = km; nearest = area.id; }
     }
   }

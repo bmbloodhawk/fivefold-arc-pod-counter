@@ -1005,13 +1005,7 @@ test('Message uses only the current mutual listing and choice without requiring 
 async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEnabled = true, hooks = {}) {
   const root = createRoot(), saved = [];
   if (!syntheticOnly) {
-    // The town attribution mixes native text strings with links.
-    const doc = root.ownerDocument, create = doc.createElement;
-    doc.createElement = tag => {
-      const el = create(tag), append = el.append.bind(el);
-      if (tag === 'small') el.append = (...items) => append(...items.map(item => typeof item === 'string' ? doc.createTextNode(item) : item));
-      return el;
-    };
+    supportAreaCredit(root);
   }
   const matching = { bracket: 3, pace: 8, consistency: 'medium' };
   const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
@@ -1567,4 +1561,132 @@ test('Nearby passes the current library watch to publication and releases it on 
   assert.equal(watches.length, 3);
   view.close();
   assert.equal(watches[2].signal.aborted, true);
+});
+
+function supportAreaCredit(root) {
+  // The town attribution mixes native text strings with links.
+  const doc = root.ownerDocument, create = doc.createElement;
+  doc.createElement = tag => {
+    const el = create(tag), append = el.append.bind(el);
+    if (tag === 'small') el.append = (...items) => append(...items.map(item => typeof item === 'string' ? doc.createTextNode(item) : item));
+    return el;
+  };
+}
+
+async function areaPickerFixture(t, areaId, savedIds = [], enabled = true, areas) {
+  const root = createRoot(), saved = new Set(savedIds);
+  if (areas) supportAreaCredit(root);
+  const state = { current: true, calls: [], writes: [], checks: [] };
+  const profile = Object.freeze({ areaId, discoverable: true, deckExpectations: [], availability: ['sat-evening'] });
+  const areaFavorites = {
+    has(id) { state.checks.push(id); return saved.has(id); },
+    set(id, value) {
+      state.writes.push([id, value]);
+      if (state.fail) return false;
+      if (value) saved.add(id);
+      else saved.delete(id);
+      return true;
+    },
+  };
+  const view = mountNearbyView({ root, areaFavorites: enabled ? areaFavorites : undefined, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: !areas, areas, initial: { profile, controls: {} } }),
+    isCurrent: () => state.current, close() {},
+    async browse(type, id, query) { state.calls.push({ type, id, query }); return { players: [] }; },
+    async saveProfile() { assert.fail('Browsing must not edit the listing'); },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const picker = () => root.querySelector('details');
+  const button = name => picker().querySelectorAll('button').find(el => el.textContent === name);
+  return { state, saved, picker, button, view };
+}
+
+test('saved areas switch private browsing by known ID without sending saved choices or changing the listing', async t => {
+  const north = 'fixture-salem', south = 'fixture-salem-south';
+  const { state, picker, button, saved } = await areaPickerFixture(t, north, ['fixture-unknown']);
+  assert.deepEqual(new Set(state.checks), new Set([north, south]));
+  assert.equal(picker().querySelectorAll('button').some(el => el.textContent.startsWith('Browse ')), false);
+  const staleSave = button('Save this area');
+  staleSave.click();
+  staleSave.click();
+  assert.deepEqual(state.writes, [[north, true]]);
+  assert.equal(state.calls.length, 1);
+  const remove = button('Remove saved area');
+  picker().querySelector('input').value = '00002';
+  button('Find area').click();
+  button('Salem (Fixture South)').click();
+  await new Promise(setImmediate);
+  remove.click();
+  assert.ok(saved.has(north));
+  const shortcut = button('Browse Salem (Fixture North)');
+  shortcut.click();
+  await new Promise(setImmediate);
+  shortcut.click();
+  button('Remove saved area').click();
+  assert.deepEqual(state.writes, [[north, true], [north, false]]);
+  assert.deepEqual([...saved], ['fixture-unknown']);
+  assert.deepEqual(state.calls, [north, south, north].map(id => ({ type: 'player', id,
+    query: { deckExpectations: [], availability: ['sat-evening'] } })));
+});
+
+test('saved areas support an unselected profile and reject storage failures and stale shortcuts', async t => {
+  const { state, saved, picker, button, view } = await areaPickerFixture(t, null, ['fixture-salem', 'fixture-salem-south']);
+  assert.equal(picker().open, true);
+  assert.equal(button('Save this area'), undefined);
+  assert.deepEqual(state.calls, []);
+  saved.delete('fixture-salem-south');
+  button('Browse Salem (Fixture South)').click();
+  assert.equal(button('Browse Salem (Fixture South)'), undefined);
+  assert.deepEqual(state.calls, []);
+  button('Browse Salem (Fixture North)').click();
+  await new Promise(setImmediate);
+  const remove = button('Remove saved area');
+  state.fail = true;
+  remove.click();
+  assert.equal(button('Remove saved area'), remove);
+  assert.match(picker().querySelectorAll('p').find(el => el.getAttribute('role') === 'status').textContent, /Could not update/);
+  state.current = false;
+  remove.click();
+  assert.equal(button('Remove saved area'), undefined);
+  view.close();
+  remove.click();
+  assert.deepEqual(state.writes, [['fixture-salem', false]]);
+  assert.deepEqual(state.calls.map(call => call.id), ['fixture-salem']);
+});
+
+test('saved areas add no controls or reads without the private device adapter', async t => {
+  const { state, picker, button } = await areaPickerFixture(t, 'fixture-salem', ['fixture-salem-south'], false);
+  assert.equal(button('Save this area'), undefined);
+  assert.equal(button('Browse Salem (Fixture South)'), undefined);
+  assert.ok(picker().querySelector('input'));
+  assert.deepEqual(state.checks, []);
+});
+
+test('travel radius uses public postal centers locally and submits only the chosen town', async t => {
+  const areas = [
+    { id: 'us-or-west', label: 'West, OR', points: [['12345', 45, -120]] },
+    { id: 'us-or-north', label: 'North, OR', points: [['12346', 45.2, -120]] },
+  ];
+  const { state, picker, button } = await areaPickerFixture(t, null, [], true, areas);
+  const radius = picker().querySelector('select'), input = picker().querySelector('input');
+  input.value = '12345';
+  radius.value = '25';
+  radius.change();
+  button('Find area').click();
+  const stale = button('North, OR · About 14 mi');
+  assert.ok(stale);
+  radius.value = '10';
+  radius.change();
+  stale.click();
+  button('Find area').click();
+  assert.equal(button('North, OR · About 14 mi'), undefined);
+  assert.ok(button('West, OR · Under 1 mi'));
+  assert.deepEqual(state.calls, []);
+  radius.value = '25';
+  radius.change();
+  button('Find area').click();
+  button('North, OR · About 14 mi').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(state.calls, [{ type: 'player', id: 'us-or-north', query: { deckExpectations: [], availability: ['sat-evening'] } }]);
+  assert.deepEqual(state.writes, []);
 });

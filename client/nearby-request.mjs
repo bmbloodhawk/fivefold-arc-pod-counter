@@ -13,7 +13,7 @@ const fail = () => { throw failure('NEARBY_UNAVAILABLE'); };
 const plain = value => value && typeof value === 'object' && !Array.isArray(value) && [Object.prototype, null].includes(Object.getPrototypeOf(value));
 const exact = (value, keys) => plain(value) && Reflect.ownKeys(value).length === keys.length && keys.every(key => Object.getOwnPropertyDescriptor(value, key)?.enumerable);
 const integer = value => Number.isSafeInteger(value) && value >= 0;
-import { validNearbyAreaId as area, validNearbyAreas } from './nearby-areas.mjs?v=2';
+import { validNearbyAreaId as area, validNearbyAreas } from './nearby-areas.mjs?v=3';
 const listing = value => typeof value === 'string' && /^nl_[A-Za-z0-9_-]{1,64}$/.test(value);
 const pod = value => typeof value === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(value);
 const id = value => typeof value === 'string' && /^nearby_request_[a-f0-9]{64}$/.test(value);

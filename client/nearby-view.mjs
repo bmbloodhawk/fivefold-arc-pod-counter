@@ -3,8 +3,8 @@ import { mountDeckSelection } from './deck-selection.mjs?v=11';
 import { mountDeckMatch } from './deck-match.mjs?v=7';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=7';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=17';
-import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=18';
+import { nearbyFixtureAreas, findPlayingAreas, playingAreasWithinMiles, appendAreaCredit } from './nearby-areas.mjs?v=3';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
 const browseStep = 12, maxBrowseResults = 50;
@@ -24,7 +24,7 @@ function libraryWatch() {
   };
 }
 
-export function mountNearbyView({ root, handle, openSocial, onMessage, openAvailability, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
+export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMessage, openAvailability, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
   isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
@@ -136,20 +136,106 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
     parent.append(node('strong', plan.title), node('p', new Intl.DateTimeFormat(undefined, { dateStyle: 'medium', timeStyle: 'short', timeZone: plan.timeZone }).format(plan.startsAt) + ' · ' + plan.timeZone));
   }
   function focusButton(label) { if (!doc.hidden) [...content.querySelectorAll('button')].find(el => el.textContent === label)?.focus({ preventScroll: true }); }
+  function savedAreas(picker, view, browse) {
+    const section = node('div'), notice = node('p', '', 'nearby-help');
+    notice.setAttribute('role', 'status');
+    picker.append(section, notice);
+    function active(control) {
+      if (!current(view)) {
+        section.replaceChildren();
+        notice.textContent = '';
+        return false;
+      }
+      return !doc.hidden && section.contains(control) && !locked();
+    }
+    function render() {
+      section.replaceChildren();
+      const selected = areas.find(area => area.id === areaId);
+      const saved = areas.filter(area => areaFavorites.has(area.id));
+      if (!selected && !saved.length) return;
+      section.append(node('h4', 'Saved areas on this device'));
+      let toggle;
+      if (selected) {
+        const enabled = saved.includes(selected);
+        toggle = button(enabled ? 'Remove saved area' : 'Save this area', () => {
+          if (!active(toggle)) return;
+          let success = false;
+          try { success = areaFavorites.set(selected.id, !enabled) === true; }
+          catch { /* This device may not allow local storage. */ }
+          if (!current(view)) return;
+          if (!success) {
+            notice.textContent = 'Could not update saved areas on this device. Try again.';
+            return;
+          }
+          notice.textContent = enabled ? 'Area removed from this device.' : 'Area saved on this device.';
+          render()?.focus({ preventScroll: true });
+        }, 'text-action');
+        section.append(node('p', 'Browsing · ' + selected.label, 'nearby-help'), toggle);
+      }
+      const shortcuts = node('div', undefined, 'nearby-actions');
+      for (const area of saved) {
+        if (area === selected) continue;
+        const shortcut = button('Browse ' + area.label, () => {
+          if (!active(shortcut)) return;
+          if (!areaFavorites.has(area.id)) { render(); return; }
+          browse(area);
+        }, 'secondary-action');
+        shortcuts.append(shortcut);
+      }
+      section.append(shortcuts);
+      return toggle;
+    }
+    render();
+  }
   async function showList(restore = false, restoreBlock) {
     const view = draw(kind === 'pod' ? 'Pods nearby' : 'Players nearby', onBack);
     const picker = node('details'), summary = node('summary', 'Choose a browsing area'); picker.append(summary);
     const inputLabel = node('label', 'City or ZIP', 'select-field'), areaInput = node('input'); areaInput.setAttribute('aria-label', 'City or ZIP'); inputLabel.append(areaInput);
-    const choices = node('div'); picker.append(node('p', (fictional ? 'Fictional areas only. ' : '') + 'Browsing privately does not publish a listing.'), inputLabel,
-      button('Find area', () => {
-        choices.replaceChildren(); const found = findPlayingAreas(areas, areaInput.value);
-        if (!found.length) choices.append(node('p', fictional ? 'No fictional area found. Try Salem, 00001 or 00002.' : 'That town is outside the available playing areas.'));
-        for (const area of found) choices.append(button(area.label, () => {
-          if (locked() || !current(view)) return;
-          if (areaId !== area.id) browseLimit = browseStep;
-          areaId = area.id; void showList();
-        }));
-      }), choices); content.append(picker);
+    function browse(area) {
+      if (!current(view) || doc.hidden || locked()) return;
+      if (areaId !== area.id) browseLimit = browseStep;
+      areaId = area.id; void showList();
+    }
+    picker.append(node('p', (fictional ? 'Fictional areas only. ' : '') + 'Browsing privately does not publish a listing.'));
+    if (areaFavorites) savedAreas(picker, view, browse);
+    const choices = node('div');
+    choices.setAttribute('aria-live', 'polite');
+    areaInput.setAttribute('autocomplete', 'off');
+    areaInput.addEventListener('input', () => choices.replaceChildren());
+    picker.append(inputLabel);
+    let radius;
+    if (!fictional) {
+      radius = node('select');
+      const label = node('label', 'Travel radius', 'select-field');
+      for (const miles of [0, 10, 25, 50]) {
+        const option = node('option', miles ? 'Within ' + miles + ' miles of ZIP' : 'Exact city or ZIP');
+        option.value = String(miles);
+        radius.append(option);
+      }
+      const hint = node('p', 'Approximate straight-line distance between ZIP centers, not driving distance or a player’s location. Your search ZIP stays on this device.', 'nearby-help');
+      hint.hidden = true;
+      radius.addEventListener('change', () => {
+        choices.replaceChildren();
+        hint.hidden = !Number(radius.value);
+      });
+      label.append(radius);
+      picker.append(label, hint);
+    }
+    picker.append(button('Find area', () => {
+      if (!current(view) || doc.hidden || locked()) return;
+      choices.replaceChildren();
+      const limit = Number(radius?.value);
+      const found = limit ? playingAreasWithinMiles(areas, areaInput.value.trim(), limit)
+        : findPlayingAreas(areas, areaInput.value).map(area => ({ area }));
+      if (!found.length) choices.append(node('p', limit ? 'Enter a supported five-digit ZIP or try an exact city search.'
+        : fictional ? 'No fictional area found. Try Salem, 00001 or 00002.' : 'That town is outside the available playing areas.'));
+      for (const { area, miles } of found) {
+        const distance = limit ? ' · ' + (miles < 1 ? 'Under 1 mi' : 'About ' + Math.round(miles) + ' mi') : '';
+        const choose = button(area.label + distance, () => { if (choices.contains(choose)) browse(area); });
+        choices.append(choose);
+      }
+    }), choices);
+    content.append(picker);
     if (!fictional) appendAreaCredit(picker);
     let scheduleTimer;
     if (openAvailability && kind === 'player') {

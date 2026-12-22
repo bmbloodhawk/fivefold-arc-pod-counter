@@ -1,3 +1,4 @@
+import { validNearbyAreaId } from './nearby-areas.mjs?v=3';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { orderFromChoices, finishingChoices, localDateKey, parseCompetitionFragment, setupObservationKey, contextObservationKey, tournamentAttendance, finishedTableTransition } from './competition-model.mjs?v=3';
 import { createTournamentRefresh } from './tournament-refresh.mjs?v=2';
@@ -792,6 +793,30 @@ export function createCompetitionHub(adapter) {
     } catch { if (conversation === owner) conversation = null; owner.close(); message('Private challenges are unavailable. Use Back to return.'); }
     if (!current()) owner.close();
   }
+  function areaPreferenceControls(current) {
+    const lease = accountAccess();
+    if (lease?.status !== 'authorized' || !lease.targetAccountId) return;
+    const key = 'fivefold-arc:nearby-areas:' + lease.targetAccountId;
+    const active = id => validNearbyAreaId(id) && current() && adapter.isAccountAccessCurrent(lease);
+    const read = () => {
+      const saved = readLocal(key);
+      return new Set(Array.isArray(saved) ? saved.filter(validNearbyAreaId) : []);
+    };
+    return {
+      has: id => active(id) && read().has(id),
+      set(id, enabled) {
+        if (!active(id) || typeof enabled !== 'boolean') return false;
+        const ids = read();
+        if (enabled) ids.add(id);
+        else ids.delete(id);
+        try {
+          if (ids.size) localStorage.setItem(key, JSON.stringify([...ids]));
+          else localStorage.removeItem(key);
+          return true;
+        } catch { return false; }
+      },
+    };
+  }
   function nearbyScreen(previous) {
     if (typeof adapter.mountNearby !== 'function') return;
     const returnHome = previous || (() => close());
@@ -806,7 +831,7 @@ export function createCompetitionHub(adapter) {
       canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
     conversation = owner;
     try {
-      mounted = adapter.mountNearby({ root,
+      mounted = adapter.mountNearby({ root, areaFavorites: areaPreferenceControls(current),
         onMessage: socialEnabled && adapter.openPersonalMessages ? peer => {
           if (current() && owner.canClose()) void run(() => socialScreen('messages', peer, () => nearbyScreen(returnHome)));
         } : undefined,

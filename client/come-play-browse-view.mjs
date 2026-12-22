@@ -1,4 +1,4 @@
-import { nearbyFixtureAreas } from './nearby-areas.mjs?v=2';
+import { nearbyFixtureAreas } from './nearby-areas.mjs?v=3';
 
 export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument, node = (tag, text) => { const el = doc.createElement(tag); if (text !== undefined) el.textContent = text; return el; };

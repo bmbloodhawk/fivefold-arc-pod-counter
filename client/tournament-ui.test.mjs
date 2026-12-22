@@ -1,3 +1,4 @@
+import { validNearbyAreaId } from './nearby-areas.mjs';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -64,7 +65,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearby, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -147,7 +148,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     removeItem: key => stored.delete(key) };
   const location = { hash, pathname: '/index.html', search: '' };
   const context = createContext({ document, window: browserWindow, localStorage: storage, sessionStorage: storage, Date: ViewerDate,
-    readPrivateSnapshot, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
+    validNearbyAreaId, readPrivateSnapshot, ...spectator, finishedTableTransition, parseCompetitionFragment, tournamentAttendance, setupObservationKey, contextObservationKey, AbortController, location, crypto: webcrypto, TextEncoder, TextDecoder,
     FormData: class extends Map { constructor(form) { super(Object.entries(form.fields)); } },
     history: { replaceState() { location.hash = ''; } },
     createTournamentRefresh: options => createTournamentRefresh({ ...options, timer }),
@@ -172,7 +173,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease), waitForInitialAccount,
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearby, mountNearbyPlayerReport, mountNearbyPodReport, mountCommunitySocial, renderPersonalPost, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -1672,4 +1673,32 @@ test('crowded feed scopes filters before display and does not reveal unrelated p
   assert.match(f.content.innerHTML, /These posts are unavailable/);
   assert.doesNotMatch(f.content.innerHTML, /personal0|Friend|Recent/);
   assert.equal(podReads, 3);
+});
+
+test('Nearby saved areas stay on device per account and stale pickers cannot change them', async () => {
+  let controls;
+  const access = targetAccountId => ({ status: 'authorized', targetAccountId });
+  const f = privateViewerHarness({ accountAccess: access('acct_1'), currentSession: { code: null },
+    mountNearby({ areaFavorites }) { controls = areaFavorites; return { close() {} }; } });
+  await f.hub.init();
+  const open = async () => { f.hub.openNearby(); await f.settle(); };
+  await open();
+  const id = 'fixture-salem', key = 'fivefold-arc:nearby-areas:acct_1';
+  const before = f.requests.length;
+  assert.equal(controls.set('45.1,-122.9', true), false);
+  assert.equal(controls.set('00001', true), false);
+  assert.equal(controls.set(id, true), true);
+  assert.deepEqual(JSON.parse(f.stored.get(key)), [id]);
+  assert.equal(f.requests.length, before);
+  const old = controls;
+  f.setAccess(access('acct_2'));
+  assert.equal(old.has(id), false);
+  assert.equal(old.set(id, false), false);
+  await open();
+  assert.equal(controls.has(id), false);
+  f.setAccess(access('acct_1'));
+  await open();
+  assert.equal(controls.has(id), true);
+  assert.equal(controls.set(id, false), true);
+  assert.equal(f.stored.has(key), false);
 });
