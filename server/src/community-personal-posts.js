@@ -9,6 +9,7 @@ import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 // record per author also fences erasure against delayed publish retries.
 const maxLive = 32, maxRequests = 128;
 const topics = new Set(['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']);
+const shareFields = value => Object.hasOwn(value ?? {}, 'sharedPostId') ? ['sharedPostId'] : [];
 const topicFields = value => Object.hasOwn(value ?? {}, 'topic') ? ['topic'] : [];
 const validTopic = value => !Object.hasOwn(value ?? {}, 'topic') || topics.has(value.topic);
 const audiences = new Set(['friends', 'only-me', 'public']);
@@ -28,11 +29,12 @@ function path(account) {
   return 'account-history/personal-posts-v1/' + binding(account) + '.json';
 }
 function capture(input) {
-  if (!exact(input, ['createRequestId', 'text', ...topicFields(input), ...(Object.hasOwn(input ?? {}, 'audience') ? ['audience'] : [])])) throw invalid();
-  const { createRequestId, text, audience = 'friends' } = input;
+  if (!exact(input, ['createRequestId', 'text', ...topicFields(input), ...shareFields(input), ...(Object.hasOwn(input ?? {}, 'audience') ? ['audience'] : [])])) throw invalid();
+  const { createRequestId, text, sharedPostId, audience = 'friends' } = input;
   if (typeof createRequestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(createRequestId)
+    || shareFields(input).length && !validId(sharedPostId)
     || typeof text !== 'string' || text.length > 500 || !validText(text.trim()) || !validTopic(input) || !audiences.has(audience)) throw invalid();
-  return { createRequestId, text: text.trim(), audience, topic: input.topic };
+  return { createRequestId, text: text.trim(), audience, topic: input.topic, sharedPostId };
 }
 function decode(raw, account) {
   if (raw === null || isDeepStrictEqual(raw, reservation)) return reservation;
@@ -43,7 +45,9 @@ function decode(raw, account) {
   for (const [id, post] of Object.entries(raw.posts)) {
     if (!validId(id)) throw failure();
     if (post === false) continue; // A deleted retry token retains no text or audience.
-    if (!exact(post, ['text', 'audience', 'createdAt', ...topicFields(post)]) || !validTopic(post) || !validText(post.text) || !audiences.has(post.audience)
+    if (!exact(post, ['text', 'audience', 'createdAt', ...topicFields(post), ...shareFields(post)])
+      || shareFields(post).length && (!validId(post.sharedPostId) || post.sharedPostId === id)
+      || !validTopic(post) || !validText(post.text) || !audiences.has(post.audience)
       || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000
       || hidden(raw, id) && post.audience !== 'public' || !hidden(raw, id) && ++count > maxLive) throw failure();
   }
@@ -51,7 +55,10 @@ function decode(raw, account) {
 }
 const owned = row => Object.entries(row.posts ?? {}).filter(([, post]) => post !== false);
 const live = row => owned(row).filter(([id]) => !hidden(row, id));
-const self = (owner, postId, post) => ({ postId, authorRef: binding(owner), author: 'You', mine: true, ...post });
+// Source IDs are private storage fields. Only an authorized feed read may
+// attach an attribution. Threads, receipts and exports contain the note alone.
+const content = ({ text, audience, createdAt, topic }) => ({ text, audience, createdAt, ...(topic ? { topic } : {}) });
+const self = (owner, postId, post) => ({ postId, authorRef: binding(owner), author: 'You', mine: true, ...content(post) });
 async function load(store, owner) {
   try { return decode(await store.read(path(owner)), owner); }
   catch { throw failure(); }
@@ -99,7 +106,7 @@ export async function personalPostSource(store, owner, postId, cache) {
   const row = cache?.get(location) ?? await load(store, owner);
   cache?.set(location, row);
   const post = row.posts?.[postId];
-  return post && !hidden(row, postId) ? { ...post } : undefined;
+  return post && !hidden(row, postId) ? content(post) : undefined;
 }
 export async function personalPostAudience(store, owner, postId, cache) {
   return (await personalPostSource(store, owner, postId, cache))?.audience;
@@ -136,10 +143,32 @@ export class CommunityPersonalPosts {
     } finally { finishAll(guards); }
   }
 
+  // The client supplies only an opaque post ID. Resolve it once in the
+  // bounded pilot, then recheck the exact owner on conditional write retries.
+  async #shareSource(viewer, id, track) {
+    const { manifest, history, blocks } = this.discovery;
+    track(watchPendingRead(this.store, [id]));
+    for (const owner of manifest.accounts) {
+      const row = await load(this.store, owner);
+      if (!row.posts?.[id]) continue;
+      track(watchPendingRead(this.store, [owner]));
+      if (owner !== viewer) track(blocks.watchBetween(viewer, owner));
+      const check = async current => {
+        const source = current.posts?.[id];
+        if (source?.audience !== 'public' || source.sharedPostId || hidden(current, id)
+          || await history.isAccountAvailable(owner) !== true || await blocks.between(viewer, owner)) throw conflict();
+      };
+      await check(row);
+      return async () => check(await load(this.store, owner));
+    }
+    throw conflict();
+  }
+
   async publish(subject, target, input) {
-    const { createRequestId, text, audience, topic } = capture(input);
+    const { createRequestId, text, audience, topic, sharedPostId } = capture(input);
     return this.#run(subject, target, async (owner, track) => {
       const id = 'personal_post_' + digest(['personal-post-v1', owner, createRequestId]);
+      const confirmSource = sharedPostId && await this.#shareSource(owner, sharedPostId, track);
       const createdAt = this.now();
       track(watchPendingRead(this.store, [id]));
       // Register the storage key without content before the first write.
@@ -153,12 +182,17 @@ export class CommunityPersonalPosts {
         const row = current === reservation ? { state: 'active', owner: binding(owner), posts: {} } : current;
         const prior = row.posts[id];
         if (prior !== undefined) {
-          if (!prior || hidden(row, id) || prior.text !== text || prior.audience !== audience || prior.topic !== topic) throw conflict();
+          if (!prior || hidden(row, id) || prior.text !== text || prior.audience !== audience || prior.topic !== topic
+            || prior.sharedPostId !== sharedPostId) throw conflict();
           return raw;
         }
         if (Object.keys(row.posts).length >= maxRequests || live(row).length >= maxLive) throw failure('LIMIT', 409);
-        return { ...row, posts: { ...row.posts, [id]: { text, audience, createdAt, ...(topic ? { topic } : {}) } } };
-      }, () => this.discovery.authority.confirm(subject, owner));
+        const post = { text, audience, createdAt, ...(topic ? { topic } : {}), ...(sharedPostId ? { sharedPostId } : {}) };
+        return { ...row, posts: { ...row.posts, [id]: post } };
+      }, async () => {
+        await this.discovery.authority.confirm(subject, owner);
+        await confirmSource?.();
+      });
       return { post: self(owner, id, saved.posts[id]) };
     });
   }
@@ -200,7 +234,13 @@ export class CommunityPersonalPosts {
     const following = await this.follows?.selected(viewer, track, watchAccess);
     const own = await load(this.store, viewer);
     if (own.state === 'closed') throw conflict();
-    const rows = live(own).map(([id, post]) => self(viewer, id, post));
+    const rows = [], originals = new Map(), shares = new Map();
+    const add = (owner, post, row) => {
+      rows.push(row);
+      if (post.sharedPostId) shares.set(row.postId, { owner, sourceId: post.sharedPostId });
+      else if (post.audience === 'public') originals.set(row.postId, { owner, row });
+    };
+    for (const [id, post] of live(own)) add(viewer, post, self(viewer, id, post));
     for (const owner of peers) {
       if (blocked.has(owner)) continue;
       const candidates = live(await load(this.store, owner)).filter(([, post]) => post.audience !== 'only-me');
@@ -213,13 +253,37 @@ export class CommunityPersonalPosts {
       const author = friend ? alias : 'Player ' + authorRef.slice(0, 8);
       watchAccess?.(this.store, [owner, digest(viewer + ':' + owner), digest(owner + ':' + viewer)]);
       for (const [postId, post] of visible) {
-        rows.push({ postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}),
-          ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...post });
+        add(owner, post, { postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}),
+          ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...content(post) });
       }
     }
     if (includeSaved) await this.saves?.decorate(viewer, rows, track, watchAccess);
     const posts = rows.sort(order).filter((post, index) => index < maxLive || post.saved);
-    if (posts.length) watchAccess?.(this.store, posts.map(post => post.postId));
+    // Include eligible originals outside the displayed page without a second
+    // content scan. A third-party viewer also needs the source/sharer pair.
+    const visibleIds = new Set(posts.map(post => post.postId)), pairs = new Map();
+    for (const post of posts) {
+      const share = shares.get(post.postId);
+      if (!share) continue;
+      post.sharedFrom = null;
+      const source = originals.get(share.sourceId);
+      if (!source) continue;
+      const a = share.owner, b = source.owner;
+      if (a !== b && a !== viewer && b !== viewer) {
+        const key = digest([a, b].sort());
+        if (!pairs.has(key)) {
+          track(blocks.watchBetween(a, b));
+          const blockedPair = await blocks.between(a, b);
+          pairs.set(key, blockedPair);
+          if (!blockedPair) watchAccess?.(this.store, [digest(a + ':' + b), digest(b + ':' + a)]);
+        }
+        if (pairs.get(key)) continue;
+      }
+      const { postId, authorRef, author } = source.row;
+      visibleIds.add(postId);
+      post.sharedFrom = { postId, authorRef, author };
+    }
+    if (visibleIds.size) watchAccess?.(this.store, [...visibleIds]);
     return posts;
   }
 }

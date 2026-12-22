@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
-import { CommunityPersonalPosts, exportPersonalPosts, erasePersonalPosts, hasPersonalPosts } from '../src/community-personal-posts.js';
+import { createCommunitySocial } from '../src/community-social-http.js';
+import { CommunityPersonalPosts, exportPersonalPosts, erasePersonalPosts, hasPersonalPosts, moderatePersonalPost, personalPostSource } from '../src/community-personal-posts.js';
 import { digest } from '../src/competition-values.js';
 import { watchPendingRead, invalidatePendingRead } from '../src/pending-read.js';
 
@@ -163,4 +164,116 @@ test('account closure racing first publication leaves no orphaned text even when
   await assert.rejects(f.send(open), { status: 409 });
   assert.ok(!JSON.stringify([...f.store.values]).includes(open.text));
   assert.deepEqual(await exportPersonalPosts(f.store, f.alice), { posts: [] });
+});
+
+const note = { text: 'I recommend this', topic: 'advice', audience: 'public', createRequestId: 'share_post_1' };
+const byBob = (f, input) => f.service.publish('bob', f.bob, input).then(result => result.data.post);
+
+test('sharing requires a visible Public original, separate note and immutable source, never another share', async () => {
+  const f = await fixture();
+  const friends = await f.send(draft), mine = await f.send(privateDraft), original = await f.send(open);
+  f.befriend(true);
+  for (const row of [friends, mine]) await assert.rejects(byBob(f, { ...note, sharedPostId: row.postId }), conflict);
+  for (const extra of [{ sharedPostId: '' }, { sharedPostId: null }, { sharedFrom: original }, { authorRef: original.authorRef },
+    { text: '  ' }, { sourceText: 'Body' }]) {
+    await assert.rejects(byBob(f, { ...note, sharedPostId: original.postId, ...extra }), { status: 400 });
+  }
+  const input = { ...note, sharedPostId: original.postId }, shared = await byBob(f, input);
+  assert.deepEqual(await byBob(f, input), shared);
+  assert.deepEqual(Object.keys(shared).sort(), ['audience', 'author', 'authorRef', 'createdAt', 'mine', 'postId', 'text', 'topic']);
+  await assert.rejects(byBob(f, note), conflict);
+  const second = await f.send({ ...open, createRequestId: 'another_original' });
+  await assert.rejects(byBob(f, { ...input, sharedPostId: second.postId }), conflict);
+  await assert.rejects(f.send({ ...input, sharedPostId: shared.postId }), conflict);
+  const own = await f.send({ ...input, audience: 'only-me' });
+  assert.equal((await f.read('alice')).find(row => row.postId === own.postId).sharedFrom.author, 'You');
+  assert.equal((await f.read('bob')).some(row => row.postId === own.postId), false);
+  const row = (await f.read('bob')).find(row => row.postId === shared.postId);
+  assert.deepEqual(row.sharedFrom, { postId: original.postId, author: 'Alice', authorRef: f.service.friends.friendId(f.bob, f.alice) });
+  const stranger = (await f.read('carol')).find(row => row.postId === shared.postId);
+  assert.match(stranger.sharedFrom.author, /^Player /);
+  assert.notEqual(stranger.sharedFrom.authorRef, row.sharedFrom.authorRef);
+  const raw = [...f.store.values].find(([key, value]) => key.includes('personal-posts-v1/') && value.posts?.[shared.postId])[1];
+  assert.deepEqual(raw.posts[shared.postId], { sharedPostId: original.postId, text: note.text, createdAt: shared.createdAt,
+    audience: 'public', topic: note.topic });
+  assert.equal(JSON.stringify(raw).includes(original.text), false);
+  assert.deepEqual((await exportPersonalPosts(f.store, f.bob)).posts, [shared]);
+});
+
+test('a third-party feed retires off-page attribution on moderation, erase, deletion or either source/sharer block', async () => {
+  for (const action of ['moderate', 'erase', 'delete', 'source-block', 'sharer-block', 'reader-block']) {
+    const f = await fixture();
+    const original = await f.send(open);
+    for (let i = 0; i < 31; ++i) await f.send({ ...open, text: 'Newer post', createRequestId: 'later_post_' + i });
+    const input = { ...note, sharedPostId: original.postId }, shared = await byBob(f, input);
+    const watches = [];
+    let scans = 0;
+    const read = f.store.read.bind(f.store);
+    f.store.read = key => { if (key.includes('personal-posts-v1/')) scans++; return read(key); };
+    const page = await f.read('carol', (store, keys) => watches.push(watchPendingRead(store, keys)));
+    f.store.read = read;
+    assert.equal(scans, 3);
+    assert.equal(page.length, 32);
+    assert.equal(page[0].sharedFrom.postId, original.postId);
+    assert.equal(page.some(row => row.postId === original.postId), false);
+    if (action === 'moderate') await moderatePersonalPost(f.store, { authorId: f.alice, postId: original.postId }, 'report', 'hide');
+    if (action === 'erase') await erasePersonalPosts(f.store, f.alice);
+    if (action === 'delete') await f.remove(original);
+    if (action === 'source-block') await f.discovery.blocks.block(f.alice, f.bob, 'Bob');
+    if (action === 'sharer-block') await f.discovery.blocks.block(f.bob, f.alice, 'Alice');
+    if (action === 'reader-block') await f.discovery.blocks.block(f.carol, f.alice, 'Alice');
+    assert.equal(watches.map(finish => finish()).some(Boolean), true, action);
+    const unavailable = (await f.read('carol')).find(row => row.postId === shared.postId);
+    assert.equal(unavailable.sharedFrom, null);
+    assert.equal(unavailable.text, note.text);
+    assert.equal(JSON.stringify(unavailable).includes(original.postId), false);
+    if (action !== 'reader-block') await assert.rejects(byBob(f, input), conflict);
+  }
+});
+
+test('a saved share remains a standalone note for discussions and public reports', async () => {
+  const f = await fixture(), social = createCommunitySocial(f.discovery);
+  const original = await f.send(open), shared = await byBob(f, { ...note, sharedPostId: original.postId });
+  const read = async () => (await social.posts.read('carol', f.carol, {})).data.posts.find(row => row.postId === shared.postId);
+  const { postId, authorRef } = await read();
+  await social.posts.save('carol', f.carol, { postId, authorRef, requestId: 'save_note', action: 'save' });
+  assert.equal((await read()).saved, true);
+  const content = await personalPostSource(f.store, f.bob, postId);
+  assert.deepEqual(content, { text: note.text, audience: note.audience, topic: note.topic, createdAt: shared.createdAt });
+  await f.remove(original);
+  const saved = await read();
+  assert.equal(saved.saved, true);
+  assert.equal(saved.sharedFrom, null);
+  const thread = await social.discussion.thread('carol', f.carol, { postId, authorRef });
+  assert.equal(thread.data.post.text, note.text);
+  const releases = [];
+  const item = await social.discussion.publicItem(f.carol, f.bob, postId, undefined, finish => releases.push(finish));
+  releases.forEach(finish => finish());
+  assert.deepEqual(item.item, { text: note.text, createdAt: shared.createdAt });
+  const all = JSON.stringify([thread.data, saved, item, await social.saves.export(f.carol)]);
+  assert.equal(all.includes(original.postId), false);
+  assert.doesNotMatch(all, /sharedPostId/);
+});
+
+test('a withdrawn original cannot authorize a held first share or a late third-party attribution', async () => {
+  const f = await fixture(), original = await f.send(open);
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change, options) => {
+    if (path.includes('personal-posts-v1/') && options?.beforeWrite) {
+      f.store.update = update;
+      await f.remove(original);
+    }
+    return update(path, change, options);
+  };
+  await assert.rejects(byBob(f, { ...note, sharedPostId: original.postId }), conflict);
+  assert.deepEqual((await exportPersonalPosts(f.store, f.bob)).posts, []);
+  const next = await f.send({ ...open, createRequestId: 'new_public_1' });
+  await byBob(f, { ...note, sharedPostId: next.postId });
+  const run = f.discovery.authority.run.bind(f.discovery.authority);
+  f.discovery.authority.run = async (...args) => {
+    const result = await run(...args);
+    await f.discovery.blocks.block(f.alice, f.bob, 'Bob');
+    return result;
+  };
+  await assert.rejects(f.read('carol'), conflict);
 });

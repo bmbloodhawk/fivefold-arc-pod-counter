@@ -22,11 +22,17 @@ const audience = value => ['friends', 'only-me', 'public'].includes(value);
 const topics = new Set(['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']);
 const topicFields = value => Object.hasOwn(value ?? {}, 'topic') ? ['topic'] : [];
 const validTopic = value => !Object.hasOwn(value ?? {}, 'topic') || topics.has(value.topic);
-function post(row) {
+function attribution(source, id) {
+  return source === null || exact(source, ['postId', 'authorRef', 'author'])
+    && postId(source.postId) && source.postId !== id && reference(source.authorRef) && label(source.author, 100);
+}
+function post(row, feed = false) {
+  const shared = feed && Object.hasOwn(row ?? {}, 'sharedFrom');
   const friend = Object.hasOwn(row ?? {}, 'friend'), following = Object.hasOwn(row ?? {}, 'following');
   const saved = Object.hasOwn(row ?? {}, 'saved');
   return validTopic(row) && exact(row, [...topicFields(row), 'postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : []),
-    ...(saved ? ['saved'] : [])]) && (!saved || row.saved === true)
+    ...(saved ? ['saved'] : []), ...(shared ? ['sharedFrom'] : [])]) && (!saved || row.saved === true)
+    && (!shared || attribution(row.sharedFrom, row.postId))
     && postId(row.postId) && label(row.author, 100) && reference(row.authorRef) && typeof row.mine === 'boolean'
     && (!following || row.following === true && !row.mine && row.audience === 'public')
     && (!friend || row.friend === true && !row.mine) && audience(row.audience)
@@ -116,7 +122,7 @@ export function createCommunitySocialRequest(options) {
       deckVersions: watch => snapshot('deck-versions', watch, 'versions', 'deckId', 128,
         row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
           && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
-      read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row) && (index < 32 || row.saved === true)),
+      read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
       thread(body, watch) {
@@ -166,7 +172,9 @@ export function createCommunitySocialRequest(options) {
         }, true);
       },
       publish(body) {
-        if (!validTopic(body) || !exact(body, ['createRequestId', 'text', 'audience', ...topicFields(body)]) || !requestId(body.createRequestId)
+        const shared = Object.hasOwn(body ?? {}, 'sharedPostId');
+        if (!validTopic(body) || !exact(body, ['createRequestId', 'text', 'audience', ...topicFields(body), ...(shared ? ['sharedPostId'] : [])])
+          || shared && !postId(body.sharedPostId) || !requestId(body.createRequestId)
           || !text(body.text) || !audience(body.audience)) throw failure('INPUT');
         const selected = body.audience, topic = body.topic, expected = body.text.trim();
         return call('publish', body, data => {

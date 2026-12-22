@@ -304,6 +304,7 @@ export function createCompetitionHub(adapter) {
       onUnavailable: () => { if (current()) retireConversation(); } };
     mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, openReport: adapter.openPersonalModeration })
       : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed,
+          shareSource: mode === 'compose' ? source : undefined,
           onMessage: adapter.openPersonalMessages && (peer => {
             if (current()) void run(() => socialScreen('messages', peer, () => socialScreen('friends')));
           }) });
@@ -503,7 +504,16 @@ export function createCompetitionHub(adapter) {
       visible.forEach(({podId, entry, personal}, i) => {
         if (personal) {
           const root = content.querySelector('#personal' + i);
+          const openThread = ({ postId, authorRef }) => {
+            if (!content.contains(root) || !canRedraw()) return;
+            void run(() => socialScreen('thread', { postId, authorRef }));
+          };
           const article = adapter.renderPersonalPost({ root, entry: personal, handle: social,
+            onShare: ({ postId }) => {
+              if (!content.contains(root) || !canRedraw()) return;
+              void run(() => socialScreen('compose', { postId }));
+            },
+            onOpenOriginal: adapter.mountPersonalDiscussion && openThread,
             isCurrent: () => current() && content.contains(root) && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease),
             onBeforeRemove: () => {
               changingPost = true;
@@ -518,11 +528,7 @@ export function createCompetitionHub(adapter) {
             const open = document.createElement('button');
             open.type = 'button'; open.className = 'text-action';
             open.textContent = 'Open discussion';
-            const { postId, authorRef } = personal;
-            open.addEventListener('click', () => {
-              if (!content.contains(root) || !canRedraw()) return;
-              void run(() => socialScreen('thread', { postId, authorRef }));
-            });
+            open.addEventListener('click', () => openThread(personal));
             article.append(open);
           }
           if (personal.friend) {

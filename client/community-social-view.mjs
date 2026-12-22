@@ -33,9 +33,12 @@ function elements(root) {
   return { make, button, status, requestId: () => doc.defaultView.crypto.randomUUID() };
 }
 
-export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
+export function mountCommunitySocial({ root, handle, mode, shareSource, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
   if (!['compose', 'friends', 'following'].includes(mode)) throw new TypeError('Unknown Community screen.');
   const { make, button, status, requestId } = elements(root);
+  // Retain only the reference while composing. Source access and attribution
+  // are rechecked independently for the writer and each later reader.
+  const sharedPostId = mode === 'compose' ? shareSource?.postId : undefined;
   const following = mode === 'following';
   const refreshLabel = following ? 'Refresh following' : 'Refresh friends';
   const panel = make('section', undefined, 'community-social'), body = make('div');
@@ -129,7 +132,8 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onM
   function compose() {
     confirmation = undefined;
     const form = make('form', undefined, 'social-compose');
-    const label = make('label', 'Your post'), field = make('textarea');
+    if (sharedPostId) form.append(make('p', 'Sharing a link to a public post. The original stays separate and may become unavailable.', 'competition-help'));
+    const label = make('label', sharedPostId ? 'Add your own words' : 'Your post'), field = make('textarea');
     field.maxLength = 500; field.rows = 5; field.required = true; field.autocomplete = 'off';
     field.value = draft?.text ?? '';
     label.append(field);
@@ -174,12 +178,14 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onM
       if (!current() || !body.contains(form) || writing || !Object.hasOwn(audiences, select.value)
         || topic.value && !Object.hasOwn(topics, topic.value) || !field.value.trim() || field.value.length > 500) return;
       update();
-      const input = { ...draft, text: draft.text.trim(), createRequestId: requestId() };
+      const input = { ...draft, text: draft.text.trim(), createRequestId: requestId(),
+        ...(sharedPostId ? { sharedPostId } : {}) };
       if (input.audience !== 'public') return void save('publish', input);
       status.textContent = '';
       confirmation = compose;
       const cancel = button('Keep editing', compose);
       body.replaceChildren(make('h3', 'Post publicly?'), make('p', help.public),
+        ...(sharedPostId ? [make('p', 'Your words and a link to the original public post will be public.')] : []),
         ...(input.topic ? [make('strong', topics[input.topic][0]), make('small', topics[input.topic][1])] : []),
         make('blockquote', input.text, 'pod-group-text'),
         actions(cancel, button('Post publicly', () => save('publish', input), 'primary-action')));
@@ -273,7 +279,7 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onM
 // Cards share one request handle and one live feed. Only the active card
 // should suspend refresh while its request settles.
 const changing = new WeakSet();
-export function renderPersonalPost({ root, entry, handle, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
+export function renderPersonalPost({ root, entry, handle, onShare, onOpenOriginal, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
   const { make, button, status, requestId } = elements(root);
   const article = make('article', undefined, 'community-card social-post');
   const controls = make('div', undefined, 'social-actions');
@@ -283,10 +289,29 @@ export function renderPersonalPost({ root, entry, handle, isCurrent = () => true
     make('p', entry.text, 'pod-group-text'));
   root.append(article);
   const current = () => root.contains(article) && isCurrent() && handle.isCurrent();
+  const attributed = Object.hasOwn(entry, 'sharedFrom');
+  function navigate(open, source) {
+    if (!current()) return;
+    if (changing.has(handle) || handle.hasUncertain()) {
+      status.textContent = 'Finish the current action first.';
+      return;
+    }
+    open(source);
+  }
+  if (attributed) {
+    const original = entry.sharedFrom;
+    if (!original) article.append(make('small', 'Original unavailable'));
+    else if (onOpenOriginal) article.append(button('Original post by ' + original.author,
+      () => navigate(onOpenOriginal, original), 'text-action'));
+    else article.append(make('small', 'Shared from ' + original.author));
+  }
   function show() {
     const save = button(entry.saved ? 'Unsave' : 'Save', () => submit('save'));
     save.setAttribute('aria-label', entry.saved ? 'Unsave post' : 'Save post privately');
     controls.replaceChildren(save);
+    if (onShare && entry.audience === 'public' && !attributed) {
+      controls.append(button('Share', () => navigate(onShare, entry), 'text-action'));
+    }
     if (!entry.mine && entry.audience === 'public') {
       const label = entry.following ? 'Unfollow' : 'Follow';
       const toggle = button(label, () => submit('follow'));

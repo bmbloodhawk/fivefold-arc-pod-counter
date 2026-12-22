@@ -400,3 +400,76 @@ test('only an accepted friendship opens a message target and retirement removes 
   assert.deepEqual(opened, [{ friendId: '2'.repeat(64) }]);
   view.close();
 });
+
+test('Share only opens on public originals, including your own, and honors retired or uncertain views', () => {
+  const { options, state } = fixture(), opened = [];
+  const render = entry => renderPersonalPost({ ...options, entry, onShare: row => opened.push(row) });
+  for (const patch of [{ audience: 'friends' }, { audience: 'only-me', mine: true },
+    { sharedFrom: null }, { sharedFrom: { author: 'Kim', authorRef: 'a'.repeat(64), postId: 'original' } }]) {
+    assert.equal(render({ ...publicPost, ...patch }).button('Share'), undefined);
+  }
+  assert.equal(renderPersonalPost({ ...options, entry: publicPost }).button('Share'), undefined);
+  for (const mine of [true, false]) {
+    const entry = { ...publicPost, mine }, card = render(entry), share = card.button('Share');
+    share.fire();
+    assert.equal(opened.at(-1), entry);
+    state.unknown = true;
+    share.fire();
+    state.unknown = false;
+    state.current = false;
+    share.fire();
+    state.current = true;
+    card.remove();
+    share.fire();
+  }
+  assert.equal(opened.length, 2);
+});
+
+test('attributed links open only the referenced original and disappear when access is lost', () => {
+  const { options, root } = fixture(), opened = [];
+  const render = sharedFrom => renderPersonalPost({ ...options, entry: { ...publicPost, audience: 'friends', sharedFrom },
+    onOpenOriginal: row => opened.push(row) });
+  const original = { author: '<img> Kim', postId: 'personal_post_' + 'c'.repeat(64), authorRef: 'd'.repeat(64) };
+  const article = render(original), link = article.button('Original post by <img> Kim');
+  assert.equal(article.byTag('img'), undefined);
+  link.fire();
+  assert.deepEqual(opened, [original]);
+  article.remove();
+  render(null);
+  link.fire();
+  assert.equal(opened.length, 1);
+  assert.match(root.text(), /Original unavailable/);
+  assert.doesNotMatch(root.text(), /Kim/);
+});
+
+for (const audience of ['friends', 'only-me', 'public']) test('link share to ' + audience + ' retains only the chosen reference and requires original commentary', async () => {
+  const { root, state, options } = fixture();
+  const sharedPostId = 'personal_post_' + 'a'.repeat(64);
+  const shareSource = { postId: sharedPostId, author: 'Old author', text: 'Original body' };
+  const view = mountCommunitySocial({ ...options, mode: 'compose', shareSource });
+  await view.ready;
+  shareSource.postId = 'personal_post_' + 'b'.repeat(64);
+  assert.doesNotMatch(root.text(), /Old author|Original body/);
+  assert.match(root.text(), /link to a public post/);
+  assert.equal(root.byTag('textarea').value, '');
+  assert.equal(root.byTag('select').value, 'friends');
+  root.byTag('textarea').value = '  ';
+  root.byTag('form').fire('submit');
+  assert.deepEqual(state.writes, []);
+  const field = root.byTag('textarea'), [recipient, topic] = selects(root);
+  field.value = ' My thoughts '; field.fire('input');
+  topic.value = 'advice'; topic.fire('change');
+  recipient.value = audience; recipient.fire('change');
+  view.back();
+  root.button('Keep editing').fire();
+  root.byTag('form').fire('submit');
+  if (audience === 'public') {
+    assert.match(root.text(), /link to the original public post/);
+    assert.doesNotMatch(root.text(), /Old author|Original body/);
+    assert.deepEqual(state.writes, []);
+    root.button('Post publicly').fire();
+  }
+  await settle();
+  assert.deepEqual(state.writes, [{ text: 'My thoughts', topic: 'advice', audience, createRequestId: 'request_1', sharedPostId }]);
+  view.close();
+});

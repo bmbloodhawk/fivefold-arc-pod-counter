@@ -297,3 +297,35 @@ test('discussion reaction counts and own choice must agree without revealing ide
     assert.throws(() => handle.discuss({ ...change, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
 });
+
+test('personal shares send just the public post pointer alongside the new post and keep receipts free of attribution', async t => {
+  const { handle, calls, replies } = fixture(t);
+  const sharedPostId = 'personal_post_' + 'b'.repeat(64);
+  const body = { ...publish, sharedPostId };
+  for (const patch of [{ sharedPostId: null }, { sharedPostId: 'private' }, { sharedFrom: null }, { authorRef: ref }, { sourceText: 'copy' }]) {
+    assert.throws(() => handle.publish({ ...body, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.equal(calls.length, 0);
+  assert.deepEqual(await handle.publish(body), { post: row });
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), body);
+  replies.publish = { post: { ...row, sharedFrom: null } };
+  await assert.rejects(handle.publish(body), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+});
+
+test('attribution is limited to feed rows and never carries nested content or private identifiers', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const source = { postId: 'personal_post_' + 'b'.repeat(64), author: 'Mira', authorRef: 'c'.repeat(64) };
+  for (const sharedFrom of [source, null]) {
+    replies.read = { posts: [{ ...row, sharedFrom }] };
+    assert.deepEqual(await handle.read(watch), replies.read);
+    replies.thread = { post: { ...row, sharedFrom }, liked: false, likes: 0, replies: [] };
+    await assert.rejects(handle.thread({ postId, authorRef: ref }, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  for (const patch of [{ postId }, { authorRef: 'acct_peer' }, { accountId: 'acct_peer' }, { postId: 'invalid' },
+    { author: '' }, { sharedFrom: source }, { text: 'Private' }, { audience: 'friends' }]) {
+    replies.read = { posts: [{ ...row, sharedFrom: { ...source, ...patch } }] };
+    await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.read = { posts: [{ ...row, sharedPostId: source.postId }] };
+  await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});

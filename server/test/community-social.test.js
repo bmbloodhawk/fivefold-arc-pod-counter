@@ -678,3 +678,112 @@ test('Pod contact requires consent, grants no deck access and retires the open t
   assert.deepEqual(history.messages.map(row => row.text), ['Confirmed']);
   await history.cancel();
 });
+
+const publicOriginal = { createRequestId: 'original_public', text: 'Original public text', audience: 'public' };
+const shareDraft = sharedPostId => ({ createRequestId: 'my_comment', text: 'My own comment', audience: 'public', sharedPostId });
+
+test('mounted personal shares require public originals, preserve the new audience and never copy into a thread or receipt', async t => {
+  const f = await fixture(t, ['carol']), app = await f.open();
+  await app.connect();
+  for (const audience of ['friends', 'only-me']) {
+    const { post } = await app.mutate('alice', 'publish', { ...draft, audience, createRequestId: 'private_' + audience });
+    const rejected = await app.request('bob', social + 'publish', shareDraft(post.postId));
+    assert.ok([403, 409].includes(rejected.status));
+    assert.ok(!(await rejected.text()).includes(post.postId));
+  }
+  const { post: original } = await app.mutate('alice', 'publish', publicOriginal);
+  const body = { ...shareDraft(original.postId), audience: 'friends', topic: 'game' };
+  const { post } = await app.mutate('bob', 'publish', body);
+  assert.deepEqual(await app.mutate('bob', 'publish', body), { post });
+  assert.equal(post.audience, 'friends');
+  assert.equal(post.text, body.text);
+  assert.ok(!JSON.stringify(post).includes(original.postId));
+  assert.doesNotMatch(JSON.stringify(post), /sharedFrom|sharedPostId|Original public text|acct_/);
+  const owner = await app.snapshot('alice', 'read');
+  const comment = owner.posts.find(row => row.postId === post.postId);
+  assert.deepEqual(comment.sharedFrom, { postId: original.postId, author: 'You', authorRef: original.authorRef });
+  await owner.cancel();
+  const thread = await app.snapshot('alice', 'thread', { postId: post.postId, authorRef: comment.authorRef });
+  assert.ok(!JSON.stringify(thread).includes(original.postId));
+  assert.doesNotMatch(JSON.stringify(thread), /sharedFrom|sharedPostId|Original public text|acct_/);
+  await thread.cancel();
+  const other = await app.snapshot('carol', 'read');
+  assert.deepEqual(other.posts.map(row => row.postId), [original.postId]);
+  await other.cancel();
+  const { post: visible } = await app.mutate('alice', 'publish', shareDraft(original.postId));
+  assert.ok([403, 409].includes((await app.request('carol', social + 'publish', shareDraft(visible.postId))).status));
+  assert.equal((await app.request('bob', social + 'publish', { ...body, sharedPostId: visible.postId })).status, 409);
+});
+
+test('mounted personal shares revoke attribution for a blocked viewer and for everyone after moderation hides the original', async t => {
+  const f = await fixture(t, ['carol', 'reviewer']), app = await f.open();
+  await f.store.write('account-history/personal-report-grants-v1/' + f.ids.reviewer + '.json',
+    { scope: 'personal-content', revision: 1, active: true });
+  const { post: original } = await app.mutate('alice', 'publish', publicOriginal);
+  const { post } = await app.mutate('bob', 'publish', shareDraft(original.postId));
+  const before = await app.snapshot('carol', 'read');
+  const { postId, authorRef, author } = before.posts.find(item => item.postId === original.postId);
+  assert.deepEqual(before.posts.find(item => item.postId === post.postId).sharedFrom, { postId, authorRef, author });
+  await app.mutate('carol', 'block', { postId, authorRef });
+  await before.retired();
+  async function unavailable(viewer) {
+    const feed = await app.snapshot(viewer, 'read');
+    assert.equal(feed.posts.length, 1);
+    assert.equal(feed.posts[0].postId, post.postId);
+    assert.equal(feed.posts[0].sharedFrom, null);
+    assert.ok(!JSON.stringify(feed).includes(original.postId));
+    assert.doesNotMatch(JSON.stringify(feed), /Original public text|sharedPostId|acct_/);
+    await feed.cancel();
+  }
+  await unavailable('carol');
+  const sharer = await app.snapshot('bob', 'read');
+  const source = sharer.posts.find(item => item.postId === original.postId);
+  assert.equal(sharer.posts.find(item => item.postId === post.postId).sharedFrom.authorRef, source.authorRef);
+  await app.mutate('bob', 'report', { postId, authorRef: source.authorRef, reason: 'spam', requestId: 'report_original' });
+  const { items: [{ reportId }] } = await app.mutate('reviewer', 'queue', { offset: 0 });
+  await app.mutate('reviewer', 'decide', { reportId, action: 'hide', requestId: 'hide_original' });
+  await sharer.retired();
+  await unavailable('bob');
+  await unavailable('reviewer');
+});
+
+test('mounted personal shares retire on source deletion even when the original is outside the latest feed page', async t => {
+  const f = await fixture(t, ['carol', 'dave']), app = await f.open();
+  const { post: original } = await app.mutate('alice', 'publish', publicOriginal);
+  for (let i = 0; i < 32; i++) {
+    await app.mutate(i < 16 ? 'carol' : 'dave', 'publish', { ...publicOriginal, text: 'Another post', createRequestId: 'another_post_' + i });
+  }
+  const { post } = await app.mutate('bob', 'publish', shareDraft(original.postId));
+  const before = await app.snapshot('bob', 'read');
+  assert.ok(!before.posts.some(item => item.postId === original.postId));
+  assert.equal(before.posts.find(item => item.postId === post.postId).sharedFrom.postId, original.postId);
+  await app.mutate('alice', 'remove', { postId: original.postId });
+  await before.retired();
+  const after = await app.snapshot('bob', 'read');
+  assert.equal(after.posts.find(item => item.postId === post.postId).sharedFrom, null);
+  assert.ok(!JSON.stringify(after).includes(original.postId));
+  await after.cancel();
+});
+
+test('mounted personal shares remove the link for third parties on a source-author block and omit pointers from export', async t => {
+  const f = await fixture(t, ['carol']), app = await f.open();
+  const { post: original } = await app.mutate('alice', 'publish', publicOriginal);
+  const { post } = await app.mutate('bob', 'publish', shareDraft(original.postId));
+  const before = await app.snapshot('carol', 'read');
+  assert.equal(before.posts.find(item => item.postId === post.postId).sharedFrom.postId, original.postId);
+  const alice = await app.snapshot('alice', 'read');
+  const { authorRef, postId } = alice.posts.find(item => item.postId === post.postId);
+  await alice.cancel();
+  await app.mutate('alice', 'block', { authorRef, postId });
+  await before.retired();
+  const after = await app.snapshot('carol', 'read');
+  assert.ok(after.posts.some(item => item.postId === original.postId));
+  assert.equal(after.posts.find(item => item.postId === post.postId).sharedFrom, null);
+  await after.cancel();
+  const receipt = await app.json('bob', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  const { personalPosts } = captureAccountExportManifest(receipt, f.ids.bob).export.preferences;
+  assert.deepEqual(personalPosts, [post]);
+  assert.ok(!JSON.stringify(receipt).includes(original.postId));
+});
