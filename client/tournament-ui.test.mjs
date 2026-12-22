@@ -1615,9 +1615,10 @@ test('Community pilot rechecks on restored login and profile retirement and igno
   f.change({ ...alice, viewGeneration: 2 });
   f.hub.openNearby(); await f.settle();
   assert.equal(typeof f.nearby.at(-1).openSocial, 'function');
-  assert.equal(f.opens.length, 5);
+  assert.equal(f.opens.length, 4);
   f.change({ status: 'guest' }); f.hub.authChanged(false); await f.settle();
-  assert.equal(f.opens.length, 5);
+  assert.equal(f.opens.length, 4);
+  assert.deepEqual(f.closes, [1, 2, 3, 4]);
 });
 
 test('Community pilot bounds both a shared pending capability and a stalled personal snapshot without losing Pod access', async () => {
@@ -1627,7 +1628,7 @@ test('Community pilot bounds both a shared pending capability and a stalled pers
     const f = socialPilotFixture(lease, probe ? { capability: () => gate.promise } : { read: () => gate.promise });
     await f.hub.init();
     await f.feed();
-    assert.equal(f.opens.length, probe ? 1 : 2);
+    assert.equal(f.opens.length, 1);
     assert.equal(f.timeouts.size, 1);
     await f.poll();
     assert.match(f.content.innerHTML, /Private gathering/);
@@ -1635,7 +1636,7 @@ test('Community pilot bounds both a shared pending capability and a stalled pers
     gate.resolve(probe ? { enabled: true, syntheticOnly: true } : { posts: [] });
     await f.settle();
     assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
-    assert.deepEqual(f.closes, probe ? [1] : [1, 2]);
+    assert.deepEqual(f.closes, [1]);
   }
 });
 
@@ -1647,13 +1648,16 @@ test('Community pilot keeps the Pod preview if opening personal posts throws aft
   } });
   await f.hub.init();
   await f.feed();
+  assert.deepEqual(f.opens, ['acct_alice']);
+  assert.deepEqual(f.reads, ['acct_alice']);
+  f.content.querySelector('#feedRefresh').click(); await f.settle();
   assert.match(f.content.innerHTML, /Private gathering/);
   assert.match(f.content.innerHTML, /Personal posts are unavailable/);
   assert.doesNotMatch(f.content.innerHTML, /feedFriends/);
-  assert.deepEqual(f.reads, []);
+  assert.deepEqual(f.reads, ['acct_alice']);
   f.content.querySelector('#feedRefresh').click(); await f.settle();
   assert.match(f.content.innerHTML, /feedFriends/);
-  assert.deepEqual(f.reads, ['acct_alice']);
+  assert.deepEqual(f.reads, ['acct_alice', 'acct_alice']);
   assert.equal(f.timeouts.size, 0);
 });
 

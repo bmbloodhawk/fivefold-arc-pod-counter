@@ -133,6 +133,18 @@ export function createCompetitionHub(adapter) {
     const old = socialAccess;
     socialAccess = undefined;
     old?.cancel?.();
+    old?.unused?.close();
+  }
+  function openSocialFeed() {
+    // The first feed can reuse the account check. Requests still fetch
+    // current credentials and the server verifies every read independently.
+    if (socialEnabled() && socialAccess?.unused) {
+      const handle = socialAccess.unused;
+      delete socialAccess.unused;
+      if (handle.isCurrent()) return handle;
+      handle.close();
+    }
+    return adapter.openCommunitySocial();
   }
   // Public configuration advertises the pilot. Only an account-bound capability
   // can enable its controls. Share one pending check across simultaneous opens.
@@ -151,6 +163,7 @@ export function createCompetitionHub(adapter) {
         clearTimeout(timeout);
         delete access.cancel;
         if (socialAccess === access) {
+          if (granted) { access.unused = handle; handle = undefined; }
           if (granted || definitive) access.granted = granted;
           else socialAccess = undefined;
         }
@@ -511,7 +524,7 @@ export function createCompetitionHub(adapter) {
     let result, morePersonal = false, paged = false;
     try {
       if (withSocial && !podOnly) {
-        try { social = adapter.openCommunitySocial(); }
+        try { social = openSocialFeed(); }
         catch (error) {
           if (!socialPilot || older || filtered || !adapter.isAccountAccessCurrent(lease)) throw error;
           resetSocialAccess();
