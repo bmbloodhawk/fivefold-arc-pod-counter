@@ -8,7 +8,7 @@ const error = (status, code, message = 'Nearby is unavailable.') => reply(status
 // GET capability; GET/PUT profile (full state + expectedRevision); POST browse
 // ({areaId, preferences:{deckExpectations,availability}}). Own operations require
 // x-account-target. No request carries provider/account IDs or a client listing ID.
-export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit, visit }) {
+export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit, visit, friends }) {
   if (!url.pathname.startsWith(base) && !req.url.startsWith(base)) return null;
   const missing = () => error(404, 'NEARBY_UNAVAILABLE');
   if (!service) return missing();
@@ -22,6 +22,8 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   // accepts direct challenges. Never return a mutual-only card to those builds.
   const matching = req.headers['x-nearby-matching'] === '1';
   if (!matching && (interest || req.headers['x-nearby-matching'] !== undefined)) return error(400, 'NEARBY_INPUT');
+  const friendships = req.headers['x-community-friendships'];
+  if (browse && friendships !== undefined && (!matching || friendships !== '1')) return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
   if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if ((save || browse || interest) && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT', 'Use a JSON Nearby request.');
@@ -35,7 +37,7 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     if (capability) return reply(200, { enabled: true, syntheticOnly: true });
     const result = get ? await service.get(subject, target) : save ? await service.save(subject, target, await readBody(8192), matching)
       : interest ? await service.interest(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching);
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined);
     // A legacy editor could show a matching-only listing as hidden.
     if (get && !matching && result.data.profile.matching) return error(409, 'NEARBY_CONFLICT');
     const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;

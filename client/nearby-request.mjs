@@ -46,7 +46,7 @@ function profile(value) {
     || !tags(value.deckExpectations, decks) || !tags(value.availability, availabilityIds)) fail();
   return value;
 }
-function publicRows(value, limit) {
+function publicRows(value, limit, friendships = false) {
   if (!Array.isArray(value) || value.length > limit) fail();
   const seen = new Set();
   for (const row of value) {
@@ -59,6 +59,10 @@ function publicRows(value, limit) {
         if (!exact(choice, ['revision', 'choiceVersion', 'state']) || !integer(choice.revision) || !choice.revision
           || typeof choice.choiceVersion !== 'string' || !/^[a-f0-9]{64}$/.test(choice.choiceVersion) || !['available', 'interested', 'matched'].includes(choice.state)) fail();
         optional.push('choice');
+        if (Object.hasOwn(row, 'friendship')) {
+          if (!friendships || choice.state !== 'matched' || !['incoming', 'outgoing', 'friends'].includes(row.friendship)) fail();
+          optional.push('friendship');
+        }
       }
     }
     if (!exact(row, [...optional, 'listingId', 'publicationRevision', 'displayName', 'introduction', 'reasons']) || !listing(row.listingId) || seen.has(row.listingId)
@@ -125,6 +129,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         headers: { ...(call.watch ? { accept: 'text/event-stream' } : {}), authorization: 'Bearer ' + token, 'x-account-target': state.pinned.targetAccountId, ...(call.body ? { 'content-type': 'application/json' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
             ? { 'x-nearby-matching': '1' } : {}),
+          ...(call.friendships ? { 'x-community-friendships': '1' } : {}),
           ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
@@ -267,15 +272,16 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         mutation: true, reduce: input.interested === false,
         validate: data => { if (!exact(data, ['saved']) || data.saved !== true) fail(); }
       }),
-      browse(kind, areaId, preferences, limit = 12) {
+      browse(kind, areaId, preferences, limit = 12, includeFriends = false) {
+        const friendships = includeFriends && kind === 'player';
         if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw failure('NEARBY_INPUT');
         const key = kind === 'pod' ? 'pods' : 'players';
         return call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, {
-          browseLimit: limit,
+          browseLimit: limit, friendships,
           validate: data => {
-            if (exact(data, [key])) { publicRows(data[key], 12); return; }
+            if (exact(data, [key])) { publicRows(data[key], 12, friendships); return; }
             if (!exact(data, [key, 'hasMore']) || typeof data.hasMore !== 'boolean') fail();
-            publicRows(data[key], limit);
+            publicRows(data[key], limit, friendships);
             if (data.hasMore && (data[key].length !== limit || limit === 50)) fail();
           },
         });

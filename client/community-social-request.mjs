@@ -1,0 +1,83 @@
+import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
+import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
+import { validNearbyAreaId } from './nearby-areas.mjs?v=2';
+
+const messages = {
+  AUTH: 'Sign in to use Community.', STALE: 'Your account changed. Reopen Community.',
+  BUSY: 'Finish the current action first.', INPUT: 'Check the details and try again.',
+  CONFLICT: 'This changed. Refresh before trying again.', UNKNOWN: 'The change may have been saved. Retry the same action to check.',
+  UNAVAILABLE: 'Community is unavailable. Please try again.',
+};
+const failure = key => Object.assign(new Error(messages[key]), { code: 'COMMUNITY_SOCIAL_' + key });
+const matches = (value, pattern) => typeof value === 'string' && pattern.test(value);
+const reference = value => matches(value, /^[a-f0-9]{64}$/);
+const requestId = value => matches(value, /^[A-Za-z0-9_-]{8,100}$/);
+const postId = value => matches(value, /^personal_post_[a-f0-9]{64}$/);
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const label = (value, length) => typeof value === 'string' && value.length <= length && !!value.trim() && !/[\p{Cc}\p{Cf}]/u.test(value);
+const text = value => typeof value === 'string' && value.length <= 500 && !!value.trim()
+  && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(value.replaceAll('\n', ''));
+const audience = value => ['friends', 'only-me', 'public'].includes(value);
+
+function post(row) {
+  const friend = Object.hasOwn(row ?? {}, 'friend');
+  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : [])])
+    && postId(row.postId) && label(row.author, 100) && reference(row.authorRef) && typeof row.mine === 'boolean'
+    && (!friend || row.friend === true && !row.mine) && audience(row.audience)
+    && (row.mine || row.audience === 'public' || friend && row.audience === 'friends')
+    && text(row.text) && row.text === row.text.trim() && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
+}
+function friendship(row) {
+  return exact(row, ['friendId', 'displayName', 'status', 'revision']) && reference(row.friendId)
+    && label(row.displayName, 64) && ['incoming', 'outgoing', 'friends'].includes(row.status) && positive(row.revision);
+}
+function change(body) {
+  if (!requestId(body?.requestId)) return false;
+  if (body.action === 'offer') {
+    const target = body.target;
+    return exact(body, ['action', 'target', 'choiceToken', 'requestId']) && reference(body.choiceToken)
+      && exact(target, ['kind', 'areaId', 'listingId', 'publicationRevision']) && target.kind === 'player'
+      && validNearbyAreaId(target.areaId) && matches(target.listingId, /^nl_[A-Za-z0-9_-]{1,64}$/) && positive(target.publicationRevision);
+  }
+  return exact(body, ['action', 'friendId', 'revision', 'requestId']) && reference(body.friendId)
+    && positive(body.revision) && ['accept', 'decline', 'cancel', 'unfriend'].includes(body.action);
+}
+
+export function createCommunitySocialRequest(options) {
+  const transport = createPublicCardRequest(options, { route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
+    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
+  return { close: transport.close, open() {
+    const { call, ...handle } = transport.open();
+    function snapshot(operation, watch, field, key, limit, valid) {
+      if (!watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
+      return call(operation, {}, data => {
+        if (!exact(data, [field]) || !Array.isArray(data[field]) || data[field].length > limit
+          || !data[field].every(valid) || new Set(data[field].map(item => item[key])).size !== data[field].length) throw failure('UNAVAILABLE');
+      }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+    }
+    return { ...handle,
+      read: watch => snapshot('read', watch, 'posts', 'postId', 32, post),
+      list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
+      publish(body) {
+        if (!exact(body, ['createRequestId', 'text', 'audience']) || !requestId(body.createRequestId)
+          || !text(body.text) || !audience(body.audience)) throw failure('INPUT');
+        const selected = body.audience, expected = body.text.trim();
+        return call('publish', body, data => {
+          if (!exact(data, ['post']) || !post(data.post) || !data.post.mine || data.post.audience !== selected || data.post.text !== expected) throw failure('UNAVAILABLE');
+        }, true);
+      },
+      remove(body) {
+        if (!exact(body, ['postId']) || !postId(body.postId)) throw failure('INPUT');
+        return call('remove', body, data => {
+          if (!exact(data, ['removed']) || data.removed !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
+      change(body) {
+        if (!change(body)) throw failure('INPUT');
+        return call('change', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
+    };
+  } };
+}

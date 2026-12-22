@@ -14,13 +14,15 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=59';
+import { createCompetitionHub } from './competition-ui.js?v=60';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=16';
-import { mountNearbyView } from './nearby-view.mjs?v=30';
+import { createNearbyRequest } from './nearby-request.mjs?v=17';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=1';
+import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=1';
+import { mountNearbyView } from './nearby-view.mjs?v=31';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=9';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -157,6 +159,8 @@ let comePlayBrowseHomeProbe;
 // The single pending public link follows the most recent deliberate open.
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 const competitionHub = createCompetitionHub({
+  openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
+  mountCommunitySocial, renderPersonalPost,
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,

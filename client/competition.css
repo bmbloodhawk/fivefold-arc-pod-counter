@@ -273,3 +273,16 @@
 .pod-feed-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-block-end: 8px; }
 .pod-feed-meta strong { flex: 1 1 8rem; min-inline-size: 0; overflow-wrap: anywhere; }
 .pod-feed-meta time { min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: .8rem; }
+
+/* Personal updates and friend requests */
+.community-social, .social-compose, .social-friend { display: grid; gap: 12px; min-width: 0; }
+.social-compose label { display: grid; gap: 8px; }
+.social-compose textarea, .social-compose select { width: 100%; min-width: 0; min-height: 48px; padding: 12px; font-size: 1rem; color: var(--ink); background: var(--surface); border: 1px solid var(--muted); border-radius: 8px; }
+.social-compose textarea { resize: vertical; line-height: 1.45; }
+.social-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.social-actions > button, .community-social button { min-height: 44px; }
+.social-friend { padding: 14px; background: var(--surface); border-radius: 10px; }
+.social-status:empty, .social-actions:empty { display: none; }
+.social-friend p, .community-social p { margin: 0; line-height: 1.45; overflow-wrap: anywhere; }
+.social-post .pod-group-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+.social-post .social-post-meta { color: var(--muted); font-size: .9rem; }

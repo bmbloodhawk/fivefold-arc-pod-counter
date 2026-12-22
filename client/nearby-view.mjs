@@ -9,7 +9,7 @@ const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
+export function mountNearbyView({ root, handle, openSocial, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
   isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
@@ -208,7 +208,7 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
       status.textContent = restoreScroll === undefined ? '' : 'Checking Nearby…';
       const currentRead = () => current(view) && epoch === readEpoch && !doc.hidden && !childView;
       try {
-        const data = await handle.browse(type, area, structuredClone(preferences), limit);
+        const data = await handle.browse(type, area, structuredClone(preferences), limit, Boolean(openSocial));
         if (!currentRead()) return;
         status.textContent = '';
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
@@ -246,6 +246,28 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
             if (!row.direct && !matched) card.append(node('p', 'Accepts requests from mutual matches only.'));
           }
           const actions = node('div', undefined, 'nearby-actions');
+          if (type === 'player' && matched && openSocial) {
+            const target = { kind: 'player', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
+            const choice = row.choice;
+            if (row.friendship) {
+              const label = { friends: 'Friends', incoming: 'Friend request received · Open Friends to respond', outgoing: 'Friend request sent' };
+              card.append(node('p', label[row.friendship], 'nearby-help'));
+            } else {
+              const add = button('Send friend request', () => {
+                if (!currentRead() || locked()) return;
+                const input = { action: 'offer', target, choiceToken: choice.choiceVersion, requestId: createId() };
+                void run({ send: async () => {
+                  const social = openSocial();
+                  try { return await social.change(input); }
+                  finally { social.close(); }
+                }, done: () => {
+                  add.hidden = true;
+                  status.textContent = 'Friend request sent. You can cancel it in Friends.';
+                } });
+              }, 'secondary-action');
+              actions.append(add);
+            }
+          }
           if (requestEnabled) {
             const challenge = button(matched ? 'Arrange a game' : 'Challenge', () => {
               if (locked()) return;

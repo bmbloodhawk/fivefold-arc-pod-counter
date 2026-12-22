@@ -110,6 +110,28 @@ class NearbyDiscovery {
     return sent.blockVersion === a && (sent.peerVersion ?? 0) === b
       && received.blockVersion === b && (received.peerVersion ?? 0) === a;
   }
+  // Friend requests always require mutual interest, including on cards
+  // that also permit direct game challenges.
+  async currentFriendMatch(viewer, peer, token, track, watchAccess) {
+    if (viewer === peer || !this.manifest.accounts.has(viewer) || !this.manifest.accounts.has(peer)) return null;
+    const store = this.history.store;
+    const [own, other] = await Promise.all([this.profiles.read(viewer, true), this.profiles.read(peer, true)]);
+    if (!own?.matching || !other?.matching || !this.manifest.areas.has(own.browseAreaId)) return null;
+    for (const [id, row, selected] of [[viewer, own, other.listingId], [peer, other, own.listingId]]) {
+      const path = nearbyProfilePath(id);
+      track(watchPublication(store, path, row.revision, this.blocks, viewer, peer));
+      track(watchChoice(store, id, selected));
+      watchAccess?.(store, [path + '/' + row.revision, path + '/choice/' + selected]);
+    }
+    // The first profile reads identified the precise publication and choice
+    // keys. Recheck under those guards before exposing either person's alias.
+    const [a, b, left, right] = await Promise.all([this.blocks.matchingVersion(viewer, peer),
+      this.blocks.matchingVersion(peer, viewer), this.profiles.read(viewer, true), this.profiles.read(peer, true)]);
+    if (left?.revision !== own.revision || right?.revision !== other.revision || a === null || b === null
+      || token && token !== choiceToken(viewer, peer, a, b, left.choiceVersion)
+      || !await this.#mutual(viewer, left, peer, right, a, b)) return null;
+    return { own: left, other: right, versions: [a, b] };
+  }
   // Reporting and blocking use the public listing independently of contact permission.
   async authorizeContact(viewer, witness, senderKind) {
     if (witness.point.acceptChallenges) return;
@@ -168,7 +190,7 @@ class NearbyDiscovery {
       return { saved: true };
     });
   }
-  async #browseCandidate(viewer, candidate, own) {
+  async #browseCandidate(viewer, candidate, own, friends) {
     const row = await this.#candidate(viewer, candidate);
     if (!row?.point.matching) return row;
     const other = row.point;
@@ -183,10 +205,14 @@ class NearbyDiscovery {
       const latest = await this.profiles.read(row.accountId, true);
       state = latest?.revision === other.revision && await this.#mutual(viewer, own, row.accountId, latest, version, peerVersion) ? 'matched' : 'interested';
     }
+    if (state === 'matched' && friends) {
+      const status = await friends.matchStatus(viewer, row.accountId, [version, peerVersion], finish => candidate.guards.push(finish));
+      if (status) row.contact.friendship = status;
+    }
     row.contact.choice = { revision: own.revision, choiceVersion: choiceToken(viewer, row.accountId, version, peerVersion, own.choiceVersion), state };
     return row;
   }
-  async browse(subject, target, input, limit, matching = true) {
+  async browse(subject, target, input, limit, matching = true, friends) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
@@ -215,7 +241,7 @@ class NearbyDiscovery {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
           const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row =>
-            matching ? this.#browseCandidate(viewer, row, own) : this.#candidate(viewer, row)));
+            matching ? this.#browseCandidate(viewer, row, own, friends) : this.#candidate(viewer, row)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }

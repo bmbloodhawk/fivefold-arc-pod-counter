@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { CommunityPersonalPosts, exportPersonalPosts, erasePersonalPosts, hasPersonalPosts } from '../src/community-personal-posts.js';
+import { digest } from '../src/competition-values.js';
+import { watchPendingRead, invalidatePendingRead } from '../src/pending-read.js';
+
+async function fixture() {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const accounts = [];
+  for (const providerSubject of ['alice', 'bob', 'carol']) {
+    accounts.push({ providerSubject, accountId: await history.ensureAccount(providerSubject) });
+  }
+  const [alice, bob, carol] = accounts.map(row => row.accountId);
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory: history, manifest: { accounts, areas: ['fixture-salem'] } });
+  let accepted = false, clock = 100;
+  const friends = {
+    friendId: (viewer, author) => digest([viewer, author]),
+    async friendAlias(viewer, author, track) {
+      track(watchPendingRead(store, ['friendship']));
+      return accepted && viewer === bob && author === alice ? 'Alice' : null;
+    },
+  };
+  const service = new CommunityPersonalPosts({ discovery, friends, now: () => ++clock });
+  const read = async (subject = 'bob', watch) => {
+    const account = discovery.manifest.subjects.get(subject);
+    const result = await service.read(subject, account, {}, watch);
+    assert.equal(result.accountId, account);
+    return result.data.posts;
+  };
+  const send = async input => (await service.publish('alice', alice, input)).data.post;
+  const remove = post => service.remove('alice', alice, { postId: post.postId });
+  const befriend = value => { accepted = value; invalidatePendingRead(store, 'friendship'); };
+  return { store, history, discovery, service, alice, bob, carol, read, send, remove, befriend };
+}
+
+const draft = { createRequestId: 'publish_01', text: '  Friday games  ' };
+const open = { createRequestId: 'publish_02', text: 'Anyone playing?', audience: 'public' };
+const privateDraft = { createRequestId: 'publish_03', text: 'Secret', audience: 'only-me' };
+const conflict = { code: 'COMMUNITY_SOCIAL_CONFLICT' };
+test('no Pod or public profile is required, and only an accepted friendship reveals friends posts', async () => {
+  const f = await fixture();
+  const friends = await f.send(draft), privateRow = await f.send(privateDraft), publicRow = await f.send(open);
+  assert.equal(friends.audience, 'friends');
+  assert.equal(friends.text, 'Friday games');
+  assert.deepEqual(await f.read('alice'), [publicRow, privateRow, friends]);
+  const strangers = await f.read();
+  assert.deepEqual(strangers.map(row => row.postId), [publicRow.postId]);
+  assert.match(strangers[0].author, /^Player [a-f0-9]{8}$/);
+  assert.equal(strangers[0].mine, false);
+  assert.equal(strangers[0].friend, undefined);
+  assert.notEqual(strangers[0].authorRef, (await f.read('carol'))[0].authorRef);
+  f.befriend(true);
+  const rows = await f.read();
+  assert.deepEqual(rows.map(row => row.postId), [publicRow.postId, friends.postId]);
+  assert.ok(rows.every(row => row.author === 'Alice' && row.friend && row.authorRef === strangers[0].authorRef));
+  assert.ok(!JSON.stringify(rows).includes('acct_'));
+  f.befriend(false);
+  assert.deepEqual(await f.read(), strangers);
+  await assert.rejects(f.service.read('outsider', f.alice, {}), { status: 403 });
+  await assert.rejects(f.service.publish('bob', f.alice, open), { code: 'ACCOUNT_TARGET_CHANGED' });
+  await assert.rejects(f.service.read('bob', f.bob, { accountId: f.alice }), { status: 400 });
+});
+
+test('author-only deletion, immutable consent, tombstone replay, owned export and terminal erasure', async () => {
+  const f = await fixture();
+  assert.equal(await hasPersonalPosts(f.store, f.alice), false);
+  const row = await f.send(draft);
+  assert.deepEqual(await f.send(draft), row);
+  await assert.rejects(f.send({ ...draft, audience: 'public' }), conflict);
+  await assert.rejects(f.send({ ...draft, text: 'Other' }), conflict);
+  for (const extra of [{ audience: null }, { audience: 'everyone' }, { text: ' ' }, { text: 'a'.repeat(501) },
+    { owner: f.bob }, { text: 'a\u202eb' }, { createRequestId: 'invalid' }]) {
+    await assert.rejects(f.send({ ...draft, ...extra }), { status: 400 });
+  }
+  await assert.rejects(f.service.remove('bob', f.bob, { postId: row.postId }), conflict);
+  let release;
+  assert.deepEqual(await exportPersonalPosts(f.store, f.alice, finish => { release = finish; }), { posts: [row] });
+  assert.deepEqual(await exportPersonalPosts(f.store, f.bob), { posts: [] });
+  assert.equal((await f.remove(row)).data.removed, true);
+  assert.equal(release(), true);
+  assert.equal((await f.remove(row)).data.removed, true);
+  assert.equal(await hasPersonalPosts(f.store, f.alice), true);
+  assert.ok(!JSON.stringify([...f.store.values]).includes(row.text));
+  await assert.rejects(f.send(draft), conflict);
+  await f.send(privateDraft);
+  await f.send(open);
+  assert.deepEqual(await erasePersonalPosts(f.store, f.alice), { erased: true });
+  assert.equal(await hasPersonalPosts(f.store, f.alice), false);
+  assert.deepEqual(await exportPersonalPosts(f.store, f.alice), { posts: [] });
+  assert.deepEqual(await f.read(), []);
+  await assert.rejects(f.send(open), conflict);
+  assert.deepEqual(await erasePersonalPosts(f.store, f.alice), { erased: true });
+});
+
+test('either block direction hides public and friend posts and retires pending reads', async () => {
+  for (const reverse of [true, false]) {
+    const f = await fixture();
+    await f.send(open);
+    await f.send(draft);
+    f.befriend(true);
+    const guards = [], streams = [];
+    const rows = await f.service.feed(f.bob, guard => guards.push(guard), (store, keys) => streams.push(watchPendingRead(store, keys)));
+    assert.equal(rows.length, 2);
+    const [owner, peer] = reverse ? [f.alice, f.bob] : [f.bob, f.alice];
+    await f.discovery.blocks.block(owner, peer, 'Player');
+    assert.ok(guards.map(finish => finish()).includes(true));
+    assert.ok(streams.map(finish => finish()).includes(true));
+    assert.deepEqual(await f.read(), []);
+  }
+});
+
+test('post deletion, unfriend, erasure and block during final account check invalidate the read', async () => {
+  for (const event of ['delete', 'unfriend', 'erase', 'block']) {
+    const f = await fixture();
+    f.befriend(true);
+    const row = await f.send(draft);
+    const run = f.discovery.authority.run.bind(f.discovery.authority);
+    f.discovery.authority.run = async (...args) => {
+      const result = await run(...args);
+      assert.equal(result.data.posts.length, 1);
+      if (event === 'delete') { f.discovery.authority.run = run; await f.remove(row); }
+      if (event === 'unfriend') f.befriend(false);
+      if (event === 'erase') await erasePersonalPosts(f.store, f.alice);
+      if (event === 'block') await f.discovery.blocks.block(f.alice, f.bob, 'Player');
+      return result;
+    };
+    await assert.rejects(f.read(), conflict);
+  }
+});
+
+test('bounded pilot rejects excess live rows, malformed records and incorrect acknowledgements', async () => {
+  const f = await fixture();
+  for (let i = 0; i < 32; i++) await f.send({ ...open, createRequestId: 'request_' + i });
+  await assert.rejects(f.send(draft), { code: 'COMMUNITY_SOCIAL_LIMIT' });
+  assert.equal((await f.read()).length, 32);
+  const key = [...f.store.values.keys()].find(path => path.includes('/personal-posts-v1/'));
+  const record = structuredClone(await f.store.read(key));
+  await f.store.write(key, { ...record, owner: 'corrupted' });
+  await assert.rejects(f.read(), { status: 503 });
+  await erasePersonalPosts(f.store, f.alice);
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change, options) => {
+    const result = await update(path, change, options);
+    return path.includes('/personal-posts-v1/') ? null : result;
+  };
+  await assert.rejects(f.service.publish('bob', f.bob, draft), { status: 503 });
+});
+
+test('account closure racing first publication leaves no orphaned text even when cleanup saw no pending key', async () => {
+  const f = await fixture();
+  const update = f.store.update.bind(f.store);
+  let first = true;
+  f.store.update = async (path, change, options) => {
+    if (first && path.includes('/personal-posts-v1/')) {
+      first = false;
+      await f.history.closeDeletionTarget(f.alice);
+      assert.equal(await hasPersonalPosts(f.store, f.alice), false);
+    }
+    return update(path, change, options);
+  };
+  await assert.rejects(f.send(open), { status: 409 });
+  assert.ok(!JSON.stringify([...f.store.values]).includes(open.text));
+  assert.deepEqual(await exportPersonalPosts(f.store, f.alice), { posts: [] });
+});

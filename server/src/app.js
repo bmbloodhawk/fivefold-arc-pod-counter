@@ -49,6 +49,7 @@ import { createNearbyDiscovery } from './community-nearby-service.js';
 import { nearbyRoute } from './community-nearby-http.js';
 import { createNearbyPodDiscovery } from './community-nearby-pod-service.js';
 import { createNearbyPodPosts, resolveNearbyPodPost } from './community-nearby-pod-posts.js';
+import { createCommunitySocial, communitySocialRoute, socialAccountData } from './community-social-http.js';
 import { nearbyPodRoute } from './community-nearby-pod-http.js';
 import { createNearbyRequestService } from './community-nearby-request-service.js';
 import { nearbyRequestRoute } from './community-nearby-request-http.js';
@@ -2483,13 +2484,15 @@ export function createRealtimeServer(options = {}) {
   } });
   const pushDevices = !podPrivacyReady ? null : appEnv === 'test' ? new CommunityPushFixtureDevices(registry.store, options.now)
     : appEnv === 'staging' ? new CommunityWebPushDevices(accountHistory.store, options.now) : null;
+  const socialData = appEnv === 'test' && podPrivacyReady ? socialAccountData(accountHistory.store) : null;
   const exportPersonal = async (accountId, pages) => {
     const personal = await accountHistory.export(accountId, pages);
     const [reports, podReports, push] = await Promise.all([
       comePlayReportRepository?.export(accountId, pages && (cursor => { pages.publicComePlayReports = cursor; })) ?? [],
       nearbyPodReportRepository?.export(accountId, pages && (cursor => { pages.nearbyPodReports = cursor; })) ?? [],
       pushDevices?.export(accountId)]);
-    return reports.length || podReports.length || push ? { ...personal, preferences: { ...personal.preferences,
+    const social = socialData ? await socialData.export(accountId) : {};
+    return reports.length || podReports.length || push || Object.keys(social).length ? { ...personal, preferences: { ...personal.preferences, ...social,
       ...(reports.length ? { publicComePlayReports: reports } : {}), ...(podReports.length ? { nearbyPodReports: podReports } : {}),
       ...(push ? { communityPush: push } : {}) } } : personal;
   };
@@ -2583,6 +2586,7 @@ export function createRealtimeServer(options = {}) {
   const admitPodConversation = createPodConversationAdmission(options.now);
   const admitMeetupBlocks = createPodConversationAdmission(options.now);
   const admitPrivateChallenges = createPodConversationAdmission(options.now);
+  const admitSocial = createPodConversationAdmission(options.now);
   const admitNearby = createPodConversationAdmission(options.now);
   const admitStoreReferences = createPodConversationAdmission(options.now);
   const admitPrivateFollows = createPodConversationAdmission(options.now);
@@ -2602,6 +2606,8 @@ export function createRealtimeServer(options = {}) {
   const verifyPodSubject = async request => (await accountIdentity(request)).providerSubject;
   const friendlyLive = createFriendlyChallengeLive({ service: friendlyChallenges, verifySubject: verifyPodSubject,
     readJson, admit: admitPodConversation });
+  const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
+    ? createCommunitySocial(nearbyDiscovery, options.now) : null;
   const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,
@@ -2806,6 +2812,17 @@ export function createRealtimeServer(options = {}) {
           readBody: limit => readJson(req, limit), admit: admitNearby });
         if (introduction) return sendPublicResponse(introduction);
       }
+      if (url.pathname.startsWith('/api/community/social/') || req.url.startsWith('/api/community/social/')) {
+        const handleSocial = watchAccess => communitySocialRoute({ req, url, service: communitySocial, watchAccess,
+          verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitSocial });
+        if (communitySocial && req.method === 'POST' && ['/api/community/social/read', '/api/community/social/list'].includes(req.url)
+          && req.headers.accept === 'text/event-stream') {
+          const result = await podLive.openFeed(req, res, handleSocial);
+          if (result !== true) sendPublicResponse(result);
+          return;
+        }
+        return sendPublicResponse(await handleSocial());
+      }
       if (url.pathname.startsWith('/api/community/nearby/player-reports') || req.url.startsWith('/api/community/nearby/player-reports')) {
         const report = await nearbyPlayerReportRoute({ req, url, service: nearbyPlayerReports, verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearbyPlayerReports });
@@ -2862,7 +2879,7 @@ export function createRealtimeServer(options = {}) {
           return { status: 200, data: { discovery: { enabled: true, ...(stagingAreas ?? { syntheticOnly: true }) }, controls } };
         };
         const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
-          readBody: limit => readJson(req, limit), admit: admitNearby, visit });
+          readBody: limit => readJson(req, limit), admit: admitNearby, visit, friends: communitySocial?.friends });
         if (nearby) {
           const capability = req.url === '/api/community/nearby/capability';
           if (req.method === 'GET' && nearby.status === 200 && (capability || nearby.data?.data?.discovery)) {
@@ -2931,7 +2948,7 @@ export function createRealtimeServer(options = {}) {
         if (url.pathname === '/api/community/feed') return json(res, 403, { error: { code: 'COMPETITION_ACCESS', message: 'Sign in to open Community.' } }, { 'cache-control': 'no-store' });
         const response = await competitionRoute({ req, url, readBody: () => readJson(req), account, domain: competitions, tables: competitionTables, tournaments, connectionId, appEnv });
         if (req.method === 'GET' && url.pathname === '/api/competitions/config' && response.status === 200) {
-          return json(res, 200, { ...response.data, storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
+          return json(res, 200, { ...response.data, ...(communitySocial ? { communitySocialEnabled: true } : {}), storeReferencesEnabled: Boolean(storeReferences), podConversationEnabled: conversationEnabled, podFeedEnabled: feedEnabled, podChallengesEnabled: challengeEnabled, podFriendlyChallengesEnabled: Boolean(friendlyChallenges), ...(playerToPodChallenges ? { podPlayerToPodChallengesEnabled: true } : {}), ...(playerToPodHandoffEnabled ? { podPlayerToPodHandoffEnabled: true } : {}), ...(podToPodHandoffEnabled ? { podToPodHandoffEnabled: true } : {}), communityUpdatesEnabled, ...(mentionDelivery ? { podMentionsEnabled: true } : {}), podGameStoriesEnabled: gameStoriesEnabled, podReportsEnabled: conversationEnabled && feedEnabled });
         }
         const changedPod = /^\/api\/competitions\/pods\/(pod_[A-Za-z0-9_-]{1,100})(?:\/members)?$/.exec(url.pathname);
         if (changedPod && response.status === 200 && req.method !== 'GET') friendlyLive.podChanged(changedPod[1]);
@@ -3154,7 +3171,7 @@ export function createRealtimeServer(options = {}) {
           }
           accountDeletion ??= podPrivacyReady
             ? createAccountDeletionWithCleanup({ accountHistory, competitionEraser, registry, setups, inbox: communityInbox, now: options.now,
-              retainedReports: [comePlayReportRepository, nearbyPodReportRepository].filter(Boolean), pushDevices })
+              retainedReports: [comePlayReportRepository, nearbyPodReportRepository, ...(socialData?.cleanup ?? [])].filter(Boolean), pushDevices })
             : new AccountDeletion({ accountHistory, competitionEraser, requireCleanupParticipants: podPrivacyRequired });
           if (req.method === 'GET') return json(res, 200, intent
             ? { deletion: await accountDeletion.inspect(subject, intent) }

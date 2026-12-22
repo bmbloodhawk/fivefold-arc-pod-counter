@@ -1,0 +1,100 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createCommunitySocialRequest } from './community-social-request.mjs';
+
+const ref = 'a'.repeat(64), postId = 'personal_post_' + ref;
+const row = { postId, author: 'You', authorRef: ref, mine: true, createdAt: 100, audience: 'friends', text: 'Friday?' };
+const friend = { friendId: ref, displayName: 'Other', status: 'friends', revision: 2 };
+const publish = { createRequestId: 'request_001', audience: 'friends', text: 'Friday?' };
+const target = { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_one', publicationRevision: 3 };
+const offer = { action: 'offer', target, choiceToken: ref, requestId: 'offer_001' };
+function fixture(t) {
+  const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const replies = { read: { posts: [row] }, list: { friendships: [friend] }, change: { saved: true }, publish: { post: row }, remove: { removed: true } };
+  const calls = [], streams = [];
+  const handle = createCommunitySocialRequest({
+    getAccountAccess: () => lease, getAccountToken: async () => 'token', isAccountAccessCurrent: value => lease === value,
+    async fetchImpl(url, options) {
+      assert.ok(url.startsWith('/api/community/social/'));
+      assert.equal(options.headers['x-account-target'], lease.targetAccountId);
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      calls.push({ url, options });
+      const action = url.split('/').at(-1);
+      if (!replies[action]) throw new Error('Lost acknowledgement');
+      const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
+      if (['read', 'list'].includes(action) && !replies.jsonOnly) {
+        assert.equal(options.headers.accept, 'text/event-stream');
+        const body = new ReadableStream({ start(c) {
+          streams.push(c);
+          c.enqueue(new TextEncoder().encode('data: ' + JSON.stringify(data) + '\n\n'));
+        } });
+        return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+      }
+      return Response.json(data);
+    },
+  }).open();
+  const watch = { signal: new AbortController().signal, retire() {} };
+  t.after(handle.close);
+  return { handle, replies, calls, streams, lease, watch };
+}
+
+test('social reads require private streams and reject mismatched audiences, malformed identities and private fields', async t => {
+  const { handle, replies, watch, streams } = fixture(t);
+  let retired = false;
+  const visible = { ...row, author: 'Alex', friend: true, mine: false };
+  replies.read = { posts: [visible] };
+  assert.deepEqual(await handle.read({ ...watch, retire: () => { retired = true; } }), replies.read);
+  streams[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retired, true);
+  assert.deepEqual(await handle.list(watch), replies.list);
+  for (const wrong of [{ friend: false }, { audience: 'only-me' }, { authorRef: 'private' }, { accountId: 'acct_other' },
+    { mine: true }, { text: 'x'.repeat(501) }, { text: '\u0000' }]) {
+    replies.read = { posts: [{ ...visible, ...wrong }] };
+    await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.read = { posts: [{ ...row, mine: false }] };
+  await assert.rejects(handle.read(watch));
+  replies.list = { friendships: [friend, friend] };
+  await assert.rejects(handle.list(watch));
+  replies.list = { friendships: [{ ...friend, accountId: 'acct_peer' }] };
+  await assert.rejects(handle.list(watch));
+  replies.jsonOnly = true;
+  replies.read = { posts: [row] };
+  await assert.rejects(handle.read(watch));
+  assert.throws(() => handle.list(), { code: 'COMMUNITY_SOCIAL_INPUT' });
+});
+
+test('private friend offer is pinned to the matched player and actions require a revision', async t => {
+  const { handle, calls } = fixture(t);
+  for (const wrong of [{ choiceToken: 'stale' }, { target: { ...target, kind: 'pod' } }, { accountId: 'acct_friend' }]) {
+    assert.throws(() => handle.change({ ...offer, ...wrong }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  await handle.change(offer);
+  assert.deepEqual(JSON.parse(calls[0].options.body), offer);
+  for (const action of ['accept', 'decline', 'cancel', 'unfriend']) {
+    const body = { action, friendId: ref, revision: 2, requestId: 'friend_001' };
+    assert.throws(() => handle.change({ ...body, revision: 0 }));
+    assert.deepEqual(await handle.change(body), { saved: true });
+  }
+});
+
+test('social mutations retain the exact retry, validate the audience and stop on account changes', async t => {
+  const { handle, replies, calls, lease } = fixture(t);
+  assert.throws(() => handle.publish({ ...publish, audience: 'everyone' }));
+  assert.throws(() => handle.publish({ ...publish, text: ' ' }));
+  replies.publish = null;
+  const original = { ...publish };
+  await assert.rejects(handle.publish(original), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  original.audience = 'public';
+  await assert.rejects(handle.remove({ postId }), { code: 'COMMUNITY_SOCIAL_BUSY' });
+  replies.publish = { post: row };
+  await handle.retry();
+  assert.equal(calls[0].options.body, calls[1].options.body);
+  assert.equal(JSON.parse(calls[1].options.body).audience, 'friends');
+  assert.deepEqual(await handle.remove({ postId }), { removed: true });
+  replies.publish = { post: { ...row, audience: 'public' } };
+  await assert.rejects(handle.publish(publish), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  lease.profileEpoch++;
+  assert.throws(() => handle.retry(), { code: 'COMMUNITY_SOCIAL_STALE' });
+});

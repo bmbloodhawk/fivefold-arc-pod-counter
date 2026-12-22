@@ -1,0 +1,251 @@
+const audiences = { friends: 'Friends', 'only-me': 'Only me', public: 'Public' };
+const help = {
+  friends: 'Only your friends can see this post.',
+  'only-me': 'Only you can see this post.',
+  public: 'Players outside your friends list can see this post. Leave out private details.',
+};
+function elements(root) {
+  const doc = root.ownerDocument;
+  const make = (tag, value, style) => {
+    const node = doc.createElement(tag);
+    if (value !== undefined) node.textContent = value;
+    if (style) node.className = style;
+    return node;
+  };
+  const button = (label, run, style = 'secondary-action') => {
+    const node = make('button', label, style);
+    node.type = 'button';
+    node.addEventListener('click', () => { if (!node.disabled && root.contains(node)) run(); });
+    return node;
+  };
+  const status = make('p', '', 'social-status');
+  status.setAttribute('role', 'status');
+  return { make, button, status, requestId: () => doc.defaultView.crypto.randomUUID() };
+}
+
+export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onUnavailable, isCurrent = () => true }) {
+  if (!['compose', 'friends'].includes(mode)) throw new TypeError('Unknown Community screen.');
+  const { make, button, status, requestId } = elements(root);
+  const panel = make('section', undefined, 'community-social'), body = make('div');
+  panel.append(status, body);
+  root.append(panel);
+  let closed = false, writing = false, controller, pending, draft, confirmation;
+  const current = () => !closed && isCurrent() && handle.isCurrent();
+  function stopList() {
+    const old = controller;
+    controller = undefined;
+    old?.abort();
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    stopList();
+    handle.close();
+    draft = pending = confirmation = undefined;
+    panel.remove();
+  }
+  function unavailable() {
+    if (closed) return;
+    close();
+    if (isCurrent()) onUnavailable?.();
+  }
+  function canClose() {
+    if (!writing && !pending) return true;
+    status.textContent = writing ? 'Wait for this action to finish.' : 'Retry this action or leave without checking.';
+    return false;
+  }
+  function back() {
+    if (!current() || !canClose()) return true;
+    if (confirmation) confirmation();
+    else onBack?.();
+    return true;
+  }
+  function actions(...buttons) {
+    const row = make('div', undefined, 'social-actions');
+    row.append(...buttons);
+    return row;
+  }
+  async function save(operation, input, retry = false) {
+    if (!current() || writing || pending && !retry) return;
+    stopList();
+    confirmation = undefined;
+    writing = true;
+    body.replaceChildren();
+    status.textContent = operation === 'publish' ? 'Posting…' : 'Saving…';
+    try {
+      await (retry ? handle.retry() : handle[operation](input));
+    } catch (error) {
+      writing = false;
+      if (!current()) return unavailable();
+      status.textContent = error.message || 'That action did not finish.';
+      if (handle.hasUncertain()) {
+        pending = true;
+        body.append(actions(button('Retry same action', () => save(operation, input, true)), button('Leave without checking', () => {
+          pending = false;
+          onBack?.();
+        }, 'text-action')));
+      } else {
+        pending = false;
+        if (operation === 'publish') compose();
+        else body.append(button('Refresh friends', () => list()));
+      }
+      return;
+    }
+    writing = pending = false;
+    if (!current()) return;
+    if (operation === 'publish') {
+      draft = undefined;
+      status.textContent = 'Posted · ' + audiences[input.audience];
+      onChange?.();
+    } else await list('Saved.');
+  }
+  function compose() {
+    confirmation = undefined;
+    const form = make('form', undefined, 'social-compose');
+    const label = make('label', 'Your post'), field = make('textarea');
+    field.maxLength = 500; field.rows = 5; field.required = true; field.autocomplete = 'off';
+    field.value = draft?.text ?? '';
+    label.append(field);
+    const count = make('small'), audienceLabel = make('label', 'Who can see this?');
+    const select = make('select', undefined, 'social-audience');
+    for (const [key, title] of Object.entries(audiences)) {
+      const option = make('option', title); option.value = key; select.append(option);
+    }
+    select.value = draft?.audience ?? 'friends';
+    audienceLabel.append(select);
+    const hint = make('p', '', 'competition-help');
+    const submit = make('button', 'Post', 'primary-action'); submit.type = 'submit';
+    function update() {
+      count.textContent = field.value.length + ' / 500';
+      hint.textContent = help[select.value];
+      submit.textContent = select.value === 'public' ? 'Review public post' : 'Post';
+      submit.disabled = !field.value.trim() || field.value.length > 500;
+    }
+    field.addEventListener('input', update);
+    select.addEventListener('change', update);
+    update();
+    form.append(label, count, audienceLabel, hint, actions(submit));
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (!current() || !body.contains(form) || writing || !Object.hasOwn(audiences, select.value)
+        || !field.value.trim() || field.value.length > 500) return;
+      draft = { text: field.value, audience: select.value };
+      const input = { ...draft, text: draft.text.trim(), createRequestId: requestId() };
+      if (input.audience !== 'public') return void save('publish', input);
+      status.textContent = '';
+      confirmation = compose;
+      const cancel = button('Keep editing', compose);
+      body.replaceChildren(make('h3', 'Post publicly?'), make('p', help.public),
+        make('blockquote', input.text, 'pod-group-text'),
+        actions(cancel, button('Post publicly', () => save('publish', input), 'primary-action')));
+      cancel.focus();
+    });
+    body.replaceChildren(form);
+  }
+  function renderFriends(friendships) {
+    confirmation = undefined;
+    body.replaceChildren();
+    body.append(make('p', 'A match is separate from a friendship. Accept a request to share Friends posts.', 'competition-help'));
+    const groups = [['incoming', 'Requests'], ['friends', 'Friends'], ['outgoing', 'Sent requests']];
+    for (const [state, title] of groups) {
+      const rows = friendships.filter(row => row.status === state);
+      if (!rows.length) continue;
+      body.append(make('h3', title + ' (' + rows.length + ')'));
+      for (const { displayName, friendId, revision } of rows) {
+        const article = make('article', undefined, 'social-friend');
+        const change = action => save('change', { action, friendId, revision, requestId: requestId() });
+        article.append(make('strong', displayName));
+        if (state === 'incoming') article.append(actions(button('Accept', () => change('accept'), 'primary-action'),
+          button('Decline', () => change('decline'))));
+        if (state === 'outgoing') article.append(actions(button('Cancel request', () => change('cancel'))));
+        if (state === 'friends') article.append(actions(button('Remove friend', () => {
+          confirmation = () => renderFriends(friendships);
+          const cancel = button('Keep friend', confirmation);
+          body.replaceChildren(make('h3', 'Remove ' + displayName + '?'),
+            make('p', 'You’ll stop seeing each other’s Friends posts. Your match and shared Pods stay unchanged.'),
+            actions(cancel, button('Remove friend', () => change('unfriend'))));
+          cancel.focus();
+        }, 'text-action')));
+        body.append(article);
+      }
+    }
+    if (!friendships.length) body.append(make('p', 'No friends or requests yet. You can send a friend request to a match in Nearby.'));
+    body.append(button('Refresh friends', () => list(), 'text-action'));
+  }
+  async function list(message = '') {
+    if (!current() || writing || pending) return;
+    stopList();
+    body.replaceChildren();
+    confirmation = undefined;
+    const session = controller = new AbortController();
+    status.textContent = 'Checking friends…';
+    const retire = () => {
+      if (session !== controller) return;
+      stopList();
+      body.replaceChildren();
+      confirmation = undefined;
+      if (!current()) return unavailable();
+      status.textContent = 'Your friends list changed or disconnected.';
+      body.append(button('Refresh friends', () => list()));
+    };
+    try {
+      const data = await handle.list({ signal: session.signal, retire });
+      if (controller !== session) return;
+      if (!current()) return unavailable();
+      status.textContent = message;
+      renderFriends(data.friendships);
+    } catch { retire(); }
+  }
+  status.textContent = 'Opening…';
+  const ready = (async () => {
+    let enabled;
+    try { enabled = await handle.opened; } catch { return unavailable(); }
+    if (!enabled || !current()) return unavailable();
+    status.textContent = '';
+    if (mode === 'compose') compose();
+    else await list();
+  })();
+  return { ready, close, canClose, back };
+}
+
+export function renderPersonalPost({ root, entry, handle, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
+  const { make, button, status } = elements(root);
+  const article = make('article', undefined, 'community-card social-post');
+  const controls = make('div', undefined, 'social-actions');
+  article.append(make('strong', entry.mine ? 'You' : entry.author),
+    make('p', audiences[entry.audience] + ' · ' + new Date(entry.createdAt).toLocaleString(), 'social-post-meta'),
+    make('p', entry.text, 'pod-group-text'));
+  root.append(article);
+  if (entry.mine) {
+    const current = () => root.contains(article) && isCurrent() && handle.isCurrent();
+    const show = () => controls.replaceChildren(button('Delete post', () => {
+      if (!current()) return;
+      const cancel = button('Cancel', show);
+      controls.replaceChildren(make('p', 'Delete this post for everyone who can see it?'), cancel,
+        button('Confirm delete', () => remove(false)));
+      cancel.focus();
+    }, 'text-action'));
+    async function remove(retry) {
+      if (!current()) return;
+      controls.replaceChildren();
+      status.textContent = 'Deleting…';
+      try {
+        onBeforeRemove?.();
+        await (retry ? handle.retry() : handle.remove({ postId: entry.postId }));
+      } catch (error) {
+        if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
+        status.textContent = error.message || 'Could not delete the post.';
+        if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
+          controls.append(button('Retry delete', () => remove(true)));
+        } else show();
+        return;
+      }
+      if (!current()) return;
+      article.remove();
+      onChange?.();
+    }
+    show();
+    article.append(status, controls);
+  }
+  return article;
+}

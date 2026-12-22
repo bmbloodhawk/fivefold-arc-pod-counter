@@ -1,0 +1,186 @@
+import { isDeepStrictEqual } from 'node:util';
+import { digest } from './competition-values.js';
+import { nearbyAccountId } from './database-nearby-query.js';
+import { exactPodListingShape as exact } from './community-nearby-pod-listings.js';
+import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
+
+// The synthetic cohort is bounded by Nearby's manifest. One conditional
+// record per author also fences erasure against delayed publish retries.
+const maxLive = 32, maxRequests = 128;
+const audiences = new Set(['friends', 'only-me', 'public']);
+const failure = (reason = 'UNAVAILABLE', status = 503) =>
+  Object.assign(new Error('Personal posts are unavailable.'), { code: 'COMMUNITY_SOCIAL_' + reason, status });
+const invalid = () => failure('INPUT', 400);
+const conflict = () => failure('CONFLICT', 409);
+const terminal = { state: 'closed' }, reservation = { state: 'reserved' };
+const validId = id => typeof id === 'string' && /^personal_post_[a-f0-9]{64}$/.test(id);
+const validText = text => typeof text === 'string' && text.length > 0 && text.length <= 500
+  && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
+const order = (a, b) => b.createdAt - a.createdAt || (a.postId < b.postId ? -1 : a.postId > b.postId ? 1 : 0);
+const binding = account => digest(['personal-post-author-v1', account]);
+function path(account) {
+  if (!nearbyAccountId(account)) throw failure();
+  return 'account-history/personal-posts-v1/' + binding(account) + '.json';
+}
+function capture(input) {
+  if (!exact(input, ['createRequestId', 'text', ...(Object.hasOwn(input ?? {}, 'audience') ? ['audience'] : [])])) throw invalid();
+  const { createRequestId, text, audience = 'friends' } = input;
+  if (typeof createRequestId !== 'string' || !/^[a-zA-Z0-9_-]{8,100}$/.test(createRequestId)
+    || typeof text !== 'string' || text.length > 500 || !validText(text.trim()) || !audiences.has(audience)) throw invalid();
+  return { createRequestId, text: text.trim(), audience };
+}
+function decode(raw, account) {
+  if (raw === null || isDeepStrictEqual(raw, reservation)) return reservation;
+  if (isDeepStrictEqual(raw, terminal)) return terminal;
+  if (!exact(raw, ['state', 'owner', 'posts']) || raw.state !== 'active' || raw.owner !== binding(account)
+    || !raw.posts || !exact(raw.posts, Object.keys(raw.posts)) || Object.keys(raw.posts).length > maxRequests) throw failure();
+  let count = 0;
+  for (const [id, post] of Object.entries(raw.posts)) {
+    if (!validId(id)) throw failure();
+    if (post === false) continue; // A deleted retry token retains no text or audience.
+    if (!exact(post, ['text', 'audience', 'createdAt']) || !validText(post.text) || !audiences.has(post.audience)
+      || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000 || ++count > maxLive) throw failure();
+  }
+  return raw;
+}
+const live = row => Object.entries(row.posts ?? {}).filter(([, post]) => post !== false);
+const self = (owner, postId, post) => ({ postId, authorRef: binding(owner), author: 'You', mine: true, ...post });
+async function load(store, owner) {
+  try { return decode(await store.read(path(owner)), owner); }
+  catch { throw failure(); }
+}
+async function change(store, owner, affected, apply, beforeWrite) {
+  let expected;
+  try {
+    const saved = await updateWithInvalidation(store, path(owner), affected, raw => {
+      const next = apply(raw);
+      expected = structuredClone(decode(next, owner));
+      return next;
+    }, { beforeWrite });
+    if (!expected || saved === null || !isDeepStrictEqual(expected, decode(saved, owner))) throw failure();
+    return expected;
+  } catch (error) {
+    if (error?.code?.startsWith('COMMUNITY_SOCIAL_') || error?.code === 'ACCOUNT_TARGET_CHANGED') throw error;
+    throw failure();
+  }
+}
+function finishAll(guards) {
+  if (guards.map(finish => finish()).some(Boolean)) throw conflict();
+}
+
+// These hooks deliberately do not require an active pilot or membership.
+export async function hasPersonalPosts(store, account) {
+  const raw = await store.read(path(account));
+  return raw !== null && !isDeepStrictEqual(raw, terminal);
+}
+export async function exportPersonalPosts(store, account, track) {
+  const finish = watchPendingRead(store, [account, path(account)]);
+  if (track) track(finish);
+  try {
+    const row = await load(store, account);
+    return { posts: live(row).map(([id, post]) => self(account, id, post)).sort(order) };
+  } finally { if (!track && finish()) throw conflict(); }
+}
+export async function erasePersonalPosts(store, account) {
+  await change(store, account, () => [account, path(account)], raw => isDeepStrictEqual(raw, terminal) ? raw : terminal);
+  return { erased: true };
+}
+
+export class CommunityPersonalPosts {
+  constructor({ discovery, friends, now = Date.now }) {
+    this.discovery = discovery;
+    this.store = discovery.history.store;
+    this.friends = friends;
+    this.now = now;
+  }
+
+  async #run(subject, target, operation) {
+    const guards = [];
+    const { manifest, authority } = this.discovery;
+    if (!manifest.subjects.has(subject)) throw failure('FORBIDDEN', 403);
+    try {
+      return await authority.run(subject, target, {}, account => {
+        if (manifest.subjects.get(subject) !== account) throw conflict();
+        guards.push(watchPendingRead(this.store, [account]));
+        return operation(account, finish => guards.push(finish));
+      });
+    } finally { finishAll(guards); }
+  }
+
+  async publish(subject, target, input) {
+    const { createRequestId, text, audience } = capture(input);
+    return this.#run(subject, target, async (owner, track) => {
+      const id = 'personal_post_' + digest(['personal-post-v1', owner, createRequestId]);
+      const createdAt = this.now();
+      track(watchPendingRead(this.store, [id]));
+      // Register the storage key without content before the first write.
+      // Deletion either sees this reservation and closes it, or the account
+      // was already closed and the final authority check rejects the PUT.
+      await change(this.store, owner, () => [], raw => raw ?? reservation);
+      const saved = await change(this.store, owner, () => [], raw => {
+        if (raw === null) throw conflict();
+        const current = decode(raw, owner);
+        if (current.state === 'closed') throw conflict();
+        const row = current === reservation ? { state: 'active', owner: binding(owner), posts: {} } : current;
+        const prior = row.posts[id];
+        if (prior !== undefined) {
+          if (!prior || prior.text !== text || prior.audience !== audience) throw conflict();
+          return raw;
+        }
+        if (Object.keys(row.posts).length >= maxRequests || live(row).length >= maxLive) throw failure('LIMIT', 409);
+        return { ...row, posts: { ...row.posts, [id]: { text, audience, createdAt } } };
+      }, () => this.discovery.authority.confirm(subject, owner));
+      return { post: self(owner, id, saved.posts[id]) };
+    });
+  }
+
+  async remove(subject, target, input) {
+    if (!exact(input, ['postId']) || !validId(input.postId)) throw invalid();
+    const { postId } = input;
+    return this.#run(subject, target, async owner => {
+      await change(this.store, owner, () => [path(owner), postId], raw => {
+        const row = decode(raw, owner);
+        if (!row.posts || !Object.hasOwn(row.posts, postId)) throw conflict();
+        if (row.posts[postId] === false) return raw;
+        return { ...row, posts: { ...row.posts, [postId]: false } };
+      });
+      return { removed: true };
+    });
+  }
+
+  async read(subject, target, input, watchAccess) {
+    if (!exact(input, [])) throw invalid();
+    return this.#run(subject, target, async (viewer, track) => ({ posts: await this.feed(viewer, track, watchAccess) }));
+  }
+
+  async feed(viewer, track, watchAccess) {
+    const { manifest, blocks, history } = this.discovery;
+    if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
+    const peers = [...manifest.accounts].filter(owner => owner !== viewer);
+    track(watchPendingRead(this.store, [viewer, ...peers, path(viewer), ...peers.map(path)]));
+    watchAccess?.(this.store, [viewer]);
+    for (const peer of peers) track(blocks.watchBetween(viewer, peer));
+    const blocked = new Set(await blocks.blockedAmong(viewer, peers));
+    const own = await load(this.store, viewer);
+    if (own.state === 'closed') throw conflict();
+    const rows = live(own).map(([id, post]) => self(viewer, id, post));
+    for (const owner of peers) {
+      if (blocked.has(owner)) continue;
+      const candidates = live(await load(this.store, owner)).filter(([, post]) => post.audience !== 'only-me');
+      if (!candidates.length || await history.isAccountAvailable(owner) !== true) continue;
+      const alias = await this.friends.friendAlias(viewer, owner, track, watchAccess);
+      const friend = typeof alias === 'string' && alias.length > 0;
+      const visible = candidates.filter(([, post]) => friend || post.audience === 'public');
+      if (!visible.length) continue;
+      const authorRef = this.friends.friendId(viewer, owner);
+      const author = friend ? alias : 'Player ' + authorRef.slice(0, 8);
+      watchAccess?.(this.store, [owner, digest(viewer + ':' + owner), digest(owner + ':' + viewer)]);
+      for (const [postId, post] of visible) {
+        rows.push({ postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}), ...post });
+      }
+    }
+    const posts = rows.sort(order).slice(0, maxLive);
+    if (posts.length) watchAccess?.(this.store, posts.map(post => post.postId));
+    return posts;
+  }
+}

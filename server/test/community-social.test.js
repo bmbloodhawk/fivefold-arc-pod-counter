@@ -1,0 +1,163 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createRealtimeServer } from '../src/app.js';
+import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
+import { Competitions } from '../src/competitions.js';
+import { PodGroupRegistry } from '../src/pod-group-registry.js';
+import { TrackerSetupStore } from '../src/tracker-setup-store.js';
+import { captureAccountExportManifest, ACCOUNT_EXPORT_ACCEPT, COMMUNITY_UPDATES_REPRESENTATION } from '../../client/account-export-contract.mjs';
+
+const social = '/api/community/social/', nearby = '/api/community/nearby/';
+const areaId = 'fixture-salem';
+const preferences = { availability: [], deckExpectations: [] };
+const draft = { createRequestId: 'friends_post', text: 'Join our table?' };
+
+async function fixture(t) {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const names = ['alice', 'bob'], ids = {};
+  for (const name of [...names, 'outsider']) ids[name] = await history.ensureAccount(name);
+  const manifest = { areas: [areaId], accounts: names.map(providerSubject => ({ providerSubject, accountId: ids[providerSubject] })) };
+  const registry = new PodGroupRegistry({ store }), setups = new TrackerSetupStore({ store, authorize: () => false });
+  const competitions = new Competitions({ store, podContentEraser: registry });
+  async function open(enabled = true) {
+    let verified = 0;
+    const app = createRealtimeServer({ appEnv: 'test', autoRecoverRooms: false, accountHistory: history,
+      accountVerifier: { verify: async token => { verified++; return { providerSubject: token }; } },
+      competitions, competitionEraser: competitions, podContentPrivacy: { registry, setups },
+      nearbyTestManifest: enabled ? manifest : undefined, communitySocialTestEnabled: enabled,
+      podConversationEnabled: true, podFeedEnabled: true });
+    await new Promise(resolve => app.server.listen(0, '127.0.0.1', resolve));
+    t.after(async () => {
+      app.closePrivateChallengeLive();
+      app.server.closeAllConnections();
+      await new Promise(resolve => app.server.close(resolve));
+    });
+    const request = (subject, path, input, method = input === undefined ? 'GET' : 'POST', headers) =>
+      fetch('http://127.0.0.1:' + app.server.address().port + path, { method, signal: AbortSignal.timeout(5000),
+        headers: { authorization: 'Bearer ' + subject, 'x-account-target': ids[subject],
+          ...(input === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
+        body: JSON.stringify(input) });
+    async function json(...args) {
+      const response = await request(...args), data = await response.json();
+      assert.equal(response.status, 200, JSON.stringify(data));
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+      return data;
+    }
+    async function snapshot(subject, operation) {
+      const result = await request(subject, social + operation, {}, 'POST', { accept: 'text/event-stream' });
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('content-type'), 'text/event-stream');
+      const reader = result.body.pipeThrough(new TextDecoderStream()).getReader();
+      let pending = '';
+      async function frame() {
+        while (!pending.includes('\n\n')) {
+          const { value, done } = await reader.read();
+          assert.equal(done, false);
+          pending += value;
+        }
+        const end = pending.indexOf('\n\n'), row = JSON.parse(pending.slice(6, end));
+        pending = pending.slice(end + 2);
+        return row;
+      }
+      const payload = await frame();
+      assert.equal(payload.targetAccountId, ids[subject]);
+      return { ...payload.data, cancel: () => reader.cancel(), async retired() {
+        assert.deepEqual(await frame(), { type: 'closed' });
+        assert.equal((await reader.read()).done, true);
+      } };
+    }
+    const mutate = async (subject, operation, input) => (await json(subject, social + operation, input)).data;
+    async function connect() {
+      const headers = { 'x-nearby-matching': '1' };
+      for (const subject of names) await json(subject, nearby + 'profile', { ...preferences, displayName: subject, areaId,
+        expectedRevision: 0, introduction: '', discoverable: true, acceptChallenges: true,
+        matching: { bracket: 3, pace: 7, consistency: 'medium' } }, 'PUT', headers);
+      async function card(subject) {
+        const [{ listingId, publicationRevision, choice }] = (await json(subject, nearby + 'browse', { areaId, preferences }, 'POST', headers)).data.players;
+        return { target: { kind: 'player', areaId, listingId, publicationRevision }, choice };
+      }
+      for (const subject of names) {
+        const { target, choice: { revision, choiceVersion } } = await card(subject);
+        await json(subject, nearby + 'interest', { target, revision, choiceVersion, interested: true }, 'POST', headers);
+      }
+      const { target, choice } = await card('alice');
+      await mutate('alice', 'change', { action: 'offer', target, choiceToken: choice.choiceVersion, requestId: 'offer_friends' });
+      const incoming = await snapshot('bob', 'list');
+      const [{ friendId, revision, status }] = incoming.friendships;
+      assert.equal(status, 'incoming');
+      const pending = await snapshot('bob', 'read');
+      assert.ok(pending.posts.every(row => row.audience !== 'friends' || row.mine));
+      await pending.cancel();
+      await mutate('bob', 'change', { action: 'accept', friendId, revision, requestId: 'accept_friends' });
+      await incoming.retired();
+      return friendId;
+    }
+    return { request, json, mutate, snapshot, connect, verified: () => verified };
+  }
+  return { ids, store, open };
+}
+
+test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
+  const f = await fixture(t), off = await f.open(false);
+  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove']) {
+    const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
+    assert.equal(response.status, 404);
+  }
+  assert.equal(off.verified(), 0);
+  const app = await f.open();
+  assert.equal((await app.request('outsider', social + 'capability')).status, 403);
+  assert.equal((await app.request('alice', social + 'read', {})).status, 400);
+  assert.equal((await app.request('alice', social + 'publish', draft, 'POST', { 'x-account-target': f.ids.bob })).status, 409);
+});
+
+test('mounted friend acceptance opens friends posts, and unfriend and author removal close active feeds', async t => {
+  const f = await fixture(t), app = await f.open();
+  const { post } = await app.mutate('alice', 'publish', draft);
+  assert.equal(post.audience, 'friends');
+  const friendId = await app.connect();
+  const feed = await app.snapshot('bob', 'read');
+  assert.deepEqual(feed.posts, [{ ...post, mine: false, friend: true, author: 'alice', authorRef: friendId }]);
+  assert.equal((await app.request('bob', social + 'remove', { postId: post.postId })).status, 409);
+  const friends = await app.snapshot('bob', 'list');
+  const [{ revision }] = friends.friendships;
+  await app.mutate('bob', 'change', { action: 'unfriend', friendId, revision, requestId: 'unfriend_request' });
+  await Promise.all([feed.retired(), friends.retired()]);
+  const empty = await app.snapshot('bob', 'read');
+  assert.deepEqual(empty.posts, []);
+  await empty.cancel();
+  const published = await app.mutate('alice', 'publish', { createRequestId: 'public_post', text: 'Open seats', audience: 'public' });
+  const publicFeed = await app.snapshot('bob', 'read');
+  assert.deepEqual(publicFeed.posts.map(row => row.text), ['Open seats']);
+  assert.match(publicFeed.posts[0].author, /^Player /);
+  await app.mutate('alice', 'remove', { postId: published.post.postId });
+  await publicFeed.retired();
+});
+
+test('disabling social still supports owner-only export and account deletion with active feed retirement', async t => {
+  const f = await fixture(t), app = await f.open();
+  const { post } = await app.mutate('alice', 'publish', draft);
+  const privateRow = await app.mutate('alice', 'publish', { createRequestId: 'private_post', text: 'Only Alice', audience: 'only-me' });
+  await app.connect();
+  const feed = await app.snapshot('bob', 'read');
+  assert.equal(feed.posts.length, 1);
+  const off = await f.open(false);
+  async function own(subject) {
+    const receipt = await off.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences;
+  }
+  const alice = await own('alice'), bob = await own('bob');
+  assert.deepEqual(new Set(alice.personalPosts.map(row => row.postId)), new Set([post.postId, privateRow.post.postId]));
+  assert.equal(bob.personalPosts, undefined);
+  assert.equal(bob.friendships[0].status, 'friends');
+  assert.ok(!JSON.stringify(bob).includes(draft.text));
+  const result = await off.request('alice', '/api/account', {
+    targetAccountId: f.ids.alice, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  await feed.retired();
+  assert.equal((await own('bob')).friendships, undefined);
+  const stored = JSON.stringify([...f.store.values]);
+  assert.ok(!stored.includes(draft.text) && !stored.includes(privateRow.post.text));
+});
