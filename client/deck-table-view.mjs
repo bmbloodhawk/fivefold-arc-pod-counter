@@ -44,7 +44,7 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       control.append(option);
     }
     control.value = String(value ?? choices[0][0]);
-    control.addEventListener('change', () => apply(choices.find(([key]) => String(key) === control.value)[0]));
+    control.addEventListener('change', () => apply(choices.find(([key]) => String(key) === control.value)[0], control));
     field.append(control);
     return field;
   }
@@ -99,7 +99,19 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
   }
   function deckFields(deck) {
     const fields = node('div', '', 'competition-list');
-    const choose = (key, title, options) => select(title, [unknown, ...options], deck[key], value => {
+    const timing = node('small');
+    timing.setAttribute('role', 'status');
+    const choose = (key, title, options) => select(title, [unknown, ...options], deck[key], (value, control) => {
+      if (key === 'pace' || key === 'earliest') {
+        const pace = key === 'pace' ? value : deck.pace;
+        const earliest = key === 'earliest' ? value : deck.earliest;
+        if (pace && earliest && earliest > pace) {
+          control.value = String(deck[key] ?? '');
+          timing.textContent = 'The earliest win threat cannot be later than the usual turn. Choose Unknown to reset one.';
+          return;
+        }
+        timing.textContent = '';
+      }
       if (value === '') delete deck[key];
       else deck[key] = value;
     });
@@ -143,7 +155,7 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       ['none', 'None known'], ['incidental', 'Incidental'], ['supported', 'Built to find one'],
     ]), help('These are player estimates. Ask about any lines the group wants to avoid.'));
     fields.append(choose('bracket', 'Declared bracket', levels), choose('pace', 'Usual win threat', turns),
-      choose('earliest', 'Earliest possible win threat', turns),
+      choose('earliest', 'Earliest possible win threat', turns), timing,
       choose('consistency', 'Consistency', [['low', 'Low'], ['medium', 'Medium'], ['high', 'High']]), more);
     return fields;
   }

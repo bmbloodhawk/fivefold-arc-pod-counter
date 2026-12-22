@@ -175,7 +175,7 @@ const competitionHub = createCompetitionHub({
     canShow: () => requestActivityReady && activeTableRecoveryEpoch === null && !awaitingConfirmedResync
       && !(state?.turn?.gameStarted && !state.gameResult && (state.lifecycle?.status ?? 'playing') === 'playing') }),
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
-  mountDeckTable: lazyScreen(() => import('./deck-table-view.mjs?v=14'),
+  mountDeckTable: lazyScreen(() => import('./deck-table-view.mjs?v=15'),
     ({ mountDeckTable }, options) => mountDeckTable({ ...options,
       openDeclarations: child => mountPlannedDecks({ ...child, mine: true,
         handle: createPlannedDecksRequest(privateChallengeOptions).open() }) })),

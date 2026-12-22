@@ -266,3 +266,31 @@ test('joint backups are an optional preview with their own comparisons, leaving 
   view.click('Compare all seats');
   assert.doesNotMatch(view.text(), /switch together|Compare the proposed lineup/);
 });
+
+
+test('planned and backup threats reject reversed timing without changing the other estimate', () => {
+  const view = mount();
+  view.click('Seat 1');
+  view.select('Usual win threat', 7);
+  view.select('Earliest possible win threat', 9);
+  assert.equal(view.get('label', 'Earliest possible win threat').children[0].value, '');
+  assert.match(view.text(), /cannot be later/);
+  view.select('Earliest possible win threat', 3);
+  assert.doesNotMatch(view.text(), /cannot be later/);
+  view.click('Add a backup');
+  view.select('Earliest possible win threat', 6, 1);
+  view.select('Usual win threat', 8, 1);
+  view.select('Usual win threat', 5, 1);
+  assert.equal(view.get('label', 'Usual win threat', 1).children[0].value, '8');
+  assert.equal(view.get('label', 'Usual win threat').children[0].value, '7');
+  assert.match(view.text(), /cannot be later/);
+  view.select('Earliest possible win threat', '', 1);
+  view.select('Usual win threat', 5, 1);
+  view.select('Earliest possible win threat', 5, 1);
+  assert.doesNotMatch(view.text(), /cannot be later/);
+  view.click('Done');
+  assert.match(view.text(), /Usually turn 7 · Earliest turn 3/);
+  view.click('Seat 1');
+  assert.equal(view.get('label', 'Usual win threat', 1).children[0].value, '5');
+  assert.equal(view.get('label', 'Earliest possible win threat', 1).children[0].value, '5');
+});
