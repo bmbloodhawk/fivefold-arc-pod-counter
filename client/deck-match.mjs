@@ -1,3 +1,4 @@
+import { landDraws } from './deck-land-draws.mjs?v=1';
 import { deckNameKey as key, roleRules } from './deck-match-rules.mjs?v=1';
 // Wizards Commander Brackets beta, 2026-12-14. Recheck when the guidance changes.
 // https://magic.wizards.com/en/news/announcements/commander-brackets-beta-update-december-14-2026
@@ -192,7 +193,8 @@ export function inspectDeckList(text, index) {
     return { pair: foundPairs[index], needed, chances };
   });
   const anyPairDraws = opening ? combinedPairDraws(opening.library, requirements) : [];
-  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws };
+  return { count, skipped, hits, matched, lands, average, signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
+    ...(opening ? { landDraws: landDraws(opening.library, opening.lands) } : {}) };
 }
 
 export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {} }) {

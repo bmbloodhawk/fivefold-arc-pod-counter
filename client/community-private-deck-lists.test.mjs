@@ -277,3 +277,30 @@ test('invalid or interrupted CSV imports leave edits intact and retired previews
   assert.equal(root.get('textarea').value, '5 Mountain');
   assert.deepEqual(state.writes, []);
 });
+
+test('private cumulative land drops compare keeping and one conditional redraw only on eligible lists', async t => {
+  const { root, state, tick, type } = await fixture(t);
+  const { cards } = await import('./deck-match-index.mjs?v=1');
+  const spells = Object.keys(cards).filter(name => cards[name][0] !== -1 && /^[a-z ]+$/i.test(name)).slice(0, 63);
+  const list = 'Commander\n1 Kess, Dissident Mage\nDeck\n36 Island\n' + spells.map(name => '1 ' + name).join('\n');
+  const odds = () => root.tree().find(el => el.tag === 'details' && el.text().includes('Land drops through turn six'));
+  type(list);
+  await tick();
+  assert.ok(!odds().open);
+  assert.match(odds().text(), /every land drop.*draw one before each drop.*2–4 lands.*fresh seven/);
+  assert.match(odds().text(), /front-face lands only.*mana colors.*tapped lands.*acceleration.*extra draws.*power.*wins/);
+  assert.deepEqual(odds().get('table').children.map(row => row.children.map(cell => cell.textContent).join(' ')), [
+    'Turn Keep Redraw', '1 97.7% 99.4%', '2 90.6% 97.6%', '3 78.0% 87.0%',
+    '4 62.1% 69.8%', '5 45.6% 50.5%', '6 31.1% 33.3%',
+  ]);
+  type(original);
+  assert.equal(odds(), undefined);
+  await tick();
+  assert.equal(odds(), undefined);
+  type(list);
+  await tick();
+  assert.ok(odds());
+  state.watches.at(-1).retire();
+  assert.equal(odds(), undefined);
+  assert.deepEqual(state.writes, []);
+});

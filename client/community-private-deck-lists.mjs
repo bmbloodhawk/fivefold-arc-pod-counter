@@ -2,7 +2,7 @@ import { createPublicCardRequest, exactPublicObject as exact } from './public-ca
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=5';
+import { inspectDeckList } from './deck-match.mjs?v=6';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -226,6 +226,22 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         result.append(node('p', 'Opening seven · ' + (100 * odds).toFixed(1) +
           '% chance of 2–4 front-face lands before mulligans. Assumes a random shuffle.'));
       }
+    }
+    if (report.landDraws?.length) {
+      const odds = node('details'), table = node('table'), heading = node('tr');
+      const percent = chance => (100 * chance).toFixed(1) + '%';
+      for (const label of ['Turn', 'Keep', 'Redraw']) heading.append(node('th', label));
+      table.append(heading);
+      for (const { turn, keep, redraw } of report.landDraws) {
+        const row = node('tr');
+        row.append(node('th', String(turn)), node('td', percent(keep)), node('td', percent(redraw)));
+        table.append(row);
+      }
+      odds.append(node('summary', 'Land drops through turn six'),
+        node('p', 'Chance of making every land drop through each turn. Start with seven cards and draw one before each drop.'),
+        node('p', 'Keep always uses the first seven. Redraw keeps the first hand if it has 2–4 lands. Otherwise, reshuffle the full library once and keep a fresh seven.'),
+        table, node('small', 'Illustration using front-face lands only. Ignores mana colors, tapped lands, acceleration and extra draws. It does not rate power or predict wins.'));
+      result.append(odds);
     }
     if (report.pairDraws?.length) {
       const odds = node('details');
