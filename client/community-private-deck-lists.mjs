@@ -2,7 +2,7 @@ import { createPublicCardRequest, exactPublicObject as exact } from './public-ca
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=8';
+import { inspectDeckList } from './deck-match.mjs?v=9';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',

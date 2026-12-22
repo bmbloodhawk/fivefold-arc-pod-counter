@@ -1690,3 +1690,38 @@ test('travel radius uses public postal centers locally and submits only the chos
   assert.deepEqual(state.calls, [{ type: 'player', id: 'us-or-north', query: { deckExpectations: [], availability: ['sat-evening'] } }]);
   assert.deepEqual(state.writes, []);
 });
+
+test('alternate pairing explanations stay private and a scratch list never changes roster estimates', async t => {
+  const root = createRoot();
+  const general = { bracket: 3, pace: 8, consistency: 'medium' };
+  const deck = (commander, pace) => ({ ...general, commander, pace, earliest: pace, combo: 'none', disruption: [] });
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...general, roster: [deck('Mine', 8)] } };
+  const players = [{ matching: { ...general, roster: [deck('Fast', 4), deck('First', 8), deck('Second', 9), deck('Third', 10)] },
+    reasons: [], introduction: '', displayName: 'Pilot', listingId: 'nl_a', choice: { state: 'available' } }];
+  let searches = 0;
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { searches++; return { players }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const card = root.querySelector('article');
+  const picker = card.querySelector('select');
+  assert.deepEqual(picker.options.map(option => option.textContent), ['Mine vs Second', 'Mine vs Third']);
+  const text = () => card.querySelectorAll('p,strong').map(row => row.textContent).join(' ');
+  assert.match(text(), /Mine vs Second · Good fit/);
+  picker.value = '1'; picker.change();
+  assert.match(text(), /Mine vs Third · Talk first.*them turn 10/);
+  assert.match(text(), /Your best fit · Mine vs First/);
+  assert.doesNotMatch(text(), /vs Fast/);
+  await import('./deck-match-index.mjs?v=1');
+  root.querySelector('textarea').value = 'Demonic Tutor\nGamble\nForce of Will\nFarewell';
+  root.querySelectorAll('button').find(el => el.textContent === 'Check cards').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(root.querySelectorAll('strong').some(el => el.textContent.includes('Game Changers suggest bracket 4')));
+  assert.ok(root.querySelectorAll('p').some(el => !el.hidden && el.textContent.includes('This pasted list is separate')));
+  assert.doesNotMatch(text(), /Your private list suggests bracket 4/);
+  assert.equal(card.querySelector('strong').textContent, 'Good fit');
+  assert.equal(searches, 1);
+});

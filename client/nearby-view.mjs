@@ -1,7 +1,7 @@
 import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
 import { mountDeckSelection } from './deck-selection.mjs?v=12';
-import { mountDeckMatch } from './deck-match.mjs?v=8';
+import { mountDeckMatch } from './deck-match.mjs?v=9';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=8';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=19';
@@ -285,7 +285,8 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
     }, 'secondary-action');
     more.hidden = true;
     let deck, selection, review, selectionWatch, selectionTimer, keepSelectionOpen = false, lastReload = 0, selectionEpoch = 0, minimum = 0;
-    const deckPanel = node('div');
+    const deckPanel = node('div'), separateCheck = node('p', '', 'nearby-help');
+    separateCheck.hidden = true;
     const reminder = node('p', '', 'nearby-help');
     reminder.setAttribute('role', 'status');
     reminder.hidden = true;
@@ -387,6 +388,9 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
     // Reorder loaded cards locally so a private list never becomes a search query.
     function rankCards() {
       if (selection) selectedDecks = selection.selected();
+      separateCheck.hidden = !minimum || !(selectedDecks || profile.matching?.roster);
+      separateCheck.textContent = separateCheck.hidden ? ''
+        : 'This pasted list is separate from the decks you selected. Each saved deck uses only its own list warning.';
       const visible = fitViews.filter(item => item.card.parentNode === list);
       excluded.textContent = '';
       if (!visible.length) return;
@@ -432,7 +436,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       for (const [key, label] of [['chaos', 'Chaos'], ['control', 'Control'], ['stax', 'Stax'], ['resource-denial', 'Resource denial']]) {
         preference(label, deckRules.disruption, key, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']]);
       }
-      const local = node('div'); disclosure.append(local);
+      const local = node('div'); disclosure.append(local, separateCheck);
       deck = mountDeckMatch({ doc, root: local, onMinimum(value) {
         minimum = value;
         rankCards();
@@ -553,18 +557,41 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
               if (best) details.append(node('p', (mine ? 'Your best fit · ' : 'Their best fit · ') + pairing(best), 'nearby-help'));
               if (pairs?.length > 1) {
-                const other = pairs.slice(1).map(pairing);
-                if (row.matching.roster || other.length > 3) {
-                  const moreFits = node('details');
-                  moreFits.append(node('summary', 'Other eligible pairings (' + other.length + ')'));
-                  for (const label of other) moreFits.append(node('p', label, 'nearby-help'));
-                  details.append(moreFits);
-                } else details.append(node('p', 'Also eligible · ' + other.join(', '), 'nearby-help'));
+                const alternatives = pairs.slice(1);
+                const moreFits = node('details');
+                moreFits.append(node('summary', 'Other eligible pairings (' + alternatives.length + ')'));
+                const explanation = node('div');
+                const explain = pair => {
+                  explanation.replaceChildren(node('p', pairing(pair) + ' · ' + pair.label),
+                    ...pair.reasons.map(reason => node('p', reason, 'nearby-help')));
+                };
+                if (alternatives.length > 1) {
+                  const field = node('label', 'Compare another pairing', 'select-field');
+                  const picker = node('select');
+                  picker.autocomplete = 'off';
+                  alternatives.forEach((pair, index) => {
+                    const option = node('option', pairing(pair));
+                    option.value = String(index);
+                    picker.append(option);
+                  });
+                  picker.value = '0';
+                  picker.addEventListener('change', () => {
+                    if (!current(view) || !list.contains(picker) || !alternatives[picker.value]) return;
+                    explain(alternatives[picker.value]);
+                  });
+                  field.append(picker);
+                  moreFits.append(field);
+                }
+                explain(alternatives[0]);
+                moreFits.append(explanation);
+                details.append(moreFits);
               }
               if (!fit.eligible && existing) details.append(node('p', 'Outside your current deck preferences.', 'nearby-help'));
-              const lower = opponent.bracket && opponent.bracket < minimum;
+              // A transient paste has no binding to a specific public or
+              // saved roster entry. Those choices use their own list hints.
+              const lower = !mine && opponent.bracket && opponent.bracket < minimum;
               const bracket = best && mine ? mine[best.mine].matching.bracket : profile.matching?.bracket;
-              const conflict = bracket && bracket < minimum;
+              const conflict = !mine && bracket && bracket < minimum;
               const caution = lower || conflict;
               const label = caution && fit.label !== 'Likely power gap' ? 'Talk first' : fit.label;
               summary.textContent = (matched ? 'Mutual match · ' : '') + label;

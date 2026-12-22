@@ -280,7 +280,7 @@ export function mountDeckMatch({ doc, root, library = false, onMinimum = () => {
   result.setAttribute('role', 'status');
   panel.append(node('summary', 'Check a deck privately'),
     node('p', library ? 'Paste or open a list to check it on this device. Edits update the results automatically. The list is discarded when you close My decks or open the editor.'
-      : 'Optional. This list stays on this device for this view only. Use the results to choose your preferences. Game Changer warnings update the player cards here only. Your listing stays unchanged.'),
+      : 'Optional. This list stays on this device for this view only. Use the results to choose your preferences. Game Changer warnings apply to a single general estimate. They stay separate from deck rosters. Your listing stays unchanged.'),
     pasteLabel, fileLabel, analyze, clear, result);
   root.append(panel);
   let version = 0, timer;
