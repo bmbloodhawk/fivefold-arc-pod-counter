@@ -148,3 +148,92 @@ test('personal cards render plain text and only the author can confirm deletion'
   assert.equal(root.contains(own), false);
   assert.equal(root.contains(foreign), true);
 });
+
+const publicPost = { postId: 'post', authorRef: 'a'.repeat(64), text: 'Hello!', mine: false, author: 'Basil', audience: 'public', createdAt: 10 };
+test('Follow appears only on public posts by other players, alongside the audience and author', async () => {
+  const { options } = fixture();
+  for (const patch of [{ mine: true }, { audience: 'friends', friend: true }, { mine: true, audience: 'only-me' }]) {
+    const card = renderPersonalPost({ ...options, entry: { ...publicPost, ...patch } });
+    assert.equal(card.button('Follow'), undefined);
+    assert.equal(card.button('Unfollow'), undefined);
+  }
+  for (const following of [false, true]) {
+    const { options, state, handle } = fixture();
+    handle.follow = async input => { assert.equal(state.started, true); state.writes.push(input); };
+    const card = renderPersonalPost({ ...options, entry: { ...publicPost, following }, onBeforeRemove: () => state.started = true });
+    assert.match(card.text(), /Basil Public/);
+    assert.doesNotMatch(card.text(), /aaaaaa/);
+    const toggle = card.button(following ? 'Unfollow' : 'Follow');
+    toggle.fire(); toggle.fire();
+    await settle();
+    assert.deepEqual(state.writes, [{ action: following ? 'unfollow' : 'follow', authorRef: publicPost.authorRef,
+      ...(following ? {} : { postId: 'post' }), requestId: 'request_1' }]);
+    assert.equal(state.changes, 1);
+  }
+});
+
+test('following is private and separate, clears stale names and actions, and aborts its watch before unfollow', async () => {
+  const f = fixture(), { root, state, handle } = f;
+  const { author, authorRef } = publicPost;
+  state.rows = [{ author, authorRef }];
+  handle.following = async watch => { state.watches.push(watch); return { following: state.rows }; };
+  handle.follow = async input => {
+    assert.equal(state.watches.at(-1).signal.aborted, true);
+    state.writes.push(input);
+    state.rows = [];
+  };
+  const view = await f.open('following');
+  assert.match(root.text(), /Only you can see.*does not make you friends or give messaging access.*Basil/);
+  const stale = root.button('Unfollow');
+  state.watches[0].retire();
+  stale.fire();
+  assert.doesNotMatch(root.text(), /Basil/);
+  assert.deepEqual(state.writes, []);
+  root.button('Refresh following').fire();
+  await settle();
+  state.watches[0].retire();
+  root.button('Unfollow').fire();
+  await settle();
+  assert.deepEqual(state.writes, [{ action: 'unfollow', authorRef, requestId: 'request_1' }]);
+  assert.match(root.text(), /not following anyone/);
+  view.close();
+  assert.equal(state.watches.at(-1).signal.aborted, true);
+});
+
+test('retirement during a follow suppresses late completion and stale taps', async () => {
+  const { options, state, handle, root } = fixture();
+  const gate = Promise.withResolvers();
+  handle.follow = input => { state.writes.push(input); return gate.promise; };
+  const first = renderPersonalPost({ ...options, entry: publicPost });
+  const second = renderPersonalPost({ ...options, entry: publicPost });
+  first.button('Follow').fire();
+  root.replaceChildren();
+  second.button('Follow').fire();
+  gate.resolve();
+  await settle();
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.changes, 0);
+  assert.equal(root.text(), '');
+});
+
+test('only the card with a lost follow acknowledgement can retry the original action', async () => {
+  const { options, state, handle } = fixture();
+  handle.follow = async input => {
+    if (state.unknown) throw Object.assign(new Error('Busy'), { code: 'COMMUNITY_SOCIAL_BUSY' });
+    state.unknown = true;
+    state.writes.push(input);
+    throw Object.assign(new Error('Check again'), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  };
+  const first = renderPersonalPost({ ...options, entry: publicPost });
+  const second = renderPersonalPost({ ...options, entry: { ...publicPost, author: 'Rowan', authorRef: 'b'.repeat(64) } });
+  first.button('Follow').fire();
+  await settle();
+  second.button('Follow').fire();
+  await settle();
+  assert.equal(second.button('Retry same action'), undefined);
+  first.button('Retry same action').fire();
+  await settle();
+  assert.equal(state.retried, true);
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.changes, 1);
+});

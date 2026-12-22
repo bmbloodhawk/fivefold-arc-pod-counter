@@ -20,9 +20,10 @@ const text = value => typeof value === 'string' && value.length <= 500 && !!valu
 const audience = value => ['friends', 'only-me', 'public'].includes(value);
 
 function post(row) {
-  const friend = Object.hasOwn(row ?? {}, 'friend');
-  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : [])])
+  const friend = Object.hasOwn(row ?? {}, 'friend'), following = Object.hasOwn(row ?? {}, 'following');
+  return exact(row, ['postId', 'author', 'authorRef', 'mine', 'audience', 'text', 'createdAt', ...(friend ? ['friend'] : []), ...(following ? ['following'] : [])])
     && postId(row.postId) && label(row.author, 100) && reference(row.authorRef) && typeof row.mine === 'boolean'
+    && (!following || row.following === true && !row.mine && row.audience === 'public')
     && (!friend || row.friend === true && !row.mine) && audience(row.audience)
     && (row.mine || row.audience === 'public' || friend && row.audience === 'friends')
     && text(row.text) && row.text === row.text.trim() && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
@@ -30,6 +31,9 @@ function post(row) {
 function friendship(row) {
   return exact(row, ['friendId', 'displayName', 'status', 'revision']) && reference(row.friendId)
     && label(row.displayName, 64) && ['incoming', 'outgoing', 'friends'].includes(row.status) && positive(row.revision);
+}
+function followedAuthor(row) {
+  return exact(row, ['authorRef', 'author']) && reference(row.authorRef) && label(row.author, 64);
 }
 function change(body) {
   if (!requestId(body?.requestId)) return false;
@@ -58,6 +62,16 @@ export function createCommunitySocialRequest(options) {
     return { ...handle,
       read: watch => snapshot('read', watch, 'posts', 'postId', 32, post),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
+      following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
+      follow(body) {
+        const start = body?.action === 'follow';
+        if (!exact(body, ['action', 'authorRef', 'requestId', ...(start ? ['postId'] : [])])
+          || !reference(body.authorRef) || !requestId(body.requestId)
+          || (start ? !postId(body.postId) : body.action !== 'unfollow')) throw failure('INPUT');
+        return call('follow', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
       publish(body) {
         if (!exact(body, ['createRequestId', 'text', 'audience']) || !requestId(body.createRequestId)
           || !text(body.text) || !audience(body.audience)) throw failure('INPUT');

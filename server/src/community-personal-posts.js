@@ -86,11 +86,16 @@ export async function erasePersonalPosts(store, account) {
   return { erased: true };
 }
 
+export async function isPublicPersonalPost(store, owner, postId) {
+  return validId(postId) && (await load(store, owner)).posts?.[postId]?.audience === 'public';
+}
+
 export class CommunityPersonalPosts {
-  constructor({ discovery, friends, now = Date.now }) {
+  constructor({ discovery, friends, follows, now = Date.now }) {
     this.discovery = discovery;
     this.store = discovery.history.store;
     this.friends = friends;
+    this.follows = follows;
     this.now = now;
   }
 
@@ -161,6 +166,7 @@ export class CommunityPersonalPosts {
     watchAccess?.(this.store, [viewer]);
     for (const peer of peers) track(blocks.watchBetween(viewer, peer));
     const blocked = new Set(await blocks.blockedAmong(viewer, peers));
+    const following = await this.follows?.selected(viewer, track, watchAccess);
     const own = await load(this.store, viewer);
     if (own.state === 'closed') throw conflict();
     const rows = live(own).map(([id, post]) => self(viewer, id, post));
@@ -176,7 +182,8 @@ export class CommunityPersonalPosts {
       const author = friend ? alias : 'Player ' + authorRef.slice(0, 8);
       watchAccess?.(this.store, [owner, digest(viewer + ':' + owner), digest(owner + ':' + viewer)]);
       for (const [postId, post] of visible) {
-        rows.push({ postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}), ...post });
+        rows.push({ postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}),
+          ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...post });
       }
     }
     const posts = rows.sort(order).slice(0, maxLive);

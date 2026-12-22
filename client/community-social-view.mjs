@@ -24,8 +24,10 @@ function elements(root) {
 }
 
 export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onUnavailable, isCurrent = () => true }) {
-  if (!['compose', 'friends'].includes(mode)) throw new TypeError('Unknown Community screen.');
+  if (!['compose', 'friends', 'following'].includes(mode)) throw new TypeError('Unknown Community screen.');
   const { make, button, status, requestId } = elements(root);
+  const following = mode === 'following';
+  const refreshLabel = following ? 'Refresh following' : 'Refresh friends';
   const panel = make('section', undefined, 'community-social'), body = make('div');
   panel.append(status, body);
   root.append(panel);
@@ -87,7 +89,7 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
       } else {
         pending = false;
         if (operation === 'publish') compose();
-        else body.append(button('Refresh friends', () => list()));
+        else body.append(button(refreshLabel, () => list()));
       }
       return;
     }
@@ -170,7 +172,19 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
       }
     }
     if (!friendships.length) body.append(make('p', 'No friends or requests yet. You can send a friend request to a match in Nearby.'));
-    body.append(button('Refresh friends', () => list(), 'text-action'));
+    body.append(button(refreshLabel, () => list(), 'text-action'));
+  }
+  function renderFollowing(rows) {
+    body.replaceChildren(make('p', 'Only you can see who you follow. Following shows public posts. It does not make you friends or give messaging access.', 'competition-help'));
+    if (!rows.length) body.append(make('p', 'You are not following anyone yet. Tap Follow on a public post to start.'));
+    for (const { author, authorRef } of rows) {
+      const article = make('article', undefined, 'social-friend');
+      const unfollow = button('Unfollow', () => save('follow', { action: 'unfollow', authorRef, requestId: requestId() }));
+      unfollow.setAttribute('aria-label', 'Unfollow ' + author);
+      article.append(make('strong', author), actions(unfollow));
+      body.append(article);
+    }
+    body.append(button(refreshLabel, () => list(), 'text-action'));
   }
   async function list(message = '') {
     if (!current() || writing || pending) return;
@@ -178,22 +192,23 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
     body.replaceChildren();
     confirmation = undefined;
     const session = controller = new AbortController();
-    status.textContent = 'Checking friends…';
+    status.textContent = following ? 'Checking who you follow…' : 'Checking friends…';
     const retire = () => {
       if (session !== controller) return;
       stopList();
       body.replaceChildren();
       confirmation = undefined;
       if (!current()) return unavailable();
-      status.textContent = 'Your friends list changed or disconnected.';
-      body.append(button('Refresh friends', () => list()));
+      status.textContent = following ? 'Your following list changed or disconnected.' : 'Your friends list changed or disconnected.';
+      body.append(button(refreshLabel, () => list()));
     };
     try {
-      const data = await handle.list({ signal: session.signal, retire });
+      const data = await handle[following ? 'following' : 'list']({ signal: session.signal, retire });
       if (controller !== session) return;
       if (!current()) return unavailable();
       status.textContent = message;
-      renderFriends(data.friendships);
+      if (following) renderFollowing(data.following);
+      else renderFriends(data.friendships);
     } catch { retire(); }
   }
   status.textContent = 'Opening…';
@@ -209,39 +224,54 @@ export function mountCommunitySocial({ root, handle, mode, onBack, onChange, onU
 }
 
 export function renderPersonalPost({ root, entry, handle, isCurrent = () => true, onBeforeRemove, onChange, onUnavailable }) {
-  const { make, button, status } = elements(root);
+  const { make, button, status, requestId } = elements(root);
   const article = make('article', undefined, 'community-card social-post');
   const controls = make('div', undefined, 'social-actions');
   article.append(make('strong', entry.mine ? 'You' : entry.author),
     make('p', audiences[entry.audience] + ' · ' + new Date(entry.createdAt).toLocaleString(), 'social-post-meta'),
     make('p', entry.text, 'pod-group-text'));
   root.append(article);
-  if (entry.mine) {
+  if (entry.mine || entry.audience === 'public') {
     const current = () => root.contains(article) && isCurrent() && handle.isCurrent();
-    const show = () => controls.replaceChildren(button('Delete post', () => {
-      if (!current()) return;
-      const cancel = button('Cancel', show);
-      controls.replaceChildren(make('p', 'Delete this post for everyone who can see it?'), cancel,
-        button('Confirm delete', () => remove(false)));
-      cancel.focus();
-    }, 'text-action'));
-    async function remove(retry) {
-      if (!current()) return;
-      controls.replaceChildren();
-      status.textContent = 'Deleting…';
-      try {
-        onBeforeRemove?.();
-        await (retry ? handle.retry() : handle.remove({ postId: entry.postId }));
-      } catch (error) {
-        if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
-        status.textContent = error.message || 'Could not delete the post.';
-        if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
-          controls.append(button('Retry delete', () => remove(true)));
-        } else show();
+    const label = entry.following ? 'Unfollow' : 'Follow';
+    function show() {
+      if (!entry.mine) {
+        const toggle = button(label, () => save(false));
+        toggle.setAttribute('aria-label', label + ' ' + entry.author);
+        controls.replaceChildren(toggle);
         return;
       }
+      controls.replaceChildren(button('Delete post', () => {
+        if (!current()) return;
+        const cancel = button('Cancel', show);
+        controls.replaceChildren(make('p', 'Delete this post for everyone who can see it?'), cancel,
+          button('Confirm delete', () => save(false)));
+        cancel.focus();
+      }, 'text-action'));
+    }
+    async function save(retry) {
       if (!current()) return;
-      article.remove();
+      controls.replaceChildren();
+      status.textContent = entry.mine ? 'Deleting…' : 'Saving…';
+      const settled = onBeforeRemove?.();
+      try {
+        if (retry) await handle.retry();
+        else if (entry.mine) await handle.remove({ postId: entry.postId });
+        else await handle.follow({ action: entry.following ? 'unfollow' : 'follow', authorRef: entry.authorRef,
+          ...(!entry.following ? { postId: entry.postId } : {}), requestId: requestId() });
+      } catch (error) {
+        if (!current()) { if (!handle.isCurrent() && isCurrent()) onUnavailable?.(); return; }
+        status.textContent = error.message || 'Could not save this change.';
+        if (handle.hasUncertain() && error.code === 'COMMUNITY_SOCIAL_UNKNOWN') {
+          controls.append(button(entry.mine ? 'Retry delete' : 'Retry same action', () => save(true)));
+        } else show();
+        return;
+      } finally {
+        if (typeof settled === "function") settled();
+      }
+      if (!current()) return;
+      if (entry.mine) article.remove();
+      else status.textContent = entry.following ? 'Unfollowed.' : 'Following public posts.';
       onChange?.();
     }
     show();

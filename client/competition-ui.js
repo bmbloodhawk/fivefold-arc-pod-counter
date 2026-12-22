@@ -263,7 +263,7 @@ export function createCompetitionHub(adapter) {
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
   function socialScreen(mode) {
     if (!socialEnabled) return;
-    const label = mode === 'friends' ? 'Friends' : 'New post';
+    const label = mode === 'following' ? 'Following' : mode === 'friends' ? 'Friends' : 'New post';
     draw(label, '<div id="socialSurface"></div>', communityScreen);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -285,12 +285,12 @@ export function createCompetitionHub(adapter) {
     checkAccountAccess(lease);
     const available = id => document.querySelector('#' + id)?.hidden === false;
     const withSocial = socialEnabled && !sourcePodId;
-    let social, deletingPost = false;
+    let social, changingPost = false, retiredDuringChange = false;
     const nav = `<nav class="community-tabs" aria-label="Community">
       ${button('feedRefresh', 'Feed', true)}
       ${available('nearbyButton') ? button('feedPlayers', 'Find players') : ''}
       ${button('feedPods', 'Pods')}
-      ${withSocial ? button('feedFriends', 'Friends') : ''}
+      ${withSocial ? button('feedFriends', 'Friends') + button('feedFollowing', 'Manage follows') : ''}
       ${communityUpdatesEnabled ? button('feedInbox', 'Inbox') : ''}
       ${available('comePlayBrowseButton') ? button('feedGames', 'Open games') : ''}
       ${available('privateChallengesButton') ? button('feedChallenges', 'Challenges') : ''}
@@ -299,14 +299,20 @@ export function createCompetitionHub(adapter) {
     let redrawing = false;
     const watch = { signal: controller.signal, retire() {
       if (!controller.signal.aborted && conversation?.watch === watch) {
-        retireConversation();
-        if (deletingPost) message('Your feed changed. Use Back to refresh it.');
+        if (!changingPost) return retireConversation();
+        // The server closes the old snapshot before committing the write.
+        // Clear it immediately, but wait for the response before reading again.
+        retiredDuringChange = true;
+        controller.abort();
+        content.replaceChildren();
+        message('Refreshing your feed…');
       }
     } };
     const shell = html => {
       redrawing = true;
       try { draw('Community', nav + html); } finally { redrawing = false; }
       bind('#feedCompose', () => socialScreen('compose'));
+      bind('#feedFollowing', () => socialScreen('following'));
       bind('#feedFriends', () => socialScreen('friends'));
       bind('#feedRefresh', () => communityScreen(sourcePodId));
       bind('#feedPlayers', () => nearbyScreen(communityScreen));
@@ -366,10 +372,10 @@ export function createCompetitionHub(adapter) {
     function render(filter, focus) {
       checkAccountAccess(lease);
       if (navigation !== navigationEpoch || document.hidden || !dialog.open) return;
-      const filters = withSocial ? ['All', 'Friends', 'Mine', 'Pods', 'Discussions', 'Meetups'] : ['All', 'Discussions', 'Meetups'];
+      const filters = withSocial ? ['All', 'Friends', 'Following', 'Mine', 'Pods', 'Discussions', 'Meetups'] : ['All', 'Discussions', 'Meetups'];
       const visible = rows.filter(({entry, personal}) => {
         if (filter === 'All') return true;
-        if (personal) return filter === 'Mine' ? personal.mine : filter === 'Friends' && personal.friend;
+        if (personal) return filter === 'Mine' ? personal.mine : filter === 'Following' ? personal.following : filter === 'Friends' && personal.friend;
         return filter === 'Pods' || (filter === 'Discussions' || filter === 'Meetups') && (entry.kind === 'meetup') === (filter === 'Meetups');
       });
       if (recommended) {
@@ -434,8 +440,16 @@ export function createCompetitionHub(adapter) {
         if (personal) {
           const root = content.querySelector('#personal' + i);
           const article = adapter.renderPersonalPost({ root, entry: personal, handle: social,
-            isCurrent: () => current() && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease),
-            onBeforeRemove: () => { deletingPost = true; }, onChange: () => void run(communityScreen), onUnavailable: retireConversation });
+            isCurrent: () => current() && content.contains(root) && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease),
+            onBeforeRemove: () => {
+              changingPost = true;
+              return () => {
+                changingPost = false;
+                if (!retiredDuringChange || conversation?.watch !== watch) return;
+                if (navigation === navigationEpoch && dialog.open && !document.hidden && adapter.isAccountAccessCurrent(lease)) void run(communityScreen);
+                else retireConversation();
+              };
+            }, onChange: () => void run(communityScreen), onUnavailable: retireConversation });
           if (personal.friend) {
             const id = 'friendFavorite' + i, ref = personal.authorRef;
             const star = document.createElement('button');

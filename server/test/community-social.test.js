@@ -161,3 +161,32 @@ test('disabling social still supports owner-only export and account deletion wit
   const stored = JSON.stringify([...f.store.values]);
   assert.ok(!stored.includes(draft.text) && !stored.includes(privateRow.post.text));
 });
+
+test('following grants public updates only and account cleanup removes the edge even with publication disabled', async t => {
+  const f = await fixture(t), app = await f.open();
+  await app.mutate('alice', 'publish', draft);
+  await app.mutate('alice', 'publish', { createRequestId: 'public_post', text: 'Open seats', audience: 'public' });
+  const before = await app.snapshot('bob', 'read');
+  const [{ authorRef, postId }] = before.posts;
+  await app.mutate('bob', 'follow', { action: 'follow', authorRef, postId, requestId: 'follow_request' });
+  await before.retired();
+  const after = await app.snapshot('bob', 'read');
+  assert.deepEqual(after.posts.map(row => [row.text, row.following]), [['Open seats', true]]);
+  const list = await app.snapshot('bob', 'following');
+  assert.deepEqual(list.following.map(row => row.authorRef), [authorRef]);
+  const off = await f.open(false);
+  async function follows(subject) {
+    const receipt = await off.json(subject, '/api/account/export', undefined, 'GET', {
+      accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+    });
+    return captureAccountExportManifest(receipt, f.ids[subject]).export.preferences.personalFollows;
+  }
+  assert.deepEqual(await follows('bob'), [{ authorRef }]);
+  assert.equal(await follows('alice'), undefined);
+  const result = await off.request('alice', '/api/account', {
+    targetAccountId: f.ids.alice, deletionId: '32345678-1234-1234-1234-123456789abc',
+  }, 'DELETE');
+  assert.equal(result.status, 204, await result.text());
+  await Promise.all([after.retired(), list.retired()]);
+  assert.equal(await follows('bob'), undefined);
+});

@@ -22,7 +22,7 @@ function fixture(t) {
       const action = url.split('/').at(-1);
       if (!replies[action]) throw new Error('Lost acknowledgement');
       const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
-      if (['read', 'list'].includes(action) && !replies.jsonOnly) {
+      if (['read', 'list', 'following'].includes(action) && !replies.jsonOnly) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(c) {
           streams.push(c);
@@ -97,4 +97,28 @@ test('social mutations retain the exact retry, validate the audience and stop on
   await assert.rejects(handle.publish(publish), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
   lease.profileEpoch++;
   assert.throws(() => handle.retry(), { code: 'COMMUNITY_SOCIAL_STALE' });
+});
+
+test('following snapshots and changes use opaque public references only', async t => {
+  const { handle, replies, calls, watch } = fixture(t);
+  const follow = { action: 'follow', postId, authorRef: ref, requestId: 'follow_01' };
+  const unfollow = { action: 'unfollow', authorRef: ref, requestId: 'unfollow_01' };
+  replies.follow = { saved: true };
+  replies.following = { following: [{ authorRef: ref, author: 'Player abc12345' }] };
+  assert.deepEqual(await handle.following(watch), replies.following);
+  await handle.follow(follow);
+  await handle.follow(unfollow);
+  assert.deepEqual(calls.slice(1).map(c => JSON.parse(c.options.body)), [follow, unfollow]);
+  for (const bad of [{ ...follow, postId: null }, { ...unfollow, postId }, { ...follow, action: 'accept' }, { ...follow, accountId: 'private' }]) {
+    assert.throws(() => handle.follow(bad), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  replies.following.following[0].accountId = 'private';
+  await assert.rejects(handle.following(watch));
+  const peer = { ...row, mine: false, audience: 'public', following: true, author: 'Player abc12345' };
+  replies.read = { posts: [peer] };
+  assert.deepEqual(await handle.read(watch), replies.read);
+  for (const bad of [{ mine: true }, { audience: 'friends', friend: true }, { following: false }]) {
+    replies.read = { posts: [{ ...peer, ...bad }] };
+    await assert.rejects(handle.read(watch));
+  }
 });
