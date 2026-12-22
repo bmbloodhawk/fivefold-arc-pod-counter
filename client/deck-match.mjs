@@ -124,8 +124,8 @@ function combinedPairDraws(library, requirements) {
   return drawTurns.map(turn => ({ turn, probability: chance(library, 7 + turn) }));
 }
 
-function pairLandDraws({ library, lands, probabilities }, requirements) {
-  const nonlands = library - lands, chance = pairChance(requirements);
+function pairLandDraws({ library, lands, probabilities }, chance) {
+  const nonlands = library - lands;
   const rejected = probabilities[0] + probabilities[1] + probabilities[5] + probabilities[6] + probabilities[7];
   return [3, 6].map(turn => {
     const draws = 7 + turn;
@@ -162,7 +162,7 @@ function avoidAll(library, targets, draws) {
   return probability;
 }
 
-function tutorScenario(library, requirements, names, commandZone) {
+function tutorScenario(opening, requirements, names, commandZone, nonlands, landEligible) {
   if (!requirements.length || requirements.some(cards => !cards.length)) return;
   const tutors = flexibleTutors.filter(name => names.has(key(name)) && !commandZone.has(key(name)));
   if (!tutors.length) return;
@@ -171,14 +171,22 @@ function tutorScenario(library, requirements, names, commandZone) {
   // Partition hands by the number of tutors. With none, condition the
   // natural draw calculation on a library without the tutors. One tutor
   // needs any piece (or a commander). Two suffice for any of these pairs.
-  const chances = combinedPairDraws(library - count, requirements).map(({ turn, probability }) => {
-    const draws = 7 + turn;
-    const zero = avoidAll(library, count, draws);
-    const one = count * draws / library * avoidAll(library - 1, count - 1, draws - 1);
-    const missWithOne = single ? 0 : avoidAll(library - count, pieces, draws - 1);
-    return { turn, probability: 1 - zero * (1 - probability) - one * missWithOne };
-  });
-  return { tutors, chances };
+  const natural = pairChance(requirements);
+  function withTutors(population, draws) {
+    // For the land scenario the population contains only nonlands, so
+    // even one tutor can be forced into a small sample.
+    if (draws < (single ? 1 : 2)) return 0;
+    const other = population - count;
+    const zero = draws > other ? 0 : avoidAll(population, count, draws);
+    const one = draws - 1 > other ? 0
+      : count * draws / population * avoidAll(population - 1, count - 1, draws - 1);
+    const missWithOne = single || !one ? 0 : avoidAll(other, pieces, draws - 1);
+    const missWithNone = zero ? 1 - natural(other, draws) : 0;
+    return Math.max(0, Math.min(1, 1 - zero * missWithNone - one * missWithOne));
+  }
+  const chances = drawTurns.map(turn => ({ turn, probability: withTutors(opening.library, 7 + turn) }));
+  const includeLands = landEligible && tutors.every(name => nonlands.has(key(name)));
+  return { tutors, chances, ...(includeLands ? { landDrops: pairLandDraws(opening, withTutors) } : {}) };
 }
 
 function openingHand(library, lands) {
@@ -277,11 +285,11 @@ export function inspectDeckList(text, index, catalog) {
     return { pair: foundPairs[index], needed, chances };
   });
   const anyPairDraws = requirements.length > 1 ? combinedPairDraws(opening.library, requirements) : [];
-  const tutorDraws = opening && tutorScenario(opening.library, requirements, names, commandZone);
+  const landEligible = pairDraws.length > 0 && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))));
+  const tutorDraws = opening && tutorScenario(opening, requirements, names, commandZone, nonlands, landEligible);
   const references = referencePairs(catalog, recognized);
   return { count, skipped, hits, ...(pairHints ? { pairHints } : {}), ...(pactWarning ? { pactWarning } : {}), matched, lands, average, ...(references ? { references } : {}), signals: bracketSignals(names), opening, pairDraws, anyPairDraws,
-    ...(pairDraws.length && foundPairs.every(pair => pair.every(card => nonlands.has(key(card))))
-      ? { pairLandDraws: pairLandDraws(opening, requirements) } : {}),
+    ...(landEligible ? { pairLandDraws: pairLandDraws(opening, pairChance(requirements)) } : {}),
     ...(tutorDraws ? { tutorDraws } : {}),
     ...(opening ? { landDraws: landDraws(opening.library, opening.lands) } : {}) };
 }

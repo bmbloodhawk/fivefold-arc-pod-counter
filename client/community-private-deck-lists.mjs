@@ -4,7 +4,7 @@ import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
 import { parseDeckTextExport } from './community-deck-text-export.mjs?v=1';
 import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
-import { inspectDeckList } from './deck-match.mjs?v=13';
+import { inspectDeckList } from './deck-match.mjs?v=14';
 
 const messages = {
   AUTH: 'Sign in to open your private lists.', STALE: 'Your account changed. Reopen your private lists.',
@@ -285,21 +285,29 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
           node('p', needed === 2 ? 'Draw both pieces' : needed === 1 ? 'Draw the other piece' : 'Both in the command zone'),
           byTurn(chances));
       }
+      function showLandOdds(rows) {
+        for (const { turn, probability, redraw } of rows) {
+          odds.append(node('p', 'Turn ' + turn + ' · Keep ' + (100 * probability).toFixed(2) + '% · Redraw ' + (100 * redraw).toFixed(2) + '%'));
+        }
+      }
       if (report.pairLandDraws?.length) {
         odds.append(node('strong', 'Pair plus every land drop'),
           node('p', 'Count hands with a recognized pair available and a front-face land for every turn so far.'),
           node('p', 'Keep uses your first seven. Redraw keeps hands with 2–4 lands. Otherwise, shuffle back once and keep a fresh seven, even if the first hand had combo pieces.'));
-        for (const { turn, probability, redraw } of report.pairLandDraws) {
-          odds.append(node('p', 'Turn ' + turn + ' · Keep ' + (100 * probability).toFixed(2) + '% · Redraw ' + (100 * redraw).toFixed(2) + '%'));
-        }
+        showLandOdds(report.pairLandDraws);
         odds.append(node('small', 'Turn six requires more lands, so the chance can drop. This does not check mana colors, tapped lands or whether you can cast the pair.'));
       }
       if (report.tutorDraws) {
-        const { tutors, chances } = report.tutorDraws;
+        const { tutors, chances, landDrops } = report.tutorDraws;
         odds.append(node('strong', 'What if each tutor found one missing piece?'),
           node('p', 'Chance of drawing enough pieces and tutors for at least one recognized pair. Includes natural draws.'),
           byTurn(chances), node('p', 'Counted here · ' + tutors.join(', ')),
           node('small', 'Only four unrestricted tutors are supported. Assumes each drawn tutor resolves, regardless of mana or other costs.'));
+        if (landDrops) {
+          odds.append(node('strong', 'With tutors and every land drop'),
+            node('p', 'Same keep and redraw rules as above. Drawing enough lands still doesn’t mean you can cast the tutors.'));
+          showLandOdds(landDrops);
+        }
       }
       odds.append(node('small', 'Draw odds ignore mana, timing and opponents. They cannot predict a win or its timing.'));
       result.append(odds);

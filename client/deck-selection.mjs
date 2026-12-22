@@ -1,22 +1,27 @@
 import { playstyleLabels, disruptionLevels, validMatching } from './nearby-matching.mjs?v=7';
 
 const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
-// A failed write can leave an older, wider selection readable. Remember
-// only which saves failed in this document, never the deck data itself.
+// A failed write can leave an older, wider selection readable. Mark only
+// the affected store in this tab. Memory covers a rejected marker write
+// until this document closes, without keeping any deck data.
 const failedWrites = new WeakMap();
-const failureKey = (storage, key) => storage + ':' + key;
+const failureKey = (storage, key) => key + ':unsaved:' + storage;
 function saveSelection(win, storage, key, value) {
   const id = failureKey(storage, key);
   try {
     if (value === null) win[storage].removeItem(key);
     else win[storage].setItem(key, JSON.stringify(value));
-    failedWrites.get(win)?.delete(id);
-    return true;
   } catch {
     if (!failedWrites.has(win)) failedWrites.set(win, new Set());
     failedWrites.get(win).add(id);
+    try { win.sessionStorage.setItem(id, '1'); } catch { /* Memory only. */ }
     return false;
   }
+  failedWrites.get(win)?.delete(id);
+  try {
+    if (win.sessionStorage.getItem(id) != null) win.sessionStorage.removeItem(id);
+    return true;
+  } catch { return false; }
 }
 
 export function clearDeckSelection(accountId, win = window) {
@@ -96,9 +101,12 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
   function read(storage) {
     // Only a missing key permits listing defaults. Invalid or inaccessible
     // storage might be hiding an explicit opt-out or a narrower Tonight set.
-    if (failedWrites.get(win)?.has(failureKey(storage, key))) return null;
+    const marker = failureKey(storage, key);
     let raw;
-    try { raw = win[storage].getItem(key); }
+    try {
+      if (failedWrites.get(win)?.has(marker) || win.sessionStorage.getItem(marker) != null) return null;
+      raw = win[storage].getItem(key);
+    }
     catch { temporary = true; return null; }
     if (raw == null) return undefined;
     try { return JSON.parse(raw); } catch { return null; }

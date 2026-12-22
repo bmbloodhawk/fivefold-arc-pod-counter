@@ -82,3 +82,85 @@ test('omit tutor odds without a library tutor, a complete list or an eligible pa
   ]) assert.equal(Object.hasOwn(inspectDeckList(text, index), 'tutorDraws'), false, text);
   assert.equal(Object.hasOwn(inspectDeckList(normal), 'tutorDraws'), false);
 });
+
+// Count unordered opening sevens and their disjoint turn draws directly.
+// A successful subset of named library cards can split between the two
+// groups in any way. Everything else is either a land or a distinct blank.
+function checkTutorLands(groups, searches, commanders, lands) {
+  const library = 100 - commanders.length;
+  const named = [...pieces(groups), ...searches].filter(card => !commanders.includes(card));
+  const blanks = Array.from({ length: library - lands - named.length }, (_, i) => 'Blank ' + i);
+  const lookup = { ...index, ...Object.fromEntries(blanks.map(card => [card.toLowerCase(), [1, 0]])) };
+  const report = inspectDeckList(list([...named, ...blanks], commanders), lookup);
+  assert.equal(report.opening.lands, lands);
+  const rows = report.tutorDraws?.landDrops;
+  assert.deepEqual(rows?.map(row => row.turn), [3, 6]);
+  const successes = Array(named.length + 1).fill(0n);
+  for (let mask = 0; mask < 2 ** named.length; mask++) {
+    const drawn = named.filter((_, i) => mask & (1 << i));
+    const available = new Set([...commanders, ...drawn]);
+    const searchesDrawn = drawn.filter(card => searches.includes(card)).length;
+    if (groups.some(group => group.filter(card => !available.has(card)).length <= searchesDrawn)) successes[drawn.length]++;
+  }
+  const openings = choose(library, 7);
+  const kept = [2, 3, 4].reduce((sum, h) => sum + choose(lands, h) * choose(library - lands, 7 - h), 0n);
+  for (const row of rows) {
+    const { turn, probability, redraw } = row;
+    assert.deepEqual(Object.keys(row).sort(), ['probability', 'redraw', 'turn']);
+    const total = openings * choose(library - 7, turn);
+    let wins = 0n, keptWins = 0n;
+    for (const [n, count] of successes.entries()) {
+      if (!count || n > 7) continue; // At least turn lands must also fit.
+      for (let first = 0; first <= n; first++) {
+        for (let h = 0; h <= 7 - first; h++) {
+          const filler = 7 - h - first;
+          const opening = count * choose(n, first) * choose(lands, h) * choose(blanks.length, filler);
+          for (let later = Math.max(0, turn - h); later <= turn - (n - first); later++) {
+            const ways = opening * choose(lands - h, later) * choose(blanks.length - filler, turn - later - (n - first));
+            wins += ways;
+            if (h >= 2 && h <= 4) keptWins += ways;
+          }
+        }
+      }
+    }
+    const expected = Number(wins) / Number(total);
+    const afterRedraw = Number(keptWins * openings + (openings - kept) * wins) / Number(total * openings);
+    assert.ok(Math.abs(probability - expected) < 1e-13, 'Turn ' + turn + ' expected ' + expected + ', got ' + probability);
+    assert.ok(Math.abs(redraw - afterRedraw) < 1e-13, 'Turn ' + turn + ' expected redraw ' + afterRedraw + ', got ' + redraw);
+  }
+  return rows;
+}
+
+test('tutor land drops count shared pieces and all tutors with realistic land counts', () => {
+  checkTutorLands(pairs.slice(0, 2), tutors.slice(0, 2), ['Leader', 'Partner'], 36);
+  checkTutorLands(pairs, tutors, ['Leader'], 37);
+});
+
+test('tutor land drops handle zero or one nonland drawn and exclude command zone tutors', () => {
+  // With two library spells, all-land hands fail and either spell alone
+  // completes the pair. The command zone tutor cannot supply a missing card.
+  const rows = checkTutorLands([pairs[0]], tutors.slice(0, 2), [oracle, tutors[0]], 96);
+  for (const { turn, probability, redraw } of rows) {
+    const expected = 1 - Number(choose(96, 7 + turn)) / Number(choose(98, 7 + turn));
+    assert.ok(Math.abs(probability - expected) < 1e-13);
+    assert.ok(Math.abs(redraw - expected) < 1e-13);
+  }
+  checkTutorLands([pairs[2]], [tutors[0]], ['Leader'], 96);
+  checkTutorLands(pairs.slice(0, 2), tutors, [oracle], 34);
+});
+
+test('tutor land drops require enough lands for the turn even when tutors are plentiful', () => {
+  const rows = checkTutorLands([pairs[2]], tutors, ['Leader'], 3);
+  assert.ok(rows[0].probability > 0);
+  assert.deepEqual(rows[1], { turn: 6, probability: 0, redraw: 0 });
+});
+
+test('tutor land drops are omitted when any recognized library piece or tutor is indexed as land', () => {
+  const text = list([...pieces(pairs.slice(0, 2)), ...tutors]);
+  assert.ok(inspectDeckList(text, index).tutorDraws.landDrops);
+  for (const card of [oracle, 'Tainted Pact', tutors[0], tutors[3]]) {
+    const report = inspectDeckList(text, { ...index, [card.toLowerCase()]: [-1, 0] });
+    assert.ok(report.tutorDraws.chances.length);
+    assert.equal(Object.hasOwn(report.tutorDraws, 'landDrops'), false, card);
+  }
+});

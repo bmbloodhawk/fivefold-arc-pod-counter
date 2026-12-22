@@ -36,7 +36,11 @@ function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks, watch)
   const tool = mountDeckSelection({ root, accountId, watch, decks: snapshot, isCurrent: () => current, onChange: () => changes++ });
   t.after(tool.close);
   const get = text => root.tree().find(el => el.textContent === text);
-  function check(name, checked) { const input = get(name).parent.children[0]; input.checked = checked; input.change(); }
+  function check(name, checked) {
+    const input = root.tree().find(el => el.tag === 'text' && el.textContent === name).parent.children[0];
+    input.checked = checked;
+    input.change();
+  }
   function select(name, value) { const field = get(name).children[0]; field.value = String(value); field.change(); return field; }
   return { ...tool, check, select, get, click: name => get(name).click(), retire() { current = false; },
     text: () => root.tree().map(el => el.textContent).join(' '), changes: () => changes, listeners };
@@ -285,6 +289,61 @@ test('a failed narrowing write cannot restore a broader matching set on remount 
     resumed.check(second, true);
     assert.deepEqual(planned().map(row => row.commander), ['Green']);
   }
+});
+
+test('a tiny tab marker pauses stale choices after a full reload, without replacing either saved set', t => {
+  for (const store of ['localStorage', 'sessionStorage']) {
+    const win = stores(), view = mount(t, win);
+    mount(t, win, 'acct_other').check(first, true);
+    view.click('Select all active decks');
+    if (store === 'sessionStorage') view.click('Choose for tonight');
+    const key = 'fivefold-arc:deck-selection:v1:acct_1';
+    const before = win.localStorage.dump(), tonight = win.sessionStorage.getItem(key);
+    const write = win[store].setItem;
+    win[store].setItem = (id, value) => {
+      if (id === key) throw new Error('Selection write refused');
+      write(id, value);
+    };
+    view.check(first, false);
+    view.close();
+    win[store].setItem = write;
+    assert.equal(win.localStorage.dump(), before);
+    assert.equal(win.sessionStorage.getItem(key), tonight);
+    const extra = JSON.parse(win.sessionStorage.dump()).filter(([id]) => id !== key);
+    assert.equal(extra.length, 1);
+    assert.equal(extra[0][1], '1');
+    assert.doesNotMatch(JSON.stringify(extra), /deck_a|deck_b|Private|Blue|Green|matching|bracket/);
+    const reloaded = { ...win };
+    assert.deepEqual(readPlannedDeckChoices({ accountId: 'acct_1', decks, isCurrent: () => true }, reloaded), []);
+    assert.deepEqual(mount(t, reloaded, 'acct_other').selected().map(row => row.label), [first]);
+    const resumed = mount(t, reloaded);
+    assert.deepEqual(resumed.selected(), []);
+    assert.deepEqual(resumed.publicationChoices().deckChoices, []);
+    assert.match(resumed.text(), /Suggestions are paused/);
+    resumed.check(second, true);
+    assert.equal(win.sessionStorage.dump(), '[]');
+    assert.deepEqual(mount(t, { ...win }).selected().map(row => row.label), [second]);
+  }
+});
+
+test('recovering one store keeps the other failure paused and account removal clears only its markers', t => {
+  const win = stores(), write = win.localStorage.setItem;
+  for (const account of ['acct_1', 'acct_other']) {
+    const view = mount(t, win, account);
+    view.click('Select all active decks');
+    win.localStorage.setItem = () => { throw new Error('Full'); };
+    view.check(first, false);
+    win.localStorage.setItem = write;
+    // A successful Tonight save must not clear the failed usual selection.
+    view.click('Choose for tonight');
+    view.click('End tonight');
+    view.close();
+    assert.deepEqual(mount(t, { ...win }, account).selected(), []);
+  }
+  clearDeckSelection('acct_1', { ...win });
+  assert.equal(mount(t, { ...win }).selected(), null);
+  assert.deepEqual(mount(t, { ...win }, 'acct_other').selected(), []);
+  assert.doesNotMatch(win.sessionStorage.dump(), /acct_1/);
 });
 
 test('a failed reset also prevents a prior selection returning until a successful explicit reset', t => {

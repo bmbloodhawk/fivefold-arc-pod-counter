@@ -1,7 +1,7 @@
 import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { mountDeckSelection } from './deck-selection.mjs?v=15';
-import { mountDeckMatch } from './deck-match.mjs?v=13';
+import { mountDeckSelection } from './deck-selection.mjs?v=16';
+import { mountDeckMatch } from './deck-match.mjs?v=14';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=11';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
