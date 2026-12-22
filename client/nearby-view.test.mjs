@@ -930,3 +930,44 @@ test('a failed My Decks check cannot widen the search or remove a current match'
   assert.ok(root.querySelectorAll('button').some(button => button.textContent === 'Retry My Decks'));
   view.close();
 });
+
+test('deck preferences edited during a held library read rerank without a second browse', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = [{ matching, reasons: [], introduction: '', displayName: 'Player', listingId: 'nl_1', choice: { state: 'available' } }];
+  const held = Promise.withResolvers();
+  const storage = { getItem() { return null; }, removeItem() {} };
+  root.ownerDocument.defaultView = { localStorage: storage, sessionStorage: storage };
+  let reads = 0;
+  const view = mountNearbyView({ root, loadMatchingDecks: () => held.promise, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { reads++; return { players }; }
+  } });
+  await new Promise(setImmediate);
+  const input = root.querySelectorAll('input').find(el => el.getAttribute('aria-label') === 'Precons');
+  input.checked = true;
+  input.change();
+  await new Promise(setImmediate);
+  assert.equal(root.querySelector('article').hidden, true);
+  held.resolve({ accountId: 'acct_1', decks: [], isCurrent: () => true });
+  await view.ready;
+  assert.equal(root.querySelector('article').hidden, false);
+  assert.equal(reads, 1);
+  view.close();
+});
+
+test('Show more focuses a visible suggestion when the first new player is outside the deck range', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = [3, 5, 3].map((bracket, i) => ({ matching: { ...matching, bracket }, reasons: [], introduction: '',
+    displayName: 'Player ' + i, listingId: 'nl_' + i, choice: { state: 'available' } }));
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse(type, area, filters, limit) { return { players: limit === 12 ? players.slice(0, 1) : players, hasMore: limit === 12 }; }
+  } });
+  await view.ready;
+  root.querySelectorAll('button').find(el => el.textContent === 'Show more').click();
+  await new Promise(setImmediate);
+  assert.equal(root.ownerDocument.activeElement.dataset.listingId, 'nl_2');
+  view.close();
+});

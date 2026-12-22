@@ -1,4 +1,4 @@
-import { clearDeckSelection } from './deck-selection.mjs?v=1';
+import { clearDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckTable } from './deck-table-view.mjs?v=1';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
@@ -24,7 +24,7 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=18';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=3';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=3';
-import { mountNearbyView } from './nearby-view.mjs?v=33';
+import { mountNearbyView } from './nearby-view.mjs?v=34';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';

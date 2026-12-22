@@ -1,4 +1,4 @@
-import { mountDeckSelection } from './deck-selection.mjs?v=1';
+import { mountDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=2';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
@@ -172,10 +172,12 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
         deckPanel.replaceChildren();
         selection = mountDeckSelection({ ...snapshot, root: deckPanel,
           isCurrent: () => current(view) && snapshot.isCurrent(), onChange: rankCards });
+        // A preference change may have completed a browse during the deck read.
+        if (fitViews.length) rankCards();
       } catch {
         if (epoch !== selectionEpoch || !current(view)) return;
         deckPanel.replaceChildren(node('p', 'Could not check your deck choices. Suggestions are paused.'),
-          button('Retry My Decks', async () => { await loadSelection(); if (current(view)) rankCards(); }));
+          button('Retry My Decks', loadSelection));
       }
     }
     const fitViews = [];
@@ -272,11 +274,9 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
         more.hidden = data.hasMore !== true;
         const rows = data[type === 'pod' ? 'pods' : 'players']; list.replaceChildren();
         fitViews.length = 0;
-        let firstNewCard;
         for (const row of rows) {
           if (type === 'player' && passed.has(row.listingId) && !['matched', 'interested'].includes(row.choice?.state)) continue;
           const card = node('article', undefined, 'nearby-card'); card.dataset.listingId = row.listingId;
-          if (visibleIds && !visibleIds.has(row.listingId) && !firstNewCard) firstNewCard = card;
           card.append(node('h4', row.displayName), node('p', row.introduction));
           const reasons = node('ul', undefined, 'nearby-reasons'); for (const reason of row.reasons) reasons.append(node('li', reason));
           if (!row.reasons.length && !row.matching) reasons.append(node('li', 'No shared preferences.'));
@@ -378,7 +378,7 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
                   if (!currentRead() || locked()) return;
                   passed.add(row.listingId); card.remove(); undo.hidden = false;
                   status.textContent = 'Passed for this visit.';
-                  (list.querySelector('button') ?? undo).focus({ preventScroll: true });
+                  ([...list.querySelectorAll('article')].find(el => !el.hidden)?.querySelector('button') ?? undo).focus({ preventScroll: true });
                 };
                 actions.append(button('Pass', pass, 'secondary-action'));
                 let start;
@@ -459,8 +459,9 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
         if (type === 'player' && (profile.matching || handle.interest)) rankCards();
         else for (const item of fitViews) item.update();
         if (!rows.length) list.append(node('p', 'No eligible ' + (type === 'pod' ? 'Pods' : 'players') + ' in this area window.'));
+        const firstNewCard = visibleIds && [...list.querySelectorAll('article')].find(el => !el.hidden && !visibleIds.has(el.dataset.listingId));
         if (returning && restoreBlock) {
-          const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === restoreBlock.listingId);
+          const card = [...list.querySelectorAll('article')].find(el => !el.hidden && el.dataset.listingId === restoreBlock.listingId);
           const trigger = card && [...card.querySelectorAll('button')].find(el => (restoreBlock.podFollow ? el.dataset.podFollow : el.dataset.blockPlayer) === 'yes');
           if (!doc.hidden) trigger?.focus({ preventScroll: true });
           (root.closest('.competition-content') ?? root).scrollTop = trigger ? restoreBlock.scrollTop : 0;
@@ -469,7 +470,7 @@ export function mountNearbyView({ root, handle, openSocial, loadMatchingDecks, c
         } else if (expanding && more.hidden && !doc.hidden) {
           content.querySelector('h3')?.focus({ preventScroll: true });
         } else if (returning && restore) {
-          const card = [...list.querySelectorAll('article')].find(el => el.dataset.listingId === selectedCard?.listingId);
+          const card = [...list.querySelectorAll('article')].find(el => !el.hidden && el.dataset.listingId === selectedCard?.listingId);
           card?.querySelector('button')?.focus({ preventScroll: true }); (root.closest('.competition-content') ?? root).scrollTop = card ? listScroll : 0;
         } else if (restoreScroll !== undefined) {
           (root.closest('.competition-content') ?? root).scrollTop = restoreScroll;

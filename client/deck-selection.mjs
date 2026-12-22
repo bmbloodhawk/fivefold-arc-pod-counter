@@ -30,8 +30,13 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   const choices = new Map();
   const current = () => !closed && isCurrent();
   function read(storage) {
-    try { return JSON.parse(win[storage].getItem(key) || 'null'); }
+    // Only a missing key permits listing defaults. Invalid or inaccessible
+    // storage might be hiding an explicit opt-out or a narrower Tonight set.
+    let raw;
+    try { raw = win[storage].getItem(key); }
     catch { temporary = true; return null; }
+    if (raw == null) return undefined;
+    try { return JSON.parse(raw); } catch { return null; }
   }
   function write(storage, value) {
     try {
@@ -46,25 +51,31 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   function persistTonight() {
     write('sessionStorage', tonight ? { until: tonight.until, ids: [...tonight.ids] } : null);
   }
-  const saved = read('localStorage');
-  if (Array.isArray(saved)) {
-    enabled = true;
-    for (const item of saved) {
-      const deck = pool.get(item?.deckId);
+  const saved = read('localStorage'), override = read('sessionStorage');
+  const now = Date.now();
+  const validSaved = Array.isArray(saved) && saved.every(item => id(item?.deckId)
+    && Number.isSafeInteger(item.updatedAt) && item.updatedAt >= 0
+    && validMatching(item.matching, true) && Object.hasOwn(item.matching, 'disruption'))
+    && new Set(saved.map(item => item.deckId)).size === saved.length;
+  const validOverride = Number.isSafeInteger(override?.until) && override.until > 0 && override.until <= now + duration
+    && Array.isArray(override.ids) && override.ids.every(id) && new Set(override.ids).size === override.ids.length;
+  let paused = saved !== undefined && !validSaved
+    || override !== undefined && (!validOverride || override.until > now && !validSaved);
+  enabled = paused || validSaved;
+  if (!paused) {
+    for (const item of saved ?? []) {
+      const deck = pool.get(item.deckId);
       if (!deck) continue;
-      const valid = deck.updatedAt === item.updatedAt && validMatching(item.matching, true)
-        && Object.hasOwn(item.matching, 'disruption');
-      if (!valid) revised = true;
-      choices.set(item.deckId, valid ? item.matching : unknown());
+      const changed = deck.updatedAt !== item.updatedAt;
+      if (changed) revised = true;
+      choices.set(item.deckId, changed ? unknown() : item.matching);
     }
-    if (revised || choices.size !== saved.length) persist();
+    if (validSaved && (revised || choices.size !== saved.length)) persist();
+    if (override?.until > now) {
+      tonight = { until: override.until, ids: new Set(override.ids.filter(value => choices.has(value))) };
+      if (tonight.ids.size !== override.ids.length) persistTonight();
+    } else if (override !== undefined) write('sessionStorage', null);
   }
-  const override = read('sessionStorage');
-  if (enabled && Number.isSafeInteger(override?.until) && override.until > Date.now()
-    && override.until <= Date.now() + duration && Array.isArray(override.ids)) {
-    tonight = { until: override.until, ids: new Set(override.ids.filter(value => choices.has(value))) };
-    if (tonight.ids.size !== override.ids.length) persistTonight();
-  } else if (override !== null) write('sessionStorage', null);
 
   function node(tag, text, style) {
     const el = doc.createElement(tag);
@@ -89,6 +100,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
     const selection = selected();
     summary.textContent = 'My decks for matching' + (selection ? ' (' + selection.length + ')' : '');
     status.textContent = [message, temporary && 'Storage unavailable. Changes may only last on this screen.',
+      paused && 'Could not verify your choices. Suggestions are paused. Select decks again to replace them or clear choices to use your listing.',
       revised && 'Deck changes cleared older estimates.',
       !tonight && choices.size > 0 && 'Unchecking a deck clears its estimates. Choose for tonight to narrow the list temporarily.',
       !pool.size ? 'Add a deck in My Decks to choose it here.'
@@ -176,7 +188,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
       persistTonight();
     }));
     if (enabled) controls.append(button('Clear deck choices', () => {
-      choices.clear(); enabled = revised = false; tonight = undefined;
+      choices.clear(); enabled = revised = paused = false; tonight = undefined;
       persist(); persistTonight();
     }));
   }
@@ -193,6 +205,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
           else tonight.ids.delete(deckId);
           persistTonight();
         } else {
+          if (paused) { paused = false; persistTonight(); }
           enabled = true;
           if (checked) choices.set(deckId, unknown());
           else choices.delete(deckId);

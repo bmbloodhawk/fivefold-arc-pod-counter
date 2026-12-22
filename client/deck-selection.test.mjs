@@ -125,6 +125,7 @@ test('deck updates reset estimates, withdrawn decks drop out, and stale controls
 
 test('unavailable device storage keeps explicit choices local to this screen', t => {
   const view = mount(t, {});
+  assert.deepEqual(view.selected(), []);
   view.check(first, true);
   assert.match(view.text(), /Storage unavailable/);
   assert.equal(view.selected().length, 1);
@@ -148,10 +149,13 @@ test('malformed saved estimates and an invalid tonight expiration cannot inject 
   win.localStorage.setItem(key, JSON.stringify(saved));
   win.sessionStorage.setItem(key, JSON.stringify({ ids: [], until: Date.now() + 24 * 60 * 60 * 1000 }));
   const restored = mount(t, win);
-  assert.deepEqual(restored.selected(), [{ label: first, matching: { bracket: 0, pace: 0, consistency: 'unknown',
-    earliest: 0, combo: 'unknown', disruption: [] } }]);
+  assert.deepEqual(restored.selected(), []);
+  assert.match(restored.text(), /Suggestions are paused/);
+  assert.doesNotMatch(restored.text(), /Untrusted|power|skill/);
+  restored.check(second, true);
+  assert.deepEqual(restored.selected().map(item => item.label), [second]);
   assert.equal(win.sessionStorage.dump(), '[]');
-  assert.doesNotMatch(win.localStorage.dump() + restored.text(), /Untrusted|power|skill/);
+  assert.doesNotMatch(win.localStorage.dump(), /Untrusted|power|skill/);
 });
 
 test('confirmed account removal clears only this account’s matching choices and tonight override', () => {
@@ -164,4 +168,45 @@ test('confirmed account removal clears only this account’s matching choices an
     assert.doesNotMatch(storage.dump(), /acct_1/);
     assert.match(storage.dump(), /acct_2/);
   }
+});
+
+
+test('bad storage pauses suggestions rather than silently falling back to listing or usual decks', t => {
+  const key = 'fivefold-arc:deck-selection:v1:acct_1';
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    for (const bad of ['{', 'null', '', '{}', 'false', '[{}]', 'unavailable']) {
+      const win = stores(), seed = mount(t, win);
+      seed.check(first, true);
+      seed.close();
+      if (bad === 'unavailable') win[storage].getItem = () => { throw new Error('Blocked'); };
+      else win[storage].setItem(key, bad);
+      const before = win[storage].dump();
+      const view = mount(t, win);
+      assert.deepEqual(view.selected(), [], storage + ': ' + bad);
+      assert.equal(win[storage].dump(), before);
+      assert.match(view.text(), /Suggestions are paused/);
+      view.click('Clear deck choices');
+      assert.equal(view.selected(), null);
+      assert.doesNotMatch(view.text(), /Suggestions are paused/);
+      view.close();
+    }
+  }
+});
+
+test('a broken Tonight selection cannot widen to all decks, even after reopening', t => {
+  const win = stores(), seed = mount(t, win);
+  seed.check(first, true); seed.check(second, true);
+  seed.click('Choose for tonight'); seed.check(first, false);
+  seed.close();
+  const key = 'fivefold-arc:deck-selection:v1:acct_1';
+  for (const invalid of [{ until: Date.now() + 86400000, ids: [] }, { until: Date.now() + 30000, ids: [42] }]) {
+    win.sessionStorage.setItem(key, JSON.stringify(invalid));
+    const view = mount(t, win);
+    assert.deepEqual(view.selected(), []);
+    view.close();
+  }
+  const recovered = mount(t, win);
+  recovered.check(second, true);
+  recovered.close();
+  assert.deepEqual(mount(t, win).selected().map(item => item.label), [second]);
 });
