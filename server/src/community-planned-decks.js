@@ -1,4 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
+import { CommunityPrivateDeckLists } from './community-private-deck-lists.js';
+import { deckNoteId } from '../../client/deck-field-note-values.mjs';
 import { validMatching } from '../../client/nearby-matching.mjs';
 import { attendanceSlots } from '../../client/pod-attendance-values.mjs';
 import { exact, hex } from './community-friendship-store.js';
@@ -19,6 +21,12 @@ const path = account => 'account-history/planned-decks-v1/' + owner(account) + '
 const key = ({ podId, postId }) => digest([podId, postId]);
 const active = row => Object.values(row?.plans ?? {}).filter(entry => entry.deck);
 const maxLive = 32, maxPlans = 128;
+const sourceFields = value => Object.hasOwn(value ?? {}, 'listSource') ? ['listSource'] : [];
+const source = value => exact(value, ['deckId', 'revision']) && deckNoteId(value.deckId)
+  && version(value.revision) && value.revision > 0;
+// A stale summary is no longer shown. Distinguish a fresh declaration
+// from a delayed edit of a previously visible, linked summary.
+const restart = (token, revision) => digest(['planned-deck-restart-v1', token, revision]);
 
 function summary(value, stored = false) {
   // Empty arrays disappear from RTDB. Never fill in missing wire fields.
@@ -39,7 +47,10 @@ function decode(raw, account) {
     if (!hex(id) || !version(entry?.revision) || !entry.revision) throw failure();
     if (exact(entry, ['revision', 'withdrawn']) && hex(entry.withdrawn)) plans[id] = entry;
     else {
-      if (!exact(entry, ['podId', 'postId', 'token', 'revision', 'deck']) || !target(entry)
+      if (!exact(entry, ['podId', 'postId', 'token', 'revision', 'deck', ...sourceFields(entry),
+        ...(entry.receipt ? ['receipt'] : [])]) || !target(entry)
+        || sourceFields(entry).length && (!source(entry.listSource) || !entry.receipt)
+        || entry.receipt && !hex(entry.receipt)
         || key(entry) !== id || !hex(entry.token)) throw failure();
       plans[id] = { ...entry, deck: summary(entry.deck, true) };
     }
@@ -71,16 +82,18 @@ export class PlannedDeckStore {
   }
   async read(account, plan, watch) {
     const location = path(account);
-    watch([account, plan ? location + '/' + key(plan) : location]);
+    watch?.([account, plan ? location + '/' + key(plan) : location]);
     const row = decode(await this.store.read(location), account);
     if (row?.state === 'closed') throw conflict();
-    return plan ? row?.plans[key(plan)] : active(row);
+    return plan ? row?.plans[key(plan)] : active(row).map(({ podId, postId, token, revision, deck }) =>
+      ({ podId, postId, token, revision, deck }));
   }
   async set(account, input, confirm) {
-    const { podId, postId, token, revision, deck } = input;
+    const { podId, postId, token, revision, deck, listSource, receipt } = input;
     const id = key(input), location = path(account);
     const next = deck === null ? { revision: revision + 1, withdrawn: digest([token, revision]) }
-      : { podId, postId, token, revision: revision + 1, deck };
+      : { podId, postId, token, revision: revision + 1, deck,
+        ...(listSource ? { listSource } : {}), ...(receipt ? { receipt } : {}) };
     let expected;
     const result = await updateWithInvalidation(this.store, location, () => [location, location + '/' + id], raw => {
       const row = decode(raw, account);
@@ -102,6 +115,7 @@ export class CommunityPlannedDecks {
     this.discovery = discovery;
     this.pods = podConversation;
     this.repository = new PlannedDeckStore(discovery.history.store);
+    this.lists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
   }
   async #run(subject, accountTarget, operation, watchAccess) {
     const { history, authority } = this.discovery;
@@ -126,6 +140,12 @@ export class CommunityPlannedDecks {
     if (!proof || !hex(proof.token)) throw conflict();
     return proof;
   }
+  async #available(scope, account, listSource) {
+    if (!listSource) return true;
+    const { deckId, revision } = listSource;
+    // Only use the list as a revision witness. Never derive or update fields.
+    return Boolean(await this.lists.shareSource(account, deckId, revision, scope.track, scope.watchAccess));
+  }
   async ['planned-decks'](subject, accountTarget, input, watchAccess) {
     if (exact(input, ['mine']) && input.mine === true) {
       return this.#run(subject, accountTarget, async ({ account, watch }) =>
@@ -145,30 +165,59 @@ export class CommunityPlannedDecks {
       // The Pod resolver has already checked both directions of each
       // block, account status and current attendance under live guards.
       const own = await this.repository.read(account, plan, watch);
+      const current = own?.token === token;
+      const stale = current && !await this.#available(scope, account, own.listSource);
       const others = [];
-      await Promise.all([...eligible].map(async ([peer, seatToken]) => {
+      // Settle every lookup before releasing the request's read guards.
+      const batch = await Promise.allSettled([...eligible].map(async ([peer, seatToken]) => {
         const row = await this.repository.read(peer, plan, watch);
-        if (row?.token === seatToken) others.push(row.deck);
+        if (row?.token === seatToken && await this.#available(scope, peer, row.listSource)) others.push(row.deck);
       }));
+      const rejected = batch.find(result => result.status === 'rejected');
+      if (rejected) throw rejected.reason;
       // The host is a potential player outside occupied. Excluding the viewer
       // leaves exactly occupied others, including held, external and hidden seats.
       others.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-      return { token, revision: own?.revision ?? 0, own: own?.token === token ? own.deck : null,
+      return { token: stale ? restart(token, own.revision) : token, revision: own?.revision ?? 0,
+        own: current && !stale ? own.deck : null, ...(current && !stale && own.listSource ? { ownLinked: true } : {}),
         others, unknown: occupied - others.length };
     }, watchAccess);
   }
+  async #prepare(scope, plan) {
+    const { token } = await this.#proof(scope, plan, false);
+    const prior = await this.repository.read(scope.account, plan);
+    const request = digest([plan.token, plan.revision, plan.listSource?.deckId ?? null, plan.listSource?.revision ?? null]);
+    if (prior?.revision === plan.revision + 1) {
+      // An acknowledgement retry must use the same explicit or inherited
+      // source. A prior receipt cannot authorize a superseded list.
+      if (prior.token !== token || !isDeepStrictEqual(prior.deck, plan.deck)
+        || (prior.receipt ? prior.receipt !== request : plan.listSource || plan.token !== token)
+        || !await this.#available(scope, scope.account, prior.listSource)) throw conflict();
+      return { ...plan, token, listSource: prior.listSource, receipt: prior.receipt };
+    }
+    if ((prior?.revision ?? 0) !== plan.revision) throw conflict();
+    const previous = prior?.token === token ? prior.listSource : undefined;
+    const stale = previous && !await this.#available(scope, scope.account, previous);
+    if (plan.token !== (stale ? restart(token, plan.revision) : token)) throw conflict();
+    const listSource = plan.listSource ?? (stale ? undefined : previous);
+    if (plan.listSource && !await this.#available(scope, scope.account, plan.listSource)) throw conflict();
+    return { ...plan, token, listSource, receipt: listSource || stale ? request : undefined };
+  }
   async ['planned-deck'](subject, accountTarget, input) {
-    if (!exact(input, ['podId', 'postId', 'token', 'revision', 'deck']) || !target(input)
+    if (!exact(input, ['podId', 'postId', 'token', 'revision', 'deck', ...sourceFields(input)]) || !target(input)
+      || sourceFields(input).length && (input.deck === null || !source(input.listSource))
       || !hex(input.token) || !version(input.revision) || !version(input.revision + 1)) throw invalid();
-    const plan = { ...input, deck: input.deck === null ? null : summary(input.deck) };
+    const captured = { ...input, deck: input.deck === null ? null : summary(input.deck),
+      ...(input.listSource ? { listSource: { ...input.listSource } } : {}) };
     return this.#run(subject, accountTarget, async scope => {
+      // Withdrawal requires only the exact stored token and revision, even
+      // after losing the seat or deleting the private deck.
+      const plan = captured.deck ? await this.#prepare(scope, captured) : captured;
       const confirm = async () => {
         await scope.confirm();
-        if (plan.deck && (await this.#proof(scope, plan, false)).token !== plan.token) throw conflict();
+        if (plan.deck && ((await this.#proof(scope, plan, false)).token !== plan.token
+          || !await this.#available(scope, scope.account, plan.listSource))) throw conflict();
       };
-      // A withdrawal may use the stored proof after losing the seat. It
-      // can only clear the exact declaration in the signed-in owner's record.
-      if (plan.deck && (await this.#proof(scope, plan, false)).token !== plan.token) throw conflict();
       await this.repository.set(scope.account, plan, confirm);
       return { saved: true };
     });

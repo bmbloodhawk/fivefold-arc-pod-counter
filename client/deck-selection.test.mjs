@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clearDeckSelection, mountDeckSelection, readDeckChoices } from './deck-selection.mjs';
+import { clearDeckSelection, mountDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs';
 
 const decks = [
   { deckId: 'deck_a', updatedAt: 100, name: 'Private One', commanderName: 'Blue', notes: 'Secret' },
@@ -240,7 +240,7 @@ test('planned deck choices respect Tonight and never persist a stale snapshot or
   view.check(second, true);
   view.click('Choose for tonight');
   view.check(first, false);
-  const read = (accountId, snapshot = decks) => readDeckChoices({ accountId, decks: snapshot, isCurrent: () => true }, win);
+  const read = (accountId, snapshot = decks) => readPlannedDeckChoices({ accountId, decks: snapshot, isCurrent: () => true }, win);
   const before = [win.localStorage.dump(), win.sessionStorage.dump()];
   assert.deepEqual(read('acct_1'), view.deckChoices());
   assert.deepEqual(read('acct_2'), []);
@@ -248,5 +248,24 @@ test('planned deck choices respect Tonight and never persist a stale snapshot or
   const changed = read('acct_1', decks.map(deck => ({ ...deck, updatedAt: 300 })));
   assert.ok(changed.every(deck => deck.matching.bracket === 0));
   assert.deepEqual([win.localStorage.dump(), win.sessionStorage.dump()], before);
+  view.close();
+});
+
+test('only the planned meetup copy references a saved list, and a new version clears old estimates', t => {
+  const win = stores();
+  const deck = { ...decks[0], hasList: true, listRevision: 3, minimum: 4 };
+  const view = mount(t, win, 'acct_1', [deck]);
+  view.check(first, true);
+  view.select('Commander bracket', 4);
+  const read = overrides => readPlannedDeckChoices({
+    accountId: 'acct_1', decks: [{ ...deck, ...overrides }], isCurrent: () => true,
+  }, win);
+  const [published] = view.deckChoices();
+  assert.deepEqual(read({}), [{ ...published, listSource: { deckId: 'deck_a', revision: 3 } }]);
+  assert.doesNotMatch(JSON.stringify(published), /minimum|deck_a|listSource|listRevision|notes/);
+  assert.equal(read({ listRevision: 4 })[0].matching.bracket, 0);
+  assert.equal(read({ listRevision: 4 })[0].listSource.revision, 4);
+  assert.ok(!Object.hasOwn(read({ hasList: false, listRevision: 5 })[0], 'listSource'));
+  assert.deepEqual(read({ archived: true }), []);
   view.close();
 });

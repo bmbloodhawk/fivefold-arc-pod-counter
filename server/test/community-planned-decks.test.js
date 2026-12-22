@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-history.js';
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
+import { CommunityPrivateDeckLists } from '../src/community-private-deck-lists.js';
 import { CommunityPlannedDecks, PlannedDeckStore } from '../src/community-planned-decks.js';
 import { digest } from '../src/competition-values.js';
 import { watchPendingRead, invalidatePendingRead } from '../src/pending-read.js';
@@ -165,4 +166,110 @@ test('seat withdrawal and account erasure fence delayed writes', async () => {
     await assert.rejects(f.set('guest', body), conflict);
     assert.deepEqual(await new PlannedDeckStore(f.store).export(f.ids.guest), []);
   }
+});
+
+async function linkedFixture() {
+  const f = await fixture(), history = f.discovery.history, account = f.ids.guest;
+  const lists = new CommunityPrivateDeckLists(f.store, f.discovery);
+  const { deckId } = await history.createDeck(account, { name: 'Private name', commanderName: 'Talrand' });
+  const edit = (revision, text) => lists['set-deck-list']('guest', account, { deckId, revision,
+    ...(text ? { action: 'save', text } : { action: 'clear' }) });
+  await edit(0, '1 Sol Ring');
+  const input = { ...await f.input('guest'), listSource: { deckId, revision: 1 } };
+  const archive = archived => lists.withMetadataChange(account, deckId, () => history.updateDeck(account, deckId, { archived }));
+  const remove = () => lists.withMetadataChange(account, deckId, async () => {
+    await history.removeDeck(account, deckId);
+    await lists.remove(account, deckId);
+  });
+  return { ...f, deckId, edit, archive, remove, linked: input };
+}
+
+test('only exact owned active list versions can be linked; receipts, peer views and exports contain no list source', async () => {
+  const f = await linkedFixture(), { linked, deckId } = f;
+  for (const listSource of [null, { deckId, revision: 0 }, { deckId, revision: 1, text: '1 Sol Ring' }, { deckId }, { revision: 1 }]) {
+    await assert.rejects(f.set('guest', { ...linked, listSource }), { status: 400 });
+  }
+  await assert.rejects(f.set('guest', { ...linked, listSource: { deckId, revision: 2 } }), conflict);
+  await assert.rejects(f.set('host', { ...await f.input('host'), listSource: linked.listSource }), conflict);
+  assert.deepEqual(await f.set('guest', linked), { saved: true });
+  assert.deepEqual(await f.set('guest', linked), { saved: true });
+  const own = await f.call('guest'), host = await f.call('host'), mine = await f.call('guest', { mine: true });
+  assert.equal(own.ownLinked, true);
+  assert.deepEqual(own.own, deck);
+  assert.deepEqual(host.others, [deck]);
+  assert.equal(Object.hasOwn(host, 'ownLinked'), false);
+  const exported = await new PlannedDeckStore(f.store).export(f.ids.guest);
+  const response = JSON.stringify([own, host, mine, exported]);
+  assert.doesNotMatch(response, /listSource|receipt|Sol Ring|Private name|Talrand/);
+  assert.equal(response.includes(deckId), false);
+  assert.doesNotMatch(JSON.stringify([...f.store.values].filter(([path]) => path.includes('planned-decks-v1'))), /Sol Ring|Private name|Talrand/);
+  await assert.rejects(f.set('guest', { ...linked, deck: null, revision: 1 }), { status: 400 });
+});
+
+test('linked edits retain the original proof; list changes fence old edits but permit a fresh standalone declaration', async () => {
+  const f = await linkedFixture();
+  await f.set('guest', f.linked);
+  const updated = { ...deck, pace: 9 };
+  const edit = await f.input('guest', updated);
+  await f.set('guest', edit);
+  await f.set('guest', edit);
+  await assert.rejects(f.set('guest', { ...edit, listSource: f.linked.listSource }), conflict);
+  const previous = await f.call('guest', plan, f.watch);
+  assert.equal(previous.ownLinked, true);
+  assert.deepEqual(previous.own, updated);
+  const delayed = await f.input('guest');
+  await f.edit(1, '1 Mountain');
+  assert.equal(f.retired(), true);
+  await assert.rejects(f.set('guest', delayed), conflict);
+  await assert.rejects(f.set('guest', edit), conflict);
+  const current = await f.call('guest');
+  assert.equal(current.own, null);
+  assert.equal(current.revision, previous.revision);
+  assert.notEqual(current.token, previous.token);
+  assert.equal(Object.hasOwn(current, 'ownLinked'), false);
+  const fresh = await f.input('guest', updated);
+  await f.set('guest', fresh);
+  await f.set('guest', fresh);
+  const unlinked = await f.call('guest', plan, f.watch);
+  assert.equal(Object.hasOwn(unlinked, 'ownLinked'), false);
+  await f.edit(2, '1 Plains');
+  assert.equal(f.retired(), false);
+  assert.deepEqual((await f.call('host')).others, [updated]);
+});
+
+for (const event of ['edit', 'clear', 'archive', 'delete']) test('linked list ' + event + ' retires a peer comparison and preserves explicit owner withdrawal', async () => {
+  const f = await linkedFixture();
+  await f.set('guest', f.linked);
+  const before = await f.call('host', plan, f.watch);
+  assert.deepEqual(before.others, [deck]);
+  if (event === 'edit') await f.edit(1, '1 Island');
+  if (event === 'clear') await f.edit(1);
+  if (event === 'archive') await f.archive(true);
+  if (event === 'delete') await f.remove();
+  assert.equal(f.retired(), true);
+  if (event === 'archive') await f.archive(false);
+  const hidden = await f.call('host');
+  assert.deepEqual(hidden.others, []);
+  assert.equal(hidden.unknown, before.unknown + 1);
+  assert.equal((await f.call('guest')).own, null);
+  await assert.rejects(f.set('guest', f.linked), conflict);
+  const { declarations: [stored] } = await f.call('guest', { mine: true });
+  assert.deepEqual(stored, { ...plan, token: f.linked.token, revision: 1, deck });
+  await f.set('guest', { ...stored, deck: null });
+  assert.deepEqual((await f.call('guest', { mine: true })).declarations, []);
+});
+
+test('a list changed before the declaration write cannot authorize the stale summary', async () => {
+  const f = await linkedFixture();
+  const update = f.store.update.bind(f.store);
+  f.store.update = async (path, change, options) => {
+    if (path.includes('planned-decks-v1')) {
+      f.store.update = update;
+      await f.edit(1, '1 Island');
+    }
+    return update(path, change, options);
+  };
+  await assert.rejects(f.set('guest', f.linked), conflict);
+  assert.equal((await f.call('guest')).own, null);
+  assert.deepEqual((await f.call('guest', { mine: true })).declarations, []);
 });

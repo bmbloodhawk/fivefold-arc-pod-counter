@@ -788,7 +788,7 @@ test('mounted personal shares remove the link for third parties on a source-auth
   assert.ok(!JSON.stringify(receipt).includes(original.postId));
 });
 
-test('mounted planned decks require a confirmed seat, retire on withdrawal and allow clearing the retained owner declaration', async t => {
+async function confirmedMeetup(t) {
   const { open, ids, competitions } = await fixture(t), app = await open();
   const pod = await competitions.createPod(ids.alice, { name: 'Private table', displayName: 'Organizer' });
   const invite = await competitions.invite(ids.alice, 'pod', pod.id);
@@ -815,6 +815,11 @@ test('mounted planned decks require a confirmed seat, retire on withdrawal and a
   await seat('bob', 'request', 1, 0);
   await unavailable();
   await seat('alice', 'confirm', 1, 1, { memberId: joined.me });
+  return { app, ids, open, plan, seat, unavailable };
+}
+
+test('mounted planned decks require a confirmed seat, retire on withdrawal and allow clearing the retained owner declaration', async t => {
+  const { app, ids, open, plan, seat, unavailable } = await confirmedMeetup(t);
   const host = await app.snapshot('alice', 'planned-decks', plan);
   assert.deepEqual(host.others, []);
   assert.equal(host.unknown, 1);
@@ -1066,4 +1071,63 @@ test('mounted personal mentions return only the newest 50 references across post
   const latest = await read();
   assert.deepEqual(latest.data.mentions, expected.slice(0, 50));
   await latest.cancel();
+});
+
+test('mounted planned decks keep private list links owner-only and stop showing a changed source until explicitly selected again', async t => {
+  const { app, plan } = await confirmedMeetup(t);
+  const created = await app.request('bob', '/api/account/decks', { commanderName: 'Krenko, Mob Boss', name: 'Private library name' });
+  assert.equal(created.status, 201);
+  const { deck: { deckId } } = await created.json();
+  const text = 'Commander\n1 Krenko, Mob Boss\nDeck\n1 Sol Ring\n98 Mountain';
+  const save = { action: 'save', deckId, revision: 0, text };
+  assert.deepEqual(await app.mutate('bob', 'set-deck-list', save), { deckId, revision: 1 });
+  const listSource = { deckId, revision: 1 };
+  const deck = { commander: 'Krenko, Mob Boss', bracket: 3, pace: 7, consistency: 'medium', earliest: 4, combo: 'none', disruption: [] };
+  const ownerView = () => app.snapshot('bob', 'planned-decks', plan);
+  const peerView = () => app.snapshot('alice', 'planned-decks', plan);
+  const change = ({ revision, token }) => ({ ...plan, token, revision, deck });
+  const before = await ownerView(), host = await peerView();
+  assert.equal((await app.request('alice', social + 'planned-deck', { ...change(host), listSource })).status, 409);
+  assert.equal((await app.request('bob', social + 'planned-deck', { ...change(before), listSource: { ...listSource, text } })).status, 400);
+  assert.deepEqual(await app.mutate('bob', 'planned-deck', { ...change(before), listSource }), { saved: true });
+  await Promise.all([before.retired(), host.retired()]);
+  const linked = await ownerView();
+  assert.equal(linked.ownLinked, true);
+  assert.deepEqual(linked.own, deck);
+  const edited = { ...deck, pace: 8 };
+  assert.deepEqual(await app.mutate('bob', 'planned-deck', { ...change(linked), deck: edited }), { saved: true });
+  await linked.retired();
+  const current = await ownerView(), peer = await peerView();
+  assert.equal(current.ownLinked, true);
+  assert.deepEqual(current.own, edited);
+  assert.deepEqual(peer.others, [edited]);
+  assert.equal(peer.unknown, 0);
+  assert.deepEqual(Object.keys(peer).sort(), ['cancel', 'others', 'own', 'retired', 'revision', 'token', 'unknown']);
+  assert.doesNotMatch(JSON.stringify([peer, current]), /deckId|listSource|Private library name|Sol Ring|Mountain|acct_|member_/);
+  assert.ok(!JSON.stringify([peer, current]).includes(deckId));
+  assert.deepEqual(await app.mutate('bob', 'set-deck-list', { ...save, revision: 1, text: text.replace('Sol Ring', 'Arcane Signet') }),
+    { deckId, revision: 2 });
+  await Promise.all([current.retired(), peer.retired()]);
+  const stale = await ownerView(), after = await peerView();
+  assert.equal(stale.own, null);
+  assert.equal(Object.hasOwn(stale, 'ownLinked'), false);
+  assert.equal(stale.revision, current.revision);
+  assert.notEqual(stale.token, current.token);
+  assert.deepEqual(after.others, []);
+  assert.equal(after.unknown, 1);
+  assert.doesNotMatch(JSON.stringify([stale, after]), /Krenko|Arcane Signet|deckId|listSource|ownLinked/);
+  await Promise.all([stale.cancel(), after.cancel()]);
+  assert.equal((await app.request('bob', social + 'planned-deck', change(current))).status, 409);
+  assert.equal((await app.request('bob', social + 'planned-deck', { ...change(stale), listSource })).status, 409);
+  const mine = await app.snapshot('bob', 'planned-decks', { mine: true });
+  assert.deepEqual(mine.declarations, [{ ...change(current), deck: edited }]);
+  assert.deepEqual(await app.mutate('bob', 'planned-deck', { ...mine.declarations[0], deck: null }), { saved: true });
+  await mine.retired();
+  const cleared = await app.snapshot('bob', 'planned-decks', { mine: true });
+  assert.deepEqual(cleared.declarations, []);
+  await cleared.cancel();
+  const list = await app.snapshot('bob', 'deck-list', { deckId });
+  assert.equal(list.revision, 2);
+  assert.match(list.text, /Arcane Signet/);
+  await list.cancel();
 });

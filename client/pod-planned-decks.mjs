@@ -15,6 +15,8 @@ const version = value => Number.isSafeInteger(value) && value >= 0;
 const scoped = body => typeof body.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,100}$/.test(body.podId)
   && typeof body.postId === 'string' && /^plan_[a-f0-9]{64}$/.test(body.postId);
 const watched = body => typeof body.token === 'string' && /^[a-f0-9]{64}$/.test(body.token) && version(body.revision);
+const validSource = value => exact(value, ['deckId', 'revision']) && typeof value.deckId === 'string'
+  && /^deck_[A-Za-z0-9-]{1,80}$/.test(value.deckId) && version(value.revision) && value.revision > 0;
 const summary = row => validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [row] }, true, true);
 
 export function createPlannedDecksRequest(options) {
@@ -36,13 +38,17 @@ export function createPlannedDecksRequest(options) {
               || new Set(data.declarations.map(row => row.podId + ':' + row.postId)).size !== data.declarations.length) throw fail('UNAVAILABLE');
             return;
           }
-          if (!exact(data, ['token', 'revision', 'own', 'others', 'unknown']) || !watched(data)
+          const linked = Object.hasOwn(data ?? {}, 'ownLinked');
+          if (!exact(data, ['token', 'revision', 'own', 'others', 'unknown', ...(linked ? ['ownLinked'] : [])]) || !watched(data)
+            || linked && (data.ownLinked !== true || !data.own)
             || data.own !== null && !summary(data.own) || !Array.isArray(data.others) || !version(data.unknown)
             || data.others.length + data.unknown > 32 || !data.others.every(summary)) throw fail('UNAVAILABLE');
         }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
       },
       update(body) {
-        if (!exact(body, ['podId', 'postId', 'token', 'revision', 'deck']) || !scoped(body)
+        const linked = Object.hasOwn(body ?? {}, 'listSource');
+        if (!exact(body, ['podId', 'postId', 'token', 'revision', 'deck', ...(linked ? ['listSource'] : [])]) || !scoped(body)
+          || linked && (!body.deck || !validSource(body.listSource))
           || !watched(body) || body.deck !== null && !summary(body.deck)) throw fail('INPUT');
         return call('planned-deck', body, data => {
           if (!exact(data, ['saved']) || data.saved !== true) throw fail('UNAVAILABLE');
@@ -57,6 +63,12 @@ const types = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-deni
 const numbers = (count, prefix = '') => Array.from({ length: count + 1 }, (_, n) => [n, n ? prefix + n : 'Unknown']);
 const turns = numbers(20, 'Turn ');
 const audience = 'The host and confirmed Pod members can see your commander and estimates. Guests cannot. Your card list stays private.';
+const linkNotice = 'Changing or clearing that saved list removes this plan from comparisons. The list and other card names stay private.';
+function linkExplanation(source, ownLinked) {
+  if (source) return 'Sharing this summary links it to the selected saved list. ' + linkNotice;
+  if (ownLinked) return 'Editing keeps the existing saved list link. ' + linkNotice;
+  return '';
+}
 const seat = n => n ? 'Deck ' + n : 'Your deck';
 function declaration(commander = '', source = {}) {
   return { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0, earliest: source.earliest ?? 0,
@@ -180,7 +192,15 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     try {
       const rows = loadChoices ? await loadChoices({ signal: controller.signal, retire }) : deckChoices;
       if (library !== controller || !current()) return;
-      choices = rows.map(row => declaration(row.commander, row.matching)).filter(summary);
+      choices = rows.flatMap(row => {
+        const deck = declaration(row.commander, row.matching);
+        if (!summary(deck)) return [];
+        if (!Object.hasOwn(row, 'listSource')) return [{ deck }];
+        // A malformed link must never silently become an independent plan.
+        if (!validSource(row.listSource)) return [];
+        const { deckId, revision } = row.listSource;
+        return [{ deck, listSource: { deckId, revision } }];
+      });
       if (page === 'table') privateChoices();
     } catch { retire(); }
   }
@@ -189,24 +209,31 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     if (!choices.length) return;
     privatePanel.append(node('h4', 'Only you · My Decks'));
     if (snapshot.others.length) {
-      const fit = evaluate(choices);
+      const fit = evaluate(choices.map(row => row.deck));
       const pick = fit.suggestions.find(row => row.seat === 0);
-      if (pick) privatePanel.append(node('p', 'Consider ' + choices[pick.alternative].commander + ' · ' + pick.label +
+      if (pick) privatePanel.append(node('p', 'Consider ' + choices[pick.alternative].deck.commander + ' · ' + pick.label +
         ' for the group. This suggestion is private and optional.'));
     }
     const label = node('label', 'Copy a summary'), select = node('select');
     select.autocomplete = 'off';
     const blank = node('option', 'Choose a deck');
     blank.value = ''; select.append(blank);
-    choices.forEach((row, i) => {
-      const option = node('option', (i + 1) + '. ' + row.commander);
+    choices.forEach(({ deck }, i) => {
+      const option = node('option', (i + 1) + '. ' + deck.commander);
       option.value = String(i); select.append(option);
     });
     select.value = ''; label.append(select);
-    privatePanel.append(label, button('Copy to draft', () => {
+    const notice = node('small');
+    notice.setAttribute('aria-live', 'polite');
+    select.addEventListener('change', () => {
+      if (!current() || !body.contains(select)) return;
+      const row = choices[select.value];
+      notice.textContent = row ? linkExplanation(row.listSource, snapshot.ownLinked) : '';
+    });
+    privatePanel.append(label, notice, button('Copy to draft', () => {
       const row = choices[select.value];
       if (!row) { status.textContent = 'Choose a deck first.'; return; }
-      draft = { deck: structuredClone(row), copied: true };
+      draft = { ...structuredClone(row), copied: true };
       editor();
     }));
   }
@@ -224,6 +251,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       node('p', 'Every pair counts. These are voluntary estimates for discussion. Seats and games stay unchanged.'),
       node('p', 'Unknown plans · ' + missing + (own ? '' : ' (including yours)')));
     if (own) body.append(node('h4', 'Your plan · ' + own.commander), node('p', description(own)));
+    if (snapshot.ownLinked) body.append(node('p', linkExplanation(null, true)));
     body.append(button(own ? 'Edit my plan' : 'Add my plan', () => {
       draft = { deck: own ? structuredClone(own) : declaration() };
       editor();
@@ -267,6 +295,8 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
   function editor() {
     screen('editor', 'Your planned deck');
     const { deck } = draft;
+    const link = linkExplanation(draft.listSource, snapshot.ownLinked);
+    if (link) body.append(node('p', link));
     const form = node('form', '', 'social-compose');
     const label = node('label', 'Commander'), input = node('input');
     input.value = deck.commander;
@@ -318,7 +348,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       }
       screen('preview', 'Review your plan');
       body.append(node('h4', deck.commander), node('p', description(deck)), node('p', audience),
-        node('p', 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
+        node('p', link || 'This snapshot replaces your previous plan here. Later changes to My Decks won’t update it. You can withdraw it.'),
         button('Keep editing', editor), button('Share my plan', () => save(deck), true));
     });
     body.append(form);
@@ -335,7 +365,8 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     if (!current() || busy || !!pending !== retry) return;
     const source = row ?? snapshot;
     const change = retry ? undefined : { podId: row?.podId ?? podId, postId: row?.postId ?? postId,
-      revision: source.revision, token: source.token, deck };
+      revision: source.revision, token: source.token, deck,
+      ...(deck && draft?.copied && draft.listSource ? { listSource: draft.listSource } : {}) };
     busy = true;
     clear();
     status.textContent = 'Saving…';

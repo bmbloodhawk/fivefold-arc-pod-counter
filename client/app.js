@@ -4,8 +4,8 @@ import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCo
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=5';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=5';
-import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=3';
-import { clearDeckSelection, readDeckChoices } from './deck-selection.mjs?v=7';
+import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=4';
+import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=8';
 import { mountDeckTable } from './deck-table-view.mjs?v=6';
 import { mountDeckMatch } from './deck-match.mjs?v=5';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
@@ -31,7 +31,7 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=22';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=12';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=7';
-import { mountNearbyView } from './nearby-view.mjs?v=43';
+import { mountNearbyView } from './nearby-view.mjs?v=44';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
@@ -255,7 +255,7 @@ const competitionHub = createCompetitionHub({
     openPlannedDecks: plannedDecksEnabled ? options => {
       const read = matchingDeckReader(currentPersonalAccess());
       return mountPlannedDecks({ ...options, podId, handle: createPlannedDecksRequest(privateChallengeOptions).open(),
-        loadChoices: async watch => readDeckChoices(await read(watch)) });
+        loadChoices: async watch => readPlannedDeckChoices(await read(watch)) });
     } : undefined,
     challengeContext, attendanceMembers, mentionMembers, discussions: true, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {

@@ -189,3 +189,63 @@ test('owner can withdraw a prior declaration using only its saved proof without 
   assert.deepEqual(state.receipts, [{ ...saved, deck: null }]);
   assert.match(root.text(), /no saved plans/);
 });
+const listSource = { deckId: 'deck_secret', revision: 7 };
+
+test('only explicit saved-list copies submit the exact private reference separately from the reviewed deck', async t => {
+  const choice = { ...alternatives[0], listSource: { ...listSource } };
+  const { root, state } = await screen(t, snapshot, { loadChoices: async () => [choice] });
+  await settle();
+  root.set('Copy a summary', '0');
+  assert.match(root.text(), /Changing or clearing.*removes this plan from comparisons/);
+  root.button('Copy to draft').fire();
+  assert.doesNotMatch(root.text(), /deck_secret|deck_hidden/);
+  choice.listSource.revision++;
+  root.submit();
+  assert.match(root.text(), /selected saved list.*other card names stay private/);
+  assert.deepEqual(state.receipts, []);
+  state.lost = true;
+  root.button('Share my plan').fire(); await settle();
+  state.lost = false;
+  root.button('Retry same change').fire(); await settle();
+  const expected = { ...saved, deck: { ...deck, commander: 'Private option' }, listSource };
+  assert.deepEqual(state.receipts, [expected, expected]);
+});
+
+test('an existing linked plan keeps the server-held reference on edit, and withdrawal never submits it', async t => {
+  const { root, state } = await screen(t, { ...snapshot, own: deck, ownLinked: true });
+  assert.match(root.text(), /Editing keeps the existing saved list link/);
+  root.button('Edit my plan').fire();
+  root.set('Commander bracket', '4');
+  root.submit();
+  assert.match(root.text(), /Editing keeps the existing saved list link/);
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts[0], { ...saved, deck: { ...deck, bracket: 4 } });
+  root.button('Withdraw my plan').fire();
+  root.button('Confirm withdrawal').fire(); await settle();
+  assert.deepEqual(state.receipts[1], { ...saved, deck: null });
+});
+
+test('list link checks reject source leakage, malformed consent and stale drafts', async t => {
+  const f = harness(t);
+  for (const patch of [{ ownLinked: true }, { own: deck, ownLinked: false }, { own: deck, listSource }, { others: [{ ...deck, listSource }] }]) {
+    f.state.response = { ...snapshot, ...patch };
+    await assert.rejects(f.handle.read(target, f.watch));
+  }
+  for (const patch of [{ deck: null, listSource }, { listSource: { ...listSource, text: 'secret' } },
+    { listSource: { ...listSource, revision: 0 } }, { listSource: { ...listSource, deckId: 'acct_bad' } },
+    { deck: { ...deck, listSource } }]) assert.throws(() => f.handle.update({ ...saved, ...patch }));
+  let local;
+  const { root, state } = await screen(t, snapshot, { loadChoices: async watch => {
+    local = watch;
+    return [{ ...alternatives[0], listSource }, { ...alternatives[0], commander: 'Invalid', listSource: null }];
+  } });
+  await settle();
+  assert.doesNotMatch(root.text(), /Invalid/);
+  root.set('Copy a summary', '0');
+  root.button('Copy to draft').fire();
+  root.submit();
+  const stale = root.button('Share my plan');
+  local.retire(); stale.fire();
+  assert.doesNotMatch(root.text(), /Private option|deck_secret/);
+  assert.deepEqual(state.receipts, []);
+});

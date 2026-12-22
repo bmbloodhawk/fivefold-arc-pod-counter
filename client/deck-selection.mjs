@@ -15,7 +15,7 @@ const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.tes
 
 // The caller supplies a current My Decks snapshot. Never persist or return
 // the original records, private notes or lists. Labels are for local display.
-export function readDeckChoices(snapshot, win = window) {
+export function readPlannedDeckChoices(snapshot, win = window) {
   return selectionSession(snapshot, win, true);
 }
 export function mountDeckSelection(options) {
@@ -27,10 +27,10 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   const doc = root?.ownerDocument;
   const key = selectionKey(accountId);
   const pool = new Map();
-  for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, minimum = 0 } of decks) {
+  for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, hasList = false, minimum = 0 } of decks) {
     if (archived || !id(deckId) || !Number.isSafeInteger(updatedAt) || updatedAt < 0) continue;
     const label = [name, commanderName].filter(value => typeof value === 'string' && value.trim()).join(' / ');
-    if (label) pool.set(deckId, { label, commanderName, updatedAt, listRevision, minimum });
+    if (label) pool.set(deckId, { label, commanderName, updatedAt, listRevision, hasList, minimum });
   }
   let closed = false, temporary = false, timer, tonight, enabled = false, revised = false;
   const choices = new Map();
@@ -85,7 +85,7 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
     } else if (override !== undefined) write('sessionStorage', null);
   }
 
-  if (readOnly) return selected(true);
+  if (readOnly) return selected('meetup');
 
   function node(tag, text, style) {
     const el = doc.createElement(tag);
@@ -99,16 +99,20 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   panel.append(summary, node('p', 'Private on this device. Choose decks for your own suggestions. This does not change your public listing.', 'nearby-help'),
     status, controls, rows);
   root.append(panel);
-  function selected(forListing = false) {
+  function selected(destination = 'private') {
     if (!current()) return [];
-    if (!enabled) return forListing ? [] : null;
+    if (!enabled) return destination === 'private' ? null : [];
     const filter = tonight?.until > Date.now() ? tonight.ids : null;
     return Array.from(choices).filter(([deckId]) => !filter || filter.has(deckId))
       .map(([deckId, matching]) => {
-        const { label, commanderName, minimum } = pool.get(deckId);
+        const { label, commanderName, minimum, hasList, listRevision } = pool.get(deckId);
         // A publication draft can copy a declaration, never a private deck
         // label, list-derived warning, identifier, notes or other metadata.
-        if (forListing) return { commander: commanderName ?? '', matching: structuredClone(matching) };
+        if (destination === 'meetup' && hasList === true && Number.isSafeInteger(listRevision) && listRevision > 0) {
+          // Only the meetup writer needs a private pointer for automatic withdrawal.
+          return { commander: commanderName ?? '', matching: structuredClone(matching), listSource: { deckId, revision: listRevision } };
+        }
+        if (destination !== 'private') return { commander: commanderName ?? '', matching: structuredClone(matching) };
         return { label, matching: { ...structuredClone(matching), ...(minimum ? { minimum } : {}) } };
       });
   }
@@ -245,5 +249,5 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   }
   doc.addEventListener('visibilitychange', expire);
   render();
-  return { selected: () => selected(), deckChoices: () => selected(true), close };
+  return { selected: () => selected(), deckChoices: () => selected('public'), close };
 }
