@@ -389,3 +389,63 @@ test('latest social feed rejects saved extras, impossible continuation, private 
   replies.read = { posts, hasMore: false };
   await assert.rejects(handle.readLatest(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
 });
+
+test('filtered reads use the exact requested subset and retire with the private stream', async t => {
+  const { handle, replies, watch, calls, streams } = fixture(t);
+  const peer = { ...row, author: 'Zed', mine: false, friend: true };
+  const followed = { ...peer, audience: 'public', following: true };
+  let retired = false;
+  for (const [filter, item] of [['Friends', peer], ['Following', followed], ['Mine', row],
+    ['Games', { ...row, topic: 'game' }], ['Games', { ...row, topic: 'invitation' }],
+    ['Games', { ...row, topic: 'result' }], ['Events', { ...row, topic: 'event' }]]) {
+    replies.read = { posts: [item] };
+    const input = { filter };
+    assert.deepEqual(await handle.readFiltered(input, { ...watch, retire() { retired = true; } }), replies.read);
+    assert.ok(calls.at(-1).url.endsWith('/read'));
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), input);
+  }
+  streams[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retired, true);
+  for (const filter of ['Friends', 'Following']) {
+    const input = { filter, authorRef: ref };
+    replies.read = { posts: [followed] };
+    const result = handle.readFiltered(input, watch);
+    input.authorRef = 'b'.repeat(64);
+    assert.deepEqual(await result, replies.read);
+    assert.deepEqual(JSON.parse(calls.at(-1).options.body), { filter, authorRef: ref });
+    await assert.rejects(handle.readFiltered(input, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+});
+
+test('filtered reads reject incompatible scopes, page shapes, unrelated rows and extra saved posts', async t => {
+  const { handle, replies, watch, calls } = fixture(t);
+  const input = { filter: 'Mine' };
+  assert.throws(() => handle.readFiltered(input), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  for (const bad of [null, {}, { filter: 'Saved' }, { filter: 'toString' }, { filter: 'Friends', name: 'Zed' },
+    { filter: 'Following', authorRef: undefined }, { filter: 'Friends', authorRef: ref.toUpperCase() },
+    ...['Mine', 'Games', 'Events'].map(filter => ({ filter, authorRef: ref }))]) {
+    assert.throws(() => handle.readFiltered(bad, watch), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.equal(calls.length, 0);
+  for (const [filter, item] of [['Friends', row], ['Following', { ...row, audience: 'public', mine: false }],
+    ['Mine', { ...row, mine: false, friend: true }], ['Games', { ...row, topic: 'event' }],
+    ['Events', { ...row, topic: 'game' }]]) {
+    replies.read = { posts: [item] };
+    await assert.rejects(handle.readFiltered({ filter }, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  const posts = Array.from({ length: 32 }, (_, i) => ({ ...row, createdAt: 100 - i,
+    postId: 'personal_post_' + i.toString(16).padStart(64, '0') }));
+  for (const page of [[], posts]) {
+    replies.read = { posts: page };
+    assert.deepEqual(await handle.readFiltered(input, watch), replies.read);
+  }
+  for (const page of [{ posts, hasMore: true }, { posts: [row, row] }, { posts: [posts[1], posts[0]] },
+    { posts: [{ ...row, private: true }] }, { posts: [...posts, { ...row, saved: true, createdAt: 1 }] }]) {
+    replies.read = page;
+    await assert.rejects(handle.readFiltered(input, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.jsonOnly = true;
+  replies.read = { posts };
+  await assert.rejects(handle.readFiltered(input, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});

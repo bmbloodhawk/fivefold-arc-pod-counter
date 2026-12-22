@@ -1614,3 +1614,62 @@ test('Friends favorites share feed preferences, preserve other choices and rejec
   assert.equal(controls.set(ref, false), true);
   assert.deepEqual(JSON.parse(f.stored.get(key)), { recommended: true, pods: ['pod_old'] });
 });
+
+test('crowded feed scopes filters before display and does not reveal unrelated posts on an empty or denied author read', async () => {
+  let postsLink, podReads = 0, denied = false, active, postActions;
+  const calls = [], ref = 'a'.repeat(64);
+  const game = { authorRef: ref, friend: true, author: 'Friend', topic: 'game', createdAt: 1 };
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_1' },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { hasMore: true, posts: Array.from({ length: 12 }, (_, i) => ({ createdAt: 50 - i, mine: true })) }; },
+      async readFiltered(body, watch) {
+        active = watch;
+        calls.push({ ...body });
+        if (denied) throw new Error('Removed');
+        return { posts: body.filter === 'Games' || body.authorRef ? [game] : [] };
+      } }),
+    mountCommunitySocial({ onPosts }) { postsLink = onPosts; return { close() {} }; },
+    renderPersonalPost(options) {
+      const { root, entry } = options;
+      postActions = options;
+      root.textContent = entry.author ?? 'Recent';
+      return root;
+    },
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      podReads++;
+      return ok({ targetAccountId: 'acct_1', data: { entries: [] } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  const click = async id => { f.content.querySelector('#' + id).click(); await f.settle(); };
+  await click('filterGames');
+  assert.equal(f.content.querySelector('#personal0').textContent, 'Friend');
+  await click('filterFollowing');
+  assert.match(f.content.innerHTML, /No recent items for this filter/);
+  assert.equal(podReads, 1);
+  await click('filterEvents');
+  assert.equal(podReads, 2);
+  await click('filterAll');
+  assert.equal(f.content.querySelector('#personal0').textContent, 'Recent');
+  await click('feedFriends');
+  postsLink({ filter: 'Following', authorRef: ref }); await f.settle();
+  assert.equal(calls.length, 3);
+  postsLink({ filter: 'Friends', authorRef: ref }); await f.settle();
+  assert.equal(f.content.querySelector('#personal0').textContent, 'Friend');
+  assert.deepEqual(calls.at(-1), { filter: 'Friends', authorRef: ref });
+  assert.doesNotMatch(f.content.innerHTML, /filterAll/);
+  const settleSave = postActions.onBeforeRemove('save');
+  active.retire();
+  settleSave(); await f.settle();
+  assert.equal(calls.length, 5);
+  assert.deepEqual(calls.at(-1), { filter: 'Friends', authorRef: ref });
+  denied = true;
+  await click('postsRefresh');
+  assert.match(f.content.innerHTML, /These posts are unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /personal0|Friend|Recent/);
+  assert.equal(podReads, 3);
+});

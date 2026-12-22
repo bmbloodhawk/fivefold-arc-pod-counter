@@ -567,3 +567,43 @@ test('following never offers or reads friend favorites', async () => {
   assert.doesNotMatch(f.root.text(), /Favorite/);
   view.close();
 });
+
+test('View posts passes just the accepted friend reference and ignores retired or stale rows', async () => {
+  const f = fixture(), opened = [];
+  f.options.onPosts = source => opened.push(source);
+  f.state.rows = ['incoming', 'friends', 'outgoing'].map((status, i) => ({
+    status, revision: 1, displayName: 'Friend ' + i, friendId: String(i).repeat(64),
+  }));
+  const view = await f.open('friends');
+  const buttons = f.root.tree().filter(el => el.textContent === 'View posts');
+  assert.equal(buttons.length, 1);
+  const [open] = buttons;
+  open.fire();
+  f.state.current = false;
+  open.fire();
+  f.state.current = true;
+  f.state.watches[0].retire();
+  open.fire();
+  assert.deepEqual(opened, [{ filter: 'Friends', authorRef: '1'.repeat(64) }]);
+  assert.deepEqual(f.state.writes, []);
+  view.close();
+});
+
+test('View public posts passes only the followed reference and cannot reopen during or after failed unfollow', async () => {
+  const f = fixture(), opened = [], gate = Promise.withResolvers();
+  const { authorRef, author } = publicPost;
+  f.options.onPosts = source => opened.push(source);
+  f.handle.following = async watch => { f.state.watches.push(watch); return { following: [{ authorRef, author }] }; };
+  f.handle.follow = () => gate.promise;
+  const view = await f.open('following');
+  const open = f.root.button('View public posts');
+  open.fire();
+  f.root.button('Unfollow').fire();
+  open.fire();
+  gate.reject(Error('Unfollow failed'));
+  await settle();
+  assert.ok(f.root.button('Refresh following'));
+  open.fire();
+  assert.deepEqual(opened, [{ filter: 'Following', authorRef }]);
+  view.close();
+});

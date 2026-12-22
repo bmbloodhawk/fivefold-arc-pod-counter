@@ -33,7 +33,7 @@ function elements(root) {
   return { make, button, status, requestId: () => doc.defaultView.crypto.randomUUID() };
 }
 
-export function mountCommunitySocial({ root, handle, mode, shareSource, friendFavorites, onBack, onChange, onMessage, onUnavailable, isCurrent = () => true }) {
+export function mountCommunitySocial({ root, handle, mode, shareSource, friendFavorites, onBack, onChange, onMessage, onPosts, onUnavailable, isCurrent = () => true }) {
   if (!['compose', 'friends', 'following'].includes(mode)) throw new TypeError('Unknown Community screen.');
   const { make, button, status, requestId } = elements(root);
   // Retain only the reference while composing. Source access and attribution
@@ -218,6 +218,14 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
     row.append(toggle);
     article.append(error);
   }
+  function postsButton(filter, authorRef, name) {
+    const title = filter === 'Friends' ? 'View posts' : 'View public posts';
+    const open = button(title, () => {
+      if (current() && controller && !writing && !pending) onPosts({ filter, authorRef });
+    });
+    open.setAttribute('aria-label', title + ' by ' + name);
+    return open;
+  }
   function renderFriends(friendships) {
     confirmation = undefined;
     body.replaceChildren();
@@ -236,12 +244,13 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
         if (state === 'incoming') article.append(actions(button('Accept', () => change('accept'), 'primary-action'),
           button('Decline', () => change('decline'))));
         if (state === 'outgoing') article.append(actions(button('Cancel request', () => change('cancel'))));
-        if (state === 'friends' && (onMessage || friendFavorites)) {
+        if (state === 'friends' && (onMessage || onPosts || friendFavorites)) {
           const row = actions();
           article.append(row);
           if (onMessage) row.append(button('Message', () => {
             if (current() && !writing && !pending) onMessage({ friendId });
           }));
+          if (onPosts) row.append(postsButton('Friends', friendId, displayName));
           if (friendFavorites) favoriteControl(article, row, friendId, displayName);
         }
         if (state === 'friends') article.append(actions(button('Remove friend', () => {
@@ -265,7 +274,10 @@ export function mountCommunitySocial({ root, handle, mode, shareSource, friendFa
       const article = make('article', undefined, 'social-friend');
       const unfollow = button('Unfollow', () => save('follow', { action: 'unfollow', authorRef, requestId: requestId() }));
       unfollow.setAttribute('aria-label', 'Unfollow ' + author);
-      article.append(make('strong', author), actions(unfollow));
+      const row = actions();
+      if (onPosts) row.append(postsButton('Following', authorRef, author));
+      row.append(unfollow);
+      article.append(make('strong', author), row);
       body.append(article);
     }
     body.append(button(refreshLabel, () => list(), 'text-action'));
@@ -374,7 +386,7 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
     changing.add(handle);
     let settled;
     try {
-      settled = onBeforeRemove?.();
+      settled = onBeforeRemove?.(operation);
       if (retry) await handle.retry();
       else if (deleting) await handle.remove({ postId: entry.postId });
       else if (operation === 'save') await handle.save({ action: entry.saved ? 'unsave' : 'save',
@@ -396,7 +408,7 @@ export function renderPersonalPost({ root, entry, handle, onInvite, onShare, onO
     if (deleting) article.remove();
     else if (operation === 'save') status.textContent = entry.saved ? 'Removed from Saved.' : 'Saved privately.';
     else status.textContent = entry.following ? 'Unfollowed.' : 'Following public posts.';
-    onChange?.();
+    onChange?.(operation);
   }
   show();
   article.append(status, controls);

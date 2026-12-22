@@ -120,6 +120,29 @@ export function moderatePersonalPost(store, { authorId, postId }, reportId, mode
     exists: row => row.posts?.[postId]?.audience === 'public', keys: [path(authorId), postId] }, reportId, mode, confirm);
 }
 
+function feedQuery(input) {
+  if (exact(input, [])) return {};
+  if (exact(input, ['limit']) && input.limit === previewLimit) return { preview: true };
+  const targeted = exact(input, ['filter', 'authorRef']);
+  if (!targeted && !exact(input, ['filter'])) throw invalid();
+  const { filter, authorRef } = input;
+  if (!['Friends', 'Following', 'Mine', 'Games', 'Events'].includes(filter)
+    || targeted && (!['Friends', 'Following'].includes(filter)
+      || typeof authorRef !== 'string' || !/^[a-f0-9]{64}$/.test(authorRef))) throw invalid();
+  return targeted ? { filter, authorRef } : { filter };
+}
+
+function matchesFilter(row, filter) {
+  switch (filter) {
+    case 'Friends': return row.friend === true;
+    case 'Following': return row.audience === 'public' && row.following === true;
+    case 'Mine': return row.mine;
+    case 'Games': return ['game', 'invitation', 'result'].includes(row.topic);
+    case 'Events': return row.topic === 'event';
+    default: return !filter;
+  }
+}
+
 // Server-only references for one open snapshot. The feed can contain its
 // 32 newest rows plus 32 saved rows. An attributed original may be off-page.
 function feedScope(contributors, accounts) {
@@ -240,34 +263,41 @@ export class CommunityPersonalPosts {
   }
 
   async read(subject, target, input, watchAccess, options) {
-    const preview = exact(input, ['limit']) && input.limit === previewLimit;
-    if (!preview && !exact(input, [])) throw invalid();
+    const query = feedQuery(input);
     return this.#run(subject, target, (viewer, track) =>
-      this.#page(viewer, track, watchAccess, true, preview, options));
+      this.#page(viewer, track, watchAccess, true, query, options));
   }
 
   async feed(viewer, track, watchAccess, includeSaved = false, options) {
-    return (await this.#page(viewer, track, watchAccess, includeSaved, false, options)).posts;
+    return (await this.#page(viewer, track, watchAccess, includeSaved, {}, options)).posts;
   }
 
-  async #page(viewer, track, watchAccess, includeSaved, preview, { captureContributors, contributors, hasMore } = {}) {
+  async #page(viewer, track, watchAccess, includeSaved, { preview, filter, authorRef: requested },
+    { captureContributors, contributors, hasMore } = {}) {
     const { manifest, blocks, history } = this.discovery;
     if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
     const scope = feedScope(contributors, manifest.accounts);
     const accounts = scope ? new Set(scope.owners.values()) : manifest.accounts;
     const peers = [...accounts].filter(owner => owner !== viewer);
+    const peer = requested && peers.find(owner => this.friends.friendId(viewer, owner) === requested);
+    if (requested && !peer) throw conflict();
     const selected = (owner, id) => !scope || scope.owners.get(id) === owner;
     track(watchPendingRead(this.store, [viewer, ...peers, path(viewer), ...peers.map(path)]));
     watchAccess?.(this.store, [viewer]);
-    for (const peer of peers) track(blocks.watchBetween(viewer, peer));
-    const blocked = new Set(await blocks.blockedAmong(viewer, peers));
-    const following = await this.follows?.selected(viewer, track, watchAccess, scope?.authors);
+    const focus = filter === 'Mine' ? viewer : peer;
+    const checkBlocks = async owners => {
+      for (const owner of owners) track(blocks.watchBetween(viewer, owner));
+      return new Set(await blocks.blockedAmong(viewer, owners));
+    };
+    let blocked = await checkBlocks(peer ? [peer] : focus ? [] : peers);
+    const following = await this.follows?.selected(viewer, track, watchAccess, focus ? new Set([focus]) : scope?.authors);
+    if (peer && (blocked.has(peer) || filter === 'Following' && !following?.has(requested))) throw conflict();
     const own = await load(this.store, viewer);
     if (own.state === 'closed') throw conflict();
     const rows = [], originals = new Map(), shares = new Map();
     const authors = captureContributors && new Map();
     const add = (owner, post, row) => {
-      if (!scope || scope.displayed.has(row.postId)) rows.push(row);
+      if ((!scope || scope.displayed.has(row.postId)) && (!focus || focus === owner) && matchesFilter(row, filter)) rows.push(row);
       authors?.set(row.postId, owner);
       if (post.sharedPostId) shares.set(row.postId, { owner, sourceId: post.sharedPostId });
       else if (post.audience === 'public') originals.set(row.postId, { owner, row });
@@ -276,13 +306,19 @@ export class CommunityPersonalPosts {
     const aliasFor = manifest.accounts.size > 2 && this.friends.feedAliases
       ? this.friends.feedAliases(viewer, track, watchAccess)
       : peer => this.friends.friendAlias(viewer, peer, track, watchAccess);
-    const collect = async owner => {
-      const candidates = live(await load(this.store, owner)).filter(([id, post]) => selected(owner, id) && post.audience !== 'only-me');
-      if (!candidates.length) return;
+    const collect = async (owner, sources) => {
+      const candidates = live(await load(this.store, owner)).filter(([id, post]) => selected(owner, id)
+        && post.audience !== 'only-me' && (!sources || sources.has(id) && post.audience === 'public'));
+      if (!candidates.length && peer !== owner) return;
       const alias = await aliasFor(owner);
       const friend = typeof alias === 'string' && alias.length > 0;
+      if (peer === owner && filter === 'Friends' && !friend) throw conflict();
       const visible = candidates.filter(([, post]) => friend || post.audience === 'public');
-      if (!visible.length || await history.isAccountAvailable(owner) !== true) return;
+      if (!visible.length && peer !== owner) return;
+      if (await history.isAccountAvailable(owner) !== true) {
+        if (peer === owner) throw conflict();
+        return;
+      }
       const authorRef = this.friends.friendId(viewer, owner);
       const author = friend ? alias : 'Player ' + authorRef.slice(0, 8);
       watchAccess?.(this.store, [owner, digest(viewer + ':' + owner), digest(owner + ':' + viewer)]);
@@ -291,21 +327,27 @@ export class CommunityPersonalPosts {
           ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...content(post) });
       }
     };
+    // Resolve the named relationship even when that author has no posts.
+    // A focused page needs other authors only for its public attributions.
+    if (peer) await collect(peer);
+    const sources = focus && new Set(rows.map(row => shares.get(row.postId)?.sourceId).filter(id => id && !originals.has(id)));
+    const remaining = focus ? (sources.size ? peers.filter(owner => owner !== peer) : []) : peers;
+    if (focus && remaining.length) blocked = await checkBlocks(remaining);
+    const eligible = remaining.filter(owner => !blocked.has(owner));
     // Keep all guards alive until a failed batch has finished. No background
     // task may attach a watcher after the response is retired.
-    const eligible = peers.filter(owner => !blocked.has(owner));
     const batchSize = 6;
     for (let i = 0; i < eligible.length; i += batchSize) {
-      const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(collect));
+      const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(owner => collect(owner, sources)));
       const failed = batch.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     }
     // Reauthorize the exact rendered page, including every originally saved
     // row. New posts and new saves wait for the viewer's next explicit read.
     rows.sort(order);
-    const page = preview ? rows.slice(0, previewLimit) : rows;
+    const page = preview ? rows.slice(0, previewLimit) : filter ? rows.slice(0, maxLive) : rows;
     if (includeSaved) await this.saves?.decorate(viewer, page, track, watchAccess);
-    const posts = scope || preview ? page : page.filter((post, index) => index < maxLive || post.saved);
+    const posts = scope || preview || filter ? page : page.filter((post, index) => index < maxLive || post.saved);
     // Include eligible originals outside the displayed page without a second
     // content scan. A third-party viewer also needs the source/sharer pair.
     const visibleIds = new Set(posts.map(post => post.postId));

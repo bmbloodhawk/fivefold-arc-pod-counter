@@ -39,6 +39,13 @@ function post(row, feed = false) {
     && (row.mine || row.audience === 'public' || friend && row.audience === 'friends')
     && text(row.text) && row.text === row.text.trim() && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
 }
+const filters = {
+  Friends: row => row.friend === true,
+  Following: row => row.following === true && row.audience === 'public',
+  Mine: row => row.mine === true,
+  Games: row => ['game', 'invitation', 'result'].includes(row.topic),
+  Events: row => row.topic === 'event',
+};
 const personalSource = body => postId(body?.postId) && reference(body.authorRef);
 function contribution(row) {
   return typeof row.mine === 'boolean' && (row.mine ? row.author === 'You' : matches(row.author, /^Player [a-f0-9]{8}$/))
@@ -113,9 +120,9 @@ export function createCommunitySocialRequest(options) {
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
     let uncertainBlock = false;
-    function snapshot(operation, watch, field, key, limit, valid) {
+    function snapshot(operation, watch, field, key, limit, valid, input = {}) {
       if (!watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
-      return call(operation, {}, data => {
+      return call(operation, input, data => {
         if (!exact(data, [field]) || !Array.isArray(data[field]) || data[field].length > limit
           || !data[field].every(valid) || new Set(data[field].map(item => item[key])).size !== data[field].length) throw failure('UNAVAILABLE');
       }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
@@ -125,6 +132,15 @@ export function createCommunitySocialRequest(options) {
         row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
           && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
+      readFiltered(body, watch) {
+        const scoped = Object.hasOwn(body ?? {}, 'authorRef');
+        const filter = body?.filter, authorRef = scoped ? body.authorRef : undefined;
+        if (!exact(body, scoped ? ['filter', 'authorRef'] : ['filter']) || typeof filter !== 'string' || !Object.hasOwn(filters, filter)
+          || scoped && (!['Friends', 'Following'].includes(filter) || !reference(authorRef))) throw failure('INPUT');
+        const input = scoped ? { filter, authorRef } : { filter };
+        return snapshot('read', watch, 'posts', 'postId', 32, (row, i, rows) => post(row, true)
+          && filters[filter](row) && (!scoped || row.authorRef === authorRef) && (!i || row.createdAt <= rows[i - 1].createdAt), input);
+      },
       readLatest(watch) {
         if (!watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
         const limit = 12;
