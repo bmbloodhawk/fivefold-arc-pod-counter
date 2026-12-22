@@ -22,7 +22,28 @@ export function createPrivateDeckListsRequest(options) {
     otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
+    function history(operation, input) {
+      if (!exact(input, ['deckId', 'revision']) || !id(input.deckId) || !version(input.revision) || !input.revision) throw failure('INPUT');
+      const { deckId, revision } = input, marking = operation === 'deck-observation';
+      const date = n => version(n) && n > 0 && n <= 8640000000000000;
+      return call(operation, { deckId, revision }, data => {
+        if (!exact(data, ['deckId', 'revision', ...(marking ? ['observedAt'] : ['games', 'hasMore'])])
+          || data.deckId !== deckId || data.revision !== revision) throw failure('UNAVAILABLE');
+        if (marking) {
+          if (!date(data.observedAt)) throw failure('UNAVAILABLE');
+          return;
+        }
+        if (!Array.isArray(data.games) || data.games.length > 20 || typeof data.hasMore !== 'boolean'
+          || !data.games.every(game => exact(game, ['gameId', 'startedAt', 'completedAt', 'outcome'])
+            && typeof game.gameId === 'string' && /^game_[A-Za-z0-9-]{1,80}$/.test(game.gameId)
+            && date(game.startedAt) && date(game.completedAt) && game.completedAt > game.startedAt
+            && ['win', 'tie', 'loss', 'shared-win'].includes(game.outcome))
+          || new Set(data.games.map(game => game.gameId)).size !== data.games.length) throw failure('UNAVAILABLE');
+      });
+    }
     return { ...handle,
+      observe: input => history('deck-observation', input),
+      results: input => history('deck-results', input),
       read(body, watch) {
         if (!exact(body, ['deckId']) || !id(body.deckId) || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
         const { deckId } = body;
@@ -57,7 +78,7 @@ async function inspect(text) {
   return { canonical, report, date: index?.date };
 }
 
-export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, onBack, onUnavailable, decks }) {
+export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, onBack, onUnavailable, decks, gameNotes }) {
   const doc = root.ownerDocument, choices = new Map();
   for (const { deckId, name, commanderName, archived } of decks) {
     if (!archived && id(deckId)) choices.set(deckId, [name, commanderName].filter(value =>
@@ -212,6 +233,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     writing = pending = false;
     draft = undefined;
     if (!current()) return unavailable();
+    gameNotes?.clear(selected);
     await load('Change saved.');
   }
   function showReport(result, { report, date }) {
@@ -334,6 +356,71 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     }
     target.append(details);
   }
+  function historyPanel(deckId, revision) {
+    const panel = node('details'), content = node('div'), message = node('p');
+    message.setAttribute('role', 'status');
+    panel.append(node('summary', 'Games with this deck'), node('p',
+      'Results are linked to your saved deck. Only you can confirm which list you played. Notes use this browser tab’s session storage. Saving a new list clears them. They never affect matching.'),
+      message, content);
+    const valid = () => current() && root.contains(panel) && selected === deckId;
+    const when = ms => new Date(ms).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+    const labels = { win: 'Win', loss: 'Loss', tie: 'Tie', 'shared-win': 'Shared win' };
+    const failed = 'Could not update notes. Check browser storage and try again.';
+    async function request(mark) {
+      content.replaceChildren();
+      message.textContent = 'Checking the saved list…';
+      try {
+        const data = await (mark ? handle.observe : handle.results)({ deckId, revision });
+        if (!valid()) return;
+        if (mark) {
+          message.textContent = gameNotes.mark(deckId, revision, data.observedAt)
+            ? 'Marked revision ' + revision + '. After saving a game with this deck, check recent results here.' : failed;
+          draw();
+        } else {
+          message.textContent = '';
+          draw(data);
+        }
+      } catch {
+        if (!valid()) return;
+        message.textContent = 'Could not check this revision. Reopen the saved list and try again.';
+        draw();
+      }
+    }
+    function draw(data) {
+      const { observedAt, gameIds } = gameNotes.read(deckId, revision);
+      content.replaceChildren();
+      if (observedAt) content.append(node('p', 'Revision ' + revision + ' marked ' + when(observedAt)));
+      content.append(node('small', 'Mark before playing. You can confirm games started afterward and completed within 24 hours. Marking again restarts the window for unconfirmed games.'),
+        actions(button(observedAt ? 'Restart window' : 'Mark before play', () => request(true)),
+          button('Check recent results', () => request(false))));
+      if (observedAt || gameIds.length) content.append(button('Clear notes for this deck', () => {
+        message.textContent = gameNotes.clear(deckId) ? 'Notes cleared. Game history stays unchanged.' : failed;
+        draw();
+      }, 'text-action'));
+      if (!data) return;
+      content.append(node('p', data.games.length ? 'Saved results · newest first' : 'No verified results for this deck in the recent records checked.'));
+      if (data.hasMore) content.append(node('small', 'Checked the latest 20 game records across your decks. Older records are excluded.'));
+      let count = 0;
+      for (const game of data.games) {
+        const confirmed = gameIds.includes(game.gameId);
+        if (confirmed) count++;
+        const row = node('div');
+        row.append(node('strong', labels[game.outcome] + ' · ' + when(game.startedAt)),
+          node('p', confirmed ? 'You confirmed revision ' + revision : 'List version unknown'));
+        if (confirmed || observedAt && game.startedAt > observedAt && game.completedAt <= observedAt + 86400000) {
+          row.append(button(confirmed ? 'Undo confirmation' : 'I played revision ' + revision, () => {
+            message.textContent = gameNotes.confirm(deckId, revision, game, !confirmed)
+              ? confirmed ? 'Confirmation removed.' : 'Saved in this tab.' : failed;
+            draw(data);
+          }, 'text-action'));
+        }
+        content.append(row);
+      }
+      if (count) content.append(node('p', count + ' confirmed here. Results reflect the players and opponents too. No power rating is calculated.'));
+    }
+    draw();
+    return panel;
+  }
   function editor({ deckId, text, revision }) {
     const field = node('textarea'), label = node('label', 'Private list', 'select-field');
     field.rows = 8; field.autocomplete = 'off'; field.spellcheck = false;
@@ -376,6 +463,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       info.textContent = save.disabled ? 'Matches the saved version.' : 'Ready to save privately.';
       if (!save.disabled) compareLists(preview, text, checked, 'Since last save');
       showReport(result, analysis);
+      if (text && field.value === text && gameNotes) result.append(historyPanel(deckId, revision));
     }
     function reviewImport(ticket, analysis, parsed, csv, source) {
       cancel = () => { analyze(); source.focus(); };

@@ -133,7 +133,8 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const contributions = service?.contributions && ['my-contributions', 'withdraw-contribution'].includes(operation);
   const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
-  const deckLists = ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
+  const deckEvidence = operation === 'deck-observation' || operation === 'deck-results';
+  const deckLists = deckEvidence || ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
   const planned = ['planned-decks', 'planned-deck'].includes(operation);
   const deckShares = ['deck-shares', 'shared-decks', 'share-deck'].includes(operation);
   const messageReports = ['message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed'].includes(operation);
@@ -148,7 +149,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     const subject = await verifySubject(req);
     if (!service.discovery.allowsSubject(subject)) return failure(403, 'FORBIDDEN');
     if (!admit({ subject, operation: operation === 'withdraw-contribution' ? 'remove'
-      : capability || stream || ['my-contributions', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
+      : capability || stream || deckEvidence || ['my-contributions', 'pending', 'message-reviewer', 'message-queue', 'reviewer', 'queue', 'availability', 'weekly-schedule', 'deck-versions'].includes(operation) ? 'open' : operation })) return failure(429, 'RATE_LIMIT');
     const target = req.headers['x-account-target'];
     if (capability) {
       const current = await service.discovery.authority.confirm(subject, target);

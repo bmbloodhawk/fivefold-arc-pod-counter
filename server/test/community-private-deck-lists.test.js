@@ -256,3 +256,72 @@ test('metadata changes never create list rows for decks with missing or cleared 
   await metadata(f, { archived: false });
   assert.deepEqual(await f.read(), { deckId: f.deckId, revision: 2, text: null });
 });
+
+test('deck evidence routes require active owner, bound revision and read admission without persisting observations', async () => {
+  const f = await setup(), point = { deckId: f.deckId, revision: 1 };
+  const route = (operation, input = point, allowed = true) => {
+    const url = new URL('http://local/api/community/social/' + operation);
+    const req = { method: 'POST', url: url.pathname, headers: { 'x-account-target': f.ids.alice, 'content-type': 'application/json' } };
+    return communitySocialRoute({ req, url, service: f.service, verifySubject: async () => 'alice',
+      admit: request => allowed && request.operation === 'open', readBody: async () => input });
+  };
+  await f.save(0);
+  const before = structuredClone(f.store.values);
+  f.discovery.now = () => 123456789;
+  for (const op of ['deck-observation', 'deck-results']) {
+    const result = await route(op);
+    assert.equal(result.status, 200);
+    assert.equal(result.headers['cache-control'], 'no-store');
+    assert.deepEqual(result.data, { targetAccountId: f.ids.alice, data: { ...point,
+      ...(op === 'deck-observation' ? { observedAt: 123456789 } : { games: [], hasMore: false }) } });
+    assert.equal((await route(op, point, false)).status, 429);
+    for (const bad of [{ ...point, observedAt: 1 }, { ...point, revision: 0 }, { deckId: f.deckId }]) {
+      assert.equal((await route(op, bad)).status, 400);
+    }
+    await assert.rejects(f.call('bob', op, point), conflict);
+    await assert.rejects(f.call('alice', op, { ...point, revision: 2 }), conflict);
+  }
+  assert.deepEqual(f.store.values, before);
+  await f.clear(1);
+  for (const op of ['deck-observation', 'deck-results']) {
+    assert.equal((await route(op, { ...point, revision: 2 })).status, 409);
+  }
+});
+
+test('deck evidence results use only newest 20 physical verified history candidates and disclose no list or game details', async () => {
+  const f = await setup(), point = { deckId: f.deckId, revision: 1 };
+  await f.save(0);
+  const games = {}, add = (n, extra = {}) => {
+    games['row' + n] = { gameId: 'game_' + n, deckId: f.deckId, completionVerified: true, startedAt: 100, completedAt: 200 + n,
+      tableRef: 'private', won: false, ...extra };
+  };
+  add(0); // Below the physical boundary.
+  add(1); add(2, { won: true }); add(3, { tied: true }); add(4, { tied: true, won: true });
+  add(5, { completionVerified: false }); add(6, { startedAt: 0 }); add(7, { startedAt: 207 });
+  add(8, { won: 'yes' }); add(9, { tied: 1 }); add(10, { gameId: 'game_duplicate' }); add(11, { gameId: 'game_duplicate' });
+  add(12); // Removed below.
+  for (let n = 13; n <= 20; n++) add(n, { deckId: 'deck_other' });
+  await f.store.write('account-history/verified-progress/' + f.ids.alice + '.json', { games, removed: { row12: true } });
+  const before = structuredClone(f.store.values);
+  assert.deepEqual(await f.call('alice', 'deck-results', point), { ...point, hasMore: true, games:
+    ['shared-win', 'tie', 'win', 'loss'].map((outcome, index) => ({
+      gameId: 'game_' + (4 - index), startedAt: 100, completedAt: 204 - index, outcome,
+    })) });
+  assert.deepEqual(f.store.values, before);
+});
+
+test('deck evidence rejects a list revision changed on another worker during results lookup', async () => {
+  const f = await setup(), point = { deckId: f.deckId, revision: 1 };
+  await f.save(0);
+  const page = f.history.ownedVerifiedGamePage.bind(f.history);
+  f.history.ownedVerifiedGamePage = async (...args) => {
+    const result = await page(...args);
+    const key = [...f.store.values.keys()].find(key => key.includes('/private-deck-lists-v1/'));
+    const row = structuredClone(f.store.values.get(key));
+    row.generation++;
+    row.lists[f.deckId].revision++;
+    await f.store.write(key, row);
+    return result;
+  };
+  await assert.rejects(f.call('alice', 'deck-results', point), conflict);
+});

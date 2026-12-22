@@ -17,6 +17,7 @@ const closed = { state: 'closed' };
 const owner = account => digest(['private-deck-lists-v1', account]);
 const path = account => 'account-history/private-deck-lists-v1/' + owner(account) + '.json';
 const revision = value => Number.isSafeInteger(value) && value >= 0;
+const timestamp = value => Number.isSafeInteger(value) && value > 0 && value <= 8_640_000_000_000_000;
 const entries = row => Object.entries(row?.lists ?? {});
 const bounded = value => typeof value === 'string' && value.length > 0 && Buffer.byteLength(value, 'utf8') <= 16384;
 function normalize(value) {
@@ -122,7 +123,7 @@ export class CommunityPrivateDeckLists {
     } finally { finish(); }
   }
 
-  async #run(subject, target, deckId, operation, watchAccess) {
+  async #run(subject, target, deckId, operation, watchAccess, expectedRevision) {
     const { authority } = this.discovery;
     if (!this.discovery.allowsSubject(subject)) throw failure('FORBIDDEN', 403);
     let finish;
@@ -130,13 +131,17 @@ export class CommunityPrivateDeckLists {
       return await authority.run(subject, target, {}, async account => {
         if (!this.discovery.allowsPair(subject, account)) throw conflict();
         const location = path(account), key = location + '/' + deckId;
-        const keys = [account, location + '/delete/' + deckId, ...(watchAccess ? [key] : [])];
+        const keys = [account, location + '/delete/' + deckId, ...(watchAccess || expectedRevision !== undefined ? [key] : [])];
         let invalidated = false;
         finish = watchPendingRead(this.store, keys, () => { invalidated = true; });
         watchAccess?.(this.store, keys);
         const check = async () => {
           const evidence = await ownedDeck(this.store, account, deckId);
           if (invalidated || !evidence || evidence.archived) throw conflict();
+          if (expectedRevision !== undefined) {
+            const list = decode(await this.store.read(location), account)?.lists?.[deckId];
+            if (invalidated || !list?.text || list.revision !== expectedRevision) throw conflict();
+          }
         };
         await check();
         const result = await operation(account, location, key, async () => {
@@ -193,6 +198,38 @@ export class CommunityPrivateDeckLists {
         return { versions };
       });
     } finally { if (finish?.()) throw conflict(); }
+  }
+
+  #readRevision(subject, target, input, read) {
+    if (!exact(input, ['deckId', 'revision']) || !deckNoteId(input.deckId)
+      || !revision(input.revision) || input.revision === 0) throw invalid();
+    const { deckId, revision: expected } = input;
+    return this.#run(subject, target, deckId, account => read(account, deckId, expected), undefined, expected);
+  }
+
+  async ['deck-observation'](subject, target, input) {
+    const result = await this.#readRevision(subject, target, input, (_, deckId, revision) => ({ deckId, revision }));
+    const observedAt = this.discovery.now();
+    if (!timestamp(observedAt)) throw failure();
+    return { accountId: result.accountId, data: { ...result.data, observedAt } };
+  }
+
+  async ['deck-results'](subject, target, input) {
+    return this.#readRevision(subject, target, input, async (account, deckId, revision) => {
+      // The saved result associates a deck ID only. The revision identifies
+      // the owner's current selection, never a historical version played.
+      const page = await this.discovery.history.ownedVerifiedGamePage(account,
+        { limit: 20, positions: { native: null, recovered: null } });
+      const games = [];
+      for (const { game } of page.items) {
+        const { gameId, startedAt, completedAt, won, tied } = game;
+        if (game.deckId !== deckId || !timestamp(startedAt) || !timestamp(completedAt) || startedAt >= completedAt
+          || typeof won !== 'boolean' || tied !== undefined && typeof tied !== 'boolean') continue;
+        const outcome = tied ? (won ? 'shared-win' : 'tie') : (won ? 'win' : 'loss');
+        games.push({ gameId, startedAt, completedAt, outcome });
+      }
+      return { deckId, revision, games, hasMore: page.positions !== null };
+    });
   }
 
   async ['deck-list'](subject, target, input, watchAccess = () => {}) {

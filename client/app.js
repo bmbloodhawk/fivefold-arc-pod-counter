@@ -1,7 +1,8 @@
+import { createDeckGameNotes, clearDeckGameNotes } from './deck-game-notes.mjs?v=1';
 import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=2';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=3';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=14';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=15';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=5';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=9';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=2';
@@ -184,6 +185,7 @@ const competitionHub = createCompetitionHub({
   mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion, mountPersonalMentions, mountContributions,
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), false)(),
   openPrivateDeckLists: options => mountPrivateDeckLists({ ...options,
+    gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
     handle: createPrivateDeckListsRequest(privateChallengeOptions).open() }),
   openPersonalMessages: options => mountPersonalMessages({ ...options,
     loadDecks: matchingDeckReader(currentPersonalAccess()),
@@ -564,6 +566,7 @@ function retirePersonalAccount({ clearPrivate = true } = {}) {
     // Includes provider sign-out, account switching and account erasure.
     void retireBrowserSubscription(globalThis).catch(() => {});
     if (signOutAttempt) signOutAttempt.retiredEpoch = accountHostEpoch;
+    clearDeckGameNotes(discoveredTarget);
     discoveredTarget = null; signOutAttempt = null; signOutInFlight = false;
     clearPrivateDeckState(); clearAccountAppearance(); myGamesContent.hidden = true;
     exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true;
@@ -639,6 +642,7 @@ async function acquireAccountSignIn(operation, profileUI) {
 function applyAccountObservation(state) {
   const target = state.phase === 'ready' && state.available ? state.targetAccountId : null;
   if (discoveredTarget && discoveredTarget !== target) {
+    clearDeckGameNotes(discoveredTarget);
     retireAccountView(); resetAwardProfile(); clearPrivateDeckState(); clearAccountAppearance(); retirePrivateSettings();
     myGamesContent.hidden = true; myGamesContent.textContent = '';
     exportAccountButton.hidden = true; deleteAccountButton.hidden = true;
@@ -2116,6 +2120,7 @@ function applyAccountDeletionResult(view, result) {
   if (result.status === 'complete') {
     competitionHub.clearFeedPreferences?.(view.targetAccountId);
     clearDeckSelection(view.targetAccountId);
+    clearDeckGameNotes(view.targetAccountId);
     clearDeckReviewReceipts(view.targetAccountId);
     clearCommunityAvailability(view.targetAccountId);
     forgetRequestActivity(window, view.targetAccountId);

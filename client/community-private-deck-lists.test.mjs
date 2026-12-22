@@ -1,3 +1,4 @@
+import { createDeckGameNotes } from './deck-game-notes.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deckCsvBytes } from './community-deck-csv.mjs';
@@ -64,7 +65,7 @@ test('only guarded owner snapshots and exact idempotent list changes use the loc
   await assert.rejects(handle.read({ deckId }, watch), { code: 'COMMUNITY_SOCIAL_STALE' });
 });
 
-async function fixture(t) {
+async function fixture(t, history = {}) {
   await import('./deck-match-index.mjs?v=1');
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const doc = { createElement(tag) {
@@ -82,7 +83,7 @@ async function fixture(t) {
   } };
   const root = doc.createElement('section');
   const state = { row: { deckId, text: original, revision: 1 }, watches: [], writes: [], exits: 0 };
-  const handle = { opened: Promise.resolve(true), isCurrent: () => !state.closed, close() { state.closed = true; },
+  const handle = { ...history.handle, opened: Promise.resolve(true), isCurrent: () => !state.closed, close() { state.closed = true; },
     async read(input, watch) { assert.deepEqual(input, { deckId }); state.watches.push(watch); return structuredClone(state.row); },
     async set(input) {
       assert.ok(state.watches.at(-1).signal.aborted);
@@ -92,7 +93,7 @@ async function fixture(t) {
     },
     hasUncertain: () => state.uncertain, async retry() { state.retried = true; state.uncertain = false; },
   };
-  const view = mountPrivateDeckLists({ root, handle, onBack: () => state.exits++, decks: [
+  const view = mountPrivateDeckLists({ root, handle, gameNotes: history.gameNotes, onBack: () => state.exits++, decks: [
     { deckId, name: 'One', commanderName: 'Norin', notes: 'private notes' }, { deckId: 'deck_hidden', name: 'Archived', archived: true },
   ] });
   await view.ready;
@@ -413,5 +414,72 @@ test('decorated files preserve edits on failure and typing retires both kinds of
   use.fire();
   assert.equal(root.button('Save list').disabled, true);
   assert.equal(root.button('Review pasted export'), undefined);
+  assert.deepEqual(state.writes, []);
+});
+
+test('private game history sends only deck and revision, rejects untrusted projections and stale targets', async t => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const input = { deckId, revision: 2 }, game = { gameId: 'game_a', startedAt: 10, completedAt: 14, outcome: 'shared-win' };
+  let data = { ...input, observedAt: 12 };
+  const handle = createPrivateDeckListsRequest({
+    getAccountAccess: () => lease, getAccountToken: async () => 'test', isAccountAccessCurrent: value => value === lease,
+    async fetchImpl(url, options) {
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      assert.equal(options.headers['x-account-target'], lease.targetAccountId);
+      assert.match(url, /\/(deck-observation|deck-results)$/);
+      assert.deepEqual(JSON.parse(options.body), input);
+      return Response.json({ targetAccountId: lease.targetAccountId, data });
+    },
+  }).open();
+  t.after(handle.close);
+  assert.deepEqual(await handle.observe(input), data);
+  assert.throws(() => handle.observe({ ...input, text: original }));
+  data = { ...input, games: [game], hasMore: false };
+  assert.deepEqual(await handle.results(input), data);
+  for (const games of [[{ ...game, opponent: 'other' }], [game, game], [{ ...game, completedAt: 3 }], [{ ...game, outcome: 'unknown' }]]) {
+    data = { ...input, games, hasMore: true };
+    await assert.rejects(handle.results(input), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  data = { ...input, revision: 3, observedAt: 22 };
+  await assert.rejects(handle.observe(input), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  lease.profileEpoch++;
+  await assert.rejects(handle.results(input), { code: 'COMMUNITY_SOCIAL_STALE' });
+});
+
+test('private game history requires a pregame mark and a player choice, preserves unknown versions and ignores stale replies', async t => {
+  const storage = new Map(), now = Date.now() - 10000;
+  const gameNotes = createDeckGameNotes({ accountId: 'acct_self', isCurrent: () => true }, { sessionStorage: {
+    getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v), removeItem: k => storage.delete(k),
+  } });
+  const games = [1, 2, 3].map(i => ({ gameId: 'game_' + i, startedAt: now + i, completedAt: now + i + 1, outcome: 'shared-win' }));
+  let calls = 0, next;
+  const { root, tick, type, state } = await fixture(t, { gameNotes, handle: {
+    observe: async () => next ?? { observedAt: now + 2 },
+    results: async () => { calls++; return { games, hasMore: true }; },
+  } });
+  await tick();
+  assert.equal(calls, 0);
+  async function use(name) { root.button(name).fire(); await settle(); }
+  await use('Check recent results');
+  assert.equal(root.button('I played revision 1'), undefined);
+  assert.match(root.text(), /Shared win.*List version unknown.*latest|latest 20.*Shared win.*List version unknown/);
+  await use('Mark before play');
+  await use('Check recent results');
+  assert.equal(root.tree().filter(el => el.textContent === 'I played revision 1').length, 1);
+  await use('I played revision 1');
+  assert.deepEqual(gameNotes.read(deckId, 1).gameIds, ['game_3']);
+  assert.match(root.text(), /You confirmed revision 1/);
+  await use('Undo confirmation');
+  assert.deepEqual(gameNotes.read(deckId, 1).gameIds, []);
+  await use('Clear notes for this deck');
+  assert.equal(storage.size, 0);
+  const gate = Promise.withResolvers();
+  next = gate.promise;
+  await use('Mark before play');
+  type(replacement);
+  gate.resolve({ observedAt: now });
+  await tick();
+  assert.equal(storage.size, 0);
+  assert.doesNotMatch(root.text(), /Games with this deck/);
   assert.deepEqual(state.writes, []);
 });
