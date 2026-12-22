@@ -1738,6 +1738,28 @@ test('travel radius uses public postal centers locally and submits only the chos
   assert.deepEqual(state.writes, []);
 });
 
+test('duplicate deck names stay distinct in both sides of the best pairing, alternatives and roster', async t => {
+  const root = createRoot();
+  const general = { bracket: 3, pace: 8, consistency: 'medium' };
+  const deck = (commander, pace) => ({ ...general, commander, pace, earliest: pace, combo: 'none', disruption: [] });
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...general, roster: [deck('Mine', 8), deck('Mine', 10)] } };
+  const players = [{ matching: { ...general, roster: [deck('Blue', 9), deck('blue', 8)] },
+    reasons: [], introduction: '', displayName: 'Pilot', listingId: 'nl_a', choice: { state: 'available' } }];
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const card = root.querySelector('article');
+  assert.deepEqual(card.querySelector('select').options.map(option => option.textContent),
+    ['1. Mine vs 1. Blue', '2. Mine vs 1. Blue', '2. Mine vs 2. blue']);
+  assert.ok(card.querySelectorAll('p').some(p => p.textContent === 'Your best fit · 1. Mine vs 2. blue'));
+  const headings = card.querySelectorAll('strong').map(el => el.textContent);
+  assert.ok(headings.includes('1. Blue') && headings.includes('2. blue'));
+});
+
 test('alternate pairing explanations stay private and a scratch list never changes roster estimates', async t => {
   const root = createRoot();
   const general = { bracket: 3, pace: 8, consistency: 'medium' };
@@ -1804,4 +1826,52 @@ test('owner matching follows active published deck positions when private select
   await reloaded.promise;
   await new Promise(resolve => setImmediate(resolve));
   assert.match(text(), /Best normally vs Peer/);
+});
+
+test('a published window mismatch pauses listing fallback after clearing status but still allows private deck fits', async t => {
+  const root = createRoot();
+  const matching = { bracket: 3, pace: 8, consistency: 'medium', earliest: 6, combo: 'none', disruption: [] };
+  const profile = { areaId: 'fixture-salem', revision: 2, deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...matching, roster: [{ ...matching, commander: 'Cached commander' }] } };
+  const deck = { deckId: 'deck_example', commanderName: 'Private commander', updatedAt: 90 };
+  const storage = { getItem: () => null, removeItem() {}, setItem() {} };
+  root.ownerDocument.defaultView = { localStorage: storage, sessionStorage: storage };
+  const players = ['available', 'matched', 'interested', 'unrated'].map(state => ({
+    displayName: state, listingId: 'nl_' + state, introduction: '', reasons: [],
+    ...(state === 'unrated' ? {} : { matching, choice: { state } }),
+  }));
+  let schedule = { mode: 'ready', listingMismatch: true }, refresh, reads = 0;
+  const reloaded = Promise.withResolvers();
+  const view = mountNearbyView({ root, openSocial() {}, openAvailability(options) {
+    refresh = options.onChange;
+    return { ready: Promise.resolve(), close() {}, canClose: () => true, current: () => schedule };
+  }, loadMatchingDecks: async () => ({ accountId: 'acct_one', decks: [deck], isCurrent: () => true }),
+  handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {},
+    async browse() { if (++reads === 2) reloaded.resolve(); return { players }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const visible = () => root.querySelectorAll('article').filter(card => !card.hidden).map(card => card.dataset.listingId).sort();
+  const text = () => root.querySelectorAll('p,strong').map(row => row.textContent).join(' ');
+  assert.deepEqual(visible(), ['nl_interested', 'nl_matched']);
+  assert.match(text(), /Reopen Nearby/);
+  assert.match(text(), /Mutual match · Deck comparison paused/);
+  assert.doesNotMatch(text(), /Cached commander/);
+  schedule = { mode: null };
+  refresh(schedule);
+  await reloaded.promise;
+  await new Promise(setImmediate);
+  assert.deepEqual(visible(), ['nl_interested', 'nl_matched']);
+  const checkbox = root.querySelectorAll('label').find(el => el.children.some(child => child.textContent === deck.commanderName)).children[0];
+  checkbox.checked = true;
+  checkbox.change();
+  assert.deepEqual(visible(), ['nl_available', 'nl_interested', 'nl_matched', 'nl_unrated']);
+  assert.match(text(), /Private commander/);
+  assert.doesNotMatch(text(), /Cached commander|Deck comparison paused/);
+  root.querySelectorAll('button').find(node => node.textContent === 'Clear deck choices').click();
+  assert.deepEqual(visible(), ['nl_interested', 'nl_matched']);
+  assert.doesNotMatch(text(), /Cached commander|Private commander/);
+  assert.equal(reads, 2);
 });

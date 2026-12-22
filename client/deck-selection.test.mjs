@@ -263,6 +263,44 @@ test('confirmed account removal clears only this account’s matching choices an
 });
 
 
+test('a failed narrowing write cannot restore a broader matching set on remount in the same tab', t => {
+  for (const storage of ['localStorage', 'sessionStorage']) {
+    const win = stores(), view = mount(t, win);
+    view.click('Select all active decks');
+    if (storage === 'sessionStorage') view.click('Choose for tonight');
+    const previous = win[storage].dump(), write = win[storage].setItem;
+    win[storage].setItem = () => { throw new Error('Storage full'); };
+    view.check(first, false);
+    assert.deepEqual(view.selected().map(row => row.label), [second]);
+    assert.equal(win[storage].dump(), previous);
+    view.close();
+    win[storage].setItem = write;
+    const planned = () => readPlannedDeckChoices({ accountId: 'acct_1', decks, isCurrent: () => true }, win);
+    assert.deepEqual(planned(), [], storage);
+    const resumed = mount(t, win);
+    assert.deepEqual(resumed.selected(), []);
+    assert.deepEqual(resumed.deckChoices(), []);
+    assert.match(resumed.text(), /Suggestions are paused/);
+    assert.equal(mount(t, win, 'acct_other').selected(), null);
+    resumed.check(second, true);
+    assert.deepEqual(planned().map(row => row.commander), ['Green']);
+  }
+});
+
+test('a failed reset also prevents a prior selection returning until a successful explicit reset', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  const remove = win.localStorage.removeItem;
+  win.localStorage.removeItem = () => { throw new Error('Read only'); };
+  view.click('Clear deck choices');
+  view.close();
+  win.localStorage.removeItem = remove;
+  const resumed = mount(t, win);
+  assert.deepEqual(resumed.selected(), []);
+  resumed.click('Clear deck choices');
+  assert.equal(mount(t, win).selected(), null);
+});
+
 test('bad storage pauses suggestions rather than silently falling back to listing or usual decks', t => {
   const key = 'fivefold-arc:deck-selection:v1:acct_1';
   for (const storage of ['localStorage', 'sessionStorage']) {

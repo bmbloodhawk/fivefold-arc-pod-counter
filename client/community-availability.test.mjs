@@ -176,6 +176,7 @@ test('same-mode updates and expiry retire published choices, stale listings neve
     view.state.result = { ...active, deckWindow };
     view.listeners.visibilitychange(); await settle();
     assert.deepEqual(view.current().deckWindow, deckWindow === subset ? subset : undefined);
+    assert.equal(view.current().listingMismatch, deckWindow === subset ? undefined : true);
     if (deckWindow !== subset) {
       assert.match(view.text(), /Reopen Nearby/);
       assert.equal(view.get('Set temporary status'), undefined);

@@ -1,10 +1,26 @@
 import { playstyleLabels, disruptionLevels, validMatching } from './nearby-matching.mjs?v=7';
 
 const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
-export function clearDeckSelection(accountId, win = window) {
-  for (const storage of ['localStorage', 'sessionStorage']) {
-    try { win[storage].removeItem(selectionKey(accountId)); } catch { /* Storage unavailable. */ }
+// A failed write can leave an older, wider selection readable. Remember
+// only which saves failed in this document, never the deck data itself.
+const failedWrites = new WeakMap();
+const failureKey = (storage, key) => storage + ':' + key;
+function saveSelection(win, storage, key, value) {
+  const id = failureKey(storage, key);
+  try {
+    if (value === null) win[storage].removeItem(key);
+    else win[storage].setItem(key, JSON.stringify(value));
+    failedWrites.get(win)?.delete(id);
+    return true;
+  } catch {
+    if (!failedWrites.has(win)) failedWrites.set(win, new Set());
+    failedWrites.get(win).add(id);
+    return false;
   }
+}
+
+export function clearDeckSelection(accountId, win = window) {
+  for (const storage of ['localStorage', 'sessionStorage']) saveSelection(win, storage, selectionKey(accountId), null);
 }
 
 const duration = 8 * 60 * 60 * 1000;
@@ -80,6 +96,7 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
   function read(storage) {
     // Only a missing key permits listing defaults. Invalid or inaccessible
     // storage might be hiding an explicit opt-out or a narrower Tonight set.
+    if (failedWrites.get(win)?.has(failureKey(storage, key))) return null;
     let raw;
     try { raw = win[storage].getItem(key); }
     catch { temporary = true; return null; }
@@ -87,11 +104,7 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
     try { return JSON.parse(raw); } catch { return null; }
   }
   function write(storage, value) {
-    if (readOnly) return;
-    try {
-      if (value === null) win[storage].removeItem(key);
-      else win[storage].setItem(key, JSON.stringify(value));
-    } catch { temporary = true; }
+    if (!readOnly && !saveSelection(win, storage, key, value)) temporary = true;
   }
   function persist() {
     write('localStorage', enabled ? Array.from(choices, ([deckId, matching]) =>
@@ -168,7 +181,7 @@ function selectionSession({ root, accountId, decks, isCurrent, watch, onChange =
   function describe(message = '') {
     const selection = selected();
     summary.textContent = 'My decks for matching' + (selection ? ' (' + selection.length + ')' : '');
-    status.textContent = [message, temporary && 'Storage unavailable. Changes may only last on this screen.',
+    status.textContent = [message, temporary && 'Storage unavailable. Changes may only last on this screen. Check your choices after reloading.',
       paused && 'Could not verify your choices. Suggestions are paused. Select decks again to replace them or clear choices to use your listing.',
       revised && 'Deck changes cleared older estimates.',
       !tonight && choices.size > 0 && 'Unchecking a deck clears its estimates. Choose for tonight to narrow the list temporarily.',

@@ -1,6 +1,6 @@
 import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { mountDeckSelection } from './deck-selection.mjs?v=14';
+import { mountDeckSelection } from './deck-selection.mjs?v=15';
 import { mountDeckMatch } from './deck-match.mjs?v=13';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=11';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
@@ -11,6 +11,15 @@ const blockCopy = 'Stop direct contact and hide each other in discovery. You wil
 const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
+
+// Numbers refer only to this visible set. Do not expose positions in a
+// larger published roster when someone has narrowed it for the evening.
+function pairingLabels(names) {
+  const keys = names.map(name => normalized(name ?? '').toLowerCase());
+  const counts = new Map();
+  for (const key of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return names.map((name, i) => counts.get(keys[i]) > 1 ? (i + 1) + '. ' + name : name);
+}
 
 // Hand a live library check to the listing editor without keeping the
 // browse screen or its private cards in the retirement callback.
@@ -30,6 +39,14 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
   let closed = false, busy = false, uncertain = null, screen, visit = 0, areaId, preferences, kind = 'player', profile, compose, selectedCard, requestEnabled = false;
+  // The server omits a retired or absent window. Only an explicit mismatch
+  // rules out this cached listing. Clearing the status cannot refresh it.
+  let mismatchedRevision = null;
+  function observeWindow(schedule) {
+    if (schedule?.listingMismatch || schedule?.deckWindow && schedule.deckWindow.publicationRevision !== profile.revision) {
+      mismatchedRevision = profile.revision;
+    }
+  }
   let readEpoch = 0, memberships, pageCursor, listScroll = 0, allowClose = false, release = () => {}, publication, childView;
   let areas = nearbyFixtureAreas, fictional = true, podFollows = false;
   let filtersExpanded = false, browseLimit = browseStep;
@@ -250,9 +267,11 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       };
       view.availability = openAvailability({ root: scheduleRoot, listingAvailability: [...profile.availability],
         publicRoster: profile.discoverable ? profile.matching?.roster : undefined, publicationRevision: profile.revision,
-        isCurrent: () => current(view), onChange({ mode }) {
-          describe(mode);
-          if (!current(view) || doc.hidden || !areaId || childView) return;
+        isCurrent: () => current(view), onChange(schedule) {
+          if (!current(view)) return;
+          observeWindow(schedule);
+          describe(schedule.mode);
+          if (doc.hidden || !areaId || childView) return;
           clearTimeout(scheduleTimer);
           readEpoch++;
           list.replaceChildren();
@@ -260,7 +279,10 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
           scheduleTimer = setTimeout(() => { if (current(view) && !doc.hidden) void load(browseStep); }, 350);
         } });
       void view.availability.ready.then(() => {
-        if (current(view)) describe(view.availability.current().mode);
+        if (!current(view)) return;
+        const schedule = view.availability.current();
+        observeWindow(schedule);
+        describe(schedule.mode);
       });
       release = () => view.availability.close();
     }
@@ -301,6 +323,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       reminder.hidden = false;
     }
     let selectedDecks = loadMatchingDecks && handle.interest ? [] : null;
+    const staleFallback = () => selectedDecks === null && mismatchedRevision !== null && mismatchedRevision === profile.revision;
     view.takeDeckChoices = () => {
       if (!openSocial || !fictional || !selectionWatch || selectionWatch.signal.aborted) return;
       if (!selection || !review) return;
@@ -393,12 +416,13 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       separateCheck.textContent = separateCheck.hidden ? ''
         : 'This pasted list is separate from the decks you selected. Each saved deck uses only its own list warning.';
       const visible = fitViews.filter(item => item.card.parentNode === list);
-      excluded.textContent = '';
+      excluded.textContent = staleFallback() ? 'Your temporary deck selection doesn’t match this listing. Reopen Nearby or choose private decks to resume suggestions.' : '';
       if (!visible.length) return;
       for (const item of visible) item.rank = item.update();
       const hidden = visible.filter(item => item.card.hidden).length;
-      if (hidden && selectedDecks?.length === 0) excluded.textContent = 'Choose an available deck in Match preferences to see suggestions.';
-      else if (hidden) excluded.textContent = hidden + ' outside your match preferences. Adjust Match preferences to include more players.';
+      if (hidden && !staleFallback()) excluded.textContent = selectedDecks?.length === 0
+        ? 'Choose an available deck in Match preferences to see suggestions.'
+        : hidden + ' outside your match preferences. Adjust Match preferences to include more players.';
       if (playerFilters.playMode) {
         excluded.textContent += (excluded.textContent ? ' ' : '') + 'Play mode · ' + playModeLabels[playerFilters.playMode]
           + '. New suggestions exclude players who haven’t shared a play mode.';
@@ -485,6 +509,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         if (view.availability) await view.availability.ready;
         if (!currentRead()) return;
         const schedule = view.availability?.current();
+        observeWindow(schedule);
         if (schedule?.scheduleUnavailable) {
           list.replaceChildren();
           fitViews.length = 0;
@@ -528,13 +553,24 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
             card.append(node('p', labels[row.availabilityMode], 'nearby-help'));
           }
           if (type === 'player' && !row.matching) fitViews.push({ card, update() {
-            card.hidden = (outsideMode() || selectedDecks?.length === 0) && !existing;
+            card.hidden = (outsideMode() || staleFallback() || selectedDecks?.length === 0) && !existing;
             return matched ? [0] : [1, 0, 2, 2, 0, 0];
           } });
           if (row.matching) {
             const summary = node('strong'), warning = node('p', '', 'nearby-help');
             const details = node('div');
+            const theirs = row.matching.roster ?? [row.matching];
+            const theirLabels = pairingLabels(theirs.map(deck => deck.commander));
             function updateFit() {
+              if (staleFallback()) {
+                outsideMode();
+                card.hidden = !existing;
+                summary.textContent = (matched ? 'Mutual match · ' : '') + 'Deck comparison paused';
+                warning.hidden = true;
+                warning.textContent = '';
+                details.replaceChildren();
+                return matched ? [0] : [1, 1];
+              }
               // Use a public summary only if local choices are disabled.
               // An empty active selection never falls back to the public listing.
               const activeWindow = schedule?.deckWindow;
@@ -542,7 +578,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               const available = published && activeWindow && activeWindow.publicationRevision === profile.revision
                 ? activeWindow.positions.map(i => published[i]) : published;
               const mine = selectedDecks ?? available?.map(matching => ({ label: matching.commander, matching }));
-              const theirs = row.matching.roster ?? [row.matching];
+              const myLabels = mine && pairingLabels(mine.map(deck => deck.label));
               const pairs = mine || row.matching.roster
                 ? rankDeckPairs(mine ? mine.map(item => item.matching) : [profile.matching], theirs, deckRules) : null;
               const best = pairs?.[0];
@@ -559,7 +595,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               if (outside && existing) details.append(node('p', 'Outside your selected experience range.', 'nearby-help'));
               const opponent = best ? theirs[best.theirs] : row.matching;
               if (opponent.playstyle) details.append(node('p', 'Playstyle · ' + playstyleLabels[opponent.playstyle], 'nearby-help'));
-              const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
+              const pairing = pair => [myLabels?.[pair.mine], theirLabels[pair.theirs]].filter(Boolean).join(' vs ');
               if (best) {
                 let title = mine ? 'Your best fit' : 'Their best fit';
                 if (best.label === 'Unrated') {
@@ -619,8 +655,8 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
             if (row.matching.roster) {
               const summaries = node('details');
               summaries.append(node('summary', 'Their available decks (' + row.matching.roster.length + ')'));
-              for (const deck of row.matching.roster) {
-                summaries.append(node('strong', deck.commander), node('p', [
+              for (const [i, deck] of theirs.entries()) {
+                summaries.append(node('strong', theirLabels[i]), node('p', [
                   'Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + (deck.pace || 'unknown'),
                   'Earliest ' + (deck.earliest || 'unknown'), 'Consistency ' + deck.consistency,
                   'Infinite combos ' + deck.combo,

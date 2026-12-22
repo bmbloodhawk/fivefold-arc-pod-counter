@@ -102,6 +102,7 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
       availability: searchWeek()?.slice() ?? null,
       ...(autoWeek() && !week ? { scheduleUnavailable: true } : {}),
       ...(!expired && matchesListing() ? { deckWindow: structuredClone(point.deckWindow) } : {}),
+      ...(!expired && point.deckWindow && !matchesListing() ? { listingMismatch: true } : {}),
       mode: expired ? 'unavailable' : point.mode === 'normal' ? null : point.mode,
     };
   };
