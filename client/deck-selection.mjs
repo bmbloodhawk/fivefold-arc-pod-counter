@@ -13,6 +13,26 @@ const turns = Array.from({ length: 21 }, (_, i) => i);
 const categories = { chaos: 'Chaos', control: 'Control', stax: 'Stax', 'resource-denial': 'Resource denial' };
 const id = value => typeof value === 'string' && /^deck_[A-Za-z0-9-]{1,80}$/.test(value);
 
+// Browsing owns this signal until the listing editor takes over. A change
+// in another tab must also retire a copied draft or meetup suggestion.
+function observeChoices(win, key, watch, until) {
+  if (!watch || watch.signal.aborted) return;
+  const changed = event => {
+    if (watch.signal.aborted || event.key !== null && event.key !== key) return;
+    try { if (event.storageArea !== win.localStorage) return; }
+    catch { /* Treat lost access as an unverified selection. */ }
+    watch.retire();
+  };
+  if (key) win.addEventListener?.('storage', changed);
+  const timer = until ? setTimeout(() => {
+    if (!watch.signal.aborted) watch.retire();
+  }, Math.max(0, until - Date.now())) : undefined;
+  watch.signal.addEventListener('abort', () => {
+    if (key) win.removeEventListener?.('storage', changed);
+    clearTimeout(timer);
+  }, { once: true });
+}
+
 // The caller supplies a current My Decks snapshot. Never persist or return
 // the original records, private notes or lists. Labels are for local display.
 export function readPlannedDeckChoices(snapshot, win = window) {
@@ -21,7 +41,7 @@ export function readPlannedDeckChoices(snapshot, win = window) {
 export function mountDeckSelection(options) {
   return selectionSession(options, options.root.ownerDocument.defaultView, false);
 }
-function selectionSession({ root, accountId, decks, isCurrent, onChange = () => {} }, win, readOnly) {
+function selectionSession({ root, accountId, decks, isCurrent, watch, onChange = () => {} }, win, readOnly) {
   if (typeof accountId !== 'string' || !/^acct_[A-Za-z0-9_-]{1,100}$/.test(accountId)
     || !Array.isArray(decks) || !isCurrent()) throw new TypeError('Open My Decks with the current account.');
   const doc = root?.ownerDocument;
@@ -85,6 +105,7 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
     } else if (override !== undefined) write('sessionStorage', null);
   }
 
+  observeChoices(win, key, watch, readOnly && tonight?.until);
   if (readOnly) return selected('meetup');
 
   function node(tag, text, style) {
@@ -99,7 +120,7 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   panel.append(summary, node('p', 'Private on this device. Choose decks for your own suggestions. This does not change your public listing.', 'nearby-help'),
     status, controls, rows);
   root.append(panel);
-  function selected(destination = 'private') {
+  function selected(destination = 'private', sources) {
     if (!current()) return [];
     if (!enabled) return destination === 'private' ? null : [];
     const filter = tonight?.until > Date.now() ? tonight.ids : null;
@@ -114,7 +135,11 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
           return { commander: commanderName ?? '', matching: structuredClone(matching), listSource: { deckId, revision: listRevision },
             ...([3, 4, 5].includes(minimum) ? { minimum } : {}) };
         }
-        if (destination !== 'private') return { commander: commanderName ?? '', matching: structuredClone(matching) };
+        if (destination !== 'private') {
+          const choice = { commander: commanderName ?? '', matching: structuredClone(matching) };
+          sources?.set(choice, { deckId, updatedAt: pool.get(deckId).updatedAt, listRevision });
+          return choice;
+        }
         return { label, matching: { ...structuredClone(matching), ...(minimum ? { minimum } : {}) } };
       });
   }
@@ -259,5 +284,11 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   }
   doc.addEventListener('visibilitychange', expire);
   render();
-  return { selected: () => selected(), deckChoices: () => selected('public'), close };
+  function publicationChoices() {
+    const sources = new WeakMap();
+    const deckChoices = selected('public', sources);
+    if (tonight) observeChoices(win, null, watch, tonight.until);
+    return { deckChoices, sources };
+  }
+  return { selected: () => selected(), deckChoices: () => selected('public'), publicationChoices, close };
 }

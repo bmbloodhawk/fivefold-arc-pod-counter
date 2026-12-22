@@ -1,3 +1,4 @@
+import { clearDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=1';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=2';
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=7';
@@ -6,7 +7,7 @@ import { createPersonalMessagesRequest, mountPersonalMessages } from './communit
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=6';
 import { createPlannedDecksRequest, mountPlannedDecks } from './pod-planned-decks.mjs?v=10';
-import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=11';
+import { clearDeckSelection, readPlannedDeckChoices } from './deck-selection.mjs?v=12';
 import { mountDeckTable } from './deck-table-view.mjs?v=9';
 import { mountDeckMatch } from './deck-match.mjs?v=8';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
@@ -32,8 +33,8 @@ import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=25';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=16';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=9';
-import { mountNearbyView } from './nearby-view.mjs?v=55';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=18';
+import { mountNearbyView } from './nearby-view.mjs?v=56';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=19';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=18';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=7';
@@ -257,7 +258,7 @@ const competitionHub = createCompetitionHub({
     openPlannedDecks: plannedDecksEnabled ? options => {
       const read = matchingDeckReader(currentPersonalAccess());
       return mountPlannedDecks({ ...options, podId, handle: createPlannedDecksRequest(privateChallengeOptions).open(),
-        loadChoices: async watch => readPlannedDeckChoices(await read(watch)) });
+        loadChoices: async watch => readPlannedDeckChoices({ ...await read(watch), watch }) });
     } : undefined,
     challengeContext, attendanceMembers, mentionMembers, discussions: true, focusEntryId, podName, gameStoriesEnabled, reportsEnabled, friendlyChallengeMembers, playerToPodContext, podToPodContext, selectedMeetup,
     privateChallenges: {
@@ -2102,6 +2103,7 @@ function applyAccountDeletionResult(view, result) {
   if (result.status === 'complete') {
     competitionHub.clearFeedPreferences?.(view.targetAccountId);
     clearDeckSelection(view.targetAccountId);
+    clearDeckReviewReceipts(view.targetAccountId);
     clearCommunityAvailability(view.targetAccountId);
   }
   if (!result.appliesToView) {

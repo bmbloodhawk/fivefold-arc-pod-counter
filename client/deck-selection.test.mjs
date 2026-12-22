@@ -13,7 +13,7 @@ function storage() {
     removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
 }
 const stores = () => ({ localStorage: storage(), sessionStorage: storage() });
-function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks) {
+function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks, watch) {
   let current = true, changes = 0;
   const listeners = {};
   const doc = {
@@ -33,7 +33,7 @@ function mount(t, win = stores(), accountId = 'acct_1', snapshot = decks) {
     },
   };
   const root = doc.createElement('main');
-  const tool = mountDeckSelection({ root, accountId, decks: snapshot, isCurrent: () => current, onChange: () => changes++ });
+  const tool = mountDeckSelection({ root, accountId, watch, decks: snapshot, isCurrent: () => current, onChange: () => changes++ });
   t.after(tool.close);
   const get = text => root.tree().find(el => el.textContent === text);
   function check(name, checked) { const input = get(name).parent.children[0]; input.checked = checked; input.change(); }
@@ -309,4 +309,52 @@ test('playstyle survives reopening, stays separate from control tags, and can be
   again.select('Playstyle', '');
   assert.ok(!Object.hasOwn(again.deckChoices()[0].matching, 'playstyle'));
   assert.equal(again.selected()[0].matching.disruptionLevel, 'light');
+});
+
+function storageObserver() {
+  const listeners = new Set(), controller = new AbortController();
+  const win = { ...stores(), addEventListener(type, fn) { assert.equal(type, 'storage'); listeners.add(fn); },
+    removeEventListener(type, fn) { assert.equal(type, 'storage'); listeners.delete(fn); } };
+  let retires = 0;
+  const watch = { signal: controller.signal, retire() { retires++; controller.abort(); } };
+  return { win, watch, count: () => retires, listeners, controller,
+    emit(key, storageArea = win.localStorage) { for (const fn of listeners) fn({ key, storageArea }); } };
+}
+
+test('private selection watch follows a copied snapshot into publication without attaching source fields', t => {
+  const { win, watch, count, emit, listeners } = storageObserver();
+  const view = mount(t, win, 'acct_1', decks, watch);
+  view.check(first, true);
+  const { deckChoices, sources } = view.publicationChoices();
+  view.close();
+  assert.deepEqual(Object.keys(deckChoices[0]).sort(), ['commander', 'matching']);
+  assert.deepEqual(sources.get(deckChoices[0]), { deckId: 'deck_a', listRevision: 0, updatedAt: 100 });
+  assert.equal(sources.get(structuredClone(deckChoices[0])), undefined);
+  const key = 'fivefold-arc:deck-selection:v1:acct_1';
+  emit(key + '2');
+  emit(key, win.sessionStorage);
+  assert.equal(count(), 0);
+  emit(key);
+  assert.equal(count(), 1);
+  assert.equal(listeners.size, 0);
+});
+
+test('meetup and copied listing watchers retire on Tonight expiry or cleared storage and stop after abort', t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 });
+  for (const mode of ['meetup', 'copy', 'clear', 'close']) {
+    const { win, watch, count, emit, listeners, controller } = storageObserver();
+    const view = mount(t, win, 'acct_1', decks, mode === 'copy' ? watch : undefined);
+    view.check(first, true);
+    view.click('Choose for tonight');
+    if (mode === 'copy') view.publicationChoices();
+    else readPlannedDeckChoices({ accountId: 'acct_1', decks, isCurrent: () => true, watch }, win);
+    view.close();
+    assert.equal(listeners.size, 1);
+    if (mode === 'close') controller.abort();
+    if (mode === 'clear') emit(null);
+    assert.equal(count(), mode === 'clear' ? 1 : 0);
+    t.mock.timers.tick(8 * 60 * 60 * 1000);
+    assert.equal(count(), mode === 'close' ? 0 : 1);
+    assert.equal(listeners.size, 0);
+  }
 });

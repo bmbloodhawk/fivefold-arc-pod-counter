@@ -1,9 +1,10 @@
+import { createDeckReviewReceipts } from './deck-review-receipts.mjs?v=1';
 import { playstyleLabels, disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=7';
-import { mountDeckSelection } from './deck-selection.mjs?v=11';
+import { mountDeckSelection } from './deck-selection.mjs?v=12';
 import { mountDeckMatch } from './deck-match.mjs?v=8';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=7';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=18';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=19';
 import { nearbyFixtureAreas, findPlayingAreas, playingAreasWithinMiles, appendAreaCredit } from './nearby-areas.mjs?v=3';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -283,20 +284,35 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       if (current(view) && !locked()) void load(Math.min(browseLimit + browseStep, maxBrowseResults), { expanding: true });
     }, 'secondary-action');
     more.hidden = true;
-    let deck, selection, selectionWatch, selectionTimer, keepSelectionOpen = false, lastReload = 0, selectionEpoch = 0, minimum = 0;
+    let deck, selection, review, selectionWatch, selectionTimer, keepSelectionOpen = false, lastReload = 0, selectionEpoch = 0, minimum = 0;
     const deckPanel = node('div');
+    const reminder = node('p', '', 'nearby-help');
+    reminder.setAttribute('role', 'status');
+    reminder.hidden = true;
+    function refreshReminder() {
+      reminder.hidden = true;
+      reminder.textContent = '';
+      if (!review || !profile.discoverable || !profile.matching?.roster?.length) return;
+      const markers = review.read(profile.revision, profile.matching.roster.length);
+      if (!markers.some(marker => marker && review.status(marker) !== 'current')) return;
+      reminder.textContent = 'A saved deck changed or is unavailable. Review the copied summary in My public listing. Your listing has not been updated automatically.';
+      reminder.hidden = false;
+    }
     let selectedDecks = loadMatchingDecks && handle.interest ? [] : null;
     view.takeDeckChoices = () => {
       if (!openSocial || !fictional || !selectionWatch || selectionWatch.signal.aborted) return;
-      const deckChoices = selection?.deckChoices() ?? [];
-      if (!deckChoices.length) return;
+      if (!selection || !review) return;
+      const { deckChoices, sources } = selection.publicationChoices();
       const watch = selectionWatch;
       selectionWatch = undefined;
-      return { deckChoices, watch };
+      return { deckChoices, watch, reviewReceipts: { ...review,
+        source: choice => watch.signal.aborted ? null : sources.get(choice) ?? null } };
     };
     async function loadSelection() {
       if (!loadMatchingDecks || kind !== 'player' || !handle.interest) return;
       const epoch = ++selectionEpoch;
+      review = undefined;
+      refreshReminder();
       clearTimeout(selectionTimer);
       selectionWatch?.abort();
       const controller = selectionWatch = libraryWatch();
@@ -310,6 +326,8 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
           if (controller.signal.aborted || epoch !== selectionEpoch || !current(view)) return;
           controller.abort();
           selectionEpoch++;
+          review = undefined;
+          refreshReminder();
           keepSelectionOpen = deckPanel.querySelector('details')?.open === true;
           selection?.close();
           selection = undefined;
@@ -324,8 +342,11 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         const snapshot = await loadMatchingDecks({ signal: controller.signal, retire: controller.retire });
         if (epoch !== selectionEpoch || !current(view) || !snapshot.isCurrent()) return;
         deckPanel.replaceChildren();
-        selection = mountDeckSelection({ ...snapshot, root: deckPanel,
+        review = createDeckReviewReceipts({ accountId: snapshot.accountId, decks: snapshot.decks,
+          isCurrent: () => current() }, win);
+        selection = mountDeckSelection({ ...snapshot, root: deckPanel, watch: controller,
           isCurrent: () => current(view) && snapshot.isCurrent(), onChange: rankCards });
+        refreshReminder();
         if (keepSelectionOpen) deckPanel.querySelector('details').open = true;
         // A preference change may have completed a browse during the deck read.
         if (fitViews.length) rankCards();
@@ -425,7 +446,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       passed.clear(); undo.hidden = true; void load();
     });
     undo.hidden = kind !== 'player' || !passed.size;
-    content.append(disclosure, undo, excluded, list, more);
+    content.append(reminder, disclosure, undo, excluded, list, more);
     let refreshOnReturn = !!doc.hidden;
     view.resumeBrowse = async () => {
       if (!refreshOnReturn || !current(view) || doc.hidden || childView) return;
@@ -784,7 +805,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       void showList(true);
       if (!doc.hidden) listing.focus({ preventScroll: true });
     };
-    const { deckChoices = [], watch } = screen?.takeDeckChoices?.() ?? {};
+    const { deckChoices = [], watch, reviewReceipts } = screen?.takeDeckChoices?.() ?? {};
     const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
     if (watch) {
       release = () => watch.abort();
@@ -793,7 +814,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         if (!closed && screen === view) publication?.retireDeckChoices();
       });
     }
-    publication = mountNearbyPublication({ root: content, handle, rosterEnabled: !!openSocial, deckChoices, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
+    publication = mountNearbyPublication({ root: content, handle, rosterEnabled: !!openSocial, deckChoices, reviewReceipts, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
       onSaved: value => { profile = value; preferences = { deckExpectations: [...value.deckExpectations], availability: [...value.availability] }; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
       onUnavailable: () => { close(); onUnavailable?.(); } });
   }
