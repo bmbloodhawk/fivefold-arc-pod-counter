@@ -1,4 +1,4 @@
-import { validMatching } from './nearby-matching.mjs?v=5';
+import { disruptionLevels, validMatching } from './nearby-matching.mjs?v=6';
 
 const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
 export function clearDeckSelection(accountId, win = window) {
@@ -63,7 +63,7 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
   const validSaved = Array.isArray(saved) && saved.every(item => id(item?.deckId)
     && Number.isSafeInteger(item.listRevision ?? 0) && (item.listRevision ?? 0) >= 0
     && Number.isSafeInteger(item.updatedAt) && item.updatedAt >= 0
-    && validMatching(item.matching, true) && Object.hasOwn(item.matching, 'disruption'))
+    && validMatching(item.matching, true, false, false, false, true) && Object.hasOwn(item.matching, 'disruption'))
     && new Set(saved.map(item => item.deckId)).size === saved.length;
   const validOverride = Number.isSafeInteger(override?.until) && override.until > 0 && override.until <= now + duration
     && Array.isArray(override.ids) && override.ids.every(id) && new Set(override.ids).size === override.ids.length;
@@ -173,11 +173,16 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
         const el = node('option', labels[option] ?? String(option || 'Unknown'));
         el.value = String(option); field.append(el);
       }
-      field.value = String(matching[key]);
+      field.value = String(matching[key] ?? '');
       listen(field, 'change', () => {
         const value = options.find(option => String(option) === field.value);
-        if (!validMatching({ ...matching, [key]: value }, true)) {
-          field.value = String(matching[key]);
+        if (key === 'disruptionLevel' && value === '') {
+          delete matching.disruptionLevel;
+          persist(); describe(); onChange();
+          return;
+        }
+        if (!validMatching({ ...matching, [key]: value }, true, false, false, false, true)) {
+          field.value = String(matching[key] ?? '');
           describe('The earliest win threat cannot be later than the usual turn. Choose Unknown to reset one.');
           return;
         }
@@ -191,6 +196,8 @@ function selectionSession({ root, accountId, decks, isCurrent, onChange = () => 
     select('consistency', 'Consistency', ['unknown', 'low', 'medium', 'high']);
     select('earliest', 'Earliest win threat (turn)', turns);
     select('combo', 'Infinite combo plan', ['unknown', 'none', 'incidental', 'supported'], { supported: 'Built to find it' });
+    select('disruptionLevel', 'Overall disruption', ['', ...Object.keys(disruptionLevels)], disruptionLevels);
+    details.append(node('p', 'How often this deck interrupts opponents. This does not change its power estimate.', 'nearby-help'));
     details.append(node('p', 'Disruption this deck uses'));
     for (const [key, title] of Object.entries(categories)) {
       details.append(checkbox(title, matching.disruption.includes(key), checked => {

@@ -607,3 +607,80 @@ test('play mode rejects location data, malformed storage and per-deck choices an
     await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
   }
 });
+
+const levelHeaders = { ...playModeHeaders, 'x-community-disruption-level': '1' };
+test('disruption levels need a current pilot client and survive RTDB, exact hides and owner export', async t => {
+  const f = await fixture(t), path = prefix + '/profile';
+  const app = await f.open({ communitySocialTestEnabled: true, podConversationEnabled: true, podFeedEnabled: true });
+  const disabled = await f.open();
+  const save = (matching, expectedRevision = 0, headers = levelHeaders, discoverable = true, server = app) =>
+    server.call(path, { method: 'PUT', subject: 'player', headers, body: { ...profile, discoverable, expectedRevision, matching } });
+  const read = async (headers = levelHeaders, server = app) => ok(await server.call(prefix + '/browse', { method: 'POST', headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data.players[0];
+  const own = async (headers = levelHeaders, server = app) => ok(await server.call(path, { subject: 'player', headers })).data.profile;
+  const previous = { ...extended, roster, skill: 2, playMode: 'both' };
+  const declared = { ...previous, disruptionLevel: 'moderate', roster: [
+    { ...roster[0], disruptionLevel: 'light' }, { ...roster[1], disruptionLevel: 'heavy' },
+  ] };
+  assert.equal((await save(declared, 0, playModeHeaders)).status, 400);
+  assert.equal((await save(declared, 0, levelHeaders, true, disabled)).status, 400);
+  assert.equal((await save(general, 0, { ...skillHeaders, 'x-community-disruption-level': '1' })).status, 400);
+  assert.equal((await save(general, 0, { ...playModeHeaders, 'x-community-disruption-level': 'true' })).status, 400);
+  assert.deepEqual(ok(await save(declared)).data.profile.matching, declared);
+  await f.store.update(nearbyProfilePath(f.accounts.player), value => {
+    const raw = structuredClone(value);
+    delete raw.matching.disruption;
+    delete raw.matching.roster[0].disruption;
+    return raw;
+  });
+  assert.equal(ok(await save(declared)).data.profile.revision, 1);
+  assert.deepEqual((await own()).matching, declared);
+  assert.deepEqual((await read()).matching, declared);
+  for (const [headers, server, expected] of [[playModeHeaders, app, previous], [levelHeaders, disabled, { ...extended, roster, skill: 2 }]]) {
+    assert.deepEqual((await own(headers, server)).matching, expected);
+    assert.deepEqual((await read(headers, server)).matching, expected);
+    assert.equal((await save(expected, 1, headers, true, server)).status, 409);
+  }
+  assert.equal((await save({ ...previous, skill: 5 }, 1, playModeHeaders, false)).status, 409);
+  assert.deepEqual(ok(await save(previous, 1, playModeHeaders, false)).data.profile.matching, previous);
+  assert.equal(await read(), undefined);
+  assert.deepEqual((await own()).matching, declared);
+  const exported = ok(await disabled.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  assert.deepEqual(captureAccountExportManifest(exported, f.accounts.player).export.preferences.nearby.matching, declared);
+  const nested = { ...general, roster: declared.roster };
+  assert.deepEqual(ok(await save(nested, 2)).data.profile.matching, nested);
+  assert.equal((await save({ ...general, roster }, 3, playModeHeaders)).status, 409);
+  const only = { ...extended, disruptionLevel: 'light' };
+  assert.deepEqual(ok(await save(only, 3)).data.profile.matching, only);
+  assert.equal((await save(extended, 4, playModeHeaders)).status, 409);
+  assert.deepEqual(ok(await save(extended, 4)).data.profile.matching, extended);
+});
+
+test('disruption levels reject incomplete details and malformed storage and are never projected on staging', async t => {
+  const f = await fixture(t), owner = f.accounts.viewer;
+  const profiles = new NearbyProfiles({ store: f.store });
+  const submit = matching => profiles.save(owner, { ...profile, expectedRevision: 0, matching }, true, true, true, true, true, true);
+  const declared = { ...extended, disruptionLevel: 'heavy' };
+  await assert.rejects(profiles.save(owner, { ...profile, expectedRevision: 0, matching: declared },
+    true, true, true, true, false, true), { code: 'NEARBY_INPUT' });
+  const invalid = ['unknown', 'light ', 'Heavy', null, 1, false, ['heavy'], {}].flatMap(disruptionLevel =>
+    [{ ...extended, disruptionLevel }, { ...general, roster: [{ ...roster[0], disruptionLevel }] }]);
+  invalid.push({ ...general, disruptionLevel: 'light' });
+  for (const value of invalid) await assert.rejects(submit(value), { code: 'NEARBY_INPUT' });
+  await submit(declared);
+  const { createNearbyDiscovery } = await import('../src/community-nearby-service.js');
+  const service = createNearbyDiscovery({ appEnv: 'staging', cohortOnly: true, manifest: f.manifest, accountHistory: f.history });
+  assert.deepEqual((await service.get('viewer', owner, true, true, true, true, true)).data.profile.matching, extended);
+  const browse = await service.browse('player', f.accounts.player, { areaId: profile.areaId,
+    preferences: { deckExpectations: [], availability: [] } }, undefined, true, undefined, true, false, true, true, true, true);
+  assert.deepEqual(browse.data.players[0].matching, extended);
+  await assert.rejects(service.save('player', f.accounts.player, { ...profile, expectedRevision: 0, matching: declared },
+    true, true, true, true, true, true), { status: 400 });
+  const path = nearbyProfilePath(owner), canonical = await f.store.read(path);
+  for (const matching of invalid) {
+    await f.store.write(path, { ...canonical, matching });
+    await assert.rejects(profiles.read(owner), { code: 'NEARBY_STORAGE' });
+  }
+});

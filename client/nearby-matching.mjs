@@ -1,4 +1,6 @@
 // Zero means no deck declaration. Player skill is optional and never inferred from a deck.
+export const disruptionLevels = Object.freeze({ light: 'Light', moderate: 'Moderate', heavy: 'Heavy' });
+export const disruptionLimits = [['any', 'Any amount'], ['moderate', 'Up to moderate'], ['light', 'Light only']];
 export const playModeLabels = Object.freeze({ 'in-person': 'In person', remote: 'Remote', both: 'In person or remote' });
 export const playerSkillLabels = ['New', 'Learning', 'Comfortable', 'Experienced', 'Expert'];
 const standard = ['bracket', 'pace', 'consistency'];
@@ -12,32 +14,37 @@ export function validRosterCommander(value) {
     && !/(?:[a-z][a-z0-9+.-]*:\S|\/\/\S|www\.|[\p{L}\d-]+\.[\p{L}\d-]+)/iu.test(value);
 }
 
-export function validMatching(value, deckDetails = false, deckRoster = false, playerSkill = false, playMode = false) {
+export function validMatching(value, deckDetails = false, deckRoster = false, playerSkill = false, playMode = false, levels = false) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   if (Object.hasOwn(value, 'playMode')) {
     const { playMode: mode, ...rest } = value;
     return deckDetails && deckRoster && playerSkill && playMode && typeof mode === 'string'
-      && Object.hasOwn(playModeLabels, mode) && validMatching(rest, deckDetails, deckRoster, playerSkill);
+      && Object.hasOwn(playModeLabels, mode) && validMatching(rest, deckDetails, deckRoster, playerSkill, false, levels);
   }
   if (Object.hasOwn(value, 'skill')) {
     const { skill, ...summary } = value;
     return deckDetails && deckRoster && playerSkill && Number.isInteger(skill) && skill >= 1 && skill <= 5
-      && validMatching(summary, deckDetails, deckRoster);
+      && validMatching(summary, deckDetails, deckRoster, false, false, levels);
   }
-  if (!Object.hasOwn(value, 'roster')) return validSummary(value, deckDetails);
+  if (!Object.hasOwn(value, 'roster')) return validSummary(value, deckDetails, levels);
   if (!deckDetails || !deckRoster) return false;
   const { roster, ...general } = value;
-  return validSummary(general, true) && Array.isArray(roster) && roster.length > 0 && roster.length <= 6
+  return validSummary(general, true, levels) && Array.isArray(roster) && roster.length > 0 && roster.length <= 6
     && [...roster].every(entry => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)
-        || Reflect.ownKeys(entry).length !== extended.length + 1 || !Object.hasOwn(entry, 'commander')) return false;
+        || Reflect.ownKeys(entry).length !== extended.length + 1 + Number(Object.hasOwn(entry, 'disruptionLevel')) || !Object.hasOwn(entry, 'commander')) return false;
       const { commander, ...summary } = entry;
-      return validRosterCommander(commander) && validSummary(summary, true);
+      return validRosterCommander(commander) && validSummary(summary, true, levels);
     });
 }
 
-function validSummary(value, deckDetails) {
+function validSummary(value, deckDetails, levels) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (Object.hasOwn(value, 'disruptionLevel')) {
+    const { disruptionLevel, ...summary } = value;
+    return levels && deckDetails && typeof disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, disruptionLevel)
+      && Object.hasOwn(summary, 'disruption') && validSummary(summary, true, false);
+  }
   const count = Reflect.ownKeys(value).length;
   const keys = deckDetails && count === extended.length ? extended : standard;
   if (count !== keys.length || !keys.every(key => Object.hasOwn(value, key))

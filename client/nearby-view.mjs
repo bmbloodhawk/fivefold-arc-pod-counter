@@ -1,9 +1,9 @@
-import { playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=5';
-import { mountDeckSelection } from './deck-selection.mjs?v=8';
+import { disruptionLevels, disruptionLimits, playModeLabels, playerSkillLabels } from './nearby-matching.mjs?v=6';
+import { mountDeckSelection } from './deck-selection.mjs?v=9';
 import { mountDeckMatch } from './deck-match.mjs?v=6';
-import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=5';
+import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=6';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=14';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=15';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -284,6 +284,8 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       preference('Deck range', deckRules, 'range', [['close', 'Close fits first'], ['wide', 'Include likely power gaps']]);
       if (openSocial) {
         if (fictional) {
+          preference('Maximum disruption', deckRules, 'maxDisruption', disruptionLimits);
+          disclosure.append(node('p', 'Frequency and type are separate. Unrated decks stay visible for discussion.', 'nearby-help'));
           preference('Play mode', playerFilters, 'playMode', [
             ['', 'Any'], ['in-person', playModeLabels['in-person']], ['remote', playModeLabels.remote],
           ]);
@@ -453,7 +455,9 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
                 summaries.append(node('strong', deck.commander), node('p', [
                   'Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + (deck.pace || 'unknown'),
                   'Earliest ' + (deck.earliest || 'unknown'), 'Consistency ' + deck.consistency,
-                  'Infinite combos ' + deck.combo, 'Disruption ' + (deck.disruption.join(', ') || 'unspecified'),
+                  'Infinite combos ' + deck.combo,
+                  ...(deck.disruptionLevel ? ['Overall disruption ' + disruptionLevels[deck.disruptionLevel]] : []),
+                  'Disruption types ' + (deck.disruption.join(', ') || 'unspecified'),
                 ].join(' · '), 'nearby-help'));
               }
               card.append(summaries);

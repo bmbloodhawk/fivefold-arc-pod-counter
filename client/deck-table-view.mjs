@@ -1,5 +1,5 @@
-import { playerSkillLabels } from './nearby-matching.mjs?v=5';
-import { tableFit } from './deck-fit.mjs?v=5';
+import { disruptionLevels, disruptionLimits, playerSkillLabels } from './nearby-matching.mjs?v=6';
+import { tableFit } from './deck-fit.mjs?v=6';
 
 const turns = Array.from({ length: 20 }, (_, index) => [index + 1, 'Turn ' + (index + 1)]);
 const levels = Array.from({ length: 5 }, (_, index) => [index + 1, String(index + 1)]);
@@ -137,7 +137,8 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       label.append(box, node('span', title)); group.append(label);
     }
     filters.append(group);
-    more.append(powerField, filters, choose('combo', 'Infinite combos', [
+    more.append(powerField, choose('disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels)),
+      help('How often this deck interrupts opponents. This estimate is separate from power.'), filters, choose('combo', 'Infinite combos', [
       ['none', 'None known'], ['incidental', 'Incidental'], ['supported', 'Built to find one'],
     ]), help('These are player estimates. Ask about any lines the group wants to avoid.'));
     fields.append(choose('bracket', 'Declared bracket', levels), choose('pace', 'Usual win threat', turns),
@@ -172,6 +173,7 @@ export function mountDeckTable({ root, onBack, openDeclarations, isCurrent = () 
       help('Both players must widen their range to include a large gap.'),
       preference('earliest', 'Earliest acceptable threat', turns, 4),
       preference('early', 'Earlier threats', [['warn', 'Warn me'], ['avoid', 'Avoid']]),
+      preference('maxDisruption', 'Maximum disruption', disruptionLimits),
       preference('combos', 'Infinite combos', [['allow', 'Allow'], ['avoid-easy', 'Avoid easy infinites'], ['avoid-all', 'Avoid all infinites']]));
     for (const [key, title] of categories) {
       choices.append(select(title, [['tolerate', 'Tolerate'], ['enjoy', 'Enjoy'], ['avoid', 'Avoid']],

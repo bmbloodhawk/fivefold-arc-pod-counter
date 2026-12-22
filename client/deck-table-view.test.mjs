@@ -133,3 +133,19 @@ test('planned deck management preserves the local table and retires the previous
   assert.equal(closes, 2);
   assert.equal(child.isCurrent(), false);
 });
+
+test('overall disruption for one seat can exceed a different seat’s private limit', () => {
+  const view = mount();
+  view.select('Players', 2);
+  view.click('Seat 1');
+  view.deck(7);
+  view.select('Maximum disruption', 'light');
+  view.click('Next seat');
+  view.deck(7);
+  view.select('Overall disruption', 'heavy');
+  view.click('Compare all seats');
+  assert.match(view.text(), /heavy disruption, above the selected limit/);
+  assert.match(view.text(), /Outside preferences/);
+  assert.doesNotMatch(view.text(), /Likely power gap/);
+  view.tool.close();
+});

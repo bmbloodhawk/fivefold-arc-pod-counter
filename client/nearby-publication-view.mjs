@@ -1,4 +1,4 @@
-import { playModeLabels, playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=5';
+import { disruptionLevels, playModeLabels, playerSkillLabels, validMatching, validRosterCommander } from './nearby-matching.mjs?v=6';
 import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
@@ -140,7 +140,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     discard.className = 'text-action'; body.append(discard);
     controls();
   }
-  function publicChoice(parent, key, title, options, help) {
+  function publicChoice(parent, key, title, options, help, target = draft.matching) {
     const label = node('label', title), field = node('select');
     label.className = 'select-field';
     field.autocomplete = 'off';
@@ -149,11 +149,11 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       option.value = value;
       field.append(option);
     }
-    field.value = String(draft.matching[key] ?? '');
+    field.value = String(target[key] ?? '');
     field.addEventListener('change', () => {
       if (!current() || !body.contains(field) || busy || uncertain) return;
-      if (field.value === '') delete draft.matching[key];
-      else draft.matching[key] = key === 'skill' ? Number(field.value) : field.value;
+      if (field.value === '') delete target[key];
+      else target[key] = key === 'skill' ? Number(field.value) : field.value;
     });
     label.append(field);
     parent.append(label, node('p', help));
@@ -176,6 +176,9 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       const row = { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0,
         consistency: source.consistency ?? 'unknown', earliest: source.earliest ?? 0,
         combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
+      if (typeof source.disruptionLevel === 'string' && Object.hasOwn(disruptionLevels, source.disruptionLevel)) {
+        row.disruptionLevel = source.disruptionLevel;
+      }
       (matching.roster ??= []).push(row);
       draw(row);
     }
@@ -276,6 +279,12 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
             + '. Infinite combo: ' + comboLabels[combo] + '. Disruption: '
             + (disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified') + '.'));
         }
+        function showDisruptionLevel(summary) {
+          if (rosterEnabled && summary.disruptionLevel) {
+            body.append(node('p', 'Overall disruption · ' + disruptionLevels[summary.disruptionLevel]));
+          }
+        }
+        showDisruptionLevel(draft.matching);
         if (draft.matching.roster) {
           body.append(node('h4', 'Deck summaries for matching'),
             node('p', 'These replace the general estimate for matching in newer versions. They stay as shown until you edit this listing.'));
@@ -286,6 +295,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
                 + ' · Consistency ' + deck.consistency + ' · Earliest threat ' + turn(deck.earliest)
                 + ' · Combo ' + comboLabels[deck.combo] + ' · Disruption '
                 + (deck.disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified')));
+            showDisruptionLevel(deck);
           });
         }
         if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
@@ -403,6 +413,8 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           disruption(details, draft.matching);
         }
         function disruption(parent, target) {
+          if (rosterEnabled) publicChoice(parent, 'disruptionLevel', 'Overall disruption', Object.entries(disruptionLevels),
+            'Estimate how often this deck disrupts other players. This is separate from deck power.', target);
           const group = node('fieldset');
           group.append(node('legend', 'Disruption this deck uses'), node('p', 'Leave unchecked to skip.'));
           for (const [tag, title] of Object.entries(disruptionLabels)) {
@@ -425,6 +437,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
             delete draft.matching.earliest;
             delete draft.matching.combo;
             delete draft.matching.disruption;
+            delete draft.matching.disruptionLevel;
           }
           editDetails();
         });
@@ -466,9 +479,10 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           if (deck.pace && deck.earliest > deck.pace) return showError('Deck ' + (i + 1) + ' has an earliest threat later than its usual turn.');
         }
       }
-      if (draft.matching && (draft.matching.roster || Object.hasOwn(draft.matching, 'skill') || Object.hasOwn(draft.matching, 'playMode'))
-        && (!rosterEnabled || !validMatching(draft.matching, true, true, true, true))) {
-        return showError('Check your player experience, play mode and deck summaries before continuing.');
+      if (draft.matching && (draft.matching.roster || Object.hasOwn(draft.matching, 'skill')
+        || Object.hasOwn(draft.matching, 'playMode') || Object.hasOwn(draft.matching, 'disruptionLevel'))
+        && (!rosterEnabled || !validMatching(draft.matching, true, true, true, true, true))) {
+        return showError('Check your player experience, play mode and deck estimates before continuing.');
       }
       preview = true; locationEpoch++; locationPending = false; render();
     });

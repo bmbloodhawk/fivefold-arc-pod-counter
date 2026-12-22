@@ -49,6 +49,7 @@ test('guarded planned deck responses and submissions reject unscoped, oversized 
   assert.throws(() => handle.read({ ...target, postId: 'plan_bad' }, watch));
   assert.deepEqual(await handle.read(target, watch), snapshot);
   for (const patch of [{ unknown: 31 }, { revision: -1 }, { own: { ...deck, skill: 4 } },
+    { others: [{ ...deck, disruptionLevel: 'high' }] },
     { others: [{ ...deck, cardList: 'private' }] }, { author: 'private' }, { token: null }]) {
     state.response = { ...snapshot, ...patch };
     await assert.rejects(handle.read(target, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
@@ -61,6 +62,7 @@ test('guarded planned deck responses and submissions reject unscoped, oversized 
   state.response = snapshot;
   await assert.rejects(handle.read(target, watch));
   for (const patch of [{ deck: { ...deck, name: 'bad' } }, { deck: { ...deck, earliest: 12 } },
+    { deck: { ...deck, disruptionLevel: 3 } },
     { token: null }, { memberId: 'member_other' }]) assert.throws(() => handle.update({ ...saved, ...patch }));
   assert.deepEqual(state.receipts, []);
 });
@@ -118,6 +120,7 @@ test('the full meetup counts every pair, including unknowns, and only suggests a
 test('manual plan validates timing, keeps editing separate from consent, retries exactly and confirms withdrawal', async t => {
   const { root, state, view } = await screen(t, snapshot, { loadChoices: async () => { throw new Error('unavailable'); } });
   root.button('Add my plan').fire();
+  assert.equal(root.field('Overall disruption').value, '');
   assert.equal(view.canClose(), false);
   root.set('Commander', ' Krenko ');
   root.set('Usual win threat', '8');
@@ -191,8 +194,25 @@ test('owner can withdraw a prior declaration using only its saved proof without 
 });
 const listSource = { deckId: 'deck_secret', revision: 7 };
 
+test('an optional disruption estimate can be changed or cleared independently of categories', async t => {
+  const own = { ...deck, disruptionLevel: 'moderate', disruption: ['control'] };
+  const { root, state } = await screen(t, { ...snapshot, own, others: [{ ...second, disruptionLevel: 'heavy' }] });
+  assert.match(root.text(), /Overall disruption Moderate/);
+  assert.match(root.text(), /Overall disruption Heavy/);
+  root.button('Edit my plan').fire();
+  assert.equal(root.field('Overall disruption').value, 'moderate');
+  root.set('Overall disruption', 'light');
+  root.submit();
+  assert.match(root.text(), /Overall disruption Light/);
+  root.button('Keep editing').fire();
+  root.set('Overall disruption', '');
+  root.submit();
+  root.button('Share my plan').fire(); await settle();
+  assert.deepEqual(state.receipts, [{ ...saved, deck: { ...deck, disruption: ['control'] } }]);
+});
+
 test('only explicit saved-list copies submit the exact private reference separately from the reviewed deck', async t => {
-  const choice = { ...alternatives[0], listSource: { ...listSource } };
+  const choice = { ...alternatives[0], matching: { ...alternatives[0].matching, disruptionLevel: 'light' }, listSource: { ...listSource } };
   const { root, state } = await screen(t, snapshot, { loadChoices: async () => [choice] });
   await settle();
   root.set('Copy a summary', '0');
@@ -200,14 +220,16 @@ test('only explicit saved-list copies submit the exact private reference separat
   root.button('Copy to draft').fire();
   assert.doesNotMatch(root.text(), /deck_secret|deck_hidden/);
   choice.listSource.revision++;
+  assert.equal(root.field('Overall disruption').value, 'light');
   root.submit();
+  assert.match(root.text(), /Overall disruption Light/);
   assert.match(root.text(), /selected saved list.*other card names stay private/);
   assert.deepEqual(state.receipts, []);
   state.lost = true;
   root.button('Share my plan').fire(); await settle();
   state.lost = false;
   root.button('Retry same change').fire(); await settle();
-  const expected = { ...saved, deck: { ...deck, commander: 'Private option' }, listSource };
+  const expected = { ...saved, deck: { ...deck, commander: 'Private option', disruptionLevel: 'light' }, listSource };
   assert.deepEqual(state.receipts, [expected, expected]);
 });
 

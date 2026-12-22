@@ -111,3 +111,20 @@ test('an automatic lower bound downgrades a questionable fit without inventing p
   assert.deepEqual(rankDeckPairs([warning, mine], [mine]).map(row => row.mine), [1, 0]);
   assert.equal(warning.bracket, 3);
 });
+
+test('overall disruption is independent of power, tags and skill, and a cap applies only to known opponents', () => {
+  const heavy = { ...mine, disruptionLevel: 'heavy', disruption: ['control'] };
+  const light = { ...heavy, disruptionLevel: 'light' };
+  assert.equal(compareDecks(mine, heavy).label, 'Good fit');
+  assert.equal(compareDecks(heavy, light, { maxDisruption: 'light' }).eligible, true);
+  const filter = { range: 'wide', maxDisruption: 'moderate', disruption: { control: 'enjoy' } };
+  assert.equal(compareDecks(mine, heavy, filter).eligible, false);
+  assert.equal(compareDecks(mine, { ...heavy, disruptionLevel: 'moderate' }, filter).eligible, true);
+  assert.equal(compareDecks(mine, light, { disruption: { control: 'avoid' } }).eligible, false);
+  const unknown = compareDecks(mine, mine, filter);
+  assert.equal(unknown.eligible, true);
+  assert.equal(unknown.label, 'Talk first');
+  assert.deepEqual(rankDeckPairs([mine], [heavy, light], filter).map(row => row.theirs), [1]);
+  const table = tableFit([{ deck: heavy }, { deck: light }, { deck: mine, preferences: filter }]);
+  assert.deepEqual(table.pairs.filter(row => !row.eligible).map(row => [row.a, row.b]), [[0, 2]]);
+});

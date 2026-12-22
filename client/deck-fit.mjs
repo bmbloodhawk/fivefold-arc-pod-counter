@@ -2,6 +2,7 @@ const known = (value, max) => Number.isInteger(value) && value >= 1 && value <= 
 // Optional player filter. An undeclared level never excludes a pairing.
 export const similarExperience = (a, b) => !known(a, 5) || !known(b, 5) || Math.abs(a - b) <= 1;
 const levels = ['low', 'medium', 'high'];
+const intensity = ['light', 'moderate', 'heavy'];
 const categories = ['chaos', 'control', 'stax', 'resource-denial'];
 const gaps = ['Good fit', 'Talk first', 'Unrated', 'Likely power gap'];
 const byRank = (a, b) => {
@@ -51,6 +52,16 @@ function assess(mine, theirs, prefs = {}, theirPrefs, legacy = false) {
     if (!earliest && (rules.early === 'avoid' || rules.earliest !== undefined || deck?.earliest !== undefined)) {
       caution(name + ' has no reliable earliest threat estimate.');
     }
+
+    // Frequency is a play preference. It never increases estimated power.
+    const amount = intensity.indexOf(deck?.disruptionLevel);
+    const limit = intensity.indexOf(rules.maxDisruption);
+    if (amount !== -1) {
+      const avoid = limit !== -1 && amount > limit;
+      const description = name + ' has ' + intensity[amount] + ' disruption';
+      if (avoid) caution(description + ', above the selected limit.', true);
+      else reasons.push(description + '.');
+    } else if (limit !== -1) caution(name + ' has no overall disruption estimate. Ask before playing.');
 
     const tags = deck?.disruption;
     for (const type of categories) {

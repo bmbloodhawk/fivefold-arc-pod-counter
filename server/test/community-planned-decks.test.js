@@ -113,12 +113,24 @@ test('stale declarations stay private after seat loss or closure, with exact own
   assert.equal(JSON.stringify([...f.store.values]).includes(deck.commander), false);
 });
 
+test('optional overall disruption survives private storage and anonymous comparison until explicitly cleared', async () => {
+  const f = await fixture();
+  for (const disruptionLevel of ['light', 'moderate', 'heavy', undefined]) {
+    const summary = disruptionLevel ? { ...deck, disruptionLevel } : deck;
+    await f.set('guest', await f.input('guest', summary));
+    assert.deepEqual((await f.call('host')).others, [summary]);
+    assert.deepEqual((await f.call('guest')).own, summary);
+    assert.deepEqual((await f.call('guest', { mine: true })).declarations[0].deck, summary);
+  }
+});
+
 test('wire rejects private fields, scores, stale revisions, missing fields and injected identifiers', async () => {
   const f = await fixture(), body = await f.input('guest');
   for (const extra of [{ deckId: 'private' }, { token: 'forged' }, { notes: 'comment' }, { postId: 'invalid' }, { revision: -1 }]) {
     await assert.rejects(f.set('guest', { ...body, ...extra }), { status: 400 });
   }
   for (const extra of [{ disruption: undefined }, { deckId: 'private' }, { text: '1 Card' }, { skill: 2 }, { power: 4 },
+    { disruptionLevel: 'high' }, { disruptionLevel: null }, { disruptionLevel: ['light'] }, { disruptionLevel: 3 },
     { commander: 'https://example.com' }, { commander: 'Two\nlines' }, { earliest: 19 }, { combo: 'always' }]) {
     await assert.rejects(f.set('guest', { ...body, deck: { ...deck, ...extra } }), { status: 400 });
   }

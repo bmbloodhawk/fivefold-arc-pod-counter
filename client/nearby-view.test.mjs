@@ -1024,6 +1024,13 @@ async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEna
   t.after(view.close);
   await view.ready;
   return { view, saved, matching,
+    shareDetails(value) {
+      const label = root.querySelectorAll('label').find(el => el.children.some(child => child.textContent === 'Share extra deck details on my listing'));
+      const input = label.children[0];
+      input.checked = value;
+      input.change();
+    },
+    levels: () => root.querySelectorAll('label').filter(el => el.textContent === 'Overall disruption').map(el => el.children[0]),
     button: text => root.querySelectorAll('button').find(el => el.textContent === text),
     field: text => root.querySelectorAll('label').find(el => el.textContent === text)?.children[0],
     text: () => root.querySelectorAll('h4,p').map(el => el.textContent).join(' '),
@@ -1308,4 +1315,56 @@ test('a private week read failure pauses Nearby without a broader search using l
   assert.deepEqual(queries, []);
   assert.ok(root.querySelectorAll('p').some(row => row.textContent.includes('Search paused')));
   view.close();
+});
+
+test('overall disruption is optional, separately reviewed for general and copied decks, and removable', async t => {
+  const choice = { commander: 'Tatyova', matching: { bracket: 3, pace: 8, consistency: 'medium',
+    earliest: 4, combo: 'none', disruption: ['control'], disruptionLevel: 'heavy' } };
+  const { levels, shareDetails, submit, text, button, field, saved, matching } = await rosterEditor(t, [choice]);
+  assert.deepEqual(levels(), []);
+  shareDetails(true);
+  assert.equal(levels()[0].value, '');
+  assert.deepEqual(levels()[0].options.map(option => option.textContent), ['Do not share', 'Light', 'Moderate', 'Heavy']);
+  assert.match(text(), /how often.*separate from deck power/);
+  submit();
+  assert.doesNotMatch(text(), /Overall disruption/);
+  button('Back to edit').click();
+  const choose = (el, value) => { el.value = value; el.change(); };
+  choose(levels()[0], 'invalid');
+  submit();
+  assert.equal(button('Publish listing'), undefined);
+  choose(levels()[0], 'moderate');
+  choose(field('Copy from My Decks'), '0');
+  assert.equal(levels().length, 1);
+  button('Copy to draft').click();
+  assert.deepEqual(levels().map(el => el.value), ['moderate', 'heavy']);
+  choose(levels()[1], 'light');
+  assert.equal(choice.matching.disruptionLevel, 'heavy');
+  submit();
+  assert.match(text(), /Overall disruption · Moderate.*Tatyova.*Control.*Overall disruption · Light/);
+  assert.deepEqual(saved, []);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { ...matching, earliest: 0, combo: 'unknown', disruption: [], disruptionLevel: 'moderate',
+    roster: [{ commander: choice.commander, ...choice.matching, disruptionLevel: 'light' }] });
+  const stale = levels()[0];
+  shareDetails(false);
+  choose(stale, 'heavy');
+  assert.deepEqual(levels().map(el => el.value), ['light']);
+  choose(levels()[0], '');
+  submit();
+  assert.doesNotMatch(text(), /Overall disruption/);
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  const { disruptionLevel, ...summary } = choice.matching;
+  assert.deepEqual(saved[1].matching, { ...matching, roster: [{ commander: choice.commander, ...summary }] });
+});
+
+test('overall disruption is hidden outside the synthetic social pilot even with shared details', async t => {
+  for (const [synthetic, enabled] of [[false, true], [true, false]]) {
+    const { shareDetails, levels, text } = await rosterEditor(t, [], synthetic, enabled);
+    shareDetails(true);
+    assert.deepEqual(levels(), []);
+    assert.doesNotMatch(text(), /separate from deck power/);
+  }
 });

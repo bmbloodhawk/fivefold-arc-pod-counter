@@ -1,7 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
-import { validMatching } from './nearby-matching.mjs?v=5';
-import { tableFit } from './deck-fit.mjs?v=5';
+import { disruptionLevels, validMatching } from './nearby-matching.mjs?v=6';
+import { tableFit } from './deck-fit.mjs?v=6';
 
 const messages = {
   AUTH: 'Sign in to see meetup plans.', STALE: 'Reopen the meetup to check access.',
@@ -17,7 +17,7 @@ const scoped = body => typeof body.podId === 'string' && /^pod_[A-Za-z0-9_-]{1,1
 const watched = body => typeof body.token === 'string' && /^[a-f0-9]{64}$/.test(body.token) && version(body.revision);
 const validSource = value => exact(value, ['deckId', 'revision']) && typeof value.deckId === 'string'
   && /^deck_[A-Za-z0-9-]{1,80}$/.test(value.deckId) && version(value.revision) && value.revision > 0;
-const summary = row => validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [row] }, true, true);
+const summary = row => validMatching({ bracket: 0, pace: 0, consistency: 'unknown', roster: [row] }, true, true, false, false, true);
 
 export function createPlannedDecksRequest(options) {
   const transport = createPublicCardRequest(options, {
@@ -72,12 +72,14 @@ function linkExplanation(source, ownLinked) {
 const seat = n => n ? 'Deck ' + n : 'Your deck';
 function declaration(commander = '', source = {}) {
   return { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0, earliest: source.earliest ?? 0,
+    ...(Object.hasOwn(source, 'disruptionLevel') ? { disruptionLevel: source.disruptionLevel } : {}),
     consistency: source.consistency ?? 'unknown', combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
 }
 function description(deck) {
   return ['Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + turns[deck.pace][1], 'Earliest ' + turns[deck.earliest][1],
     'Consistency ' + deck.consistency, 'Combo ' + combo[deck.combo],
-    'Disruption ' + (deck.disruption.map(key => types[key]).join(', ') || 'unspecified')].join(' · ');
+    'Overall disruption ' + (disruptionLevels[deck.disruptionLevel] ?? 'unspecified'),
+    'Types ' + (deck.disruption.map(key => types[key]).join(', ') || 'unspecified')].join(' · ');
 }
 
 export function mountPlannedDecks({ root, handle, podId, postId, mine = false, deckChoices = [], loadChoices,
@@ -310,10 +312,11 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
       for (const [value, name] of options) {
         const option = node('option', name); option.value = String(value); field.append(option);
       }
-      field.value = String(deck[key]);
+      field.value = String(deck[key] ?? '');
       field.addEventListener('change', () => {
         if (!body.contains(form)) return;
-        deck[key] = typeof deck[key] === 'number' ? Number(field.value) : field.value;
+        if (key === 'disruptionLevel' && !field.value) delete deck[key];
+        else deck[key] = typeof deck[key] === 'number' ? Number(field.value) : field.value;
       });
       group.append(field); form.append(group);
     }
@@ -322,6 +325,7 @@ export function mountPlannedDecks({ root, handle, podId, postId, mine = false, d
     select('Earliest possible threat', 'earliest', turns);
     select('Consistency', 'consistency', Object.entries({ unknown: 'Unknown', low: 'Low', medium: 'Medium', high: 'High' }));
     select('Infinite combo plan', 'combo', Object.entries(combo));
+    select('Overall disruption', 'disruptionLevel', [['', 'Unspecified'], ...Object.entries(disruptionLevels)]);
     const group = node('fieldset');
     group.append(node('legend', 'Disruption · optional'));
     for (const [key, name] of Object.entries(types)) {

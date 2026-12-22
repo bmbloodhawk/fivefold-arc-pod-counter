@@ -269,3 +269,20 @@ test('only the planned meetup copy references a saved list, and a new version cl
   assert.deepEqual(read({ archived: true }), []);
   view.close();
 });
+
+test('overall disruption is private until copied and clears independently of disruption categories', t => {
+  const win = stores(), view = mount(t, win);
+  view.check(first, true);
+  view.check('Control', true);
+  view.select('Overall disruption', 'heavy');
+  view.select('Commander bracket', 3);
+  assert.equal(view.selected()[0].matching.disruptionLevel, 'heavy');
+  view.close();
+  const again = mount(t, win);
+  assert.equal(again.deckChoices()[0].matching.disruptionLevel, 'heavy');
+  again.select('Overall disruption', '');
+  const { matching } = again.deckChoices()[0];
+  assert.ok(!Object.hasOwn(matching, 'disruptionLevel'));
+  assert.deepEqual(matching.disruption, ['control']);
+  assert.equal(matching.bracket, 3);
+});

@@ -461,3 +461,25 @@ test('Nearby play mode accepts explicit choices only and never sends a private f
   }
   handle.close();
 });
+
+test('overall disruption is negotiated for profiles and browse only, with exact nested level receipts', async t => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  const matching = { ...selected, disruptionLevel: 'light', skill: 3, playMode: 'both',
+    roster: [{ ...selected, disruptionLevel: 'heavy' }] };
+  delete matching.commander;
+  const body = { ...desired(), matching };
+  reply({ profile: owned(body) });
+  assert.deepEqual(await handle.saveProfile(body), { profile: owned(body) });
+  assert.equal(f.calls.at(-1).init.headers['x-community-disruption-level'], '1');
+  reply(peerRows(matching));
+  assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences), peerRows(matching));
+  assert.equal(f.calls.at(-1).init.headers['x-community-disruption-level'], '1');
+  for (const level of ['constructor', null, false, ['heavy'], 'high', 1]) {
+    const invalid = { ...matching, roster: [{ ...selected, disruptionLevel: level }] };
+    await assert.rejects(handle.saveProfile({ ...body, matching: invalid }), { code: 'NEARBY_INPUT' });
+  }
+  reply({ profile: owned({ ...body, matching: { ...matching, roster: [selected] } }) });
+  await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_UNKNOWN' });
+  handle.close();
+});
