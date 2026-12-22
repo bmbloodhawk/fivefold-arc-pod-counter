@@ -91,7 +91,7 @@ function mount(t, localStorage = storage(), accountId = 'acct_a', starting = nor
   const slot = key => root.tree().find(el => el.tag === 'input' && el.value === key);
   function check(key, value) { const input = slot(key); input.checked = value; input.change(); }
   function select(label, value) { get(label).children[0].value = String(value); }
-  return { ...view, check, select, slot, get, click: label => get(label).click(), state, root,
+  return { ...view, get ready() { return view.ready; }, check, select, slot, get, click: label => get(label).click(), state, root,
     text: () => root.tree().map(el => el.textContent).join(' '), listeners };
 }
 
@@ -469,4 +469,47 @@ test('same commander summaries show their published estimates and keep the origi
   view.state.result = { ...active, deckWindow: { publicationRevision: 12, positions: [1] } };
   view.click('Set temporary status'); await settle();
   assert.deepEqual(view.current().deckWindow.positions, [1]);
+});
+
+
+test('foreground searches wait for both the current status and account week in either order', async t => {
+  for (const last of ['week', 'status']) {
+    const account = accountWeek(['sat-evening']);
+    const view = mount(t, storage(), 'acct_a', normal, account, publication);
+    await view.ready;
+    const week = Promise.withResolvers(), status = Promise.withResolvers();
+    account.week = () => week.promise;
+    view.state.result = status.promise;
+    view.listeners.visibilitychange();
+    let resumed;
+    const read = view.ready.then(() => { resumed = view.current(); });
+    const finishWeek = () => week.resolve({ revision: 2, slots: ['mon-morning'] });
+    const finishStatus = () => status.resolve({ ...active, deckWindow: subset });
+    if (last === 'week') finishStatus(); else finishWeek();
+    await settle();
+    assert.equal(resumed, undefined);
+    if (last === 'week') finishWeek(); else finishStatus();
+    await read;
+    assert.deepEqual(resumed, { mode: 'ready', availability: ['mon-morning'], deckWindow: subset });
+    view.close();
+  }
+});
+
+test('foreground checks do not reuse the answer from a pre-background read', async t => {
+  const initial = Promise.withResolvers(), pending = Promise.withResolvers();
+  const view = mount(t, storage(), 'acct_a', initial.promise);
+  view.root.ownerDocument.hidden = true;
+  view.listeners.visibilitychange();
+  view.root.ownerDocument.hidden = false;
+  view.state.result = pending.promise;
+  view.listeners.visibilitychange();
+  let resumed;
+  const read = view.ready.then(() => { resumed = view.current(); });
+  initial.resolve(normal);
+  await new Promise(setImmediate);
+  assert.equal(view.state.reads, 2);
+  assert.equal(resumed, undefined);
+  pending.resolve({ ...active, mode: 'unavailable' });
+  await read;
+  assert.equal(resumed.mode, 'unavailable');
 });

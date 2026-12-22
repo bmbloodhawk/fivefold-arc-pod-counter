@@ -268,9 +268,14 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     }
     actions.append(button('Refresh account schedule', () => syncWeek()));
   }
-  async function syncWeek(change, initial = false) {
+  let weekTask, statusTask, returning, visibility = 0;
+  function syncWeek(change, initial = false) {
+    if (readingWeek || writingWeek) return weekTask;
+    return weekTask = readOrSaveWeek(change, initial);
+  }
+  async function readOrSaveWeek(change, initial) {
     if (!active()) return close();
-    if (readingWeek || writingWeek || pendingWeek && pendingWeek !== change) return;
+    if (pendingWeek && pendingWeek !== change) return;
     readingWeek = !change;
     writingWeek = !!change;
     weekControls();
@@ -369,9 +374,12 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
     if (point.mode !== 'normal') actions.append(clear);
     controls.append(actions);
   }
-  async function sync(change, initial = false) {
+  function sync(change, initial = false) {
+    if (busy) return statusTask;
+    return statusTask = readOrSaveStatus(change, initial);
+  }
+  async function readOrSaveStatus(change, initial) {
     if (!active()) return close();
-    if (busy) return;
     busy = true;
     writing = !!change || pending;
     const before = point?.mode === 'normal' ? null : point?.mode ?? 'unavailable';
@@ -409,8 +417,16 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   }
   function foreground() {
     previewTimes();
-    expire();
-    if (scheduleHandle && !doc.hidden && !pendingWeek && active()) void syncWeek();
+    const attempt = ++visibility;
+    if (doc.hidden || !active()) return;
+    // A response started before the tab was hidden may already be stale.
+    // Finish it before asking again, without retrying uncertain writes.
+    function refresh() {
+      if (attempt !== visibility || doc.hidden || !active()) return;
+      return Promise.all([!pending && sync(), scheduleHandle && !pendingWeek && syncWeek()]);
+    }
+    returning = busy || readingWeek || writingWeek
+      ? Promise.all([statusTask, weekTask]).then(refresh) : refresh();
   }
   function close() {
     if (closed) return;
@@ -423,6 +439,9 @@ export function mountCommunityAvailability({ root, handle, scheduleHandle, accou
   }
   grid();
   doc.addEventListener('visibilitychange', foreground);
-  const ready = scheduleHandle ? Promise.all([sync(null, true), syncWeek(null, true)]) : sync(null, true);
-  return { ready, current, close, canClose: () => !writing && !writingWeek };
+  sync(null, true);
+  if (scheduleHandle) syncWeek(null, true);
+  // Nearby consults this again before every browse, including a tab resume.
+  return { get ready() { return Promise.all([returning, statusTask, weekTask]); },
+    current, close, canClose: () => !writing && !writingWeek };
 }
