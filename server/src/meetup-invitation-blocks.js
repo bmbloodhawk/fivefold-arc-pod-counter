@@ -101,6 +101,26 @@ export class MeetupInvitationBlocks {
     return peers.filter((peer, i) => reverse[i] || own.state === 'closed' || Object.hasOwn(own.blocks ?? {}, key(viewer, peer)));
   }
 
+  // Callers guard every distinct pair before this read. Keep the decoded
+  // accounts local to this batch so subsequent requests see block changes.
+  async blockedPairs(pairs) {
+    if (!Array.isArray(pairs)) throw corrupt();
+    const accounts = new Map();
+    const captured = Array.from(pairs, pair => {
+      if (!Array.isArray(pair) || pair.length !== 2 || !accountId(pair[0]) || !accountId(pair[1])) throw corrupt();
+      const [a, b] = pair;
+      accounts.set(a, null);
+      accounts.set(b, null);
+      return [a, b];
+    });
+    await Promise.all([...accounts.keys()].map(async owner => accounts.set(owner, await this.#read(owner))));
+    const blocked = (a, b) => {
+      const row = accounts.get(a);
+      return row.state === 'closed' || Object.hasOwn(row.blocks ?? {}, key(a, b));
+    };
+    return captured.map(([a, b]) => a !== b && (blocked(a, b) || blocked(b, a)));
+  }
+
   watchBetween(a, b) {
     return watchPendingRead(this.store, [key(a, b), key(b, a)]);
   }

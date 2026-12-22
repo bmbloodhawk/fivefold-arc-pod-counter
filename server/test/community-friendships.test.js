@@ -212,3 +212,79 @@ test('only negotiated matched cards include the viewer’s current friendship stat
   await f.choose('bob', false);
   assert.equal(await browse('alice'), undefined);
 });
+
+test('feed aliases skip all absent pairs with one guarded lookup at the fifty-account pilot limit', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [];
+  for (let i = 0; i < 50; i++) {
+    const providerSubject = 'participant-' + i;
+    accounts.push({ providerSubject, accountId: await accountHistory.ensureAccount(providerSubject) });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { areas: ['fixture-salem'], accounts } });
+  const friends = createCommunityFriendships(discovery);
+  const [viewer, ...peers] = accounts.map(({ accountId }) => accountId);
+  const reads = [], read = store.read.bind(store), pending = [];
+  store.read = path => { reads.push(path); return read(path); };
+  const alias = friends.feedAliases(viewer, finish => pending.push(finish), () => assert.fail('Unexpected live access guard'));
+  assert.equal(reads.length, 0);
+  assert.deepEqual(await Promise.all(peers.map(alias)), peers.map(() => null));
+  assert.equal(reads.length, 1);
+  assert.match(reads[0], /friend-refs-v1/);
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0](), false);
+});
+
+test('feed index cannot authorize pending, ended, blocked or one-sided pairs and a fresh feed rechecks consent', async () => {
+  const f = await fixture(), { alice, bob } = f.ids;
+  const pending = [], streams = [];
+  const open = () => f.friends.feedAliases(alice, finish => pending.push(finish),
+    (store, keys) => {
+      assert.ok(keys.every(key => !key.includes('friend-refs-v1')));
+      streams.push(watchPendingRead(store, keys));
+    });
+  const changed = guards => guards.splice(0).map(finish => finish()).some(Boolean);
+  const before = open();
+  assert.equal(await before(bob), null);
+  await f.mutual();
+  await f.change('alice', await f.offer());
+  assert.equal(changed(pending), true);
+  assert.equal(streams.length, 0);
+  assert.equal(await open()(bob), null);
+  assert.equal(changed(pending), false);
+  changed(streams);
+  await f.act('bob', 'accept');
+  assert.equal(await open()(bob), 'bob');
+  assert.equal(changed(pending), false);
+  await f.choose('bob', false);
+  assert.equal(changed(streams), true);
+  assert.equal(await open()(bob), 'Nearby player');
+  await f.act('bob', 'unfriend');
+  assert.equal(changed(pending), true);
+  assert.equal(changed(streams), true);
+  assert.equal(await open()(bob), null);
+  changed(pending); changed(streams);
+  await f.choose('bob');
+  await f.change('alice', await f.offer('another_request'));
+  await f.act('bob', 'accept', 'another_accept');
+  assert.equal(await open()(bob), 'bob');
+  await f.discovery.blocks.block(bob, alice, 'Alice');
+  assert.equal(changed(pending), true);
+  assert.equal(changed(streams), true);
+  assert.equal(await open()(bob), null);
+  changed(pending); changed(streams);
+});
+
+test('feed index hint cannot bypass reciprocal retention or a closing viewer index', async () => {
+  const f = await fixture(), { alice, bob } = f.ids;
+  await f.connect();
+  const pending = [], read = f.store.read.bind(f.store), paths = [];
+  f.store.read = path => { if (path.includes('friend-refs-v1')) paths.push(path); return read(path); };
+  const lookup = () => f.friends.feedAliases(alice, finish => pending.push(finish))(bob);
+  assert.equal(await lookup(), 'bob');
+  const [own, other] = [...new Set(paths)];
+  await f.store.write(other, null);
+  assert.equal(await lookup(), null);
+  await f.store.write(own, { ...await read(own), state: 'closing' });
+  await assert.rejects(lookup(), { status: 409 });
+  pending.forEach(finish => finish());
+});

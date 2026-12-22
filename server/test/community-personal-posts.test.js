@@ -277,3 +277,54 @@ test('a withdrawn original cannot authorize a held first share or a late third-p
   };
   await assert.rejects(f.read('carol'), conflict);
 });
+
+test('feed batches skip unrelated friendship checks, keep only eligible rows and read each third-party block list once', async () => {
+  const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
+  const accounts = [];
+  for (let i = 0; i < 12; i++) {
+    const providerSubject = 'member-' + i;
+    accounts.push({ providerSubject, accountId: await history.ensureAccount(providerSubject) });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory: history, manifest: { accounts, areas: ['fixture-salem'] } });
+  let now = 1;
+  const { posts } = createCommunitySocial(discovery, () => now++);
+  const submit = (i, input) => posts.publish(accounts[i].providerSubject, accounts[i].accountId, input);
+  const { data: { post: source } } = await submit(1, open);
+  for (let i = 2; i < 12; i++) {
+    await submit(i, { ...note, audience: 'public', sharedPostId: source.postId });
+    await submit(i, { ...draft, createRequestId: 'private_01' });
+  }
+  const paths = [], read = store.read.bind(store);
+  store.read = path => { paths.push(path); return read(path); };
+  const { data } = await posts.read(accounts[0].providerSubject, accounts[0].accountId, {});
+  assert.equal(data.posts.length, 11);
+  assert.ok(data.posts.every(post => post.audience === 'public'));
+  assert.equal(data.posts.filter(post => post.sharedFrom?.postId === source.postId).length, 10);
+  assert.equal(paths.filter(path => path.includes('/friend-pairs-v1/')).length, 0);
+  assert.equal(paths.filter(path => path.includes('/meetup-invitation-blocks/')).length, 12 + 11);
+  assert.equal(paths.filter(path => path.includes('/personal-posts-v1/')).length, 12);
+  assert.deepEqual(data.posts.map(post => post.createdAt), data.posts.map(post => post.createdAt).sort((a, b) => b - a));
+});
+
+test('a failed author read waits for its sibling before releasing guards', async () => {
+  const f = await fixture();
+  await f.send(open);
+  const gate = Promise.withResolvers(), started = Promise.withResolvers();
+  const read = f.store.read.bind(f.store);
+  let count = 0, finished = false;
+  f.store.read = async path => {
+    if (path.includes('/personal-posts-v1/')) {
+      count++;
+      if (count === 2) throw new Error('Unavailable author');
+      if (count === 3) { started.resolve(); await gate.promise; }
+    }
+    return read(path);
+  };
+  const failure = assert.rejects(f.read().finally(() => { finished = true; }));
+  await started.promise;
+  await new Promise(setImmediate);
+  assert.equal(finished, false);
+  gate.resolve();
+  await failure;
+  assert.equal(finished, true);
+});

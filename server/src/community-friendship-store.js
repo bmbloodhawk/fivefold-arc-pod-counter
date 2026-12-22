@@ -91,13 +91,22 @@ export class CommunityFriendshipStore {
     const [left, right] = await Promise.all([a, b].map(async key => index(await this.store.read(indexPath(key)))));
     return left?.state === 'active' && right?.state === 'active' && !!left.peers?.[b] && !!right.peers?.[a];
   }
-  async rows(viewer, track, watchAccess) {
-    const key = accountKey(viewer), path = indexPath(key);
+  async #peerKeys(viewer, track, watchAccess) {
+    const path = indexPath(accountKey(viewer));
     this.#watch([viewer, path], track, watchAccess);
     const current = index(await this.store.read(path));
     if (current && current.state !== 'active') throw friendFailure();
-    const rows = [];
-    for (const peer of Object.keys(current?.peers ?? {})) {
+    return Object.keys(current?.peers ?? {});
+  }
+  async indexedPeers(viewer, track) {
+    // Only a negative hint. Registration precedes consent and can outlive it.
+    // Keep the pending guard but never subscribe a feed to the entire index.
+    const keys = new Set(await this.#peerKeys(viewer, track));
+    return peer => keys.has(accountKey(peer));
+  }
+  async rows(viewer, track, watchAccess) {
+    const key = accountKey(viewer), rows = [];
+    for (const peer of await this.#peerKeys(viewer, track, watchAccess)) {
       const pair = pairPath(key, peer);
       this.#watch([pair], track, watchAccess);
       const row = decode(await this.store.read(pair), pair);

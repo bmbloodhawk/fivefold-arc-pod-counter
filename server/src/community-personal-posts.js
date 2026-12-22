@@ -241,14 +241,16 @@ export class CommunityPersonalPosts {
       else if (post.audience === 'public') originals.set(row.postId, { owner, row });
     };
     for (const [id, post] of live(own)) add(viewer, post, self(viewer, id, post));
-    for (const owner of peers) {
-      if (blocked.has(owner)) continue;
+    const aliasFor = peers.length > 1 && this.friends.feedAliases
+      ? this.friends.feedAliases(viewer, track, watchAccess)
+      : peer => this.friends.friendAlias(viewer, peer, track, watchAccess);
+    const collect = async owner => {
       const candidates = live(await load(this.store, owner)).filter(([, post]) => post.audience !== 'only-me');
-      if (!candidates.length || await history.isAccountAvailable(owner) !== true) continue;
-      const alias = await this.friends.friendAlias(viewer, owner, track, watchAccess);
+      if (!candidates.length) return;
+      const alias = await aliasFor(owner);
       const friend = typeof alias === 'string' && alias.length > 0;
       const visible = candidates.filter(([, post]) => friend || post.audience === 'public');
-      if (!visible.length) continue;
+      if (!visible.length || await history.isAccountAvailable(owner) !== true) return;
       const authorRef = this.friends.friendId(viewer, owner);
       const author = friend ? alias : 'Player ' + authorRef.slice(0, 8);
       watchAccess?.(this.store, [owner, digest(viewer + ':' + owner), digest(owner + ':' + viewer)]);
@@ -256,12 +258,22 @@ export class CommunityPersonalPosts {
         add(owner, post, { postId, authorRef, author, mine: false, ...(friend ? { friend: true } : {}),
           ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...content(post) });
       }
+    };
+    // Keep all guards alive until a failed batch has finished. No background
+    // task may attach a watcher after the response is retired.
+    const eligible = peers.filter(owner => !blocked.has(owner));
+    const batchSize = 6;
+    for (let i = 0; i < eligible.length; i += batchSize) {
+      const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(collect));
+      const failed = batch.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
     }
     if (includeSaved) await this.saves?.decorate(viewer, rows, track, watchAccess);
     const posts = rows.sort(order).filter((post, index) => index < maxLive || post.saved);
     // Include eligible originals outside the displayed page without a second
     // content scan. A third-party viewer also needs the source/sharer pair.
-    const visibleIds = new Set(posts.map(post => post.postId)), pairs = new Map();
+    const visibleIds = new Set(posts.map(post => post.postId));
+    const pairs = [], links = [];
     for (const post of posts) {
       const share = shares.get(post.postId);
       if (!share) continue;
@@ -269,17 +281,21 @@ export class CommunityPersonalPosts {
       const source = originals.get(share.sourceId);
       if (!source) continue;
       const a = share.owner, b = source.owner;
+      let index;
       if (a !== b && a !== viewer && b !== viewer) {
-        const key = digest([a, b].sort());
-        if (!pairs.has(key)) {
-          track(blocks.watchBetween(a, b));
-          const blockedPair = await blocks.between(a, b);
-          pairs.set(key, blockedPair);
-          if (!blockedPair) watchAccess?.(this.store, [digest(a + ':' + b), digest(b + ':' + a)]);
-        }
-        if (pairs.get(key)) continue;
+        track(blocks.watchBetween(a, b));
+        index = pairs.push([a, b]) - 1;
       }
-      const { postId, authorRef, author } = source.row;
+      links.push({ post, source: source.row, index });
+    }
+    const denied = pairs.length ? await blocks.blockedPairs(pairs) : [];
+    for (const { post, source, index } of links) {
+      if (index !== undefined) {
+        if (denied[index] !== false) continue;
+        const [a, b] = pairs[index];
+        watchAccess?.(this.store, [digest(a + ':' + b), digest(b + ':' + a)]);
+      }
+      const { postId, authorRef, author } = source;
       visibleIds.add(postId);
       post.sharedFrom = { postId, authorRef, author };
     }
