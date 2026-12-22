@@ -24,6 +24,9 @@ const mentionProof = (owner, actor, id, proof, friendship, revision) =>
   digest(['personal-mention-v1', owner, actor, id, proof, friendship, revision]);
 const nestedMention = (consent, parent, parentId, proof) =>
   digest(['personal-mention-parent-v1', consent, parent, parentId, proof]);
+const commentMention = (recipient, owner, id, parentId, parentProof, friendship, revision) =>
+  digest(['personal-comment-mention-v1', recipient, owner, id, parentId, parentProof, friendship, revision]);
+const ownerProof = (owner, postId, mode) => digest([owner, postId, mode]);
 const branchProof = (actor, parent, postId, parentId, epochs) =>
   epochs && digest([actor, parent, postId, parentId, epochs]);
 const contributionProof = (actor, owner, postId, mode, epochs, revision) =>
@@ -56,6 +59,10 @@ function capture(input, write) {
       if (Object.hasOwn(input, 'mentionAuthor')) {
         if (input.mentionAuthor !== true) throw invalid();
         fields.push('mentionAuthor');
+      }
+      if (Object.hasOwn(input, 'mentionParent')) {
+        if (input.mentionParent !== true || input.mentionAuthor || !Object.hasOwn(input, 'parentId')) throw invalid();
+        fields.push('mentionParent');
       }
       if (Object.hasOwn(input, 'parentId')) {
         if (!hex(input.parentId)) throw invalid();
@@ -173,7 +180,7 @@ export class CommunityPersonalDiscussion {
     const { owner, watch } = scope;
     watch([actor]);
     if (actor !== scope.viewer && await this.discovery.history.isAccountAvailable(actor) !== true) return null;
-    if (actor === owner) return postId => digest([actor, postId, mode]);
+    if (actor === owner) return postId => ownerProof(actor, postId, mode);
     if (mode === 'only-me') return null;
     const epochs = await this.#edge(actor, owner, scope);
     if (!epochs) return null;
@@ -268,15 +275,16 @@ export class CommunityPersonalDiscussion {
       this.mentionSettings.set(viewer, input, () => this.discovery.authority.confirm(subject, viewer)));
   }
 
-  async #mentionConsent({ viewer, owner }) {
+  async #mentionConsent({ viewer, owner }, toParent = false) {
     if (viewer === owner) return null;
     // A mention is optional. A private opt-out or an unavailable preference
     // never changes the sender's ordinary reply or its acknowledgement.
     try {
       const friendship = await this.#friendRevision(viewer, owner);
       if (!friendship) return null;
-      const settings = await this.mentionSettings.read(owner);
-      return settings.enabled ? { friendship, revision: settings.revision } : null;
+      const { authorEpoch, replyEpoch } = await this.mentionSettings.consent(owner);
+      const revision = toParent ? replyEpoch : authorEpoch;
+      return revision ? { friendship, revision } : null;
     } catch { return null; }
   }
 
@@ -315,7 +323,7 @@ export class CommunityPersonalDiscussion {
     if (!exact(body, [])) throw invalid();
     return this.#run(subject, target, null, watchAccess, async scope => {
       const { viewer, track, watch } = scope;
-      const settings = await this.mentionSettings.read(viewer, watch);
+      const { settings, authorEpoch, replyEpoch } = await this.mentionSettings.consent(viewer, watch);
       if (!settings.enabled) {
         captureContributors?.([]);
         return { ...settings, mentions: [] };
@@ -324,7 +332,7 @@ export class CommunityPersonalDiscussion {
       // cohort membership, retained friendships and the original consent.
       const accounts = this.discovery.manifest.accounts;
       if (contributors?.some(actor => !accounts.has(actor))) throw conflict();
-      const eligible = [], roots = new Map(), authorRef = personalPostAuthor(viewer);
+      const eligible = [], roots = new Map();
       const indexed = await this.pairs.indexedPeers(viewer, track);
       // Retain only top-level visibility witnesses for parent checks. A
       // non-indexed parent can be read without scanning its own mentions.
@@ -343,8 +351,8 @@ export class CommunityPersonalDiscussion {
         return visible;
       };
       const parentKeys = this.#mentionParents(scope, load);
-      // One discussion read per indexed actor, one root collection for the
-      // recipient. Never call thread() per post or copy text into a notice.
+      // Cache discussion and root collections by account. Only a matching
+      // comment consent witness can trigger an extra author's post read.
       for (const actor of contributors ?? accounts) {
         if (actor === viewer || !indexed(actor)) continue;
         const candidates = [];
@@ -360,8 +368,14 @@ export class CommunityPersonalDiscussion {
         } });
         if (!epochs) continue;
         for (const { postId, replyId, reply, proof } of candidates) {
-          const consent = mentionProof(viewer, actor, replyId, proof, friendship, settings.revision);
           const { mention, parentId, parentProof, createdAt } = reply;
+          if (parentId && replyEpoch && mention === commentMention(viewer, actor, replyId, parentId, parentProof, friendship, replyEpoch)) {
+            if (parentProof === branchProof(actor, viewer, postId, parentId, epochs)) {
+              eligible.push({ actor, postId, replyId, createdAt, proof, epochs, friendship, keys, parentId, toParent: true });
+            }
+            continue;
+          }
+          const consent = mentionProof(viewer, actor, replyId, proof, friendship, authorEpoch);
           if (!parentId && mention !== consent) continue;
           eligible.push({ actor, postId, replyId, createdAt, proof, epochs, friendship, keys, consent, mention, parentId, parentProof });
         }
@@ -373,14 +387,26 @@ export class CommunityPersonalDiscussion {
       const visible = [], rendered = new Set();
       for (const candidate of eligible) {
         const { actor, postId, replyId, createdAt, proof, epochs, friendship, keys } = candidate;
-        const post = await personalPostSource(this.store, viewer, postId, roots);
-        if (!post || post.audience === 'only-me' || proof !== contributionProof(actor, viewer, postId,
-          post.audience, epochs, post.audience === 'friends' ? friendship : 0)) continue;
-        const branch = candidate.parentId ? await parentKeys(candidate, post.audience) : [];
-        if (!branch) continue;
+        const owner = candidate.toParent ? actor : viewer;
+        const post = await personalPostSource(this.store, owner, postId, roots);
+        if (!post || post.audience === 'only-me') continue;
+        const revision = post.audience === 'friends' ? friendship : 0;
+        let branch = [];
+        if (candidate.toParent) {
+          if (proof !== ownerProof(actor, postId, post.audience)) continue;
+          const parent = (await load(viewer)).get(candidate.parentId);
+          // The comment's proof uses the reverse block-epoch direction.
+          if (parent?.postId !== postId || parent.proof !== contributionProof(viewer, actor, postId,
+            post.audience, [epochs[1], epochs[0]], revision)) continue;
+          branch = [candidate.parentId];
+        } else {
+          if (proof !== contributionProof(actor, viewer, postId, post.audience, epochs, revision)) continue;
+          if (candidate.parentId) branch = await parentKeys(candidate, post.audience);
+          if (!branch) continue;
+        }
         watchAccess?.(this.store, [...keys, postId, replyId, ...branch]);
         rendered.add(actor);
-        visible.push({ postId, authorRef, replyId, author: author(viewer, actor), createdAt });
+        visible.push({ postId, authorRef: ref(viewer, owner), replyId, author: author(viewer, actor), createdAt });
         if (visible.length === 50) break;
       }
       captureContributors?.([...rendered]);
@@ -460,7 +486,9 @@ export class CommunityPersonalDiscussion {
       const { viewer, postId } = scope;
       const { action, parentId, requestId, replyId, text } = input;
       const parent = parentId && await this.#parent(scope, source, parentId);
-      const consent = input.mentionAuthor && await this.#mentionConsent(scope);
+      if (input.mentionParent && (viewer !== scope.owner || viewer === parent.actor)) throw conflict();
+      const consent = input.mentionParent ? await this.#mentionConsent({ viewer, owner: parent.actor }, true)
+        : input.mentionAuthor && await this.#mentionConsent(scope);
       const reclaim = action === 'reply' && await this.#withdrawnChild(scope, source);
       const confirm = async () => {
         await this.discovery.authority.confirm(subject, viewer);
@@ -497,8 +525,13 @@ export class CommunityPersonalDiscussion {
           if (reclaim && visibleReplies(row, previous).length >= 4) delete replies[reclaim];
           if (visibleReplies(row, { replies }).length >= 4) throw limit();
           const id = digest(['personal-reply-v1', viewer, postId, request]);
-          const direct = consent && mentionProof(scope.owner, viewer, id, source.proof, consent.friendship, consent.revision);
-          const mention = direct && parent ? nestedMention(direct, parent.actor, parentId, parent.proof) : direct;
+          let mention;
+          if (consent && input.mentionParent) {
+            mention = commentMention(parent.actor, viewer, id, parentId, parent.proof, consent.friendship, consent.revision);
+          } else if (consent) {
+            const direct = mentionProof(scope.owner, viewer, id, source.proof, consent.friendship, consent.revision);
+            mention = parent ? nestedMention(direct, parent.actor, parentId, parent.proof) : direct;
+          }
           replies[id] = { text, createdAt, ...(parent ? { parentId, parentProof: parent.proof } : {}), ...(mention ? { mention } : {}) };
         } else if (action === 'remove') {
           if (!replies[replyId]) throw conflict();

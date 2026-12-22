@@ -106,13 +106,27 @@ export function mountPersonalMentions({ root, handle, onBack, onUnavailable, isC
     if (!current()) return unavailable();
     await load();
   }
-  function render({ enabled, revision, mentions }) {
+  function render({ enabled, revision, mentions, includeReplies = false }) {
     body.append(node('h3', 'Mentions on my posts'),
       node('p', 'Only you see these links. Friends can mention you in a reply to your personal post or to a comment on it. Replies keep the post’s audience.'));
     if (!enabled) {
       body.append(node('p', 'Mentions are off. Enable them to see new mentions here.'),
         button('Enable mentions', () => save({ enabled: true, revision }), true));
       return;
+    }
+    body.append(node('h3', 'Replies to my comments'),
+      node('p', 'Friends who wrote a post can also mention you when they answer your comment on it.'));
+    if (!includeReplies) {
+      body.append(button('Allow comment mentions', () => save({ enabled: true, revision, includeReplies: true })));
+    } else {
+      body.append(button('Stop comment mentions', () => {
+        confirming = true;
+        const cancel = button('Keep comment mentions', () => load());
+        body.replaceChildren(node('h3', 'Stop comment mentions?'),
+          node('p', 'This clears links to replies on friends’ posts. Links on your own posts stay. Turning this back on won’t restore cleared links.'),
+          cancel, button('Clear comment links and stop', () => save({ enabled: true, revision })));
+        cancel.focus();
+      }));
     }
     body.append(button('Turn off mentions', () => {
       confirming = true;

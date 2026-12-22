@@ -315,3 +315,110 @@ test('nested rechecks read only the contributing actor and exact parent, reuse g
   };
   await assert.rejects(check(), conflict);
 });
+
+async function commentFixture(audience = 'public', parent = 'actor') {
+  const f = await nestedFixture({ parent, audience });
+  const { owner, actor } = f.ids, { postId, authorRef } = f.post;
+  const set = (revision, patch = {}) => f.discussion['set-mentions']('actor', actor, { enabled: true, revision, ...patch });
+  const read = async (watch, options) => (await f.discussion.mentions('actor', actor, {}, watch, options)).data;
+  const respond = async (n = 1, patch = {}) => (await f.discussion.discuss('owner', owner, {
+    postId, authorRef, action: 'reply', parentId: f.parentId, requestId: 'response_' + n,
+    mentionParent: true, text: 'Owner response', ...patch,
+  })).data;
+  return { ...f, setComments: set, comments: read, respond };
+}
+
+test('comment mentions keep independent opt-in periods and never deliver skipped or withdrawn requests on retry', async () => {
+  const f = await commentFixture(), { actor, owner } = f.ids;
+  const allow = { includeReplies: true };
+  await f.setComments(0);
+  const own = (await f.posts.publish('actor', actor, { audience: 'friends', text: 'Root', createRequestId: 'actor_post' })).data.post;
+  await f.discussion.discuss('owner', owner, { postId: own.postId, authorRef: f.friends.friendId(owner, actor),
+    action: 'reply', text: 'On root', requestId: 'owner_reply', mentionAuthor: true });
+  const [original] = (await f.comments()).mentions;
+  assert.equal(original.postId, own.postId);
+  await f.respond();
+  await f.setComments(1, allow);
+  await f.setComments(1, allow);
+  await assert.rejects(f.setComments(1), conflict);
+  await f.respond();
+  assert.deepEqual(await f.comments(), { enabled: true, revision: 2, includeReplies: true, mentions: [original] });
+  await f.setComments(2);
+  assert.deepEqual(await f.comments(), { enabled: true, revision: 3, mentions: [original] });
+  await f.setComments(3, allow);
+  await f.friendship(false);
+  await f.respond(2);
+  await f.friendship(true);
+  await f.respond(2);
+  assert.deepEqual((await f.comments()).mentions, []);
+  await f.respond(3);
+  const [comment] = (await f.comments()).mentions;
+  assert.equal(comment.postId, f.post.postId);
+  await f.setComments(4, allow);
+  assert.deepEqual((await f.comments(f.watch)).mentions, [comment]);
+  assert.deepEqual((await socialAccountData(f.store).export(actor)).personalMentionSettings,
+    { enabled: true, revision: 5, includeReplies: true });
+  await f.setComments(5);
+  assert.ok(f.retired());
+  await f.setComments(6, allow);
+  await f.respond(3);
+  assert.deepEqual((await f.comments()).mentions, []);
+  assert.equal((await f.view(f.post)).replies.length, 4);
+});
+
+test('comment mentions reject arbitrary, non-owner, dual, self and malformed targets', async () => {
+  const f = await commentFixture(), { actor, other, owner } = f.ids;
+  for (const patch of [{ includeReplies: false }, { enabled: false, includeReplies: true }, { authorEpoch: 1 }]) {
+    await assert.rejects(f.setComments(0, patch), { status: 400 });
+  }
+  await f.setComments(0, { includeReplies: true });
+  for (const patch of [{ mentionParent: false }, { mentionAuthor: true }, { target: actor }]) {
+    await assert.rejects(f.respond(1, patch), { status: 400 });
+  }
+  const base = { postId: f.post.postId, action: 'reply', text: 'Comment', requestId: 'wrong_target', mentionParent: true };
+  await assert.rejects(f.discussion.discuss('owner', owner, { ...base, authorRef: f.post.authorRef }), { status: 400 });
+  await assert.rejects(f.discussion.discuss('other', other, { ...base, authorRef: f.friends.friendId(other, owner),
+    parentId: f.parentId }), conflict);
+  await assert.rejects((await commentFixture('public', 'owner')).respond(), conflict);
+  assert.deepEqual(await f.respond(), { saved: true });
+  await assert.rejects(f.discussion.discuss('owner', owner, { postId: base.postId, authorRef: f.post.authorRef,
+    action: 'reply', text: 'Owner response', requestId: 'response_1', parentId: f.parentId }), conflict);
+  assert.doesNotMatch(JSON.stringify([await f.view(f.post), await f.discussion.export(owner)]), /mention|Epoch|acct_/);
+});
+
+test('comment mentions verify the exact owner, root and comment on initial and scoped reads', async () => {
+  for (const event of ['parent', 'root', 'hideParent', 'hideReply', 'hideRoot', 'unfriend', 'block', 'reverse', 'erase']) {
+    const f = await commentFixture(event === 'unfriend' ? 'friends' : 'public');
+    const { actor, owner } = f.ids, { postId } = f.post;
+    await f.setComments(0, { includeReplies: true });
+    await f.respond();
+    let contributors;
+    const data = await f.comments(f.watch, { captureContributors: ids => { contributors = ids; } });
+    assert.deepEqual(contributors, [owner]);
+    const authorRef = f.friends.friendId(actor, owner);
+    const thread = (await f.discussion.thread('actor', actor, { authorRef, postId })).data;
+    const { createdAt, replyId, author } = thread.replies[1];
+    assert.deepEqual(data.mentions, [{ postId, authorRef, createdAt, replyId, author }]);
+    const check = () => f.comments(undefined, { contributors });
+    assert.deepEqual(await check(), data);
+    if (event === 'parent') await f.removeParent();
+    if (event === 'root') await f.posts.remove('owner', owner, { postId });
+    if (event === 'hideParent' || event === 'hideReply') await moderatePersonalReply(f.store, {
+      postId, authorId: event === 'hideParent' ? actor : owner,
+      sourceBinding: { replyId: event === 'hideParent' ? f.parentId : replyId },
+    }, 'report_comment', 'hide');
+    if (event === 'hideRoot') await moderatePersonalPost(f.store, { authorId: owner, postId }, 'report_root', 'hide');
+    if (event === 'erase') await f.discussion.erase(owner);
+    if (event === 'unfriend') { await f.friendship(false); await f.friendship(true); }
+    if (event === 'block' || event === 'reverse') {
+      const [a, b] = event === 'block' ? [actor, owner] : [owner, actor];
+      await f.discovery.blocks.block(a, b, 'Player');
+      assert.deepEqual((await check()).mentions, []);
+      const [{ id }] = await f.discovery.blocks.list(a);
+      await f.discovery.blocks.unblock(a, id);
+    }
+    assert.equal(f.retired(), true, event);
+    assert.deepEqual((await check()).mentions, [], event);
+    assert.deepEqual((await f.comments()).mentions, [], event);
+  }
+});

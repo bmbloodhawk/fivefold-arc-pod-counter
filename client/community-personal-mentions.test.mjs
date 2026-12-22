@@ -30,12 +30,13 @@ async function fixture(t, enabled = false) {
     async mentions(body, watch) {
       assert.deepEqual(body, {});
       state.streams.push(watch);
-      return { enabled: state.enabled, revision: state.revision, mentions: state.mentions };
+      return { enabled: state.enabled, includeReplies: state.includeReplies, revision: state.revision, mentions: state.mentions };
     },
     async setMentions(input) {
       assert.ok(state.streams.at(-1).signal.aborted);
       state.writes.push(input);
       state.enabled = input.enabled;
+      state.includeReplies = input.includeReplies;
       state.revision++;
       if (!input.enabled) state.mentions = [];
       if (state.lost) throw new Error('Lost');
@@ -101,4 +102,22 @@ test('mentions reject stale confirmation and remove the private surface on accou
   assert.deepEqual(state.opened, []);
   assert.ok(state.closed && state.unavailable && state.streams.at(-1).signal.aborted);
   assert.equal(root.text(), '');
+});
+
+test('comment links need a separate opt-in and can be cleared without disabling post mentions', async t => {
+  const { root, state } = await fixture(t, true);
+  assert.equal(root.button('Stop comment mentions'), undefined);
+  root.button('Allow comment mentions').click(); await settle();
+  assert.deepEqual(state.writes, [{ enabled: true, revision: 3, includeReplies: true }]);
+  root.button('Stop comment mentions').click();
+  assert.match(root.text(), /Links on your own posts stay/);
+  const stale = root.button('Clear comment links and stop');
+  root.button('Keep comment mentions').click(); await settle();
+  stale.click();
+  assert.equal(state.writes.length, 1);
+  root.button('Stop comment mentions').click();
+  root.button('Clear comment links and stop').click(); await settle();
+  assert.deepEqual(state.writes[1], { enabled: true, revision: 4 });
+  assert.ok(root.button('Allow comment mentions'));
+  assert.ok(root.button('Open reply'));
 });

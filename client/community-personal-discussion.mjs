@@ -237,16 +237,17 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
       const label = node('label', parent ? 'Reply to ' + parent.author : 'Reply to the post');
       const count = node('small');
       // Consent belongs to the current form, never to a restored draft or another reply target.
-      const canMention = !post.mine && ['public', 'friends'].includes(post.audience);
-      let mentionAuthor = false, toggle;
+      const toParent = post.mine && parent?.mine === false;
+      const canMention = (!post.mine || toParent) && ['public', 'friends'].includes(post.audience);
+      let mention = false, toggle;
       const submit = node('button', 'Post reply', 'primary-action');
       submit.type = 'submit';
       field.value = draft;
       function update() {
         if (!current() || !root.contains(form)) return;
         draft = field.value;
-        if (mentionAuthor && !draft.trim()) {
-          mentionAuthor = false;
+        if (mention && !draft.trim()) {
+          mention = false;
           toggle.checked = false;
         }
         count.textContent = draft.length + ' / 500';
@@ -257,7 +258,7 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
         event.preventDefault();
         if (!current() || !root.contains(form) || submit.disabled) return;
         write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId } : {}),
-          ...(mentionAuthor && toggle.checked ? { mentionAuthor: true } : {}) });
+          ...(mention && toggle.checked ? { [toParent ? 'mentionParent' : 'mentionAuthor']: true } : {}) });
       });
       label.append(field);
       const discard = button('Discard reply', () => { resetDraft(); compose(); field.focus(); }, 'text-action');
@@ -265,12 +266,13 @@ export function mountPersonalDiscussion({ root, handle, source, focusReplyId, op
       if (canMention) {
         const option = node('label', '', 'nearby-check');
         toggle = node('input');
-        toggle.type = 'checkbox'; toggle.checked = mentionAuthor; toggle.autocomplete = 'off';
+        toggle.type = 'checkbox'; toggle.checked = mention; toggle.autocomplete = 'off';
         toggle.addEventListener('change', () => {
-          if (current() && root.contains(form)) mentionAuthor = toggle.checked;
+          if (current() && root.contains(form)) mention = toggle.checked;
         });
-        option.append(toggle, node('span', 'Mention the post author' + (parent ? ' · ' + post.author : '')));
-        form.append(option, node('small', (parent ? 'Only the original post author' : 'The post author')
+        option.append(toggle, node('span', toParent ? 'Mention the reply author · ' + parent.author
+          : 'Mention the post author' + (parent ? ' · ' + post.author : '')));
+        form.append(option, node('small', (toParent ? 'The reply author' : parent ? 'Only the original post author' : 'The post author')
           + ' may see a private link to this reply if you’re friends and they’ve enabled mentions.'));
       }
       form.append(actions(submit, discard));

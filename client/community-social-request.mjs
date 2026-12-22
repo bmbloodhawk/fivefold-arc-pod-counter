@@ -82,14 +82,21 @@ function thread(data, id, authorRef) {
   }
   return true;
 }
+function mentionSettings(value, extra = []) {
+  const include = value?.includeReplies === true && value.enabled === true;
+  return exact(value, ['enabled', 'revision', ...extra, ...(include ? ['includeReplies'] : [])])
+    && typeof value.enabled === 'boolean' && Number.isSafeInteger(value.revision) && value.revision >= 0;
+}
 function discussionChange(body) {
   if (!personalSource(body) || !requestId(body.requestId)) return false;
   const keys = ['postId', 'authorRef', 'action', 'requestId'];
   if (body.action === 'reply') {
     const child = Object.hasOwn(body, 'parentId');
     const mention = Object.hasOwn(body, 'mentionAuthor');
+    const parentMention = Object.hasOwn(body, 'mentionParent');
     return (!mention || body.mentionAuthor === true)
-      && exact(body, [...keys, 'text', ...(child ? ['parentId'] : []), ...(mention ? ['mentionAuthor'] : [])]) && text(body.text)
+      && (!parentMention || child && !mention && body.mentionParent === true)
+      && exact(body, [...keys, 'text', ...(child ? ['parentId'] : []), ...(mention ? ['mentionAuthor'] : parentMention ? ['mentionParent'] : [])]) && text(body.text)
       && body.text === body.text.trim() && (!child || reference(body.parentId));
   }
   if (body.action === 'react') return exact(body, [...keys, 'reaction']) && reactionType(body.reaction);
@@ -203,8 +210,7 @@ export function createCommunitySocialRequest(options) {
       mentions(body, watch) {
         if (!exact(body, []) || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
         return call('mentions', {}, data => {
-          if (!exact(data, ['enabled', 'revision', 'mentions']) || typeof data.enabled !== 'boolean'
-            || !Number.isSafeInteger(data.revision) || data.revision < 0 || !Array.isArray(data.mentions)
+          if (!mentionSettings(data, ['mentions']) || !Array.isArray(data.mentions)
             || data.mentions.length > (data.enabled ? 50 : 0)
             || !data.mentions.every(row => exact(row, ['postId', 'authorRef', 'replyId', 'author', 'createdAt'])
               && personalSource(row) && reference(row.replyId) && matches(row.author, /^Player [a-f0-9]{8}$/)
@@ -213,8 +219,7 @@ export function createCommunitySocialRequest(options) {
         }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
       },
       setMentions(body) {
-        if (!exact(body, ['enabled', 'revision']) || typeof body.enabled !== 'boolean'
-          || !Number.isSafeInteger(body.revision) || body.revision < 0) throw failure('INPUT');
+        if (!mentionSettings(body)) throw failure('INPUT');
         return call('set-mentions', body, data => {
           if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
         }, true);

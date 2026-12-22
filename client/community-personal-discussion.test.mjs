@@ -293,9 +293,10 @@ test('own posts cannot mention themselves and selected current reply receives fo
   assert.match(focus.text(), /Bring decks.*Selected reply/);
   assert.equal(focus.tabIndex, -1);
   root.button('Reply').fire();
-  assert.equal(root.get('input'), undefined);
+  assert.equal(root.get('input').checked, false);
   type('Own response'); send(); await settle();
   assert.equal(Object.hasOwn(state.writes[0], 'mentionAuthor'), false);
+  assert.equal(Object.hasOwn(state.writes[0], 'mentionParent'), false);
   assert.equal(root.get('mark'), undefined);
   view.close();
 });
@@ -309,7 +310,7 @@ test('a stale mention target never selects a different reply', async () => {
   view.close();
 });
 
-test('a nested reply can explicitly mention only the original post author', async () => {
+test('on someone else’s post a nested reply can explicitly mention only the original post author', async () => {
   const { view, root, state, type, send } = fixture();
   await view.ready;
   root.button('Reply').fire();
@@ -322,6 +323,60 @@ test('a nested reply can explicitly mention only the original post author', asyn
   assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: parent.replyId, text: 'Nested',
     mentionAuthor: true, requestId: 'request_test' }]);
   assert.equal(root.get('input').checked, false);
+  view.close();
+});
+
+test('a post owner can explicitly mention another person’s top-level reply author only', async () => {
+  const { view, root, state, type, send } = fixture();
+  state.snapshot.post = { ...post, mine: true, author: 'You', audience: 'public' };
+  state.snapshot.replies.push({ ...parent, mine: true, author: 'You', replyId: 'e'.repeat(64) });
+  await view.ready;
+  const targets = root.tree().filter(el => el.tag === 'button' && el.textContent === 'Reply');
+  assert.equal(targets.length, 2);
+  targets[1].fire();
+  assert.equal(root.get('input'), undefined);
+  targets[0].fire();
+  assert.match(root.text(), /same audience.*Mention the reply author · Player deadbeef.*friends.*enabled mentions/);
+  assert.doesNotMatch(root.text(), /Mention the post author/);
+  const toggle = root.get('input');
+  assert.equal(toggle.checked, false);
+  toggle.checked = true; toggle.fire('change');
+  type('Thank you');
+  send(); await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: parent.replyId, text: 'Thank you',
+    mentionParent: true, requestId: 'request_test' }]);
+  assert.equal(root.get('input'), undefined);
+  view.close();
+});
+
+test('reply author mentions reset on switching comments, clearing text and restoring an interrupted draft', async () => {
+  const { view, root, state, type, send } = fixture();
+  state.snapshot.post = { ...post, mine: true, author: 'You' };
+  const other = { ...parent, author: 'Player abcdef01', replyId: 'e'.repeat(64) };
+  state.snapshot.replies.push(other);
+  await view.ready;
+  const targets = root.tree().filter(el => el.tag === 'button' && el.textContent === 'Reply');
+  targets[0].fire();
+  const old = root.get('input');
+  old.checked = true; old.fire('change');
+  targets[1].fire();
+  old.fire('change');
+  const toggle = root.get('input');
+  assert.equal(toggle.checked, false);
+  assert.match(root.text(), /Mention the reply author · Player abcdef01/);
+  type('Old');
+  toggle.checked = true; toggle.fire('change');
+  type(' ');
+  assert.equal(toggle.checked, false);
+  type('Restored');
+  toggle.checked = true; toggle.fire('change');
+  const stale = root.get('form');
+  state.watches.at(-1).retire();
+  root.button('Refresh discussion').fire(); await settle();
+  stale.fire('submit');
+  assert.equal(root.get('input').checked, false);
+  send(); await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: other.replyId, text: 'Restored', requestId: 'request_test' }]);
   view.close();
 });
 

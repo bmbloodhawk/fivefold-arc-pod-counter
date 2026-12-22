@@ -523,3 +523,26 @@ test('own Pod contributions treat a malformed removal receipt as uncertain witho
   assert.equal(handle.hasUncertain(), true);
   assert.equal(calls.length, 1);
 });
+
+test('comment mentions require a single parent target and a separate enabled preference', async t => {
+  const { handle, replies, watch, calls } = fixture(t);
+  replies.discuss = replies['set-mentions'] = { saved: true };
+  const settings = { enabled: true, revision: 3, includeReplies: true };
+  replies.mentions = { ...settings, mentions: [] };
+  assert.deepEqual(await handle.mentions({}, watch), replies.mentions);
+  await handle.setMentions(settings);
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), settings);
+  for (const patch of [{ enabled: false }, { includeReplies: false }, { includeReplies: ref }]) {
+    replies.mentions = { ...settings, ...patch, mentions: [] };
+    await assert.rejects(handle.mentions({}, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+    assert.throws(() => handle.setMentions({ ...settings, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  const change = { action: 'reply', postId, authorRef: ref, text: 'Hello', requestId: 'reply_one', mentionParent: true };
+  assert.throws(() => handle.discuss(change), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  const nested = { ...change, parentId: ref };
+  await handle.discuss(nested);
+  assert.deepEqual(JSON.parse(calls.at(-1).options.body), nested);
+  for (const patch of [{ mentionAuthor: true }, { mentionParent: ref }, { mentionParent: false }, { recipient: ref }]) {
+    assert.throws(() => handle.discuss({ ...nested, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+});
