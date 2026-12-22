@@ -191,16 +191,25 @@ export class CommunityPersonalFollows {
     }
     return result;
   }
-  async following(subject, target, input, watchAccess) {
+  async following(subject, target, input, subscribe, { captureContributors, contributors } = {}) {
+    const watchAccess = contributors === undefined ? subscribe : undefined;
     if (!exact(input, [])) throw invalid();
     return this.#run(subject, target, async (viewer, track) => {
-      const selected = await this.selected(viewer, track, watchAccess), following = [];
-      for (const owner of this.discovery.manifest.accounts) {
+      const { accounts } = this.discovery.manifest;
+      if (!accounts.has(viewer) || contributors !== undefined && (!Array.isArray(contributors)
+        || contributors.length >= accounts.size || new Set(contributors).size !== contributors.length
+        || contributors.some(owner => owner === viewer || !accounts.has(owner)))) throw conflict();
+      const owners = contributors && new Set(contributors);
+      const selected = await this.selected(viewer, track, watchAccess, owners), following = [], visible = [];
+      for (const owner of accounts) {
+        if (owners && !owners.has(owner)) continue;
         const authorRef = friendId(viewer, owner);
         if (!selected.has(authorRef) || await this.discovery.history.isAccountAvailable(owner) !== true) continue;
         const alias = await this.friends.friendAlias(viewer, owner, track, watchAccess);
         following.push({ authorRef, author: alias ?? 'Player ' + authorRef.slice(0, 8) });
+        visible.push(owner);
       }
+      captureContributors?.(Object.freeze(visible));
       return { following };
     });
   }

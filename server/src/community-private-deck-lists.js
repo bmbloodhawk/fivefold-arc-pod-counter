@@ -162,7 +162,7 @@ export class CommunityPrivateDeckLists {
     return row.text;
   }
 
-  async ['deck-versions'](subject, target, input, watchAccess) {
+  async ['deck-versions'](subject, target, input, watchAccess, { captureWitness, rechecking = false } = {}) {
     if (!exact(input, [])) throw invalid();
     if (!this.discovery.allowsSubject(subject)) throw failure('FORBIDDEN', 403);
     let finish;
@@ -173,8 +173,17 @@ export class CommunityPrivateDeckLists {
         finish = watchPendingRead(this.store, [account, location]);
         watchAccess?.(this.store, [account, location]);
         const row = decode(await this.store.read(location), account);
-        if (!entries(row).length) return { versions };
-        const active = new Set((await this.discovery.history.decks(account)).map(deck => deck.deckId));
+        if (!captureWitness && !entries(row).length) return { versions };
+        const decks = await this.discovery.history.decks(account);
+        if (captureWitness) {
+          // Matching also uses active decks without saved lists. Retain only a
+          // digest of that metadata and the revision of the entire list store.
+          const metadata = decks.map(({ deckId, updatedAt, commanderName, name }) => [deckId, updatedAt, commanderName, name]);
+          metadata.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+          captureWitness(digest([account, row?.generation ?? 0, metadata]));
+          if (rechecking) return { versions };
+        }
+        const active = new Set(decks.map(deck => deck.deckId));
         for (const [deckId, list] of entries(row)) {
           if (!active.has(deckId)) continue;
           // Keep the revision after clearing so an earlier estimate cannot revive.

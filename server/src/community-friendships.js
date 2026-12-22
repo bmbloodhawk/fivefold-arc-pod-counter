@@ -90,18 +90,28 @@ export function createCommunityFriendships(discovery) {
       || !await repository.retained(viewer, peer)) return null;
     return relationship(row, viewer).status;
   }
-  async function list(subject, target, input, watchAccess) {
+  async function list(subject, target, input, subscribe, { captureContributors, contributors } = {}) {
+    const watchAccess = contributors === undefined ? subscribe : undefined;
     if (!exact(input, [])) throw friendFailure(400);
     return run(subject, target, async (viewer, track) => {
-      const friendships = [];
-      for (const row of await repository.rows(viewer, track, watchAccess)) {
-        const peer = row.from === viewer ? row.to : row.from;
-        if (!enrolled(viewer, peer)) continue;
+      if (!manifest.accounts.has(viewer) || contributors !== undefined && (!Array.isArray(contributors)
+        || contributors.length >= manifest.accounts.size || new Set(contributors).size !== contributors.length
+        || contributors.some(peer => !enrolled(viewer, peer)))) throw friendFailure();
+      // Scope only pair lookups. The current index and both retention
+      // records remain authoritative even for a previously displayed peer.
+      const rows = await repository.rows(viewer, track, watchAccess, contributors);
+      const byPeer = new Map(rows.map(row => [row.from === viewer ? row.to : row.from, row]));
+      const friendships = [], visible = [];
+      for (const peer of manifest.accounts) {
+        const row = byPeer.get(peer);
+        if (!row || !enrolled(viewer, peer)) continue;
         watch(viewer, peer, track, watchAccess);
         if (!await allowed(viewer, peer, row)) continue;
         const displayName = await alias(viewer, peer, track, watchAccess);
         friendships.push({ ...relationship(row, viewer), displayName });
+        visible.push(peer);
       }
+      captureContributors?.(Object.freeze(visible));
       return { friendships };
     });
   }

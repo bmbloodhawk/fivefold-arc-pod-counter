@@ -333,3 +333,72 @@ test('cross-instance inbox closes on a receive preference change and preserves p
   assert.deepEqual(current.data.conversations.map(row => row.friendId), [bob.friendId]);
   await current.cancel();
 });
+
+test('cross-instance friend list closes without a replacement after the other player removes the friendship', async t => {
+  const { writer, observer, alice, bob } = await fixture(t);
+  const browse = await writer.json('alice', nearby + 'browse', { areaId, preferences }, 'POST', { 'x-nearby-matching': '1' });
+  const [{ listingId, publicationRevision, choice }] = browse.data.players;
+  await writer.json('alice', social + 'change', { action: 'offer', target: { kind: 'player', areaId, listingId, publicationRevision },
+    choiceToken: choice.choiceVersion, requestId: 'offer_cross_instance' });
+  const pending = await writer.snapshot('bob', 'list', {});
+  const [{ revision }] = pending.data.friendships;
+  await pending.cancel();
+  await writer.json('bob', social + 'change', { ...bob, action: 'accept', revision, requestId: 'accept_cross_instance' });
+  const stream = await observer.snapshot('alice', 'list', {});
+  assert.deepEqual(stream.data.friendships.map(({ friendId, status }) => ({ friendId, status })), [{ ...alice, status: 'friends' }]);
+  await unchangedRecheck(observer, '/friend-pairs-v1/');
+  await writer.json('bob', social + 'change', { ...bob, action: 'unfriend',
+    revision: stream.data.friendships[0].revision, requestId: 'remove_cross_instance' });
+  await stream.expectClosed();
+  const fresh = await observer.snapshot('alice', 'list', {});
+  assert.deepEqual(fresh.data, { friendships: [] });
+  await fresh.cancel();
+});
+
+test('cross-instance following list closes without a replacement after a remote unfollow', async t => {
+  const { writer, observer, bob } = await fixture(t, { matched: false });
+  const { postId } = (await writer.json('alice', social + 'publish',
+    { text: 'Friday games', createRequestId: 'post_cross_instance', audience: 'public' })).data.post;
+  const authorRef = bob.friendId;
+  await writer.json('bob', social + 'follow', { action: 'follow', authorRef, postId, requestId: 'follow_cross_instance' });
+  const stream = await observer.snapshot('bob', 'following', {});
+  assert.deepEqual(stream.data.following.map(row => row.authorRef), [authorRef]);
+  await unchangedRecheck(observer, '/personal-follows-v1/');
+  await writer.json('bob', social + 'follow', { action: 'unfollow', authorRef, requestId: 'unfollow_cross_instance' });
+  await stream.expectClosed();
+  const fresh = await observer.snapshot('bob', 'following', {});
+  assert.deepEqual(fresh.data, { following: [] });
+  await fresh.cancel();
+});
+
+test('cross-instance matching retires empty versions on creation, rename and archive, and on saved list changes', async t => {
+  const { writer, observer } = await fixture(t);
+  const open = () => observer.snapshot('alice', 'deck-versions', {});
+  const blank = await open();
+  assert.deepEqual(blank.data, { versions: [] });
+  await unchangedRecheck(observer, '/private-deck-lists-v1/');
+  const { deck: { deckId } } = await writer.json('alice', '/api/account/decks', { commanderName: 'Krenko', name: 'Private name' });
+  await blank.expectClosed();
+  const unlinked = await open();
+  assert.deepEqual(unlinked.data, { versions: [] });
+  const path = '/api/account/decks/' + deckId;
+  await writer.json('alice', path, { name: 'New private name' }, 'PATCH');
+  await unlinked.expectClosed();
+  const renamed = await open();
+  await writer.json('alice', path, { archived: true }, 'PATCH');
+  await renamed.expectClosed();
+  await writer.json('alice', path, { archived: false }, 'PATCH');
+  const before = await open();
+  const update = (revision, card) => writer.json('alice', social + 'set-deck-list',
+    { action: 'save', deckId, revision, text: ['Commander', '1 Krenko, Mob Boss', 'Deck', '1 ' + card, '98 Mountain'].join('\n') });
+  await update(0, 'Ancient Tomb');
+  await before.expectClosed();
+  const after = await open();
+  assert.deepEqual(after.data, { versions: [{ deckId, revision: 1, hasList: true, minimum: 4 }] });
+  await unchangedRecheck(observer, '/private-deck-lists-v1/');
+  await update(1, 'Sol Ring');
+  await after.expectClosed();
+  const latest = await open();
+  assert.deepEqual(latest.data, { versions: [{ deckId, revision: 2, hasList: true, minimum: 0 }] });
+  await latest.cancel();
+});

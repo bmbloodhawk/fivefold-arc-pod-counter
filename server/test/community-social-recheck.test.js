@@ -4,7 +4,7 @@ import { AccountHistory, MemoryAccountHistoryStore } from '../src/account-histor
 import { createNearbyDiscovery } from '../src/community-nearby-service.js';
 import { communitySocialRoute, createCommunitySocial } from '../src/community-social-http.js';
 
-const eligible = { inbox: 'messages', 'message-requests': 'messages', 'message-permissions': 'messages',
+const eligible = { list: 'friends', following: 'follows', inbox: 'messages', 'message-requests': 'messages', 'message-permissions': 'messages',
   messages: 'messages', 'shared-decks': 'deckShares', 'deck-shares': 'deckShares',
   'planned-decks': 'plannedDecks', 'deck-list': 'deckLists', 'message-review': 'messageReports',
   thread: 'discussion', mentions: 'discussion', review: 'moderation', read: 'posts' };
@@ -63,11 +63,10 @@ test('only selected successful streams register rechecks, preserving lookup and 
   }
 });
 
-test('writes, excluded streams, failed reads and missing watchers cannot install a callback', async () => {
+test('writes, failed reads and missing watchers cannot install a callback', async () => {
   for (const [operation, key] of Object.entries({ send: 'messages', receive: 'messages', 'message-reviewed': 'messageReports',
     'set-deck-list': 'deckLists', 'planned-deck': 'plannedDecks', 'share-deck': 'deckShares', decide: 'moderation',
-    discuss: 'discussion', 'set-mentions': 'discussion', 'deck-versions': 'deckLists',
-    list: 'friends', following: 'follows' })) {
+    discuss: 'discussion', 'set-mentions': 'discussion' })) {
     const f = route(operation, {}, { discovery: cohort(), [key]: {
       async [operation]() { return { accountId: 'acct_reader', data: {} }; },
     } });
@@ -358,4 +357,51 @@ test('empty consent pages skip polling while a settings-only inbox rechecks the 
   assert.equal(await f.state.checks[0](), true);
   receive = 'off';
   assert.equal(await f.state.checks[0](), false);
+});
+
+test('relationship snapshots only recheck displayed peers and never poll empty pages', async () => {
+  for (const [operation, key, collection] of [['list', 'friends', 'friendships'], ['following', 'follows', 'following']]) {
+    const actors = [], rows = [];
+    const f = route(operation, {}, { discovery: cohort(), [key]: {
+      async [operation](subject, target, input, watch, options) {
+        assert.deepEqual(input, {});
+        if (options.captureContributors) options.captureContributors(actors);
+        else {
+          assert.ok(Object.isFrozen(options.contributors));
+          assert.deepEqual(options.contributors, ['acct_peer']);
+        }
+        return { accountId: target, data: { [collection]: [...rows] } };
+      },
+    } });
+    assert.equal((await f.open()).status, 200);
+    assert.equal(f.state.checks.length, 0);
+    actors.push('acct_peer');
+    rows.push({ alias: 'Local peer' });
+    assert.equal((await f.open()).status, 200);
+    actors.push('acct_later');
+    assert.equal(await f.state.checks[0](), true);
+    rows.length = 0;
+    assert.equal(await f.state.checks[0](), false);
+  }
+});
+
+test('matching library rechecks compare server witnesses even with zero private lists', async () => {
+  let stamp = 'a'.repeat(64);
+  const f = route('deck-versions', {}, { discovery: cohort(), deckLists: {
+    async ['deck-versions'](subject, target, input, watch, options) {
+      assert.deepEqual(input, {});
+      if (stamp) options.captureWitness(stamp);
+      return { accountId: target, data: { versions: [] } };
+    },
+  } });
+  const result = await f.open();
+  assert.deepEqual(result.data.data, { versions: [] });
+  assert.equal(f.state.checks.length, 1);
+  assert.equal(await f.state.checks[0](), true);
+  stamp = 'b'.repeat(64);
+  assert.equal(await f.state.checks[0](), false);
+  stamp = null;
+  assert.equal(await f.state.checks[0](), false);
+  assert.equal((await f.open()).status, 409);
+  assert.equal(f.state.checks.length, 1);
 });

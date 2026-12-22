@@ -104,9 +104,11 @@ export class CommunityFriendshipStore {
     const keys = new Set(await this.#peerKeys(viewer, track));
     return peer => keys.has(accountKey(peer));
   }
-  async rows(viewer, track, watchAccess) {
+  async rows(viewer, track, watchAccess, selected) {
     const key = accountKey(viewer), rows = [];
+    const filter = selected && new Set(selected.map(accountKey));
     for (const peer of await this.#peerKeys(viewer, track, watchAccess)) {
+      if (filter && !filter.has(peer)) continue;
       const pair = pairPath(key, peer);
       this.#watch([pair], track, watchAccess);
       const row = decode(await this.store.read(pair), pair);

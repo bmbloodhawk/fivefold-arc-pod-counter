@@ -155,6 +155,57 @@ function metadata(f, body, deckId = f.deckId) {
     readBody: async () => body, account: async () => f.ids.alice, accountHistory: f.history, deckLists: f.offline.deckLists });
 }
 
+test('stream checks cover active deck metadata even with empty versions and expose only the original response', async () => {
+  const f = await setup(), { deckId } = f;
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  async function check(rechecking = true, versions = []) {
+    reads.length = 0;
+    const receipts = [];
+    const response = await f.service.deckLists['deck-versions']('alice', f.ids.alice, {}, () => {}, {
+      captureWitness: (...args) => receipts.push(args), rechecking,
+    });
+    assert.deepEqual(response, { accountId: f.ids.alice, data: { versions } });
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].length, 1);
+    assert.match(receipts[0][0], /^[0-9a-f]{64}$/);
+    assert.equal(reads.filter(key => key.includes('/decks/')).length, 1);
+    assert.equal(reads.filter(key => key.includes('/private-deck-lists-v1/')).length, 1);
+    return receipts[0][0];
+  }
+  assert.deepEqual(await f.versions(), { versions: [] });
+  assert.equal(reads.some(key => key.includes('/decks/')), false);
+  const before = await check(false);
+  assert.equal(await check(), before);
+  await f.create('bob');
+  assert.equal(await check(), before);
+  await metadata(f, { name: 'Other name' });
+  const renamed = await check();
+  assert.notEqual(renamed, before);
+  await metadata(f, { commanderNames: ['Kess'] });
+  const changed = await check();
+  assert.notEqual(changed, renamed);
+  await metadata(f, { archived: true });
+  const empty = await check(false);
+  assert.notEqual(empty, changed);
+  const next = await f.create('alice');
+  assert.notEqual(await check(), empty);
+  await metadata(f, { archived: false });
+  const restored = await check();
+  await f.save(0, '1 Ancient Tomb');
+  const first = await check(false, [{ deckId, revision: 1, hasList: true, minimum: 4 }]);
+  assert.notEqual(first, restored);
+  assert.equal(await check(), first);
+  await f.save(1, '1 Ancient Tomb\n1 Sol Ring');
+  const edited = await check();
+  assert.notEqual(edited, first);
+  await f.clear(2);
+  const cleared = await check();
+  assert.notEqual(cleared, edited);
+  await f.history.removeDeck(f.ids.alice, next);
+  assert.notEqual(await check(), cleared);
+});
+
 test('archive and restore retire grants without losing list text or changing unrelated lists, unlike ordinary metadata edits', async () => {
   const f = await setup(), second = await f.create('alice');
   await f.save(0);

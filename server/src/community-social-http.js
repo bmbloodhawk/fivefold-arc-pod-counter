@@ -22,8 +22,16 @@ export const isCommunitySocialStream = path => streamPaths.has(path);
 
 // Only these snapshot handlers may replay a read. Never redispatch the
 // request through a general route, or include a mutation in this set.
-const recheckedReads = new Set(['messages', 'shared-decks', 'deck-shares', 'planned-decks',
-  'deck-list', 'message-review', 'thread', 'review', 'read', 'mentions', 'inbox', 'message-requests', 'message-permissions']);
+// These collections need only their original contributors. Empty ones
+// have no displayed rows to revoke, so leave discovery to manual refresh.
+const displayedLists = new Map([
+  ['read', 'posts'], ['mentions', 'mentions'], ['message-requests', 'requests'],
+  ['message-permissions', 'permissions'], ['list', 'friendships'], ['following', 'following'],
+]);
+// Even with no peers, threads and inboxes still expose a root or policy.
+const contributorReads = new Set([...displayedLists.keys(), 'inbox', 'thread']);
+const recheckedReads = new Set([...contributorReads, 'messages', 'shared-decks', 'deck-shares',
+  'planned-decks', 'deck-list', 'deck-versions', 'message-review', 'review']);
 const noSubscription = () => {};
 function fingerprint(operation, { accountId, data }) {
   // Peers resolve concurrently. Their anonymous summaries are a multiset,
@@ -43,10 +51,12 @@ function recheckRead({ req, verifySubject, discovery, subject, target, read, ope
         || !discovery.allowsSubject(subject) || !discovery.allowsPair(subject, target)) return false;
       // The handler revalidates the target and current source under its
       // temporary read guards. Keep the initial stream's live watchers only.
-      const result = await read(subject, target, structuredClone(input), noSubscription,
-        operation === 'planned-decks' ? { rechecking: true } : contributors ? { contributors, hasMore } : undefined);
+      let witness;
+      const options = operation === 'deck-versions' ? { rechecking: true, captureWitness: value => { witness = value; } }
+        : operation === 'planned-decks' ? { rechecking: true } : contributors ? { contributors, hasMore } : undefined;
+      const result = await read(subject, target, structuredClone(input), noSubscription, options);
       return result.accountId === target && discovery.allowsPair(subject, target)
-        && fingerprint(operation, result) === expected;
+        && (operation === 'deck-versions' ? witness : fingerprint(operation, result)) === expected;
     } catch { return false; }
   };
 }
@@ -151,22 +161,21 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
     const recheck = stream && typeof onRecheck === 'function' && recheckedReads.has(operation);
     const input = recheck ? structuredClone(body) : undefined;
     const invoke = handler[operation].bind(handler);
-    let contributors;
-    const capture = recheck && ['thread', 'read', 'mentions', 'inbox', 'message-requests', 'message-permissions'].includes(operation)
+    let contributors, witness;
+    const capture = recheck && operation === 'deck-versions' ? { captureWitness: value => { witness = value; } }
+      : recheck && contributorReads.has(operation)
       ? { captureContributors: actors => { contributors = Object.freeze([...actors]); } } : undefined;
     const result = await invoke(subject, target, body, watchAccess, capture);
     if (recheck) {
       if (result.accountId !== target) return failure(409, 'CONFLICT');
-      // Keep local guards but do not poll empty lists for new items.
-      // The inbox still exposes the viewer's current receive setting.
-      const empty = operation === 'read' && result.data.posts?.length === 0
-        || operation === 'mentions' && result.data.mentions?.length === 0
-        || operation === 'message-requests' && result.data.requests?.length === 0
-        || operation === 'message-permissions' && result.data.permissions?.length === 0;
-      if (!empty) {
+      // A matching session can use decks with no list. Even an empty
+      // versions response must retire when those underlying decks change.
+      if (operation === 'deck-versions' && !/^[a-f0-9]{64}$/.test(witness)) return failure(409, 'CONFLICT');
+      const collection = displayedLists.get(operation);
+      if (!collection || result.data[collection]?.length !== 0) {
         onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
           operation, input, contributors, hasMore: operation === 'read' ? result.data.hasMore : undefined,
-          expected: fingerprint(operation, result) }));
+          expected: witness ?? fingerprint(operation, result) }));
       }
     }
     return reply(200, { targetAccountId: result.accountId, data: result.data });
