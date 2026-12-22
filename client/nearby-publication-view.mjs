@@ -1,4 +1,4 @@
-import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=1';
+import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
 const fields = ['discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'];

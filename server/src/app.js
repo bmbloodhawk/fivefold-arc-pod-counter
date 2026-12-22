@@ -2608,6 +2608,10 @@ export function createRealtimeServer(options = {}) {
     readJson, admit: admitPodConversation });
   const communitySocial = socialData && options.communitySocialTestEnabled === true && nearbyDiscovery && feedEnabled && conversationEnabled
     ? createCommunitySocial(nearbyDiscovery, options.now) : null;
+  if (communitySocial) {
+    nearbyDiscovery.availability = communitySocial.availability;
+    if (nearbyRequests) nearbyRequests.players.availability = communitySocial.availability;
+  }
   const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
   const podLive = createPodGroupLive({ service: podConversation, verifySubject: verifyPodSubject,

@@ -312,3 +312,20 @@ test('optional matching details require the exact public fields and are negotiat
   await assert.rejects(handle.saveProfile({ ...desired(), matching: legacy }), { code: 'NEARBY_UNKNOWN' });
   handle.close();
 });
+
+test('Nearby accepts only requested coarse availability on player cards, never a private schedule or exact expiry', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const prefs = { deckExpectations: [], availability: ['sat-evening'] };
+  const peer = { listingId: 'nl_peer', publicationRevision: 1, displayName: 'Robin', introduction: '', reasons: [] };
+  const reply = fields => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { players: [{ ...peer, ...fields }] } }));
+  const browse = (opt = true) => handle.browse('player', target.areaId, prefs, 12, true, opt);
+  reply({ availabilityMode: 'ready' });
+  assert.equal((await browse()).players[0].availabilityMode, 'ready');
+  assert.equal(f.calls.at(-1).init.headers['x-community-availability'], '1');
+  await assert.rejects(browse(false), { code: 'NEARBY_UNAVAILABLE' });
+  for (const fields of [{ availabilityMode: 'unknown' }, { availabilityMode: 'planning', expiresAt: 500 }, { availability: ['sat-evening'] }]) {
+    reply(fields);
+    await assert.rejects(browse(), { code: 'NEARBY_UNAVAILABLE' });
+  }
+  handle.close();
+});

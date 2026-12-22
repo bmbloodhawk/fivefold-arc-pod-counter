@@ -1,8 +1,8 @@
 import { mountDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
 import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=2';
-import { appendNearbyPreferences } from './nearby-preferences.mjs?v=1';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
+import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -10,7 +10,7 @@ const browseStep = 12, maxBrowseResults = 50;
 const statuses = { pending: 'Awaiting a response', accepted: 'Accepted', declined: 'Declined — discussion closed', unavailable: 'Request unavailable' };
 const normalized = value => value.normalize('NFC').trim().replace(/\s+/gu, ' ');
 
-export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
+export function mountNearbyView({ root, handle, openSocial, onMessage, openAvailability, loadMatchingDecks, createPlanReader, mountSeatView, mountPlayerReport, probePlayerReport, mountPodReport, probePodReport,
   isForeground = () => true, onBack, onUnavailable, createId = () => crypto.randomUUID() }) {
   const doc = root.ownerDocument, win = doc.defaultView;
   const panel = doc.createElement('section'); panel.className = 'nearby-view'; root.append(panel);
@@ -52,12 +52,13 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
     return true;
   }
   function locked() {
-    if (childView) return true;
+    if (childView || screen?.availability?.canClose() === false) return true;
     if (busy || uncertain) { status.textContent = busy ? 'Finishing this request…' : 'Retry the same request before leaving this step.'; if (uncertain) retry.focus(); return true; }
     return false;
   }
   function controls() {
     for (const el of panel.querySelectorAll('button,input,textarea,select')) {
+      if (screen?.scheduleRoot?.contains(el)) continue;
       if (el === retry) { el.disabled = busy; continue; }
       if (el === discard) continue;
       if (el.tagName === 'BUTTON') el.disabled = busy || !!uncertain && !el.dataset.reducing
@@ -129,15 +130,40 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
         choices.replaceChildren(); const found = findPlayingAreas(areas, areaInput.value);
         if (!found.length) choices.append(node('p', fictional ? 'No fictional area found. Try Salem, 00001 or 00002.' : 'That town is outside the available playing areas.'));
         for (const area of found) choices.append(button(area.label, () => {
+          if (locked() || !current(view)) return;
           if (areaId !== area.id) browseLimit = browseStep;
           areaId = area.id; void showList();
         }));
       }), choices); content.append(picker);
     if (!fictional) appendAreaCredit(picker);
+    let scheduleTimer;
+    if (openAvailability && kind === 'player') {
+      const scheduleRoot = view.scheduleRoot = node('div');
+      const schedule = node('details'), title = node('summary', 'Availability');
+      schedule.append(title, scheduleRoot);
+      content.append(schedule);
+      const describe = mode => {
+        const label = { ready: 'Ready now', planning: 'Planning', connections: 'Open to connections', unavailable: 'Unavailable' }[mode];
+        title.textContent = label ? 'Availability · ' + label : 'Availability';
+      };
+      view.availability = openAvailability({ root: scheduleRoot, listingAvailability: [...profile.availability],
+        isCurrent: () => current(view), onChange({ mode }) {
+          describe(mode);
+          if (!current(view) || doc.hidden || !areaId || childView) return;
+          clearTimeout(scheduleTimer);
+          readEpoch++;
+          list.replaceChildren();
+          more.hidden = true;
+          scheduleTimer = setTimeout(() => { if (current(view) && !doc.hidden) void load(browseStep); }, 350);
+        } });
+      void view.availability.ready.then(() => {
+        if (current(view)) describe(view.availability.current().mode);
+      });
+      release = () => view.availability.close();
+    }
     if (!areaId) { picker.open = true; content.append(node('p', 'Choose a playing area to browse privately.')); return; }
     content.append(node('p', 'Playing area: ' + (areas.find(row => row.id === areaId)?.label ?? areaId) + (fictional ? ' · Fictional Nearby playtest' : ''), 'nearby-help'));
     const filters = node('div', undefined, 'nearby-filters');
-    let scheduleTimer;
     appendNearbyPreferences(filters, preferences, key => {
       clearTimeout(scheduleTimer);
       browseLimit = browseStep; more.hidden = true;
@@ -146,7 +172,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
       // cards immediately so neither a stale result nor a stale action wins.
       readEpoch++; list.replaceChildren(); list.setAttribute('aria-busy', 'true');
       scheduleTimer = setTimeout(() => { if (current(view) && !doc.hidden) void load(); }, 350);
-    });
+    }, view.availability ? ['deckExpectations'] : undefined);
     const disclosure = node('details');
     disclosure.open = filtersExpanded;
     disclosure.append(node('summary', 'Match preferences'), filters);
@@ -259,7 +285,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
       } else view.resumeBrowse();
     }
     doc.addEventListener('visibilitychange', onVisibility);
-    release = () => { selection?.close(); deck?.close(); clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
+    release = () => { view.availability?.close(); selection?.close(); deck?.close(); clearTimeout(scheduleTimer); doc.removeEventListener('visibilitychange', onVisibility); };
     async function load(limit = browseLimit, { expanding = false, returning = false, restoreScroll } = {}) {
       const epoch = ++readEpoch, type = kind, area = areaId;
       const visibleIds = expanding ? new Set([...list.querySelectorAll('article')].map(card => card.dataset.listingId)) : null;
@@ -267,7 +293,12 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
       status.textContent = restoreScroll === undefined ? '' : 'Checking Nearby…';
       const currentRead = () => current(view) && epoch === readEpoch && !doc.hidden && !childView;
       try {
-        const data = await handle.browse(type, area, structuredClone(preferences), limit, Boolean(openSocial));
+        if (view.availability) await view.availability.ready;
+        if (!currentRead()) return;
+        const schedule = view.availability?.current();
+        const query = structuredClone(preferences);
+        if (schedule?.availability) query.availability = [...schedule.availability];
+        const data = await handle.browse(type, area, query, limit, Boolean(openSocial), Boolean(view.availability));
         if (!currentRead()) return;
         status.textContent = '';
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
@@ -282,6 +313,11 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
           if (!row.reasons.length && !row.matching) reasons.append(node('li', 'No shared preferences.'));
           card.append(reasons);
           const matched = row.choice?.state === 'matched';
+          const paused = schedule?.mode === 'unavailable' || row.availabilityMode === 'unavailable';
+          if (row.availabilityMode) {
+            const labels = { ready: 'Ready now', planning: 'Planning a game', connections: 'Open to connections', unavailable: 'Unavailable' };
+            card.append(node('p', labels[row.availabilityMode], 'nearby-help'));
+          }
           if (type === 'player' && !row.matching) fitViews.push({ card, update() {
             card.hidden = selectedDecks?.length === 0 && !matched && row.choice?.state !== 'interested';
             return 2;
@@ -373,9 +409,9 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
                     status.textContent = interested ? 'Interest saved. Only a mutual match is shared.' : 'Interest withdrawn. Existing requests stay separate.';
                   } });
                 }, interested ? 'primary-action' : 'secondary-action');
-                actions.append(interest);
+                if (!interested || !paused) actions.append(interest);
               }
-              if (row.direct !== false || matched) actions.append(challenge);
+              if (!paused && (row.direct !== false || matched)) actions.append(challenge);
               if (handle.interest && (!choice || choice.state === 'available')) {
                 const pass = () => {
                   if (!currentRead() || locked()) return;
@@ -783,6 +819,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, loadMatch
   }
   function back() { if (!current()) return false; if (childView) return childView.mounted?.back() ?? true; if (locked()) return true; if (publication) return publication.back(); screen?.previous?.(); return true; }
   function canClose() {
+    if (screen?.availability?.canClose() === false) return false;
     if (childView?.mounted?.canClose() === false) return false;
     if (publication?.canClose() === false) return false;
     if (allowClose || !dirty() && !uncertain && !busy) return true;

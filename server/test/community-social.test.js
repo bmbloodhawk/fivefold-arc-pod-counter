@@ -69,14 +69,14 @@ async function fixture(t, extras = []) {
     const mutate = async (subject, operation, input) => (await json(subject, social + operation, input)).data;
     async function connect() {
       const headers = { 'x-nearby-matching': '1' };
-      for (const subject of names) await json(subject, nearby + 'profile', { ...preferences, displayName: subject, areaId,
+      for (const subject of ['alice', 'bob']) await json(subject, nearby + 'profile', { ...preferences, displayName: subject, areaId,
         expectedRevision: 0, introduction: '', discoverable: true, acceptChallenges: true,
         matching: { bracket: 3, pace: 7, consistency: 'medium' } }, 'PUT', headers);
       async function card(subject) {
         const [{ listingId, publicationRevision, choice }] = (await json(subject, nearby + 'browse', { areaId, preferences }, 'POST', headers)).data.players;
         return { target: { kind: 'player', areaId, listingId, publicationRevision }, choice };
       }
-      for (const subject of names) {
+      for (const subject of ['alice', 'bob']) {
         const { target, choice: { revision, choiceVersion } } = await card(subject);
         await json(subject, nearby + 'interest', { target, revision, choiceVersion, interested: true }, 'POST', headers);
       }
@@ -99,7 +99,7 @@ async function fixture(t, extras = []) {
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
-  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide']) {
+  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -477,4 +477,38 @@ test('private conversation honors current receipt preferences and block while pr
   assert.equal(bob.personalMessageReceive, 'off');
   assert.ok(!JSON.stringify(bob).includes(send.text));
   assert.ok(!JSON.stringify([...f.store.values]).includes('Do not send'));
+});
+
+test('temporary status preserves the mutual match but pauses new discovery and never publishes private slots', async t => {
+  const f = await fixture(t, ['carol']), app = await f.open();
+  await app.connect();
+  const headers = { 'x-nearby-matching': '1' };
+  await app.json('carol', nearby + 'profile', { ...preferences, displayName: 'carol', areaId,
+    expectedRevision: 0, introduction: '', discoverable: true, acceptChallenges: true,
+    matching: { bracket: 3, pace: 7, consistency: 'medium' } }, 'PUT', headers);
+  async function browse(subject, status = true) {
+    const { data } = await app.json(subject, nearby + 'browse', { areaId,
+      preferences: { ...preferences, availability: ['sat-evening'] } }, 'POST', { ...headers, ...(status ? { 'x-community-availability': '1' } : {}) });
+    return data.players.find(row => row.displayName === 'alice');
+  }
+  const before = await browse('carol');
+  assert.ok(before);
+  const body = { mode: 'unavailable', durationMinutes: 120, revision: 0 };
+  const pause = await app.mutate('alice', 'set-availability', body);
+  assert.equal(pause.mode, 'unavailable');
+  assert.equal(await browse('carol'), undefined);
+  assert.equal(await browse('carol', false), undefined);
+  const held = await browse('bob');
+  assert.equal(held.choice.state, 'matched');
+  assert.equal(held.availabilityMode, 'unavailable');
+  assert.equal(held.publicationRevision, before.publicationRevision);
+  assert.doesNotMatch(JSON.stringify(held), /sat-evening|expiresAt|durationMinutes/);
+  assert.equal((await app.request('carol', nearby + 'interest', {
+    target: { kind: 'player', areaId, listingId: before.listingId, publicationRevision: before.publicationRevision },
+    choiceVersion: before.choice.choiceVersion, revision: before.choice.revision, interested: true,
+  }, 'POST', headers)).status, 409);
+  await app.mutate('alice', 'set-availability', { mode: 'ready', durationMinutes: 120, revision: pause.revision });
+  assert.equal((await browse('carol')).availabilityMode, 'ready');
+  assert.equal((await browse('carol', false)).availabilityMode, undefined);
+  assert.equal((await browse('bob')).choice.state, 'matched');
 });

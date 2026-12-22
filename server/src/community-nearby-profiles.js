@@ -105,7 +105,7 @@ export class NearbyProfiles {
   }
   // Keep choices under the owner's existing deletion and export boundary. A
   // private change never advances the publicly visible publication revision.
-  async choose(accountId, revision, expectedVersion, choice, interested, active) {
+  async choose(accountId, revision, expectedVersion, choice, interested, active, beforeWrite) {
     const path = nearbyProfilePath(accountId);
     let expected;
     try {
@@ -127,7 +127,7 @@ export class NearbyProfiles {
         if (!validVersion(version + 1) || interests.length > 50) throw failure('NEARBY_CONFLICT', 409);
         expected = { ...current, interests, choiceVersion: version + 1 };
         return { ...raw, interests, choiceVersion: version + 1 };
-      });
+      }, { beforeWrite });
       if (!expected || !isDeepStrictEqual(decodeNearbyProfile(saved, true), expected)) throw failure('NEARBY_SAVE_UNKNOWN');
     } catch (cause) {
       if (['NEARBY_CONFLICT', 'NEARBY_STORAGE'].includes(cause?.code)) throw cause;

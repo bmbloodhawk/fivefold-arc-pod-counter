@@ -10,10 +10,11 @@ export const nearbyOptions = {
 };
 
 // The browse filters and both publication editors use the same ordered choices.
-export function appendNearbyPreferences(container, preferences, onChange) {
+export function appendNearbyPreferences(container, preferences, onChange, fields = ['deckExpectations', 'availability']) {
   const doc = container.ownerDocument;
   const node = (tag, text) => { const el = doc.createElement(tag); if (text) el.textContent = text; return el; };
   for (const [key, title] of [['deckExpectations', 'Deck expectations'], ['availability', 'Usually free']]) {
+    if (!fields.includes(key)) continue;
     const group = node('fieldset'), options = nearbyOptions[key], schedule = key === 'availability';
     group.append(node('legend', title));
     const grid = schedule ? node('div') : group;

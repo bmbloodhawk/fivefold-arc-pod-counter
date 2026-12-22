@@ -133,6 +133,11 @@ class NearbyRequestService {
     if (duplicate >= 0) evidence.splice(duplicate, 1);
     evidence.push({ podId, version }, { plan: witness });
   }
+  async #available(sender, recipient) {
+    if (!this.players.availability) return;
+    const individuals = [sender, recipient].filter(actor => actor.kind === 'self').map(actor => actor.accountId);
+    if (!await this.players.availability.permits(individuals)) throw requestConflict();
+  }
   async #build(account, input) {
     if (!this.manifest.areas.has(input.target.areaId)) throw requestInput();
     const sender = await this.#sender(account, input.sender), resolver = input.target.kind === 'player' ? this.players : this.pods;
@@ -141,6 +146,7 @@ class NearbyRequestService {
     if (input.target.kind === 'player' && witness.point.matching) await resolver.authorizeContact(account, witness, sender.kind);
     const recipient = input.target.kind === 'player' ? { kind: 'self', accountId: witness.accountId }
       : { kind: 'pod', accountId: witness.accountId, podId: witness.id, ownerBinding: witness.point.ownerBinding };
+    await this.#available(sender, recipient);
     const source = input.mode === 'planned' ? await this.#readPlan(account, input.plan) : null;
     if (source) await this.#confirmPlan(source);
     const point = createNearbyRequestPoint({ input, sender, recipient, recipientLabel: witness.point.displayName, plan: source?.plan, now: this.now() });
@@ -157,6 +163,7 @@ class NearbyRequestService {
     if (input.target.kind === 'player' && current.point.matching) await fixed.resolver.authorizeContact(account, current, sender.kind);
     if (!isDeepStrictEqual(current.point, fixed.witness.point)) throw requestConflict();
     if (fixed.point.plan && !await this.#hostCurrent(fixed.point.plan)) throw requestMissing();
+    await this.#available(sender, fixed.point.actors.recipient);
     return version;
   }
   async #prepareAccess(point, operation, evidence) {

@@ -192,7 +192,11 @@ class NearbyDiscovery {
       }
       const choice = { listingId: point.listingId, revision: point.revision, blockVersion, ...(peerVersion ? { peerVersion } : {}) };
       const active = await this.#activeChoices(viewer, own, area);
-      await this.profiles.choose(viewer, own.revision, expected, choice, fixed.interested, active);
+      const permit = fixed.interested && this.availability ? async () => {
+        if (!await this.availability.permits([viewer, peer])) throw failure('NEARBY_CONFLICT', 409);
+      } : undefined;
+      await permit?.();
+      await this.profiles.choose(viewer, own.revision, expected, choice, fixed.interested, active, permit);
       return { saved: true };
     });
   }
@@ -218,7 +222,16 @@ class NearbyDiscovery {
     row.contact.choice = { revision: own.revision, choiceVersion: choiceToken(viewer, row.accountId, version, peerVersion, own.choiceVersion), state };
     return row;
   }
-  async browse(subject, target, input, limit, matching = true, friends, deckDetails = false) {
+  async #browsePlayer(viewer, candidate, own, matching, friends, deckDetails, status, viewerMode) {
+    const row = matching ? await this.#browseCandidate(viewer, candidate, own, friends, deckDetails)
+      : await this.#candidate(viewer, candidate);
+    if (!row || !this.availability) return row;
+    const mode = await this.availability.mode(row.accountId, candidate.guards);
+    if ((mode === 'unavailable' || viewerMode === 'unavailable') && row.contact?.choice?.state !== 'matched') return null;
+    if (status && mode !== 'normal') row.contact = { ...row.contact, availabilityMode: mode };
+    return row;
+  }
+  async browse(subject, target, input, limit, matching = true, friends, deckDetails = false, status = false) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
@@ -235,6 +248,9 @@ class NearbyDiscovery {
           candidate.guards = guards;
           track(captured, () => guards.map(finish => finish()).some(Boolean));
         }
+        // Hold the pause through final validation, even for legacy clients.
+        if (this.availability) for (const row of candidates) row.guards.push(this.availability.watch(viewer));
+        const viewerMode = await this.availability?.mode(viewer);
         // Only opted-in cards require matching reads. Never expose incoming
         // interest through the public revision, ranking or result counts.
         const own = matching && candidates.some(item => item.captured.matching) ? await this.profiles.read(viewer, true) : null;
@@ -247,7 +263,7 @@ class NearbyDiscovery {
           // Settle every candidate job in this bounded batch before failure or
           // final viewer authority; shared availability's nested reads are unchanged.
           const completed = await Promise.allSettled(candidates.slice(offset, offset + 8).map(row =>
-            matching ? this.#browseCandidate(viewer, row, own, friends, deckDetails) : this.#candidate(viewer, row)));
+            this.#browsePlayer(viewer, row, own, matching, friends, deckDetails, status, viewerMode)));
           if (completed.some(result => result.status === 'rejected')) throw failure('NEARBY_STORAGE');
           for (const result of completed) if (result.value) eligible.push(result.value);
         }

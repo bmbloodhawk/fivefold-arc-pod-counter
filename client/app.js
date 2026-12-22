@@ -1,3 +1,4 @@
+import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=1';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=1';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=3';
@@ -24,11 +25,11 @@ import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pa
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=18';
+import { createNearbyRequest } from './nearby-request.mjs?v=19';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=7';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=5';
-import { mountNearbyView } from './nearby-view.mjs?v=35';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
+import { mountNearbyView } from './nearby-view.mjs?v=36';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=6';
@@ -183,6 +184,13 @@ const competitionHub = createCompetitionHub({
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
   mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open({ visit: true }),
+    openAvailability: options.openSocial ? settings => {
+      const lease = currentPersonalAccess();
+      requirePersonalLease(lease);
+      return mountCommunityAvailability({ ...settings, accountId: lease.targetAccountId,
+        isCurrent: () => settings.isCurrent() && isPersonalLeaseCurrent(lease),
+        handle: createCommunityAvailabilityRequest(privateChallengeOptions).open() });
+    } : undefined,
     loadMatchingDecks: options.openSocial ? matchingDeckReader(currentPersonalAccess()) : undefined,
     mountSeatView: seat => mountExternalAttendance({ ...seat, handle: externalAttendanceRequests.open() }),
     mountPlayerReport: mountNearbyPlayerReport, probePlayerReport: () => createNearbyPlayerReportRequest(privateChallengeOptions).open(),
@@ -2063,6 +2071,7 @@ function applyAccountDeletionResult(view, result) {
   if (result.status === 'complete') {
     competitionHub.clearFeedPreferences?.(view.targetAccountId);
     clearDeckSelection(view.targetAccountId);
+    clearCommunityAvailability(view.targetAccountId);
   }
   if (!result.appliesToView) {
     if (view.profileTarget !== view.targetAccountId && (result.status === 'complete' || result.status === 'unknown')) {

@@ -1,6 +1,6 @@
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { validMatching } from './nearby-matching.mjs?v=2';
-import { availabilityIds } from './nearby-preferences.mjs?v=1';
+import { availabilityIds } from './nearby-preferences.mjs?v=2';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
   NEARBY_INPUT: 'Check the request details.', NEARBY_BUSY: 'Finish or retry the current request first.',
@@ -46,11 +46,15 @@ function profile(value) {
     || !tags(value.deckExpectations, decks) || !tags(value.availability, availabilityIds)) fail();
   return value;
 }
-function publicRows(value, limit, friendships, player) {
+function publicRows(value, limit, friendships, player, availability) {
   if (!Array.isArray(value) || value.length > limit) fail();
   const seen = new Set();
   for (const row of value) {
     const optional = [];
+    if (Object.hasOwn(row ?? {}, 'availabilityMode')) {
+      if (!player || !availability || !['ready', 'planning', 'connections', 'unavailable'].includes(row.availabilityMode)) fail();
+      optional.push('availabilityMode');
+    }
     if (Object.hasOwn(row ?? {}, 'matching')) {
       if (!player || !validMatching(row.matching, true) || typeof row.direct !== 'boolean') fail();
       optional.push('matching', 'direct');
@@ -131,6 +135,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
             ? { 'x-nearby-matching': '1' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse'].includes(call.path)
             ? { 'x-community-deck-details': '1' } : {}),
+          ...(call.availability ? { 'x-community-availability': '1' } : {}),
           ...(call.friendships ? { 'x-community-friendships': '1' } : {}),
           ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
@@ -278,16 +283,17 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         mutation: true, reduce: input.interested === false,
         validate: data => { if (!exact(data, ['saved']) || data.saved !== true) fail(); }
       }),
-      browse(kind, areaId, preferences, limit = 12, includeFriends = false) {
+      browse(kind, areaId, preferences, limit = 12, includeFriends = false, includeAvailability = false) {
+        const availability = includeAvailability && kind === 'player';
         const friendships = includeFriends && kind === 'player';
         if (!Number.isInteger(limit) || limit < 1 || limit > 50) throw failure('NEARBY_INPUT');
         const key = kind === 'pod' ? 'pods' : 'players';
         return call('/api/community/nearby/' + (kind === 'pod' ? 'pods/' : '') + 'browse', { areaId, preferences }, {
-          browseLimit: limit, friendships,
+          browseLimit: limit, friendships, availability,
           validate: data => {
-            if (exact(data, [key])) { publicRows(data[key], 12, friendships, kind === 'player'); return; }
+            if (exact(data, [key])) { publicRows(data[key], 12, friendships, kind === 'player', availability); return; }
             if (!exact(data, [key, 'hasMore']) || typeof data.hasMore !== 'boolean') fail();
-            publicRows(data[key], limit, friendships, kind === 'player');
+            publicRows(data[key], limit, friendships, kind === 'player', availability);
             if (data.hasMore && (data[key].length !== limit || limit === 50)) fail();
           },
         });

@@ -1,0 +1,211 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs';
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const normal = { mode: 'normal', revision: 0, now: 1000, expiresAt: null };
+const active = { mode: 'ready', revision: 1, now: 1000, expiresAt: 7201000 };
+const change = { mode: 'ready', revision: 0, durationMinutes: 120 };
+
+function transport(t) {
+  const lease = { status: 'authorized', targetAccountId: 'acct_a', sessionKey: {}, uid: 'a', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const calls = [], results = { availability: normal, 'set-availability': active };
+  const handle = createCommunityAvailabilityRequest({
+    getAccountAccess: () => lease, isAccountAccessCurrent: value => value === lease, getAccountToken: async () => 'token',
+    async fetchImpl(path, init) {
+      const operation = path.split('/').at(-1);
+      assert.equal(path, '/api/community/social/' + operation);
+      assert.equal(init.headers['x-account-target'], lease.targetAccountId);
+      if (operation === 'capability') return Response.json({ enabled: true, syntheticOnly: true });
+      calls.push({ operation, body: JSON.parse(init.body) });
+      if (!results[operation]) throw new Error('Lost response');
+      return Response.json({ targetAccountId: lease.targetAccountId, data: results[operation] });
+    },
+  }).open();
+  t.after(handle.close);
+  return { handle, lease, calls, results };
+}
+test('the status endpoint accepts only a mode, bounded duration and observed revision', async t => {
+  const { handle, lease, calls, results } = transport(t);
+  assert.deepEqual(await handle.availability(), normal);
+  for (const bad of [{ mode: 'other' }, { mode: 'normal' }, { revision: -1 }, { durationMinutes: 0 },
+    { durationMinutes: 999 }, { availability: ['sun-evening'] }, { location: 'private' }]) {
+    assert.throws(() => handle.setAvailability({ ...change, ...bad }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
+  assert.deepEqual(await handle.setAvailability(change), active);
+  assert.deepEqual(calls, [{ operation: 'availability', body: {} }, { operation: 'set-availability', body: change }]);
+  for (const bad of [{ ...active, expiresAt: 1000 }, { ...active, expiresAt: null }, { ...active, availability: [] }, { ...normal, mode: 'other' }]) {
+    results.availability = bad;
+    await assert.rejects(handle.availability(), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  lease.profileEpoch++;
+  await assert.rejects(handle.availability(), { code: 'COMMUNITY_SOCIAL_STALE' });
+});
+
+test('a lost receipt replays the exact duration and accepts the original expired override', async t => {
+  const { handle, calls, results } = transport(t);
+  delete results['set-availability'];
+  const request = { ...change };
+  await assert.rejects(handle.setAvailability(request), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  request.durationMinutes = 1440;
+  results['set-availability'] = { ...normal, revision: 1, now: 9000000 };
+  assert.equal((await handle.retry()).mode, 'normal');
+  assert.deepEqual(calls[0], calls[1]);
+});
+
+function storage() {
+  const data = new Map();
+  return { getItem: key => data.get(key), setItem: (key, value) => data.set(key, value),
+    removeItem: key => data.delete(key), dump: () => JSON.stringify([...data]) };
+}
+function mount(t, localStorage = storage(), accountId = 'acct_a', starting = normal) {
+  const state = { active: true, changes: [], writes: [], result: starting, reads: 0 };
+  const listeners = {};
+  const doc = {
+    defaultView: { localStorage },
+    addEventListener(event, fn) { listeners[event] = fn; },
+    removeEventListener(event) { delete listeners[event]; },
+    createTextNode(text) { return this.createElement('text', text); },
+    createElement(tag, textContent = '') {
+      return { tag, textContent, children: [], ownerDocument: doc,
+        append(...nodes) { for (const node of nodes) { node.parent = this; this.children.push(node); } },
+        replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+        remove() { this.parent.children = this.parent.children.filter(row => row !== this); },
+        setAttribute(name, value) { this[name] = value; }, addEventListener(event, fn) { this[event] = fn; },
+        tree() { return [this, ...this.children.flatMap(el => el.tree())]; },
+        contains(node) { return this.tree().includes(node); },
+      };
+    },
+  };
+  const root = doc.createElement('main');
+  const handle = {
+    isCurrent: () => !state.closed, close() { state.closed = true; }, hasUncertain: () => !!state.pending,
+    async availability() { state.reads++; return state.result; },
+    async setAvailability(input) { state.writes.push(input); if (state.pending) throw Error('Lost'); return state.result; },
+    async retry() { state.retried = true; return state.result; },
+  };
+  const view = mountCommunityAvailability({ root, handle, accountId, listingAvailability: ['sun-evening'],
+    isCurrent: () => state.active, onChange: value => state.changes.push(value) });
+  t.after(view.close);
+  const get = text => root.tree().find(el => el.textContent === text);
+  const slot = key => root.tree().find(el => el.tag === 'input' && el.value === key);
+  function check(key, value) { const input = slot(key); input.checked = value; input.change(); }
+  function select(label, value) { get(label).children[0].value = String(value); }
+  return { ...view, check, select, slot, get, click: label => get(label).click(), state, root,
+    text: () => root.tree().map(el => el.textContent).join(' '), listeners };
+}
+
+test('the shared 21-slot weekly grid stays separate from status, listing and other accounts', async t => {
+  const local = storage(), view = mount(t, local);
+  await view.ready;
+  assert.equal(view.root.tree().filter(el => el.tag === 'input').length, 21);
+  assert.match(view.text(), /do not convert between time zones/);
+  assert.equal(view.slot('sun-evening').checked, true);
+  assert.deepEqual(view.current(), { availability: null, mode: null });
+  view.check('sun-evening', false);
+  assert.deepEqual(view.current().availability, []);
+  view.check('sat-afternoon', true); view.check('mon-morning', true);
+  assert.deepEqual(view.state.changes.at(-1), { availability: ['mon-morning', 'sat-afternoon'], mode: null });
+  assert.equal(view.state.writes.length, 0);
+  view.close();
+  const other = mount(t, local, 'acct_b'); await other.ready;
+  assert.equal(other.current().availability, null);
+  other.check('wed-afternoon', true);
+  const restored = mount(t, local); await restored.ready;
+  assert.deepEqual(restored.current().availability, ['mon-morning', 'sat-afternoon']);
+  restored.click('Use listing times');
+  assert.equal(restored.current().availability, null);
+  restored.check('sun-evening', false);
+  const empty = mount(t, local); await empty.ready;
+  assert.deepEqual(empty.current().availability, []);
+  clearCommunityAvailability('acct_a', { localStorage: local });
+  assert.doesNotMatch(local.dump(), /acct_a/);
+  assert.match(local.dump(), /acct_b/);
+});
+
+test('all four intents require explicit application and clearing preserves the private weekly grid', async t => {
+  const local = storage(), view = mount(t, local); await view.ready;
+  view.check('mon-evening', true);
+  const saved = local.dump();
+  for (const mode of ['ready', 'planning', 'connections', 'unavailable']) {
+    view.select('Status', mode);
+    assert.equal(view.state.writes.length, 0);
+    view.state.result = { ...active, mode };
+    view.click('Set temporary status'); await settle();
+    assert.deepEqual(view.state.writes.pop(), { ...change, mode });
+    assert.equal(view.current().mode, mode);
+    view.state.result = normal;
+    view.click('Clear status'); await settle();
+    assert.deepEqual(view.state.writes.pop(), { revision: 1, durationMinutes: 0, mode: 'normal' });
+    assert.equal(view.current().mode, null);
+    assert.equal(local.dump(), saved);
+  }
+});
+
+test('expiry is based on server time and a foreground recheck picks up another session', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 9000000000 });
+  const view = mount(t, storage(), 'acct_a', active);
+  await view.ready;
+  view.state.result = normal;
+  t.mock.timers.tick(7200000); await settle();
+  assert.equal(view.state.reads, 2);
+  assert.equal(view.state.changes.at(-1).mode, null);
+  view.state.result = { ...active, mode: 'planning' };
+  view.listeners.visibilitychange(); await settle();
+  assert.equal(view.state.changes.at(-1).mode, 'planning');
+  view.close();
+  assert.equal(view.listeners.visibilitychange, undefined);
+});
+
+test('stale controls cannot write, lost changes require an explicit retry and retired views ignore late reads', async t => {
+  const view = mount(t); await view.ready;
+  const stale = view.get('Set temporary status');
+  view.state.pending = true;
+  stale.click(); await settle();
+  view.listeners.visibilitychange(); stale.click();
+  assert.equal(view.state.writes.length, 1);
+  assert.equal(view.state.reads, 1);
+  assert.equal(view.current().mode, 'unavailable');
+  view.state.result = active;
+  view.click('Retry same change'); await settle();
+  assert.equal(view.state.retried, true);
+  assert.equal(view.current().mode, 'ready');
+  view.state.active = false;
+  view.check('sun-evening', false);
+  assert.equal(view.text(), '');
+  const gate = Promise.withResolvers(), late = mount(t, storage(), 'acct_a', gate.promise);
+  late.close(); gate.resolve(active); await late.ready;
+  assert.deepEqual(late.state.changes, []);
+  assert.equal(late.text(), '');
+});
+
+test('reading never traps navigation, pending writes do and failures preserve weekly preferences', async t => {
+  const gate = Promise.withResolvers(), view = mount(t, storage(), 'acct_a', gate.promise);
+  assert.equal(view.canClose(), true);
+  gate.resolve(normal); await view.ready;
+  view.check('sun-evening', false);
+  const write = Promise.withResolvers();
+  view.state.result = write.promise;
+  view.click('Set temporary status');
+  assert.equal(view.canClose(), false);
+  write.reject(new Error('Private detail')); await settle();
+  assert.equal(view.canClose(), true);
+  assert.doesNotMatch(view.text(), /Private detail/);
+  assert.deepEqual(view.current(), { mode: 'unavailable', availability: [] });
+  view.state.result = normal;
+  view.click('Refresh status'); await settle();
+  assert.deepEqual(view.current(), { mode: null, availability: [] });
+});
+
+test('invalid or inaccessible storage cannot insert arbitrary slots into a search', async t => {
+  for (const local of [{}, { getItem: () => '["sun-evening","secret"]' }]) {
+    const view = mount(t, local);
+    await view.ready;
+    assert.deepEqual(view.current().availability, []);
+    assert.doesNotMatch(view.text(), /secret/);
+    view.check('mon-morning', true);
+    assert.deepEqual(view.current().availability, ['mon-morning']);
+    assert.match(view.text(), /only last on this screen/);
+    assert.deepEqual(view.state.writes, []);
+  }
+});
