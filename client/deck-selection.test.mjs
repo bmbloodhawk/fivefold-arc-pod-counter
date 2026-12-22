@@ -60,6 +60,9 @@ test('matching uses only opted-in active decks, keeps unknown estimates and neve
   view.check('Chaos', true);
   const expected = { bracket: 3, pace: 8, earliest: 3, consistency: 'medium', combo: 'incidental', disruption: ['chaos'] };
   assert.deepEqual(view.selected()[0].matching, expected);
+  const choices = view.deckChoices();
+  assert.deepEqual(choices, [{ commander: 'Blue', matching: expected }]);
+  choices[0].matching.disruption.push('control');
   view.selected()[0].matching.disruption.push('control');
   assert.deepEqual(view.selected()[0].matching, expected);
   assert.doesNotMatch(win.localStorage.dump(), /Private|Blue|Green|Secret|Commander list/);

@@ -1,8 +1,8 @@
-import { mountDeckSelection } from './deck-selection.mjs?v=3';
+import { mountDeckSelection } from './deck-selection.mjs?v=4';
 import { mountDeckMatch } from './deck-match.mjs?v=4';
-import { compareDecks, rankDeckPairs } from './deck-fit.mjs?v=3';
+import { compareDecks, rankDeckPairs, nearbyPairPriority } from './deck-fit.mjs?v=4';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=12';
 import { nearbyFixtureAreas, findPlayingAreas, appendAreaCredit } from './nearby-areas.mjs?v=2';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -185,6 +185,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
     let deck, selection, selectionWatch, selectionTimer, keepSelectionOpen = false, lastReload = 0, selectionEpoch = 0, minimum = 0;
     const deckPanel = node('div');
     let selectedDecks = loadMatchingDecks && handle.interest ? [] : null;
+    view.deckChoices = () => selection?.deckChoices() ?? [];
     async function loadSelection() {
       if (!loadMatchingDecks || kind !== 'player' || !handle.interest) return;
       const epoch = ++selectionEpoch;
@@ -247,7 +248,7 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       field.append(select);
       disclosure.append(field);
     }
-    // Preserve Nearby's time and deck preference order within each group.
+    // Preserve Nearby's time and deck preference order for equally close fits.
     // Reorder loaded cards locally so a private list never becomes a search query.
     function rankCards() {
       if (selection) selectedDecks = selection.selected();
@@ -258,7 +259,13 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       const hidden = visible.filter(item => item.card.hidden).length;
       if (hidden && selectedDecks?.length === 0) excluded.textContent = 'Choose an available deck in Match preferences to see suggestions.';
       else if (hidden) excluded.textContent = hidden + ' outside your deck preferences. Adjust Match preferences to include more players.';
-      visible.sort((a, b) => a.rank - b.rank);
+      visible.sort((a, b) => {
+        for (let i = 0; i < a.rank.length; i++) {
+          const delta = a.rank[i] - b.rank[i];
+          if (delta) return delta;
+        }
+        return 0;
+      });
       list.replaceChildren(...visible.map(item => item.card));
     }
     if (kind === 'player' && handle.interest) {
@@ -341,24 +348,39 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
           }
           if (type === 'player' && !row.matching) fitViews.push({ card, update() {
             card.hidden = selectedDecks?.length === 0 && !matched && row.choice?.state !== 'interested';
-            return 2;
+            return matched ? [0] : [1, 0, 2, 2, 0, 0];
           } });
           if (row.matching) {
             const summary = node('strong'), warning = node('p', '', 'nearby-help');
             const details = node('div');
             function updateFit() {
-              const pairs = selectedDecks && rankDeckPairs(selectedDecks.map(item => item.matching), [row.matching], deckRules);
+              // Use a public summary only if local choices are disabled.
+              // An empty active selection never falls back to the public listing.
+              const mine = selectedDecks ?? profile.matching?.roster?.map(matching => ({ label: matching.commander, matching }));
+              const theirs = row.matching.roster ?? [row.matching];
+              const pairs = mine || row.matching.roster
+                ? rankDeckPairs(mine ? mine.map(item => item.matching) : [profile.matching], theirs, deckRules) : null;
               const best = pairs?.[0];
               const fit = !pairs ? compareDecks(profile.matching, row.matching, deckRules)
                 : best ? { ...best, eligible: true } : { eligible: false, label: 'Talk first', reasons: ['No selected deck fits this listing.'] };
               const existing = matched || row.choice?.state === 'interested';
               card.hidden = Boolean(handle.interest && !existing && !fit.eligible);
               details.replaceChildren(...fit.reasons.map(reason => node('p', reason, 'nearby-help')));
-              if (best) details.append(node('p', 'Your best fit · ' + selectedDecks[best.mine].label, 'nearby-help'));
-              if (pairs?.length > 1) details.append(node('p', 'Also eligible · ' + pairs.slice(1).map(pair => selectedDecks[pair.mine].label).join(', '), 'nearby-help'));
+              const opponent = best ? theirs[best.theirs] : row.matching;
+              const pairing = pair => [mine?.[pair.mine].label, theirs[pair.theirs].commander].filter(Boolean).join(' vs ');
+              if (best) details.append(node('p', (mine ? 'Your best fit · ' : 'Their best fit · ') + pairing(best), 'nearby-help'));
+              if (pairs?.length > 1) {
+                const other = pairs.slice(1).map(pairing);
+                if (row.matching.roster || other.length > 3) {
+                  const moreFits = node('details');
+                  moreFits.append(node('summary', 'Other eligible pairings (' + other.length + ')'));
+                  for (const label of other) moreFits.append(node('p', label, 'nearby-help'));
+                  details.append(moreFits);
+                } else details.append(node('p', 'Also eligible · ' + other.join(', '), 'nearby-help'));
+              }
               if (!fit.eligible && existing) details.append(node('p', 'Outside your current deck preferences.', 'nearby-help'));
-              const lower = row.matching.bracket && row.matching.bracket < minimum;
-              const bracket = best ? selectedDecks[best.mine].matching.bracket : profile.matching?.bracket;
+              const lower = opponent.bracket && opponent.bracket < minimum;
+              const bracket = best && mine ? mine[best.mine].matching.bracket : profile.matching?.bracket;
               const conflict = bracket && bracket < minimum;
               const caution = lower || conflict;
               const label = caution && fit.label !== 'Likely power gap' ? 'Talk first' : fit.label;
@@ -366,11 +388,24 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
               warning.hidden = !caution;
               warning.textContent = caution ? 'Your private list suggests bracket ' + minimum + ' or higher. Check ' +
                 (conflict ? 'your own estimate' : 'their preferred bracket') + ' before arranging a game.' : '';
-              const welcomed = row.matching.disruption?.filter(tag => deckRules.disruption[tag] === 'enjoy').length ?? 0;
-              return matched ? 0 : (label === 'Good fit' ? 1 : label === 'Likely power gap' ? 3 : 2) - welcomed / 10;
+              if (matched) return [0];
+              if (!fit.eligible) return [1, 1];
+              return nearbyPairPriority(best && mine ? mine[best.mine].matching : profile.matching, opponent, deckRules, caution);
             }
             fitViews.push({ card, update: updateFit });
             card.append(summary, warning, details);
+            if (row.matching.roster) {
+              const summaries = node('details');
+              summaries.append(node('summary', 'Their available decks (' + row.matching.roster.length + ')'));
+              for (const deck of row.matching.roster) {
+                summaries.append(node('strong', deck.commander), node('p', [
+                  'Bracket ' + (deck.bracket || 'unknown'), 'Usual threat ' + (deck.pace || 'unknown'),
+                  'Earliest ' + (deck.earliest || 'unknown'), 'Consistency ' + deck.consistency,
+                  'Infinite combos ' + deck.combo, 'Disruption ' + (deck.disruption.join(', ') || 'unspecified'),
+                ].join(' · '), 'nearby-help'));
+              }
+              card.append(summaries);
+            }
             if (!row.direct && !matched) card.append(node('p', 'Accepts requests from mutual matches only.'));
           }
           const actions = node('div', undefined, 'nearby-actions');
@@ -584,8 +619,9 @@ export function mountNearbyView({ root, handle, openSocial, onMessage, openAvail
       void showList(true);
       if (!doc.hidden) listing.focus({ preventScroll: true });
     };
+    const deckChoices = screen?.deckChoices?.() ?? [];
     const view = draw('My public listing', returnList, false); content.querySelector('h3')?.remove();
-    publication = mountNearbyPublication({ root: content, handle, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
+    publication = mountNearbyPublication({ root: content, handle, rosterEnabled: !!openSocial, deckChoices, isCurrent: () => !closed && isForeground() && screen === view, onBack: returnList,
       onSaved: value => { profile = value; preferences = { deckExpectations: [...value.deckExpectations], availability: [...value.availability] }; if (value.areaId && value.areaId !== areaId) { areaId = value.areaId; browseLimit = browseStep; } },
       onUnavailable: () => { close(); onUnavailable?.(); } });
   }

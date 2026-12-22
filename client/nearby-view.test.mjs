@@ -993,3 +993,145 @@ test('Message uses only the current mutual listing and choice without requiring 
   assert.deepEqual(opened, [{ target: { kind: 'player', areaId: 'fixture-salem', listingId: 'nl_2', publicationRevision: 8 },
     choiceToken: '2'.repeat(64) }]);
 });
+
+async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEnabled = true) {
+  const root = createRoot(), saved = [];
+  if (!syntheticOnly) {
+    // The town attribution mixes native text strings with links.
+    const doc = root.ownerDocument, create = doc.createElement;
+    doc.createElement = tag => {
+      const el = create(tag), append = el.append.bind(el);
+      if (tag === 'small') el.append = (...items) => append(...items.map(item => typeof item === 'string' ? doc.createTextNode(item) : item));
+      return el;
+    };
+  }
+  const matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
+    displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [], matching };
+  const view = mountNearbyPublication({ root, deckChoices, rosterEnabled, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly }), isCurrent: () => true,
+    profile: async () => ({ profile }),
+    saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: saved.length + 1, matching: body.matching } }; },
+  } });
+  t.after(view.close);
+  await view.ready;
+  return { view, saved, matching,
+    button: text => root.querySelectorAll('button').find(el => el.textContent === text),
+    field: text => root.querySelectorAll('label').find(el => el.textContent === text)?.children[0],
+    text: () => root.querySelectorAll('h4,p').map(el => el.textContent).join(' '),
+    submit: () => root.querySelector('form').dispatchEvent({ type: 'submit', preventDefault() {} }),
+  };
+}
+
+test('public deck summaries require intentional copying and review and project only the public snapshot', async t => {
+  const deck = { commander: 'Tatyova', matching: { bracket: 4, pace: 6, consistency: 'high', earliest: 3, combo: 'supported', disruption: ['control'] } };
+  const choices = [{ ...deck, deckId: 'deck_private', name: 'Private build', minimum: 4,
+    matching: { ...deck.matching, text: 'Private list', notes: 'Private notes', minimum: 3 } }];
+  const { view, matching, saved, button, field, text, submit } = await rosterEditor(t, choices);
+  assert.equal(view.isDirty(), false);
+  submit();
+  assert.doesNotMatch(text(), /Tatyova|Private build/);
+  button('Back to edit').click();
+  button('Copy to draft').click();
+  assert.equal(view.isDirty(), false);
+  const select = field('Copy from My Decks');
+  select.value = '0'; select.change();
+  assert.equal(view.isDirty(), false);
+  button('Copy to draft').click();
+  assert.equal(view.isDirty(), true);
+  submit();
+  assert.match(text(), /Tatyova.*turn 3.*Built to find it.*Control/);
+  assert.doesNotMatch(text(), /Private build|Private list|Private notes|deck_private/);
+  assert.equal(saved.length, 0);
+  choices[0].matching.disruption.push('stax');
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching, { ...matching, roster: [{ commander: 'Tatyova', ...deck.matching, disruption: ['control'] }] });
+  button('Remove deck 1').click();
+  submit();
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[1].matching, matching);
+});
+
+test('public deck summaries enforce six decks, coherent estimates, intentional order and stale preview guards', async t => {
+  const { view, field, saved, submit, button, text } = await rosterEditor(t);
+  const edit = (index, value) => {
+    const input = field('Commander ' + index);
+    input.value = value; input.dispatchEvent({ type: 'input' });
+  };
+  button('Add deck summary').click();
+  assert.equal(view.canClose(), false);
+  edit(1, 'https://example.com');
+  submit();
+  assert.equal(button('Publish listing'), undefined);
+  edit(1, ' Krenko ');
+  const pace = field('Usual threat · deck 1'), early = field('Earliest threat · deck 1');
+  pace.value = '5'; pace.change();
+  early.value = '6'; early.change();
+  submit();
+  assert.equal(button('Publish listing'), undefined);
+  early.value = '3'; early.change();
+  for (let i = 2; i <= 6; i++) { button('Add deck summary').click(); edit(i, 'Deck ' + i); }
+  assert.equal(button('Add deck summary'), undefined);
+  button('Move deck 2 up').click();
+  submit();
+  assert.match(text(), /Deck 2.*Krenko/);
+  const stale = button('Publish listing');
+  button('Back to edit').click();
+  stale.click();
+  assert.equal(saved.length, 0);
+  button('Move deck 1 down').click();
+  submit();
+  button('Publish listing').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(saved[0].matching.roster.map(row => row.commander), ['Krenko', 'Deck 2', 'Deck 3', 'Deck 4', 'Deck 5', 'Deck 6']);
+  assert.equal(saved[0].matching.roster[0].earliest, 3);
+});
+
+test('public deck summaries stay unavailable outside the synthetic pilot', async t => {
+  for (const [synthetic, enabled] of [[false, true], [true, false]]) {
+    const { button } = await rosterEditor(t, [], synthetic, enabled);
+    assert.ok(button('Preview listing'));
+    assert.equal(button('Add deck summary'), undefined);
+  }
+});
+
+test('multi-deck cards compare both rosters, skip excluded pairs and keep mutual matches visible', async () => {
+  const root = createRoot();
+  const general = { bracket: 3, pace: 8, consistency: 'medium' };
+  const deck = (commander, bracket, pace) => ({ ...general, commander, bracket, pace, earliest: pace, combo: 'none', disruption: [] });
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...general, roster: [deck('Mine A', 1, 14), deck('Mine B', 3, 8)] } };
+  const players = ['available', 'available', 'matched'].map((state, i) => ({
+    matching: { ...general, roster: [deck('Fast', 5, 4), ...(i ? [] : [deck('Mid', 3, 9), deck('Closest', 3, 8)])] },
+    reasons: [], introduction: '', displayName: 'Player ' + i, listingId: 'nl_' + i, choice: { state },
+  }));
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players }; },
+  } });
+  await view.ready;
+  const visible = root.querySelectorAll('article').filter(row => !row.hidden);
+  assert.deepEqual(visible.map(row => row.dataset.listingId).sort(), ['nl_0', 'nl_2']);
+  const card = visible.find(row => row.dataset.listingId === 'nl_0');
+  const text = card.querySelectorAll('p').map(row => row.textContent).join(' ');
+  assert.match(text, /Your best fit · Mine B vs Closest/);
+  assert.match(text, /Mine B vs Mid/);
+  assert.doesNotMatch(text, /vs Fast|Mine A/);
+  view.close();
+});
+
+test('closer pairings rank ahead of the same fit label, with server order retained for ties', async () => {
+  const root = createRoot(), matching = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { areaId: 'fixture-salem', deckExpectations: [], availability: [], matching, discoverable: true };
+  const players = [9, 8, 8].map((pace, i) => ({ matching: { ...matching, pace }, reasons: [], introduction: '',
+    displayName: 'Player ' + i, listingId: 'nl_' + i, choice: { state: 'available' } }));
+  const view = mountNearbyView({ root, handle: {
+    opened: Promise.resolve({ enabled: true, initial: { profile, controls: {} } }), isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players }; },
+  } });
+  await view.ready;
+  assert.deepEqual(root.querySelectorAll('article').map(card => card.dataset.listingId), ['nl_1', 'nl_2', 'nl_0']);
+  view.close();
+});

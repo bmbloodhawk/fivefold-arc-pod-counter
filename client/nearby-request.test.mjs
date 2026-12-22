@@ -286,6 +286,7 @@ test('optional matching details require the exact public fields and are negotiat
     const headers = f.calls.at(-1).init.headers;
     assert.equal(headers['x-nearby-matching'], '1');
     assert.equal(headers['x-community-deck-details'], '1');
+    assert.equal(headers['x-community-deck-roster'], '1');
   };
   reply({ profile });
   assert.deepEqual(await handle.profile(), { profile });
@@ -300,6 +301,7 @@ test('optional matching details require the exact public fields and are negotiat
   reply({ pods: players });
   await assert.rejects(handle.browse('pod', target.areaId, prefs), { code: 'NEARBY_UNAVAILABLE' });
   assert.equal(f.calls.at(-1).init.headers['x-community-deck-details'], undefined);
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
   const invalid = [{ ...legacy, earliest: 3 }, ...[{ earliest: 9 }, { earliest: 2.5 }, { earliest: -1 }, { pace: 0, earliest: 21 },
     { combo: 'primary' }, { disruption: ['control', 'control'] }, { disruption: ['other'] }, { disruption: 'high' },
     { power: 73 }, { skill: 'low' }, { deckId: 'private' }].map(fields => ({ ...matching, ...fields }))];
@@ -327,5 +329,77 @@ test('Nearby accepts only requested coarse availability on player cards, never a
     reply(fields);
     await assert.rejects(browse(), { code: 'NEARBY_UNAVAILABLE' });
   }
+  handle.close();
+});
+
+const general = { bracket: 3, pace: 8, consistency: 'medium' };
+const selected = { commander: 'Captain', ...general, earliest: 4, combo: 'supported', disruption: ['control', 'chaos'] };
+const roster = [selected, { ...selected, commander: 'Scout', pace: 7, disruption: [] }];
+const withRoster = rows => ({ ...desired(), matching: { ...general, roster: rows } });
+const peerRows = matching => ({ players: [{ listingId: 'nl_peer', publicationRevision: 1, displayName: 'Robin',
+  introduction: '', direct: true, matching, reasons: [] }] });
+const discoveryPreferences = { availability: [], deckExpectations: [] };
+
+test('Nearby negotiates ordered player rosters, leaving older profiles and Pod controls independent', async () => {
+  const f = fixture(), profile = owned(withRoster(roster));
+  f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile,
+    discovery: { enabled: true, syntheticOnly: true },
+    controls: { requests: true, pods: false, playerReports: false, podReports: false, podFollows: false } } }));
+  const handle = f.requests.open({ visit: true });
+  assert.deepEqual((await handle.opened).initial.profile, profile);
+  assert.equal(f.calls[0].init.headers['x-community-deck-roster'], '1');
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  reply(peerRows(profile.matching));
+  assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences), peerRows(profile.matching));
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), { areaId: target.areaId, preferences: discoveryPreferences });
+  reply({ profile });
+  await assert.rejects(handle.ownPod('pod_friday'), { code: 'NEARBY_UNAVAILABLE' });
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
+  await assert.rejects(handle.savePodProfile('pod_friday', withRoster(roster)), { code: 'NEARBY_INPUT' });
+  const legacy = { ...desired(), matching: general };
+  reply({ profile: owned(legacy) });
+  assert.deepEqual(await handle.profile(), { profile: owned(legacy) });
+  assert.deepEqual(await handle.saveProfile(legacy), { profile: owned(legacy) });
+  assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), legacy);
+  reply({ saved: true });
+  await handle.interest({ target, revision: 1, choiceVersion: 'a'.repeat(64), interested: true });
+  assert.equal(f.calls.at(-1).init.headers['x-community-deck-roster'], undefined);
+  reply({ profile });
+  await assert.rejects(handle.saveProfile(legacy), { code: 'NEARBY_UNKNOWN' });
+  handle.close();
+});
+
+test('Nearby rejects private or malformed roster fields before publishing and on owner and peer reads', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  for (const rows of [[], Array(7).fill(selected), ...[{ deckId: 'private' }, { deckName: 'private' }, { cards: [] },
+    { power: 500 }, { skill: 'expert' }, { commander: 'https://example.com' }, { commander: ' ' }, { earliest: 10 }]
+    .map(fields => [selected, { ...selected, ...fields }])]) {
+    const body = withRoster(rows), before = f.calls.length;
+    await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_INPUT' });
+    assert.equal(f.calls.length, before);
+    f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile: owned(body) } }));
+    await assert.rejects(handle.profile(), { code: 'NEARBY_UNAVAILABLE' });
+    f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: peerRows(body.matching) }));
+    await assert.rejects(handle.browse('player', target.areaId, discoveryPreferences), { code: 'NEARBY_UNAVAILABLE' });
+  }
+  handle.close();
+});
+
+test('Nearby roster receipts ignore object key order but preserve exact selections, order and retry payload', async () => {
+  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const reply = body => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile: owned(body) } }));
+  const body = structuredClone(withRoster(roster));
+  reply({ ...desired(), matching: general });
+  await assert.rejects(handle.saveProfile(body), { code: 'NEARBY_UNKNOWN' });
+  body.matching.roster[0].commander = 'Changed after submission';
+  for (const rows of [[...roster].reverse(), [selected], [{ ...selected, combo: 'none' }, roster[1]],
+    [{ ...selected, disruption: ['chaos', 'control'] }, roster[1]]]) {
+    reply(withRoster(rows));
+    await assert.rejects(handle.retry(), { code: 'NEARBY_UNKNOWN' });
+    assert.deepEqual(JSON.parse(f.calls.at(-1).init.body), withRoster(roster));
+  }
+  reply(withRoster(roster.map(deck => Object.fromEntries(Object.entries(deck).reverse()))));
+  assert.deepEqual((await handle.retry()).profile.matching.roster, roster);
+  assert.equal(handle.hasUncertain(), false);
   handle.close();
 });

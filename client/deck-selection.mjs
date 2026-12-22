@@ -1,4 +1,4 @@
-import { validMatching } from './nearby-matching.mjs?v=2';
+import { validMatching } from './nearby-matching.mjs?v=3';
 
 const selectionKey = accountId => 'fivefold-arc:deck-selection:v1:' + accountId;
 export function clearDeckSelection(accountId, win = window) {
@@ -24,7 +24,7 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   for (const { deckId, archived, name, commanderName, updatedAt, listRevision = 0, minimum = 0 } of decks) {
     if (archived || !id(deckId) || !Number.isSafeInteger(updatedAt) || updatedAt < 0) continue;
     const label = [name, commanderName].filter(value => typeof value === 'string' && value.trim()).join(' / ');
-    if (label) pool.set(deckId, { label, updatedAt, listRevision, minimum });
+    if (label) pool.set(deckId, { label, commanderName, updatedAt, listRevision, minimum });
   }
   let closed = false, temporary = false, timer, tonight, enabled = false, revised = false;
   const choices = new Map();
@@ -90,12 +90,18 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   panel.append(summary, node('p', 'Private on this device. Choose decks for your own suggestions. This does not change your public listing.', 'nearby-help'),
     status, controls, rows);
   root.append(panel);
-  function selected() {
+  function selected(forListing = false) {
     if (!current()) return [];
-    if (!enabled) return null;
+    if (!enabled) return forListing ? [] : null;
     const filter = tonight?.until > Date.now() ? tonight.ids : null;
     return Array.from(choices).filter(([deckId]) => !filter || filter.has(deckId))
-      .map(([deckId, matching]) => ({ label: pool.get(deckId).label, matching: { ...structuredClone(matching), ...(pool.get(deckId).minimum ? { minimum: pool.get(deckId).minimum } : {}) } }));
+      .map(([deckId, matching]) => {
+        const { label, commanderName, minimum } = pool.get(deckId);
+        // A publication draft can copy a declaration, never a private deck
+        // label, list-derived warning, identifier, notes or other metadata.
+        if (forListing) return { commander: commanderName ?? '', matching: structuredClone(matching) };
+        return { label, matching: { ...structuredClone(matching), ...(minimum ? { minimum } : {}) } };
+      });
   }
   function describe(message = '') {
     const selection = selected();
@@ -230,5 +236,5 @@ export function mountDeckSelection({ root, accountId, decks, isCurrent, onChange
   }
   doc.addEventListener('visibilitychange', expire);
   render();
-  return { selected, close };
+  return { selected: () => selected(), deckChoices: () => selected(true), close };
 }

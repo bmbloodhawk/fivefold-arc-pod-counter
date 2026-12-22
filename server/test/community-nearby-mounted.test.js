@@ -390,3 +390,92 @@ test('deck detail inputs reject raw decks, scores, incomplete or contradictory v
   assert.deepEqual(ok(await app.call(path, { headers })).data.profile.matching, matching);
   assert.equal(ok(await save(matching)).data.profile.revision, 1);
 });
+
+const matchingHeaders = { 'x-nearby-matching': '1' };
+const detailHeaders = { ...matchingHeaders, 'x-community-deck-details': '1' };
+const rosterHeaders = { ...detailHeaders, 'x-community-deck-roster': '1' };
+const general = { bracket: 3, pace: 8, consistency: 'medium' };
+const extended = { ...general, earliest: 5, combo: 'incidental', disruption: [] };
+const roster = [{ ...extended, commander: 'Dr. Madison Li' },
+  { ...extended, bracket: 4, disruption: ['stax', 'control'], commander: 'Veyran, Voice of Duality' }];
+
+test('deck roster is opt-in, ordered, survives RTDB array omission and interest, and exports and erases offline', async t => {
+  const f = await fixture(t), app = await f.open(), path = prefix + '/profile';
+  const matching = { ...extended, roster };
+  const save = (subject, summary, headers = rosterHeaders, expectedRevision = 0, discoverable = true) =>
+    app.call(path, { method: 'PUT', subject, headers, body: { ...profile, discoverable, expectedRevision, matching: summary } });
+  const read = async (subject, headers) => ok(await app.call(prefix + '/browse', { method: 'POST', subject, headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data.players[0];
+  const own = async headers => ok(await app.call(path, { subject: 'player', headers })).data.profile;
+  assert.equal((await save('player', matching, detailHeaders)).status, 400);
+  assert.equal((await save('player', matching, { ...matchingHeaders, 'x-community-deck-roster': '1' })).status, 400);
+  assert.equal((await save('player', matching, { ...rosterHeaders, 'x-community-deck-roster': 'true' })).status, 400);
+  assert.deepEqual(ok(await save('player', matching)).data.profile.matching, matching);
+  assert.deepEqual(ok(await save('viewer', { ...general, roster })).data.profile.matching, { ...general, roster });
+  const location = nearbyProfilePath(f.accounts.player);
+  await f.store.update(location, value => {
+    const raw = structuredClone(value);
+    delete raw.matching.disruption;
+    delete raw.matching.roster[0].disruption;
+    return raw;
+  });
+  assert.equal(ok(await save('player', matching)).data.profile.revision, 1);
+  for (const [headers, expected] of [[matchingHeaders, general], [detailHeaders, extended], [rosterHeaders, matching]]) {
+    assert.deepEqual((await own(headers)).matching, expected);
+    assert.deepEqual((await read('viewer', headers)).matching, expected);
+  }
+  for (const subject of ['viewer', 'player']) {
+    const { choice, listingId, publicationRevision } = await read(subject, rosterHeaders);
+    ok(await app.call(prefix + '/interest', { method: 'POST', subject, headers: matchingHeaders, body: {
+      revision: choice.revision, choiceVersion: choice.choiceVersion, interested: true,
+      target: { kind: 'player', areaId: profile.areaId, listingId, publicationRevision },
+    } }));
+  }
+  assert.equal((await read('viewer', rosterHeaders)).choice.state, 'matched');
+  assert.deepEqual((await own(rosterHeaders)).matching, matching);
+  assert.equal((await save('player', extended, detailHeaders, 1)).status, 409);
+  const off = await f.open({ nearbyTestManifest: undefined });
+  const exported = ok(await off.call('/api/account/export', { subject: 'player', headers: {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  } }));
+  const nearby = captureAccountExportManifest(exported, f.accounts.player).export.preferences.nearby;
+  assert.deepEqual(nearby.matching, matching);
+  assert.equal(nearby.interests.length, 1);
+  const hidden = ok(await save('player', extended, detailHeaders, 1, false)).data.profile;
+  assert.deepEqual(hidden.matching, extended);
+  assert.equal(hidden.discoverable, false);
+  assert.deepEqual(ok(await save('player', extended, detailHeaders, 1, false)).data.profile, hidden);
+  assert.equal(await read('viewer', rosterHeaders), undefined);
+  assert.deepEqual((await own(rosterHeaders)).matching, matching);
+  assert.equal((await save('player', extended, detailHeaders, 2)).status, 409);
+  const deleted = await off.call('/api/account', { subject: 'player', method: 'DELETE', body: {
+    deletionId: '32345678-1234-1234-1234-123456789abc', targetAccountId: f.accounts.player,
+  } });
+  assert.equal(deleted.status, 204, deleted.text);
+  assert.deepEqual(await f.store.read(location), { state: 'closed' });
+});
+
+test('deck roster accepts only bounded, explicit commander summaries and remains off in cohort-only mode', async t => {
+  const f = await fixture(t), app = await f.open();
+  const save = (rows, expectedRevision = 0) => app.call(prefix + '/profile', { method: 'PUT', headers: rosterHeaders,
+    body: { ...profile, expectedRevision, matching: { ...general, ...(rows ? { roster: rows } : {}) } } });
+  const profiles = new NearbyProfiles({ store: f.store });
+  const six = Array.from({ length: 6 }, (_, index) => ({ ...extended, commander: 'X'.repeat(79) + index }));
+  for (const rows of [[], [...six, roster[0]], {}, [null], ...[
+    { commander: '' }, { commander: ' X' }, { commander: 'https://example.org/list' }, { commander: 'example.com' },
+    { commander: 'X'.repeat(81) }, { commander: 'A\nB' }, { commander: 'A\u200bB' }, { commander: undefined },
+    { disruption: undefined }, { earliest: 9 }, { combo: 'always' }, { privateText: '1 Card' }, { deckId: 'identifier' },
+    { power: 9 }, { skill: 7 }, { revision: 8 }, { list: [] }, { roster },
+  ].map(fields => [{ ...roster[0], ...fields }])]) {
+    await assert.rejects(profiles.save(f.accounts.viewer, { ...profile, expectedRevision: 0, matching: { ...general, roster: rows } },
+      true, true, true), { status: 400 }, JSON.stringify(rows));
+  }
+  assert.deepEqual(ok(await save(six)).data.profile.matching.roster, six);
+  const { createNearbyDiscovery } = await import('../src/community-nearby-service.js');
+  const service = createNearbyDiscovery({ appEnv: 'staging', cohortOnly: true, manifest: f.manifest, accountHistory: f.history });
+  assert.deepEqual((await service.get('viewer', f.accounts.viewer, true, true)).data.profile.matching, general);
+  const submit = matching => service.save('player', f.accounts.player, { ...profile, matching, expectedRevision: 0 }, true, true, true);
+  await assert.rejects(submit({ ...extended, roster }), { status: 400 });
+  assert.deepEqual((await submit(extended)).data.profile.matching, extended);
+  assert.deepEqual(ok(await save(undefined, 1)).data.profile.matching, general);
+});

@@ -116,6 +116,14 @@ export function compareDecks(mine, theirs, prefs, theirPrefs) {
   return assess(mine, theirs, prefs, theirPrefs).fit;
 }
 
+// Compare people by their best available pair. Keep prior time/area ordering
+// for true ties. A separate private list warning can only lower a good fit.
+export function nearbyPairPriority(mine, theirs, prefs, warning = false) {
+  const { rank } = assess(mine, theirs, prefs);
+  const [excluded, group, ...rest] = rank;
+  return [1, excluded, warning ? Math.max(group, 1) : group, ...rest];
+}
+
 // Call once per player using only their consented, currently selected decks.
 // [] means none eligible. [{}] explicitly represents a player without a list.
 export function rankDeckPairs(myDecks, theirDecks, prefs, theirPrefs) {

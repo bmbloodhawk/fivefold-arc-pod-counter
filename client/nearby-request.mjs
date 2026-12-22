@@ -1,5 +1,5 @@
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
-import { validMatching } from './nearby-matching.mjs?v=2';
+import { validMatching } from './nearby-matching.mjs?v=3';
 import { availabilityIds } from './nearby-preferences.mjs?v=2';
 import { blockListFullMessage } from './public-card-request.mjs?v=6';
 const messages = { NEARBY_AUTH: 'Sign in with your saved profile to open Nearby.', NEARBY_STALE: 'Your account changed. Reopen Nearby.',
@@ -39,12 +39,19 @@ function visitData(data, response) {
 }
 function profile(value) {
   const optional = Object.hasOwn(value ?? {}, 'matching') ? ['matching'] : [];
-  if (optional.length && !validMatching(value.matching, true)) fail();
+  if (optional.length && !validMatching(value.matching, true, true)) fail();
   if (!exact(value, [...optional, 'revision', 'listingId', 'discoverable', 'acceptChallenges', 'areaId', 'displayName', 'introduction', 'deckExpectations', 'availability'])
     || !integer(value.revision) || value.listingId !== null && !listing(value.listingId) || typeof value.discoverable !== 'boolean' || typeof value.acceptChallenges !== 'boolean'
     || value.areaId !== null && !area(value.areaId) || !text(value.displayName, 64, true) || !text(value.introduction, 160, true)
     || !tags(value.deckExpectations, decks) || !tags(value.availability, availabilityIds)) fail();
   return value;
+}
+// Stored objects may return in a different key order. The order of the
+// selected decks (and of each deck's disruption choices) is intentional.
+function sameMatching(saved, sent) {
+  return exact(saved, Object.keys(sent)) && Object.keys(sent).every(key => key === 'roster'
+    ? saved.roster.length === sent.roster.length && sent.roster.every((deck, index) => sameMatching(saved.roster[index], deck))
+    : JSON.stringify(saved[key]) === JSON.stringify(sent[key]));
 }
 function publicRows(value, limit, friendships, player, availability) {
   if (!Array.isArray(value) || value.length > limit) fail();
@@ -56,7 +63,7 @@ function publicRows(value, limit, friendships, player, availability) {
       optional.push('availabilityMode');
     }
     if (Object.hasOwn(row ?? {}, 'matching')) {
-      if (!player || !validMatching(row.matching, true) || typeof row.direct !== 'boolean') fail();
+      if (!player || !validMatching(row.matching, true, true) || typeof row.direct !== 'boolean') fail();
       optional.push('matching', 'direct');
       if (Object.hasOwn(row, 'choice')) {
         const choice = row.choice;
@@ -134,7 +141,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse', '/api/community/nearby/interest'].includes(call.path)
             ? { 'x-nearby-matching': '1' } : {}),
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse'].includes(call.path)
-            ? { 'x-community-deck-details': '1' } : {}),
+            ? { 'x-community-deck-details': '1', 'x-community-deck-roster': '1' } : {}),
           ...(call.availability ? { 'x-community-availability': '1' } : {}),
           ...(call.friendships ? { 'x-community-friendships': '1' } : {}),
           ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),
@@ -231,8 +238,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
         if (!value.listingId || ![body.expectedRevision, body.expectedRevision + 1].includes(value.revision)
           || Object.hasOwn(value, 'matching') !== Object.hasOwn(body, 'matching')
           || fields.some(key => key === 'matching'
-            ? Object.keys(value.matching).length !== Object.keys(body.matching).length
-              || Object.keys(body.matching).some(field => JSON.stringify(value.matching[field]) !== JSON.stringify(body.matching[field]))
+            ? !sameMatching(value.matching, body.matching)
             : JSON.stringify(value[key]) !== JSON.stringify(body[key]))) fail();
       } });
     };

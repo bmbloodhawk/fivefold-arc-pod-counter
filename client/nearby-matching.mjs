@@ -4,7 +4,27 @@ const extended = [...standard, 'earliest', 'combo', 'disruption'];
 const categories = ['chaos', 'control', 'stax', 'resource-denial'];
 const turn = value => Number.isInteger(value) && value >= 0 && value <= 20;
 
-export function validMatching(value, deckDetails = false) {
+export function validRosterCommander(value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 160 && [...value].length <= 80
+    && value.trim() === value && !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}]/u.test(value)
+    && !/(?:[a-z][a-z0-9+.-]*:\S|\/\/\S|www\.|[\p{L}\d-]+\.[\p{L}\d-]+)/iu.test(value);
+}
+
+export function validMatching(value, deckDetails = false, deckRoster = false) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  if (!Object.hasOwn(value, 'roster')) return validSummary(value, deckDetails);
+  if (!deckDetails || !deckRoster) return false;
+  const { roster, ...general } = value;
+  return validSummary(general, true) && Array.isArray(roster) && roster.length > 0 && roster.length <= 6
+    && [...roster].every(entry => {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)
+        || Reflect.ownKeys(entry).length !== extended.length + 1 || !Object.hasOwn(entry, 'commander')) return false;
+      const { commander, ...summary } = entry;
+      return validRosterCommander(commander) && validSummary(summary, true);
+    });
+}
+
+function validSummary(value, deckDetails) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const count = Reflect.ownKeys(value).length;
   const keys = deckDetails && count === extended.length ? extended : standard;

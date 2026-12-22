@@ -3,8 +3,8 @@ import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCo
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=4';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
 import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=4';
-import { clearDeckSelection } from './deck-selection.mjs?v=3';
-import { mountDeckTable } from './deck-table-view.mjs?v=2';
+import { clearDeckSelection } from './deck-selection.mjs?v=4';
+import { mountDeckTable } from './deck-table-view.mjs?v=3';
 import { mountDeckMatch } from './deck-match.mjs?v=4';
 import { RealtimeAdapter, apiBaseFromPage } from './realtime.js?v=99';
 import { eliminationUndoPresentation } from './elimination-undo.js?v=1';
@@ -26,11 +26,11 @@ import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pa
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=19';
+import { createNearbyRequest } from './nearby-request.mjs?v=20';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=10';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=5';
-import { mountNearbyView } from './nearby-view.mjs?v=38';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=11';
+import { mountNearbyView } from './nearby-view.mjs?v=39';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=12';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=17';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=6';

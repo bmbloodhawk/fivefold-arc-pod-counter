@@ -1,3 +1,4 @@
+import { validMatching, validRosterCommander } from './nearby-matching.mjs?v=3';
 import { appendNearbyPreferences, nearbyOptions } from './nearby-preferences.mjs?v=2';
 import { nearbyFixtureAreas, fixtureAreaFromCoordinates, nearestPlayingArea, appendAreaCredit } from './nearby-areas.mjs?v=2';
 
@@ -11,7 +12,7 @@ const clean = value => value.normalize('NFC').trim();
 let fieldSequence = 0;
 
 // One editor owns one observed profile revision and one frozen uncertain PUT.
-export function mountNearbyPublication({ root, handle, podId, publicFromVersion, isCurrent = () => true, onBack, onSaved, onUnavailable }) {
+export function mountNearbyPublication({ root, handle, podId, publicFromVersion, deckChoices = [], rosterEnabled = false, isCurrent = () => true, onBack, onSaved, onUnavailable }) {
   const doc = root.ownerDocument, win = doc.defaultView, panel = doc.createElement('section');
   panel.className = 'nearby-view nearby-publication'; root.append(panel);
   let closed = false, base, draft, busy = false, uncertain, locationEpoch = 0, locationPending = false, locationReady = false, preview = false, allowLeave = false;
@@ -139,6 +140,87 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
     discard.className = 'text-action'; body.append(discard);
     controls();
   }
+  function editRoster(parent, select, disruption) {
+    const section = node('section');
+    parent.append(section);
+    const matching = draft.matching;
+    const turnLabels = turns.map(value => value ? 'Turn ' + value : 'Unknown');
+    function action(title, run) {
+      const control = button(title, () => {
+        if (current() && !busy && !uncertain && body.contains(control)) run();
+      });
+      return control;
+    }
+    function append(commander = '', source = {}) {
+      if (matching.roster?.length >= 6) return;
+      // Copy only the reviewed summary fields. Keep the private selection,
+      // card list, calculated minimum and library metadata off the listing.
+      const row = { commander, bracket: source.bracket ?? 0, pace: source.pace ?? 0,
+        consistency: source.consistency ?? 'unknown', earliest: source.earliest ?? 0,
+        combo: source.combo ?? 'unknown', disruption: [...(source.disruption ?? [])] };
+      (matching.roster ??= []).push(row);
+      draw(row);
+    }
+    function draw(open) {
+      const rows = matching.roster ?? [];
+      section.replaceChildren(node('h4', 'Public deck summaries · ' + rows.length + ' of 6'),
+        node('p', 'Optional. Nearby players can see the commanders and estimates you add. Newer versions match these decks instead of the general estimate above. Your card lists stay private.'));
+      rows.forEach((row, i) => {
+        const n = i + 1, card = node('details'), title = node('summary');
+        const update = () => { title.textContent = 'Deck ' + n + ' · ' + (row.commander || 'Enter commander'); };
+        card.open = row === open;
+        update();
+        const label = node('label', 'Commander ' + n), input = node('input');
+        label.className = 'select-field';
+        input.value = row.commander; input.maxLength = 160; input.autocomplete = 'off';
+        input.addEventListener('input', () => {
+          if (!body.contains(input) || busy || uncertain) return;
+          row.commander = input.value; update();
+        });
+        label.append(input); card.append(title, label);
+        select('bracket', 'Commander bracket · deck ' + n, [0, 1, 2, 3, 4, 5], card, null, row);
+        select('pace', 'Usual threat · deck ' + n, turns, card, turnLabels, row);
+        select('consistency', 'Consistency · deck ' + n, ['unknown', 'low', 'medium', 'high'], card, null, row);
+        select('earliest', 'Earliest threat · deck ' + n, turns, card, turnLabels, row);
+        select('combo', 'Infinite combo plan · deck ' + n, Object.keys(comboLabels), card, comboLabels, row);
+        disruption(card, row);
+        function move(to) {
+          rows.splice(i, 1);
+          rows.splice(to, 0, row);
+          draw(row);
+        }
+        if (i > 0) card.append(action('Move deck ' + n + ' up', () => move(i - 1)));
+        if (n < rows.length) card.append(action('Move deck ' + n + ' down', () => move(i + 1)));
+        card.append(action('Remove deck ' + n, () => {
+          rows.splice(i, 1);
+          if (!rows.length) delete matching.roster;
+          draw();
+        }));
+        section.append(card);
+        if (card.open && !doc.hidden) title.focus();
+      });
+      if (rows.length >= 6) return;
+      section.append(action('Add deck summary', () => append()));
+      if (!deckChoices?.length) return;
+      const label = node('label', 'Copy from My Decks'), picker = node('select');
+      label.className = 'select-field'; picker.autocomplete = 'off';
+      const empty = node('option', 'Choose a deck'); empty.value = ''; picker.append(empty);
+      deckChoices.forEach(({ commander }, i) => {
+        const option = node('option', (i + 1) + '. ' + (commander || 'Enter commander'));
+        option.value = String(i); picker.append(option);
+      });
+      picker.value = '';
+      label.append(picker);
+      section.append(label, node('p', 'Copy a snapshot to review. Later changes in My Decks won’t update your listing.'),
+        action('Copy to draft', () => {
+          const choice = deckChoices[picker.value];
+          if (!choice) return showError('Choose a deck to copy first.');
+          message.textContent = '';
+          append(choice.commander, choice.matching);
+        }));
+    }
+    draw();
+  }
   function render() {
     body.replaceChildren(); leave.hidden = true; leave.textContent = 'Discard draft and return'; message.textContent = '';
     heading(preview ? 'Preview' : podId ? 'Pod public listing' : 'My public listing');
@@ -175,6 +257,18 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           body.append(node('p', 'Earliest win threat: ' + (earliest ? 'turn ' + earliest : 'unknown')
             + '. Infinite combo: ' + comboLabels[combo] + '. Disruption: '
             + (disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified') + '.'));
+        }
+        if (draft.matching.roster) {
+          body.append(node('h4', 'Deck summaries for matching'),
+            node('p', 'These replace the general estimate for matching in newer versions. They stay as shown until you edit this listing.'));
+          draft.matching.roster.forEach((deck, i) => {
+            const turn = n => n ? 'turn ' + n : 'unknown';
+            body.append(node('h4', (i + 1) + '. ' + deck.commander),
+              node('p', 'Bracket ' + (deck.bracket || 'unknown') + ' · Usual threat ' + turn(deck.pace)
+                + ' · Consistency ' + deck.consistency + ' · Earliest threat ' + turn(deck.earliest)
+                + ' · Combo ' + comboLabels[deck.combo] + ' · Disruption '
+                + (deck.disruption.map(tag => disruptionLabels[tag]).join(', ') || 'not specified')));
+          });
         }
         if (!draft.acceptChallenges && draft.discoverable) body.append(node('p', 'Only mutual matches can send new Nearby requests.'));
       }
@@ -257,16 +351,16 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         preferences.replaceChildren();
         if (!draft.matching) return;
         preferences.append(node('p', 'Optional public deck estimates. Leave any unknown.'));
-        function select(key, label, values, parent = preferences, labels) {
+        function select(key, label, values, parent = preferences, labels, target = draft.matching) {
           const wrapper = node('label', label), field = node('select');
           wrapper.className = 'select-field';
           for (const value of values) {
             const option = node('option', labels?.[value] ?? String(value || 'Unknown'));
             option.value = String(value); field.append(option);
           }
-          field.value = String(draft.matching[key]);
+          field.value = String(target[key]);
           field.addEventListener('change', () => {
-            if (body.contains(field)) draft.matching[key] = ['consistency', 'combo'].includes(key) ? field.value : Number(field.value);
+            if (body.contains(field)) target[key] = ['consistency', 'combo'].includes(key) ? field.value : Number(field.value);
           });
           wrapper.append(field); parent.append(wrapper);
         }
@@ -284,20 +378,23 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           details.append(node('p', 'Anyone who sees your listing can see these estimates. Your decklist stays private.'));
           select('earliest', 'Earliest possible win threat, even if rare', turns, details);
           select('combo', 'Infinite combo plan', Object.keys(comboLabels), details, comboLabels);
+          disruption(details, draft.matching);
+        }
+        function disruption(parent, target) {
           const group = node('fieldset');
           group.append(node('legend', 'Disruption this deck uses'), node('p', 'Leave unchecked to skip.'));
           for (const [tag, title] of Object.entries(disruptionLabels)) {
             const option = node('label'), input = node('input');
             option.className = 'nearby-check';
-            input.type = 'checkbox'; input.checked = draft.matching.disruption.includes(tag);
+            input.type = 'checkbox'; input.checked = target.disruption.includes(tag);
             input.addEventListener('change', () => {
-              if (!body.contains(input)) return;
-              draft.matching.disruption = Object.keys(disruptionLabels).filter(key =>
-                key === tag ? input.checked : draft.matching.disruption.includes(key));
+              if (!body.contains(input) || busy || uncertain) return;
+              target.disruption = Object.keys(disruptionLabels).filter(key =>
+                key === tag ? input.checked : target.disruption.includes(key));
             });
             option.append(input, doc.createTextNode(title)); group.append(option);
           }
-          details.append(group);
+          parent.append(group);
         }
         share.addEventListener('change', () => {
           if (!body.contains(share)) return;
@@ -310,6 +407,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
           editDetails();
         });
         editDetails();
+        if (rosterEnabled) editRoster(preferences, select, disruption);
       }
       toggle.addEventListener('change', () => {
         if (!body.contains(toggle)) return;
@@ -331,6 +429,15 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
         showError('The earliest win threat cannot be later than the usual turn. Check both turns or choose Unknown.');
         return;
       }
+      if (draft.matching?.roster) {
+        const rows = draft.matching.roster;
+        for (const [i, deck] of rows.entries()) {
+          deck.commander = clean(deck.commander);
+          if (!validRosterCommander(deck.commander)) return showError('Deck ' + (i + 1) + ' needs a plain commander name up to 80 characters, without links.');
+          if (deck.pace && deck.earliest > deck.pace) return showError('Deck ' + (i + 1) + ' has an earliest threat later than its usual turn.');
+        }
+        if (!rosterEnabled || !validMatching(draft.matching, true, true)) return showError('Check the public deck summaries before continuing.');
+      }
       preview = true; locationEpoch++; locationPending = false; render();
     });
     const submit = node('button', 'Preview listing'); submit.type = 'submit'; form.append(submit);
@@ -351,6 +458,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       if (!capability?.enabled || !playerCapability?.enabled) { onUnavailable?.(); return; }
       areas = playerCapability.areas ?? nearbyFixtureAreas;
       fictional = playerCapability.syntheticOnly !== false;
+      rosterEnabled = rosterEnabled === true && !podId && playerCapability.syntheticOnly === true;
       // A scoped staging exercise uses fictional towns without reading the participant's location.
       manual = Boolean(podId) || Boolean(fictional && playerCapability.areas);
       nativeLocation = !podId && playerCapability?.nativeLocation === true;
