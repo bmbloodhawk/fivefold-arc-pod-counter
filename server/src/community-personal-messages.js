@@ -12,6 +12,15 @@ const invalid = () => messageError('INPUT', 400);
 const forbidden = () => messageError('FORBIDDEN', 403);
 const validRequest = value => typeof value === 'string' && /^[A-Za-z0-9_-]{8,100}$/.test(value);
 
+// Some jobs install guards after awaiting their first reads. Finish all
+// siblings before #run releases those guards, including on failure.
+async function settledValues(jobs) {
+  const results = await Promise.allSettled(jobs);
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) throw failed.reason;
+  return results.map(result => result.value);
+}
+
 function capture(body) {
   if (exact(body, ['friendId']) && hex(body.friendId)) return { friendId: body.friendId };
   if (!exact(body, ['target', 'choiceToken']) || body.target?.kind !== 'player' || !hex(body.choiceToken)) throw invalid();
@@ -71,7 +80,7 @@ export class CommunityPersonalMessages {
     // an active connection. Former contacts must not observe private edits.
     const keys = new Set([digest(peer + ':' + viewer)]);
     const remember = watchAccess && ((_, values) => { for (const key of values) keys.add(key); });
-    const [row, match] = await Promise.all([
+    const [row, match] = await settledValues([
       this.friends.read(viewer, peer, track, remember),
       this.discovery.currentFriendMatch(viewer, peer, start?.choiceToken, track, remember),
     ]);
@@ -160,14 +169,23 @@ export class CommunityPersonalMessages {
       const { viewer, watch } = scope;
       const index = await this.repository.read(viewer, watch);
       const conversations = [];
-      for (const peer of settingsOnly ? [] : peers) {
-        if (peer === viewer || !index?.peers?.[actorKey(peer)]) continue;
-        const history = await this.repository.history(viewer, peer, watch);
-        if (!history.length) continue;
-        if (!await this.repository.retained(viewer, peer)) throw conflict();
-        const { friendId, displayName } = await this.#access(scope, peer);
-        visible?.push(peer);
-        conversations.push({ friendId, displayName, updatedAt: history.at(-1).createdAt });
+      const selected = settingsOnly ? [] : [...peers].filter(peer => peer !== viewer && index?.peers?.[actorKey(peer)]);
+      // One contact can fan out to four simultaneous relationship reads.
+      // Keep contributor order independent of each contact's response time.
+      const width = 3;
+      for (let i = 0; i < selected.length; i += width) {
+        const batch = await settledValues(selected.slice(i, i + width).map(async peer => {
+          const history = await this.repository.history(viewer, peer, watch);
+          if (!history.length) return null;
+          if (!await this.repository.retained(viewer, peer)) throw conflict();
+          const { friendId, displayName } = await this.#access(scope, peer);
+          return { peer, conversation: { friendId, displayName, updatedAt: history.at(-1).createdAt } };
+        }));
+        for (const item of batch) {
+          if (!item) continue;
+          visible?.push(item.peer);
+          conversations.push(item.conversation);
+        }
       }
       conversations.sort((a, b) => b.updatedAt - a.updatedAt || a.friendId.localeCompare(b.friendId));
       return { receive: index?.receive ?? 'matches', revision: index?.revision ?? 0, conversations };
