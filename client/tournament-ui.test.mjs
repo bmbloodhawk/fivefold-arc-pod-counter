@@ -1601,6 +1601,39 @@ test('Community Latest preview keeps timeline order and fetches only saved posts
   assert.equal(f.content.querySelector('#personal1').textContent, '40');
 });
 
+test('Community Recommended prioritizes an authorized favorite Pod outside the Latest time boundary on this page', async () => {
+  const targetAccountId = 'acct_alice';
+  const posts = Array.from({ length: 32 }, (_, i) => ({ createdAt: 100 - i }));
+  let podReads = 0;
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    renderPersonalPost({ root, entry }) { root.textContent = String(entry.createdAt); return root; },
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { posts: posts.slice(0, 12), hasMore: true }; },
+      async readPage() { return { posts, hasMore: true }; } }),
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      assert.deepEqual(JSON.parse(options.body), { targetAccountId });
+      podReads++;
+      return ok({ targetAccountId, data: { entries: [{ podId: 'pod_quiet', podName: 'Quiet Pod',
+        entry: { kind: 'post', author: { label: 'Host' }, createdAt: 1, content: { text: 'Older post' } } }] } });
+    } });
+  f.stored.set('fivefold-arc:feed-order:' + targetAccountId, JSON.stringify({ pods: ['pod_quiet'] }));
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  assert.doesNotMatch(f.content.innerHTML, /Older post/);
+  f.content.querySelector('#feedRecommended').click(); await f.settle();
+  assert.equal(f.content.querySelector('#source0').textContent, 'Quiet Pod');
+  assert.match(f.content.innerHTML, /On this page, favorite.*get priority/);
+  assert.equal(f.content.querySelector('#personal1').textContent, '100');
+  f.content.querySelector('#feedLatest').click();
+  assert.doesNotMatch(f.content.innerHTML, /Older post/);
+  assert.equal(f.content.querySelector('#personal0').textContent, '100');
+  assert.equal(podReads, 2);
+});
+
 test('Friends favorites share feed preferences, preserve other choices and reject retired account access', async () => {
   let account = 'acct_1', controls;
   const ref = 'b'.repeat(64);
@@ -1884,6 +1917,81 @@ test('Community Pod picker keeps the prior star on a storage failure and ignores
   assert.equal(f.stored.has('fivefold-arc:feed-order:acct_other'), false);
   f.hub.retirePodFeed();
   assert.equal(f.content.innerHTML, '');
+});
+
+test('Community Events opens filtered Pod meetups across empty windows and returns to Events without unrelated rows', async () => {
+  const targetAccountId = 'acct_alice', podId = 'pod_conversation', calls = [];
+  const cursor = 'cp1.' + 'a'.repeat(731);
+  const row = (n, kind) => ({ podId, podName: 'Friday Pod', entry: {
+    id: (kind === 'meetup' ? 'plan_' : 'message_') + String(n).padStart(64, '0'), kind,
+    createdAt: n, updatedAt: n, revision: 1, isMine: false, author: { label: 'Host' },
+    actions: { edit: false, cancel: false, remove: false },
+    content: kind === 'meetup' ? { status: 'cancelled', title: 'Friday meetup', startsAt: 1000,
+      timeZone: 'UTC', place: { kind: 'remote', label: 'Online' } } : { text: 'Unrelated message' },
+  } });
+  let lost = false, preview = false;
+  const posts = [{ topic: 'game', createdAt: 20 }, { topic: 'event', createdAt: 15 }];
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    renderPersonalPost({ root, entry }) { root.textContent = entry.topic; return root; },
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { return { posts, hasMore: false }; },
+      async readPage({ filter }) { return { posts: posts.filter(p => p.topic === (filter === 'Events' ? 'event' : 'game')), hasMore: false }; } }),
+    responseFor(url, options) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      if (url.endsWith('/mine')) return ok({ pods: [conversationPod()] });
+      assert.equal(url, '/api/community/feed');
+      const body = JSON.parse(options.body);
+      if (!body.podId) return ok({ targetAccountId, data: { entries: [row(10, 'message'), ...(preview ? [row(9, 'meetup')] : [])], hasMore: false } });
+      calls.push(body);
+      if (lost) return { ok: false, status: 403, json: async () => ({ error: { code: 'COMPETITION_ACCESS' } }) };
+      const entries = body.cursor ? [row(8, 'meetup'), row(7, 'message')] : [row(10, 'message')];
+      return ok({ targetAccountId, data: { entries, hasMore: !body.cursor, nextCursor: body.cursor ? null : cursor } });
+    } });
+  await f.hub.init();
+  const find = id => f.content.querySelector('#' + id);
+  const click = async id => { find(id).click(); await f.settle(); };
+  const back = async () => { f.elements.get('#competitionBack').click(); await f.settle(); };
+  f.elements.get('#communityButton').click(); await f.settle();
+  await click('filterGames');
+  assert.equal(find('personal0').textContent, 'game');
+  await click('filterEvents');
+  assert.equal(find('personal0').textContent, 'event');
+  assert.equal(find('personal1'), null);
+  assert.equal(find('feedFilter').textContent, 'Pod meetups');
+  await click('feedFilter');
+  preview = true;
+  await back();
+  assert.equal(find('personal0').textContent, 'event');
+  assert.match(f.content.innerHTML, /Cancelled · Friday meetup/);
+  assert.doesNotMatch(f.content.innerHTML, /Unrelated message/);
+  await click('feedFilter');
+  await click('filterPod0');
+  assert.match(f.content.innerHTML, /No visible items/);
+  assert.doesNotMatch(f.content.innerHTML, /Unrelated message|personal0/);
+  await click('feedMorePod');
+  assert.deepEqual(calls, [{ targetAccountId, podId, limit: 6 }, { targetAccountId, podId, limit: 6, cursor }]);
+  assert.match(f.content.innerHTML, /Cancelled · Friday meetup/);
+  assert.doesNotMatch(f.content.innerHTML, /Unrelated message/);
+  await back();
+  assert.match(f.content.innerHTML, /No visible items/);
+  await back();
+  assert.equal(find('personal0').textContent, 'event');
+  await click('filterDiscussions');
+  await click('feedFilter');
+  await click('filterPod0');
+  await click('feedMorePod');
+  assert.match(f.content.innerHTML, /Unrelated message/);
+  assert.doesNotMatch(f.content.innerHTML, /Friday meetup/);
+  await click('filterMeetups');
+  assert.match(f.content.innerHTML, /Cancelled · Friday meetup/);
+  lost = true;
+  await click('feedNewerPod');
+  assert.match(f.content.innerHTML, /Pod activity is unavailable/);
+  assert.doesNotMatch(f.content.innerHTML, /Unrelated message|Friday Pod|Friday meetup/);
+  await click('feedReset');
+  assert.equal(find('personal0').textContent, 'game');
 });
 
 test('Community selected Pod pages keep scope, cross an empty window and clear on access loss', async () => {

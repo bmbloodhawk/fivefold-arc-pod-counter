@@ -376,7 +376,10 @@ export function createCompetitionHub(adapter) {
     const older = boundaries.length > 0;
     const olderPlayers = older && !podPage;
     const newer = () => communityScreen(sourcePodId, true, initialFilter, undefined, authorRef, boundaries.slice(0, -1));
-    const previous = older ? newer : authorRef ? () => socialScreen(initialFilter === 'Friends' ? 'friends' : 'following') : undefined;
+    const returnToFilter = filter => () => communityScreen(undefined, false, filter, { id: 'feedFilter' });
+    const previous = older ? newer : authorRef ? () => socialScreen(initialFilter === 'Friends' ? 'friends' : 'following')
+      : podPage && initialFilter === 'Meetups' ? returnToFilter('Events')
+      : podPage && initialFilter === 'Discussions' ? returnToFilter('Discussions') : undefined;
     const reloadPage = () => communityScreen(sourcePodId, expanded, initialFilter, undefined, authorRef, boundaries);
     const title = authorRef ? initialFilter === 'Friends' ? 'Friend posts' : 'Public posts' : 'Community';
     const nav = () => `<nav class="community-tabs" aria-label="Community">
@@ -410,7 +413,7 @@ export function createCompetitionHub(adapter) {
       try {
         if (authorRef) draw(title, html, previous);
         else if (older) draw(title, nav() + html, newer);
-        else draw(title, nav() + (partialFeed ? '<p role="status">Personal posts are unavailable. Tap Feed to retry.</p>' : '') + html);
+        else draw(title, nav() + (partialFeed ? '<p role="status">Personal posts are unavailable. Tap Feed to retry.</p>' : '') + html, previous);
       } finally { redrawing = false; }
       if (authorRef) { bind('#postsRefresh', reloadPage); return; }
       addReviewerAction();
@@ -521,7 +524,7 @@ export function createCompetitionHub(adapter) {
     }
     // Only device preferences are retained. Obtain names and content from the authorized response.
     const { favorites, friendFavorites } = saved;
-    async function openPodFilter() {
+    async function openPodFilter(filter) {
       checkAccountAccess(lease);
       const { pods } = await request('mine');
       checkAccountAccess(lease);
@@ -530,17 +533,19 @@ export function createCompetitionHub(adapter) {
       // Order only the current memberships. A saved ID never supplies a Pod or a name.
       const choices = pods.filter(pod => podRef(pod?.id) && typeof pod.name === 'string' && pod.name.trim())
         .sort((a, b) => Number(starred.has(b.id)) - Number(starred.has(a.id)));
-      draw('Filter by Pod', choices.length
+      const selectedFilter = filter === 'Events' ? 'Meetups' : filter === 'Discussions' ? 'Discussions' : 'All';
+      const returnToList = olderPlayers ? reloadPage : selectedFilter !== 'All' ? returnToFilter(filter) : communityScreen;
+      draw(filter === 'Events' ? 'Pod meetups' : 'Filter by Pod', choices.length
         ? '<p class="competition-help">Favorites appear first when you open this list. They also get priority in Recommended when shown. Saved on this device.</p>'
           + choices.map((pod, i) => `<div class="competition-actions">${button('filterPod' + i, pod.name)}
             <button type="button" class="text-action" id="filterFavorite${i}" aria-label="Favorite Pod ${escape(pod.name)}"
               aria-pressed="${starred.has(pod.id)}">${starred.has(pod.id) ? '★ Favorite' : '☆ Favorite Pod'}</button></div>`).join('')
-        : '<p>No Pods to show. Join a Pod or create one to see it here.</p>', communityScreen);
+        : '<p>No Pods to show. Join a Pod or create one to see it here.</p>', returnToList);
       const current = privateScreen('Pod list');
       const active = () => current() && !document.hidden && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease);
       choices.forEach(({ id }, i) => {
         content.querySelector('#filterPod' + i).addEventListener('click', event => {
-          if (active()) void run(() => communityScreen(id), event.currentTarget);
+          if (active()) void run(() => communityScreen(id, false, selectedFilter), event.currentTarget);
         });
         const toggle = content.querySelector('#filterFavorite' + i);
         toggle.addEventListener('click', () => {
@@ -563,8 +568,8 @@ export function createCompetitionHub(adapter) {
       const visible = rows.filter(({entry, personal, savedOnly}) => {
         if (filter === 'Saved') return personal?.saved;
         if (savedOnly) return false;
-        // Keep older Pod items behind the same time boundary in the merged timeline.
-        if (filter === 'All') return !morePersonal || personal || entry.createdAt >= result.personal.at(-1).createdAt;
+        // Latest shares a time boundary. Recommended ranks every authorized row on this page.
+        if (filter === 'All') return recommended || !morePersonal || personal || entry.createdAt >= result.personal.at(-1).createdAt;
         if (filter === 'Games') return ['game', 'invitation', 'result'].includes(personal?.topic);
         if (filter === 'Events') return personal?.topic === 'event' || entry?.kind === 'meetup';
         if (personal) return filter === 'Mine' ? personal.mine : filter === 'Following' ? personal.following : filter === 'Friends' && personal.friend;
@@ -581,7 +586,7 @@ export function createCompetitionHub(adapter) {
       const order = `<div class="community-tabs" role="group" aria-label="Feed order">
         <button type="button" id="feedLatest" class="text-action" aria-pressed="${!recommended}">Latest</button>
         <button type="button" id="feedRecommended" class="text-action" aria-pressed="${recommended}">Recommended</button>
-        </div>${recommended ? `<p class="competition-help">Favorite ${withSocial ? 'friends and ' : ''}Pods first, then upcoming meetups within each group. Choices are saved on this device.</p>` : ''}`;
+        </div>${recommended ? `<p class="competition-help">On this page, favorite ${withSocial ? 'friends and ' : ''}Pods get priority, then upcoming meetups within each group. Choices are saved on this device.</p>` : ''}`;
       const cards = visible.map(({ podId, podName, entry, personal }, i) => {
         if (personal) return `<div id="personal${i}"></div>`;
         const meetup = entry.kind === 'meetup', value = entry.content;
@@ -596,7 +601,8 @@ export function createCompetitionHub(adapter) {
       const sourceName = sourcePodId && rows[0]?.podName;
       const sourceControl = sourcePodId
         ? button('feedReset', 'All Pods') + (sourceName ? ' · ' + escape(sourceName) : '')
-        : !olderPlayers && (filter === 'All' || filter === 'Pods' || result.data.hasMore
+        : filter === 'Events' ? button('feedFilter', 'Pod meetups')
+        : !olderPlayers && (filter === 'All' || filter === 'Pods' || filter === 'Discussions' || result.data.hasMore
           || new Set(rows.filter(row => row.podId).map(row => row.podId)).size > 1) ? button('feedFilter', 'Filter by Pod') : '';
       const historyControls = older && podPage ? button('feedNewerPod', 'Newer Pod activity')
         : olderPlayers ? button('feedNewerPersonal', 'Show newer posts')
@@ -616,7 +622,7 @@ export function createCompetitionHub(adapter) {
         : sourcePodId ? '<p>No recent conversations in this Pod.</p>' : withSocial ? '<p>No posts yet. Write a post for friends or keep it just for you.</p>' : '<p>No recent conversations here. Join a Pod with an invite or start your own. Your discovery profile stays private until you share it.</p>' + button('feedJoin', 'Use an invite') + button('feedCreate', 'Create a Pod')));
       bind('#feedReset', () => communityScreen());
       content.querySelector('#feedFilter')?.addEventListener('click', event => {
-        if (canRedraw()) void run(openPodFilter, event.currentTarget);
+        if (canRedraw()) void run(() => openPodFilter(filter), event.currentTarget);
       });
       bind('#feedJoin', () => inviteForm('pod'));
       bind('#feedCreate', () => createForm('pod'));
