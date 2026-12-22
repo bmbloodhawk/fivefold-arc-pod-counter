@@ -238,3 +238,90 @@ test('an empty feed keeps its original stream guards without recurring storage r
   assert.equal(feed.state.watches, 1);
   assert.equal(feed.state.checks.length, 0);
 });
+
+test('12-post preview keeps its continuation hint, excludes older saves and rechecks only displayed authors', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [];
+  for (let i = 0; i <= 34; i++) {
+    const providerSubject = i ? 'author' + i : 'reader';
+    accounts.push({ providerSubject, accountId: await accountHistory.ensureAccount(providerSubject) });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
+  let now = 100;
+  const service = createCommunitySocial(discovery, () => ++now);
+  const reader = accounts[0].accountId, open = body => route('read', body, service, reader);
+  const preview = () => open({ limit: 12 });
+  for (const body of [{ limit: 0 }, { limit: '12' }, { limit: 32 }, { limit: 12, hasMore: true }, { limit: 12, contributors: [] }]) {
+    assert.equal((await open(body).open()).status, 400);
+  }
+  assert.deepEqual((await preview().open()).data.data, { posts: [], hasMore: false });
+  const posts = [];
+  for (const { providerSubject, accountId } of accounts.slice(1)) {
+    const result = await service.posts.publish(providerSubject, accountId, {
+      createRequestId: 'preview_post', text: providerSubject, audience: 'public',
+    });
+    posts.push(result.data.post);
+    if (posts.length === 12) {
+      const first = preview();
+      assert.equal((await first.open()).data.data.hasMore, false);
+      assert.equal(await first.state.checks[0](), true);
+    }
+  }
+  const reads = [], read = store.read.bind(store);
+  store.read = key => { reads.push(key); return read(key); };
+  for (const [body, expectedReads, count] of [[{}, 141, 32], [{ limit: 12 }, 61, 12]]) {
+    const feed = open(body), result = (await feed.open()).data.data;
+    assert.equal(result.posts.length, count);
+    assert.equal(result.hasMore, count === 12 ? true : undefined);
+    reads.length = 0;
+    assert.equal(await feed.state.checks[0](), true);
+    assert.equal(reads.length, expectedReads);
+    assert.equal(reads.filter(key => key.includes('/personal-posts-v1/')).length, count + 1);
+  }
+  for (const i of [1, 34]) {
+    await service.posts.save('reader', reader, { action: 'save', requestId: 'preview_save' + i,
+      postId: posts[i - 1].postId, authorRef: service.friends.friendId(reader, accounts[i].accountId) });
+  }
+  const full = (await open({}).open()).data.data;
+  assert.equal(full.posts.length, 33);
+  assert.equal(full.posts.at(-1).saved, true);
+  const limited = preview(), page = (await limited.open()).data.data;
+  assert.deepEqual(page, { posts: full.posts.slice(0, 12), hasMore: true });
+  assert.equal(page.posts[0].saved, true);
+  const [check] = limited.state.checks;
+  assert.equal(await check(), true);
+  await service.posts.remove('author1', accounts[1].accountId, { postId: posts[0].postId });
+  assert.equal(await check(), true);
+  await service.posts.remove('author34', accounts[34].accountId, { postId: posts[33].postId });
+  assert.equal(await check(), false);
+});
+
+test('preview guards off-page attribution while unrelated continuation changes wait for refresh', async () => {
+  const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
+  const accounts = [];
+  for (const providerSubject of ['reader', 'author', 'sharer']) {
+    accounts.push({ providerSubject, accountId: await accountHistory.ensureAccount(providerSubject) });
+  }
+  const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
+  let now = 100;
+  const service = createCommunitySocial(discovery, () => ++now);
+  const open = () => route('read', { limit: 12 }, service, accounts[0].accountId);
+  const publish = async (actor, key, options = {}) => (await service.posts.publish(accounts[actor].providerSubject,
+    accounts[actor].accountId, { createRequestId: 'preview_post_' + key, text: 'Post ' + key, audience: 'public', ...options })).data.post;
+  const original = await publish(1, 'source');
+  for (let i = 0; i < 12; i++) await publish(2, i);
+  const before = open();
+  assert.equal((await before.open()).data.data.hasMore, true);
+  await service.posts.remove('author', accounts[1].accountId, { postId: original.postId });
+  assert.equal((await open().open()).data.data.hasMore, false);
+  assert.equal(await before.state.checks[0](), true);
+  const source = await publish(1, 'new');
+  for (let i = 12; i < 23; i++) await publish(2, i);
+  await publish(2, 'share', { sharedPostId: source.postId });
+  const shared = open(), page = (await shared.open()).data.data;
+  assert.equal(page.posts[0].sharedFrom.postId, source.postId);
+  assert.equal(page.posts.some(post => post.postId === source.postId), false);
+  assert.equal(await shared.state.checks[0](), true);
+  await service.posts.remove('author', accounts[1].accountId, { postId: source.postId });
+  assert.equal(await shared.state.checks[0](), false);
+});

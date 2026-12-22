@@ -64,7 +64,7 @@ test('spectator fetch sends only the viewer capability and never account, entran
   assert.deepEqual(Object.keys(requests[1].options.headers), ['x-event-viewer-token']);
 });
 
-function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, openCommunitySocial } = {}) {
+function privateViewerHarness({ hash = '', configPending = null, accountAccess, waitForInitialAccount, currentSession, pendingLink = null, guestAccess = {}, tokenProvider, responseFor, getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, renderPersonalPost, openCommunitySocial } = {}) {
   const requests = [], timeouts = new Map(), intervals = new Map(), documentEvents = new Map(), windowEvents = new Map();
   let nextTimer = 0, tableFailure = false, tablePending = null, now = Date.now();
   const addEvent = (events, type, listener) => { if (!events.has(type)) events.set(type, new Set()); events.get(type).add(listener); };
@@ -172,7 +172,7 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
   const hub = createHub({ getAccountToken: lease => accountToken(lease), waitForInitialAccount,
     ...(accountAccess ? { getAccountAccess: () => access, isAccountAccessCurrent: lease => lease === access } : {}),
     getSession() { if (currentSession) return { ...currentSession }; assert.fail('Viewer must not inspect a seat'); },
-    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
+    getPendingSeatAssociation, onCompetitionContext, mountPodConversation, mountPodFeed, mountPodDiscussions, mountCommunityUpdates, mountPrivateChallenges, mountNearbyPlayerReport, mountNearbyPodReport, renderPersonalPost, openCommunitySocial, closeTableMenu() {}, getPreferredName: () => 'Guest name', onClose() {} });
   const settle = async () => { for (let count = 0; count < 8; count++) await new Promise(resolve => setImmediate(resolve)); };
   const content = elements.get('#competitionContent');
   return { hub, requests, timeouts, intervals, content, elements, settle, board, location, stored, document,
@@ -1540,4 +1540,38 @@ test('Community can keep an authorized Pod snapshot when the personal stream fai
     assert.equal(f.content.innerHTML.includes('Personal posts are unavailable'), !changed);
     assert.doesNotMatch(f.content.innerHTML, /feedCompose/);
   }
+});
+
+test('Community Latest preview keeps timeline order and expands before filtering older saves', async () => {
+  const posts = Array.from({ length: 13 }, (_, i) => ({ createdAt: 40 - i, saved: i === 12 }));
+  const calls = [];
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_alice' },
+    currentSession: { code: null }, tokenProvider: async () => 'fixture',
+    renderPersonalPost({ root, entry }) { root.textContent = String(entry.createdAt); return root; },
+    openCommunitySocial: () => ({ isCurrent: () => true, close() {},
+      async readLatest() { calls.push('latest'); return { posts: posts.slice(0, 12), hasMore: true }; },
+      async read() { calls.push('full'); return { posts }; } }),
+    responseFor(url) {
+      const ok = value => ({ ok: true, json: async () => value });
+      if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
+      assert.equal(url, '/api/community/feed');
+      return ok({ targetAccountId: 'acct_alice', data: { entries: [45, 20].map(createdAt => ({
+        podId: 'pod_game', podName: 'Game Pod', entry: { kind: 'post', author: { label: 'Host' },
+          createdAt, content: { text: 'Pod message ' + createdAt } } })) } });
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Pod message 45/);
+  assert.doesNotMatch(f.content.innerHTML, /Pod message 20/);
+  f.content.querySelector('#filterPods').click();
+  assert.match(f.content.innerHTML, /Pod message 20/);
+  f.content.querySelector('#filterAll').click();
+  f.content.querySelector('#feedMorePersonal').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Pod message 20/);
+  assert.equal(f.content.querySelector('#personal13').textContent, '28');
+  f.content.querySelector('#feedRefresh').click(); await f.settle();
+  f.content.querySelector('#filterSaved').click(); await f.settle();
+  assert.equal(f.content.querySelector('#personal0').textContent, '28');
+  assert.doesNotMatch(f.content.innerHTML, /Pod message/);
+  assert.deepEqual(calls, ['latest', 'full', 'latest', 'full']);
 });

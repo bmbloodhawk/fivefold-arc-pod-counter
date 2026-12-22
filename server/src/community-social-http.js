@@ -36,7 +36,7 @@ function fingerprint(operation, { accountId, data }) {
 
 // Keep the immutable lookup and receipt digest, never the original snapshot
 // (which may include a private conversation, list or moderation evidence).
-function recheckRead({ req, verifySubject, discovery, subject, target, read, operation, input, contributors, expected }) {
+function recheckRead({ req, verifySubject, discovery, subject, target, read, operation, input, contributors, hasMore, expected }) {
   return async () => {
     try {
       if (await verifySubject(req) !== subject || req.headers['x-account-target'] !== target
@@ -44,7 +44,7 @@ function recheckRead({ req, verifySubject, discovery, subject, target, read, ope
       // The handler revalidates the target and current source under its
       // temporary read guards. Keep the initial stream's live watchers only.
       const result = await read(subject, target, structuredClone(input), noSubscription,
-        contributors ? { contributors } : undefined);
+        contributors ? { contributors, hasMore } : undefined);
       return result.accountId === target && discovery.allowsPair(subject, target)
         && fingerprint(operation, result) === expected;
     } catch { return false; }
@@ -161,7 +161,8 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
       // guards but do not poll just to discover newly published posts.
       if (operation !== 'read' || result.data.posts?.length !== 0) {
         onRecheck(recheckRead({ req, verifySubject, discovery: service.discovery, subject, target, read: invoke,
-          operation, input, contributors, expected: fingerprint(operation, result) }));
+          operation, input, contributors, hasMore: operation === 'read' ? result.data.hasMore : undefined,
+          expected: fingerprint(operation, result) }));
       }
     }
     return reply(200, { targetAccountId: result.accountId, data: result.data });

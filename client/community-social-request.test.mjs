@@ -349,3 +349,43 @@ test('mentions accept only guarded links, explicit top-level requests and exact 
     assert.throws(() => handle.discuss({ ...body, ...patch }), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
 });
+
+test('latest social feed requires a watched twelve-post page and keeps the full feed contract separate', async t => {
+  const { handle, replies, calls, streams, watch } = fixture(t);
+  const posts = Array.from({ length: 12 }, (_, i) => ({ ...row, createdAt: 100 - i,
+    postId: 'personal_post_' + i.toString(16).padStart(64, '0'), ...(i === 0 ? { saved: true } : {}) }));
+  assert.throws(() => handle.readLatest(), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  assert.throws(() => handle.readLatest({ signal: watch.signal }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  let retired = false;
+  replies.read = { posts, hasMore: true };
+  assert.deepEqual(await handle.readLatest({ ...watch, retire() { retired = true; } }), replies.read);
+  assert.ok(calls[0].url.endsWith('/read'));
+  assert.deepEqual(JSON.parse(calls[0].options.body), { limit: 12 });
+  streams[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retired, true);
+  await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  assert.deepEqual(JSON.parse(calls[1].options.body), {});
+  for (const page of [[], [row], posts]) {
+    replies.read = { posts: page, hasMore: false };
+    assert.deepEqual(await handle.readLatest(watch), replies.read);
+  }
+});
+
+test('latest social feed rejects saved extras, impossible continuation, private fields and stale or invalid rows', async t => {
+  const { handle, replies, watch } = fixture(t);
+  const posts = Array.from({ length: 12 }, (_, i) => ({ ...row, createdAt: 100 - i,
+    postId: 'personal_post_' + i.toString(16).padStart(64, '0') }));
+  for (const page of [
+    { posts }, { posts, hasMore: 1 }, { posts, hasMore: false, cursor: 'private' },
+    { posts: posts.slice(1), hasMore: true }, { posts: [...posts, { ...row, createdAt: 1, saved: true }], hasMore: false },
+    { posts: [row, row], hasMore: false }, { posts: [posts[1], posts[0]], hasMore: false },
+    { posts: [{ ...row, accountId: 'acct_self' }], hasMore: false },
+  ]) {
+    replies.read = page;
+    await assert.rejects(handle.readLatest(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.jsonOnly = true;
+  replies.read = { posts, hasMore: false };
+  await assert.rejects(handle.readLatest(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});

@@ -125,6 +125,16 @@ export function createCommunitySocialRequest(options) {
         row => exact(row, ['deckId', 'revision', 'hasList', 'minimum']) && matches(row.deckId, /^deck_[A-Za-z0-9-]{1,80}$/)
           && positive(row.revision) && typeof row.hasList === 'boolean' && (row.hasList || !row.minimum) && [0, 3, 4, 5].includes(row.minimum)),
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row, true) && (index < 32 || row.saved === true)),
+      readLatest(watch) {
+        if (!watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
+        const limit = 12;
+        return call('read', { limit }, data => {
+          if (!exact(data, ['posts', 'hasMore']) || !Array.isArray(data.posts) || data.posts.length > limit
+            || typeof data.hasMore !== 'boolean' || data.hasMore && data.posts.length !== limit
+            || !data.posts.every((row, i, rows) => post(row, true) && (!i || row.createdAt <= rows[i - 1].createdAt))
+            || new Set(data.posts.map(row => row.postId)).size !== data.posts.length) throw failure('UNAVAILABLE');
+        }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
       mentions(body, watch) {

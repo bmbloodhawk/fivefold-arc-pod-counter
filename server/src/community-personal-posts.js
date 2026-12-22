@@ -7,7 +7,7 @@ import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
 
 // The synthetic cohort is bounded by Nearby's manifest. One conditional
 // record per author also fences erasure against delayed publish retries.
-const maxLive = 32, maxRequests = 128;
+const maxLive = 32, maxRequests = 128, previewLimit = 12;
 const topics = new Set(['deck', 'result', 'moment', 'achievement', 'game', 'invitation', 'advice', 'event']);
 const shareFields = value => Object.hasOwn(value ?? {}, 'sharedPostId') ? ['sharedPostId'] : [];
 const topicFields = value => Object.hasOwn(value ?? {}, 'topic') ? ['topic'] : [];
@@ -239,14 +239,18 @@ export class CommunityPersonalPosts {
       this.saves.save(viewer, fixed, this.discovery, () => this.discovery.authority.confirm(subject, viewer), track));
   }
 
-  async read(subject, target, input, watchAccess, { captureContributors, contributors } = {}) {
-    if (!exact(input, [])) throw invalid();
-    return this.#run(subject, target, async (viewer, track) => ({
-      posts: await this.feed(viewer, track, watchAccess, true, { captureContributors, contributors }),
-    }));
+  async read(subject, target, input, watchAccess, options) {
+    const preview = exact(input, ['limit']) && input.limit === previewLimit;
+    if (!preview && !exact(input, [])) throw invalid();
+    return this.#run(subject, target, (viewer, track) =>
+      this.#page(viewer, track, watchAccess, true, preview, options));
   }
 
-  async feed(viewer, track, watchAccess, includeSaved = false, { captureContributors, contributors } = {}) {
+  async feed(viewer, track, watchAccess, includeSaved = false, options) {
+    return (await this.#page(viewer, track, watchAccess, includeSaved, false, options)).posts;
+  }
+
+  async #page(viewer, track, watchAccess, includeSaved, preview, { captureContributors, contributors, hasMore } = {}) {
     const { manifest, blocks, history } = this.discovery;
     if (!manifest.accounts.has(viewer) || typeof track !== 'function') throw failure('FORBIDDEN', 403);
     const scope = feedScope(contributors, manifest.accounts);
@@ -296,11 +300,12 @@ export class CommunityPersonalPosts {
       const failed = batch.find(result => result.status === 'rejected');
       if (failed) throw failed.reason;
     }
-    if (includeSaved) await this.saves?.decorate(viewer, rows, track, watchAccess);
     // Reauthorize the exact rendered page, including every originally saved
     // row. New posts and new saves wait for the viewer's next explicit read.
     rows.sort(order);
-    const posts = scope ? rows : rows.filter((post, index) => index < maxLive || post.saved);
+    const page = preview ? rows.slice(0, previewLimit) : rows;
+    if (includeSaved) await this.saves?.decorate(viewer, page, track, watchAccess);
+    const posts = scope || preview ? page : page.filter((post, index) => index < maxLive || post.saved);
     // Include eligible originals outside the displayed page without a second
     // content scan. A third-party viewer also needs the source/sharer pair.
     const visibleIds = new Set(posts.map(post => post.postId));
@@ -338,6 +343,10 @@ export class CommunityPersonalPosts {
       owner: authors.get(postId), postId,
       ...(sharedFrom ? { sourceOwner: authors.get(sharedFrom.postId), sourceId: sharedFrom.postId } : {}),
     }))));
-    return posts;
+    if (!preview) return { posts };
+    // A recheck observes only the original page. Its continuation hint belongs
+    // to that snapshot, so do not scan undisplayed authors to recalculate it.
+    if (scope && typeof hasMore !== 'boolean') throw conflict();
+    return { posts, hasMore: scope ? hasMore : rows.length > previewLimit };
   }
 }
