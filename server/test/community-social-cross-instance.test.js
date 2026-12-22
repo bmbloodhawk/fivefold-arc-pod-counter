@@ -110,7 +110,7 @@ async function unchangedRecheck({ reads, openStreams }, collection) {
   }
 }
 
-test('cross-instance deck revocation closes the open full list without sending a second private snapshot', async t => {
+async function sharedList(t) {
   const { writer, observer, alice, bob } = await fixture(t);
   const { deck: { deckId } } = await writer.json('alice', '/api/account/decks', { commanderName: 'Krenko', name: 'Private list' });
   const text = 'Commander\n1 Krenko, Mob Boss\nDeck\n1 Sol Ring\n98 Mountain';
@@ -119,9 +119,64 @@ test('cross-instance deck revocation closes the open full list without sending a
   await permission.cancel();
   await writer.json('alice', social + 'share-deck', { ...alice, action: 'share', deckId, revision: 1,
     requestId: 'share_browser', shareToken: permission.data.shareToken });
+  return { writer, observer, alice, bob, text, deckId };
+}
+
+for (const event of ['revoke', 'edit', 'rematch']) {
+  test('initial shared deck disclosure fails closed on remote ' + event, async t => {
+    const { writer, observer, alice, bob, text, deckId } = await sharedList(t);
+    const owner = await writer.snapshot('alice', 'deck-shares', alice);
+    const { shareId } = owner.data.outgoing;
+    await owner.cancel();
+    const read = observer.store.read;
+    let changed = false;
+    observer.store.read = async path => {
+      const row = await read(path);
+      if (!changed && path.includes('/private-deck-lists-v1/')) {
+        changed = true;
+        if (event === 'revoke') await writer.json('alice', social + 'share-deck', { ...alice, action: 'revoke', shareId });
+        if (event === 'edit') await writer.json('alice', social + 'set-deck-list', {
+          action: 'save', deckId, revision: 1, text: text.replace('Sol Ring', 'Arcane Signet'),
+        });
+        if (event === 'rematch') for (const interested of [false, true]) {
+          const headers = { 'x-nearby-matching': '1' };
+          const { data } = await writer.json('alice', nearby + 'browse', { areaId, preferences }, 'POST', headers);
+          const [{ listingId, publicationRevision, choice: { revision, choiceVersion } }] = data.players;
+          await writer.json('alice', nearby + 'interest', { revision, choiceVersion, interested,
+            target: { kind: 'player', areaId, listingId, publicationRevision } }, 'POST', headers);
+        }
+      }
+      return row;
+    };
+    const result = await observer.request('bob', social + 'deck-shares', bob, 'POST', { accept: 'text/event-stream' });
+    assert.equal(changed, true);
+    assert.equal(result.status, 409);
+    const error = await result.text();
+    assert.doesNotMatch(error, /Krenko|Sol Ring|Arcane Signet|shareId|shareToken/);
+    assert.equal(error.includes(shareId), false);
+  });
+}
+
+test('cross-instance deck revocation closes the open full list without sending a second private snapshot', async t => {
+  const { writer, observer, alice, bob, text } = await sharedList(t);
+  const injected = await observer.request('bob', social + 'deck-shares', { ...bob, rechecking: true }, 'POST',
+    { accept: 'text/event-stream' });
+  assert.equal(injected.status, 400);
+  observer.reads.length = 0;
   const peer = await observer.snapshot('bob', 'deck-shares', bob);
   assert.equal(peer.data.incoming.text, text);
   await unchangedRecheck(observer, '/private-deck-lists-v1/');
+  const mapping = observer.reads.flatMap((key, i) => key.includes('/subjects/') ? [i] : []);
+  // Each request or timer tick has four subject observations. Count reads
+  // up to the next tick because initial confirmation follows viewer auth.
+  assert.ok(mapping.length >= 9);
+  const counts = i => {
+    const paths = observer.reads.slice(mapping[i], mapping[i + 4]);
+    return { grants: paths.filter(path => path.includes('/private-deck-shares-v1/')).length,
+      lists: paths.filter(path => path.includes('/private-deck-lists-v1/')).length };
+  };
+  assert.deepEqual(counts(0), { grants: 4, lists: 2 });
+  assert.deepEqual(counts(4), { grants: 2, lists: 1 });
   await writer.json('alice', social + 'share-deck', { ...alice, action: 'revoke', shareId: peer.data.incoming.shareId });
   await peer.expectClosed();
   const current = await observer.snapshot('bob', 'deck-shares', bob);

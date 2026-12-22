@@ -100,7 +100,7 @@ export class CommunityDeckShares {
     if (!isDeepStrictEqual(await this.store.update(location, () => closed), closed)) throw failure();
     return { erased: true };
   }
-  async #run(subject, target, watchAccess, operation) {
+  async #run(subject, target, watchAccess, operation, verifyIncoming = false) {
     if (!this.discovery.allowsSubject(subject)) throw failure('FORBIDDEN', 403);
     const guards = [], track = finish => guards.push(finish);
     let changed = false;
@@ -110,7 +110,7 @@ export class CommunityDeckShares {
     };
     const { authority } = this.discovery;
     try {
-      return await authority.run(subject, target, {}, viewer => {
+      const result = await authority.run(subject, target, {}, viewer => {
         if (!this.discovery.allowsPair(subject, viewer)) throw conflict();
         watch([viewer]);
         const confirm = async () => {
@@ -119,6 +119,14 @@ export class CommunityDeckShares {
         };
         return operation({ viewer, watch, track, watchAccess, confirm });
       });
+      // A different worker can revoke the grant or change the exact list
+      // while the first snapshot loads. Confirm under the original guards
+      // without adding another set of live subscriptions.
+      if (verifyIncoming && result.data.incoming) {
+        const current = await operation({ viewer: result.accountId, track, watch: () => {} });
+        if (!isDeepStrictEqual(current, result.data)) throw conflict();
+      }
+      return result;
     } finally { if (guards.map(finish => finish()).some(Boolean)) throw conflict(); }
   }
   #resolve(viewer, ref) {
@@ -150,7 +158,7 @@ export class CommunityDeckShares {
       return { shares: receipt(await this.#read(hash)) };
     });
   }
-  async ['deck-shares'](subject, target, body, watchAccess) {
+  async ['deck-shares'](subject, target, body, watchAccess, { rechecking = false } = {}) {
     if (!exact(body, ['friendId']) || !hex(body.friendId)) throw invalid();
     const id = body.friendId;
     return this.#run(subject, target, watchAccess, async scope => {
@@ -171,7 +179,7 @@ export class CommunityDeckShares {
       }
       return { friendId: id, canShare: !!match, shareToken: match ? token(match.outgoing, own?.generation ?? 0) : null,
         outgoing: own?.grant ? publicGrant(own.grant) : null, incoming };
-    });
+    }, !rechecking);
   }
 
   async #register(viewer, peer, confirm) {

@@ -54,7 +54,8 @@ function recheckRead({ req, verifySubject, discovery, subject, target, read, ope
       // temporary read guards. Keep the initial stream's live watchers only.
       let witness;
       const options = operation === 'deck-versions' ? { rechecking: true, captureWitness: value => { witness = value; } }
-        : operation === 'planned-decks' ? { rechecking: true } : contributors ? { contributors, hasMore } : undefined;
+        : operation === 'planned-decks' || operation === 'deck-shares' ? { rechecking: true }
+        : contributors ? { contributors, hasMore } : undefined;
       const result = await read(subject, target, structuredClone(input), noSubscription, options);
       return result.accountId === target && discovery.allowsPair(subject, target)
         && (operation === 'deck-versions' ? witness : fingerprint(operation, result)) === expected;
