@@ -30,6 +30,42 @@ function post(row) {
     && (row.mine || row.audience === 'public' || friend && row.audience === 'friends')
     && text(row.text) && row.text === row.text.trim() && Number.isSafeInteger(row.createdAt) && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
 }
+const personalSource = body => postId(body?.postId) && reference(body.authorRef);
+function contribution(row) {
+  return typeof row.mine === 'boolean' && (row.mine ? row.author === 'You' : matches(row.author, /^Player [a-f0-9]{8}$/))
+    && text(row.text) && row.text.trim() === row.text && Number.isSafeInteger(row.createdAt)
+    && row.createdAt >= 0 && row.createdAt <= 8_640_000_000_000_000;
+}
+function thread(data, id, authorRef) {
+  if (!exact(data, ['post', 'replies', 'liked', 'likes']) || !Array.isArray(data.replies) || data.replies.length > 200
+    || typeof data.liked !== 'boolean' || !Number.isInteger(data.likes) || data.likes < Number(data.liked) || data.likes > 50) return false;
+  const root = data.post;
+  if (!exact(root, ['postId', 'authorRef', 'author', 'mine', 'text', 'audience', 'createdAt'])
+    || root.postId !== id || root.authorRef !== authorRef || !contribution(root) || !audience(root.audience)
+    || root.audience === 'only-me' && (!root.mine || data.likes !== Number(data.liked))) return false;
+  const ids = new Set();
+  let parent, own = 0;
+  for (const row of data.replies) {
+    const child = Object.hasOwn(row ?? {}, 'parentId');
+    if (!exact(row, ['replyId', 'author', 'mine', 'text', 'createdAt', ...(child ? ['parentId'] : [])])
+      || !reference(row.replyId) || ids.has(row.replyId) || !contribution(row) || row.mine && ++own > 4
+      || root.audience === 'only-me' && !row.mine || child && (!parent || parent !== row.parentId)) return false;
+    if (!child) parent = row.replyId;
+    ids.add(row.replyId);
+  }
+  return true;
+}
+function discussionChange(body) {
+  if (!personalSource(body) || !requestId(body.requestId)) return false;
+  const keys = ['postId', 'authorRef', 'action', 'requestId'];
+  if (body.action === 'reply') {
+    const child = Object.hasOwn(body, 'parentId');
+    return exact(body, [...keys, 'text', ...(child ? ['parentId'] : [])]) && text(body.text)
+      && body.text === body.text.trim() && (!child || reference(body.parentId));
+  }
+  if (body.action === 'remove') return exact(body, [...keys, 'replyId']) && reference(body.replyId);
+  return ['like', 'unlike'].includes(body.action) && exact(body, keys);
+}
 function friendship(row) {
   return exact(row, ['friendId', 'displayName', 'status', 'revision']) && reference(row.friendId)
     && label(row.displayName, 64) && ['incoming', 'outgoing', 'friends'].includes(row.status) && positive(row.revision);
@@ -65,6 +101,20 @@ export function createCommunitySocialRequest(options) {
       read: watch => snapshot('read', watch, 'posts', 'postId', 64, (row, index) => post(row) && (index < 32 || row.saved === true)),
       list: watch => snapshot('list', watch, 'friendships', 'friendId', 49, friendship),
       following: watch => snapshot('following', watch, 'following', 'authorRef', 49, followedAuthor),
+      thread(body, watch) {
+        if (!exact(body, ['postId', 'authorRef']) || !personalSource(body)
+          || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
+        const { postId: id, authorRef } = body;
+        return call('thread', body, data => {
+          if (!thread(data, id, authorRef)) throw failure('UNAVAILABLE');
+        }, false, { signal: watch.signal, read: response => readPrivateSnapshot(response, watch) });
+      },
+      discuss(body) {
+        if (!discussionChange(body)) throw failure('INPUT');
+        return call('discuss', body, data => {
+          if (!exact(data, ['saved']) || data.saved !== true) throw failure('UNAVAILABLE');
+        }, true);
+      },
       save(body) {
         if (!exact(body, ['action', 'authorRef', 'postId', 'requestId']) || !['save', 'unsave'].includes(body.action)
           || !reference(body.authorRef) || !postId(body.postId) || !requestId(body.requestId)) throw failure('INPUT');

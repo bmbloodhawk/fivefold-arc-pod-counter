@@ -43,8 +43,8 @@ async function fixture(t) {
       assert.equal(response.headers.get('cache-control'), 'no-store');
       return data;
     }
-    async function snapshot(subject, operation) {
-      const result = await request(subject, social + operation, {}, 'POST', { accept: 'text/event-stream' });
+    async function snapshot(subject, operation, source = {}) {
+      const result = await request(subject, social + operation, source, 'POST', { accept: 'text/event-stream' });
       assert.equal(result.status, 200);
       assert.equal(result.headers.get('content-type'), 'text/event-stream');
       const reader = result.body.pipeThrough(new TextDecoderStream()).getReader();
@@ -250,5 +250,79 @@ test('renewed friendship never restores a private save from an earlier friendshi
   assert.equal(reopened.posts[0].postId, postId);
   assert.equal(reopened.posts[0].saved, undefined);
   assert.equal((await app.request('bob', social + 'save', save)).status, 409);
+  await reopened.cancel();
+});
+
+test('mounted personal discussion rechecks current source, retires on mutations and exports each actor separately', async t => {
+  const f = await fixture(t), app = await f.open(), off = await f.open(false);
+  const { post } = await app.mutate('alice', 'publish', { ...draft, audience: 'public' });
+  const feed = await app.snapshot('bob', 'read');
+  const [{ postId, authorRef }] = feed.posts;
+  await feed.cancel();
+  const bob = { postId, authorRef }, alice = { postId, authorRef: post.authorRef };
+  const request = (subject, input) => app.request(subject, social + 'discuss', input);
+  assert.equal((await app.request('bob', social + 'thread', bob)).status, 400);
+  assert.equal((await off.request('bob', social + 'discuss', bob)).status, 404);
+  const first = await app.snapshot('alice', 'thread', alice);
+  assert.deepEqual(first.post, post);
+  assert.equal(first.liked, false);
+  assert.equal(first.likes, 0);
+  const reply = { ...bob, action: 'reply', text: 'Friday?', requestId: 'reply_first' };
+  assert.equal((await request('bob', { ...reply, ...alice })).status, 409);
+  assert.equal((await request('bob', { ...reply, actor: 'alice' })).status, 400);
+  assert.deepEqual(await app.mutate('bob', 'discuss', reply), { saved: true });
+  await first.retired();
+  await app.mutate('bob', 'discuss', reply);
+  const second = await app.snapshot('bob', 'thread', bob);
+  assert.equal(second.replies.length, 1);
+  assert.equal(second.replies[0].mine, true);
+  const parentId = second.replies[0].replyId;
+  await app.mutate('alice', 'discuss', { ...alice, action: 'reply', text: 'At six', requestId: 'reply_child', parentId });
+  await second.retired();
+  const third = await app.snapshot('bob', 'thread', bob);
+  assert.equal(third.replies[1].parentId, parentId);
+  assert.equal(third.replies[1].mine, false);
+  assert.equal((await request('bob', { ...reply, requestId: 'nested_fail', parentId: third.replies[1].replyId })).status, 409);
+  assert.equal((await request('alice', { ...alice, action: 'remove', replyId: parentId, requestId: 'bad_remove' })).status, 409);
+  await app.mutate('bob', 'discuss', { ...bob, action: 'like', requestId: 'like_post' });
+  await third.retired();
+  const fourth = await app.snapshot('bob', 'thread', bob);
+  assert.equal(fourth.liked, true);
+  assert.equal(fourth.likes, 1);
+  const receipt = await off.json('bob', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  const owned = captureAccountExportManifest(receipt, f.ids.bob).export.preferences.personalDiscussion;
+  assert.deepEqual(owned, [{ postId, liked: true, replies: [{ replyId: parentId, text: 'Friday?', createdAt: second.replies[0].createdAt }] }]);
+  await app.mutate('bob', 'discuss', { ...bob, action: 'remove', replyId: parentId, requestId: 'real_remove' });
+  await fourth.retired();
+  const fifth = await app.snapshot('alice', 'thread', alice);
+  assert.deepEqual(fifth.replies, []);
+  assert.equal(fifth.liked, false);
+  assert.equal(fifth.likes, 1);
+  await app.mutate('alice', 'remove', { postId });
+  await fifth.retired();
+  assert.equal((await request('bob', reply)).status, 409);
+  const stored = JSON.stringify([...f.store.values].filter(([path]) => path.includes('personal-discussion')));
+  assert.ok(!stored.includes(draft.text) && !stored.includes('Friday?'));
+});
+
+test('unfriend retires the parent and participant snapshots and withdraws their replies and likes', async t => {
+  const f = await fixture(t), app = await f.open();
+  const { post } = await app.mutate('alice', 'publish', draft);
+  const friendId = await app.connect();
+  const bob = { postId: post.postId, authorRef: friendId }, alice = { postId: post.postId, authorRef: post.authorRef };
+  await app.mutate('bob', 'discuss', { ...bob, action: 'reply', text: 'Friends reply', requestId: 'reply_friend' });
+  const like = { ...bob, action: 'like', requestId: 'like_friend' };
+  await app.mutate('bob', 'discuss', like);
+  const owner = await app.snapshot('alice', 'thread', alice), participant = await app.snapshot('bob', 'thread', bob);
+  assert.equal(owner.replies.length, 1);
+  const list = await app.snapshot('bob', 'list');
+  await app.mutate('bob', 'change', { action: 'unfriend', friendId, revision: list.friendships[0].revision, requestId: 'unfriend_request' });
+  await Promise.all([owner.retired(), participant.retired(), list.retired()]);
+  assert.equal((await app.request('bob', social + 'discuss', like)).status, 409);
+  const reopened = await app.snapshot('alice', 'thread', alice);
+  assert.deepEqual(reopened.replies, []);
+  assert.equal(reopened.likes, 0);
   await reopened.cancel();
 });

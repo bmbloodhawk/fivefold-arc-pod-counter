@@ -22,7 +22,7 @@ function fixture(t) {
       const action = url.split('/').at(-1);
       if (!replies[action]) throw new Error('Lost acknowledgement');
       const data = { targetAccountId: lease.targetAccountId, data: replies[action] };
-      if (['read', 'list', 'following'].includes(action) && !replies.jsonOnly) {
+      if (['read', 'list', 'following', 'thread'].includes(action) && !replies.jsonOnly) {
         assert.equal(options.headers.accept, 'text/event-stream');
         const body = new ReadableStream({ start(c) {
           streams.push(c);
@@ -159,4 +159,51 @@ test('the feed permits only saved posts beyond its latest 32 items', async t => 
   assert.equal((await handle.read(watch)).posts.length, 64);
   delete posts[32].saved;
   await assert.rejects(handle.read(watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});
+
+test('discussion snapshots pin the source, reject unrelated, malformed and nested private data, and require retirement', async t => {
+  const { handle, replies, watch, streams } = fixture(t);
+  const source = { postId, authorRef: ref };
+  const parent = { replyId: 'b'.repeat(64), mine: true, author: 'You', text: 'Parent', createdAt: 10 };
+  const child = { replyId: 'c'.repeat(64), parentId: parent.replyId, mine: false, author: 'Player deadbeef', text: 'Child', createdAt: 11 };
+  const thread = { post: row, liked: true, likes: 2, replies: [parent, child] };
+  replies.thread = thread;
+  let retired = false;
+  assert.deepEqual(await handle.thread(source, { ...watch, retire: () => { retired = true; } }), thread);
+  streams[0].close();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(retired, true);
+  assert.throws(() => handle.thread(source), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  assert.throws(() => handle.thread({ ...source, text: 'stale' }, watch));
+  for (const patch of [{ likes: 0 }, { likes: 51 }, { liked: 0 }, { post: { ...row, postId: 'other' } },
+    { post: { ...row, authorRef: '0'.repeat(64) } }, { post: { ...row, accountId: 'acct_private' } },
+    { post: { ...row, audience: 'only-me' }, likes: 1 }, { replies: [child] }, { replies: [parent, parent] },
+    { replies: [parent, child, { ...child, replyId: ref, parentId: child.replyId }] },
+    { replies: [parent, { ...child, accountId: 'acct_private' }] }, { replies: [{ ...parent, author: 'Player deadbeef' }] }]) {
+    replies.thread = { ...thread, ...patch };
+    await assert.rejects(handle.thread(source, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+  }
+  replies.thread = thread;
+  replies.jsonOnly = true;
+  await assert.rejects(handle.thread(source, watch), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+});
+
+test('discussion actions retry only the original mutation and never accept guessed fields', async t => {
+  const { handle, replies, calls } = fixture(t);
+  const source = { postId, authorRef: ref, requestId: 'discuss_01' };
+  const body = { ...source, action: 'reply', text: 'First', parentId: 'b'.repeat(64) };
+  await assert.rejects(handle.discuss(body), { code: 'COMMUNITY_SOCIAL_UNKNOWN' });
+  body.text = 'Second';
+  await assert.rejects(handle.discuss(body), { code: 'COMMUNITY_SOCIAL_BUSY' });
+  replies.discuss = { saved: true };
+  await handle.retry();
+  assert.equal(calls[0].options.body, calls[1].options.body);
+  assert.equal(JSON.parse(calls[0].options.body).text, 'First');
+  for (const change of [{ action: 'like' }, { action: 'unlike' }, { action: 'reply', text: 'OK' }, { action: 'remove', replyId: ref }]) {
+    assert.deepEqual(await handle.discuss({ ...source, ...change }), { saved: true });
+  }
+  for (const change of [{ action: 'like', text: 'wrong' }, { action: 'remove' }, { action: 'reply', text: ' ' },
+    { action: 'reply', text: 'bad', parentId: 'invalid' }, { action: 'like', actorId: 'private' }]) {
+    assert.throws(() => handle.discuss({ ...source, ...change }), { code: 'COMMUNITY_SOCIAL_INPUT' });
+  }
 });

@@ -1,0 +1,220 @@
+const audiences = { public: 'Public', friends: 'Friends', 'only-me': 'Only me' };
+
+export function mountPersonalDiscussion({ root, handle, source, isCurrent = () => true, onBack, onUnavailable }) {
+  const doc = root.ownerDocument;
+  const target = { postId: source.postId, authorRef: source.authorRef };
+  let closed = false, writing = false, watch, pending, draft = '', parentId;
+  const current = () => !closed && isCurrent() && handle.isCurrent();
+  function node(tag, text, className) {
+    const el = doc.createElement(tag);
+    if (text) el.textContent = text;
+    if (className) el.className = className;
+    return el;
+  }
+  const panel = node('section', '', 'community-social');
+  const status = node('p', '', 'social-status'), body = node('div', '', 'community-social');
+  status.setAttribute('role', 'status');
+  panel.append(status, body);
+  root.append(panel);
+  function button(label, action, style = 'secondary-action') {
+    const el = node('button', label, style);
+    el.type = 'button';
+    el.addEventListener('click', () => {
+      if (!el.disabled && root.contains(el) && current() && !writing) action();
+    });
+    return el;
+  }
+  function actions(...controls) {
+    const bar = node('div', '', 'social-actions');
+    bar.append(...controls);
+    return bar;
+  }
+  function clear() {
+    const previous = watch;
+    watch = undefined;
+    previous?.abort();
+    body.replaceChildren();
+  }
+  function resetDraft() { draft = ''; parentId = undefined; }
+  function close() {
+    if (closed) return;
+    closed = true;
+    clear();
+    resetDraft();
+    pending = undefined;
+    handle.close();
+    panel.remove();
+  }
+  function unavailable() {
+    if (closed) return;
+    close();
+    if (isCurrent()) onUnavailable?.();
+  }
+  function canClose() {
+    if (writing) status.textContent = 'Wait for this action to finish.';
+    else if (pending) status.textContent = 'Retry this action or leave without checking.';
+    else if (draft.trim()) status.textContent = 'Send or discard your reply before leaving.';
+    else return true;
+    status.tabIndex = -1;
+    status.focus();
+    return false;
+  }
+  function back() {
+    if (!current()) unavailable();
+    else if (canClose()) onBack?.();
+    return true;
+  }
+  function refresh(message) {
+    clear();
+    status.textContent = message;
+    body.append(button('Refresh discussion', () => load()));
+    if (draft.trim()) body.append(button('Discard reply', () => {
+      resetDraft();
+      refresh('Draft discarded.');
+    }, 'text-action'));
+  }
+  async function load(message = '') {
+    clear();
+    const controller = new AbortController();
+    watch = controller;
+    status.textContent = 'Checking discussion…';
+    function retire() {
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      refresh('The discussion changed or disconnected. Refresh to check access.');
+    }
+    try {
+      if (!await handle.opened || !current()) return unavailable();
+      if (watch !== controller) return;
+      const snapshot = await handle.thread(target, { signal: controller.signal, retire });
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      status.textContent = message;
+      render(snapshot);
+    } catch (error) {
+      if (watch !== controller) return;
+      if (!current()) return unavailable();
+      refresh(error.message || 'The discussion could not be opened.');
+    }
+  }
+  async function write(change) {
+    if (!current() || writing || (pending && change)) return;
+    writing = true;
+    clear();
+    status.textContent = 'Saving…';
+    try {
+      if (!change) await handle.retry();
+      else await handle.discuss({ ...target, ...change, requestId: doc.defaultView.crypto.randomUUID() });
+    } catch (error) {
+      writing = false;
+      if (!current()) return unavailable();
+      if (handle.hasUncertain()) {
+        pending = change?.action ?? pending;
+        status.textContent = 'This may have been saved. Retry to check.';
+        body.append(actions(button('Retry same action', () => write()), button('Leave without checking', () => {
+          pending = undefined;
+          resetDraft();
+          onBack?.();
+        }, 'text-action')));
+      } else {
+        pending = undefined;
+        refresh(error.message || 'The change could not be saved.');
+      }
+      return;
+    }
+    writing = false;
+    if (!current()) return unavailable();
+    const action = change?.action ?? pending;
+    pending = undefined;
+    if (action === 'reply') resetDraft();
+    await load(action === 'reply' ? 'Reply posted.' : action === 'remove' ? 'Reply deleted.' : 'Updated.');
+  }
+  function render({ post, replies, likes, liked }) {
+    function article(row, detail) {
+      const card = node('article', '', 'community-card social-post');
+      card.append(node('strong', row.author),
+        node('p', detail + ' · ' + new Date(row.createdAt).toLocaleString(), 'social-post-meta'),
+        node('p', row.text, 'pod-group-text'));
+      return card;
+    }
+    const original = article(post, audiences[post.audience]);
+    const like = button(liked ? 'Unlike' : 'Like', () => write({ action: liked ? 'unlike' : 'like' }));
+    like.setAttribute('aria-pressed', String(liked));
+    original.append(actions(like, node('span', likes + (likes === 1 ? ' like' : ' likes'))));
+    body.append(original);
+    const editor = node('div'), field = node('textarea');
+    field.rows = 3; field.maxLength = 500; field.autocomplete = 'off'; field.required = true;
+    const full = replies.filter(reply => reply.mine).length >= 4 || replies.length >= 200;
+    const parents = new Map(replies.filter(row => !row.parentId).map(row => [row.replyId, row]));
+    function compose() {
+      const parent = parents.get(parentId);
+      if (!parent && !draft.trim()) parentId = undefined;
+      const missing = parentId && !parent;
+      if (missing || full) {
+        editor.replaceChildren(node('p', missing ? 'The reply you selected is no longer available.' : 'The reply limit for this discussion has been reached.'));
+        if (draft) editor.append(button('Discard reply', () => { resetDraft(); compose(); }));
+        return;
+      }
+      const form = node('form', '', 'social-compose');
+      const label = node('label', parent ? 'Reply to ' + parent.author : 'Reply to the post');
+      const count = node('small');
+      const submit = node('button', 'Post reply', 'primary-action');
+      submit.type = 'submit';
+      field.value = draft;
+      function update() {
+        if (!current() || !root.contains(form)) return;
+        draft = field.value;
+        count.textContent = draft.length + ' / 500';
+        submit.disabled = !draft.trim() || draft.length > 500;
+      }
+      field.oninput = update;
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!current() || !root.contains(form) || submit.disabled) return;
+        write({ action: 'reply', text: draft.trim(), ...(parent ? { parentId: parent.replyId } : {}) });
+      });
+      label.append(field);
+      const discard = button('Discard reply', () => { resetDraft(); compose(); field.focus(); }, 'text-action');
+      form.append(label, node('small', 'Visible to the same audience as the post · ' + audiences[post.audience]),
+        count, actions(submit, discard));
+      editor.replaceChildren(form);
+      update();
+    }
+    body.append(editor, node('h4', replies.length === 1 ? '1 reply' : replies.length + ' replies'));
+    compose();
+    let thread;
+    for (const reply of replies) {
+      const parent = parents.get(reply.parentId);
+      const card = article(reply, parent ? 'Reply to ' + parent.author : 'Reply');
+      if (parent) thread.append(card);
+      else {
+        thread = node('section', '', 'social-friend');
+        thread.append(card);
+        body.append(thread);
+      }
+      const bar = actions();
+      function controls() {
+        bar.replaceChildren();
+        if (!parent && !full) bar.append(button('Reply', () => {
+          if (draft.trim() && parentId !== reply.replyId) {
+            status.textContent = 'Finish or discard the current reply first.';
+          } else {
+            parentId = reply.replyId;
+            compose();
+          }
+          field.focus();
+        }));
+        if (reply.mine) bar.append(button('Delete reply', () => {
+          const cancel = button('Cancel', controls);
+          bar.replaceChildren(node('p', parent ? 'Delete your reply?' : 'Delete your reply? Replies beneath it will also be hidden.'),
+            cancel, button('Confirm delete', () => write({ action: 'remove', replyId: reply.replyId })));
+          cancel.focus();
+        }, 'text-action'));
+      }
+      controls();
+      card.append(bar);
+    }
+    body.append(button('Refresh discussion', () => load(), 'text-action'));
+  }
+  return { ready: load(), close, back, canClose };
+}

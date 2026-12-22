@@ -87,12 +87,16 @@ export async function erasePersonalPosts(store, account) {
   return { erased: true };
 }
 
-export async function personalPostAudience(store, owner, postId, cache) {
+export async function personalPostSource(store, owner, postId, cache) {
   if (!validId(postId)) return undefined;
   const location = path(owner);
   const row = cache?.get(location) ?? await load(store, owner);
   cache?.set(location, row);
-  return row.posts?.[postId]?.audience;
+  const post = row.posts?.[postId];
+  return post ? { ...post } : undefined;
+}
+export async function personalPostAudience(store, owner, postId, cache) {
+  return (await personalPostSource(store, owner, postId, cache))?.audience;
 }
 export async function isPublicPersonalPost(store, owner, postId) {
   return await personalPostAudience(store, owner, postId) === 'public';

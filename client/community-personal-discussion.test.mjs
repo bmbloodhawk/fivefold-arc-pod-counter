@@ -1,0 +1,135 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mountPersonalDiscussion } from './community-personal-discussion.mjs';
+
+const settle = () => new Promise(resolve => setImmediate(resolve));
+const source = { authorRef: 'a'.repeat(64), postId: 'personal_post_' + 'b'.repeat(64) };
+const post = { ...source, text: 'Friday games?', author: 'Player abc12345', audience: 'friends', mine: false, createdAt: 42 };
+const parent = { text: 'Bring decks', replyId: 'c'.repeat(64), author: 'Player deadbeef', mine: false, createdAt: 51 };
+const child = { text: '<img>fine', replyId: 'd'.repeat(64), parentId: parent.replyId, author: 'You', mine: true, createdAt: 52 };
+
+function fixture() {
+  const doc = { defaultView: { crypto: { randomUUID: () => 'request_test' } }, createElement(tag) {
+    const events = {};
+    return { tag, ownerDocument: doc, children: [], textContent: '',
+      append(...children) { children.forEach(child => { child.parent = this; this.children.push(child); }); },
+      replaceChildren(...children) { this.children = []; this.append(...children); },
+      remove() { this.parent.children = this.parent.children.filter(el => el !== this); },
+      addEventListener(name, callback) { events[name] = callback; },
+      fire(name = 'click') { events[name]({ preventDefault() {} }); },
+      focus() { doc.focus = this; }, setAttribute(name, value) { this[name] = value; },
+      tree() { return [this, ...this.children.flatMap(el => el.tree())]; },
+      contains(el) { return this.tree().includes(el); },
+      text() { return this.tree().map(el => el.textContent).join(' '); },
+      get(name) { return this.tree().find(el => el.tag === name); },
+      button(text) { return this.tree().find(el => el.tag === 'button' && el.textContent === text); },
+    };
+  } };
+  const root = doc.createElement('div');
+  const state = { back: 0, unavailable: 0, writes: [], watches: [], retries: 0, current: true,
+    snapshot: { post, replies: [parent, child], likes: 1, liked: false } };
+  const handle = {
+    opened: Promise.resolve(true), isCurrent: () => state.current, hasUncertain: () => !!state.pending,
+    close() { state.closed = true; },
+    async thread(target, watch) { assert.deepEqual(target, source); state.watches.push(watch); return state.snapshot; },
+    async discuss(body) { assert.equal(state.watches.at(-1).signal.aborted, true); state.writes.push(body); },
+    async retry() { state.pending = false; state.retries++; },
+  };
+  const view = mountPersonalDiscussion({ root, source, handle, onBack: () => state.back++, onUnavailable: () => state.unavailable++ });
+  function type(text) { const field = root.get('textarea'); field.value = text; field.oninput(); }
+  const send = () => root.get('form').fire('submit');
+  return { view, root, handle, state, type, send };
+}
+
+test('a personal discussion shows the audience, groups replies and allows deletion only of your own text', async () => {
+  const { view, root, state, type, send } = fixture();
+  await view.ready;
+  assert.match(root.text(), /Friday games.*Friends.*Bring decks.*Reply to Player deadbeef.*<img>fine/);
+  assert.equal(root.get('img'), undefined);
+  assert.equal(root.tree().filter(el => el.textContent === 'Delete reply').length, 1);
+  assert.equal(root.tree().filter(el => el.textContent === 'Reply').length, 1);
+  root.button('Reply').fire();
+  type('  See you there  ');
+  assert.equal(view.canClose(), false);
+  view.back();
+  assert.equal(state.back, 0);
+  send();
+  await settle();
+  assert.deepEqual(state.writes, [{ ...source, action: 'reply', parentId: parent.replyId, text: 'See you there', requestId: 'request_test' }]);
+  root.button('Delete reply').fire();
+  const stale = root.button('Confirm delete');
+  root.button('Cancel').fire(); stale.fire();
+  assert.equal(state.writes.length, 1);
+  root.button('Delete reply').fire();
+  root.button('Confirm delete').fire();
+  await settle();
+  assert.deepEqual(state.writes[1], { ...source, action: 'remove', replyId: child.replyId, requestId: 'request_test' });
+  view.back();
+  assert.equal(state.back, 1);
+  view.close();
+  assert.ok(state.closed && state.watches.at(-1).signal.aborted);
+  assert.equal(root.text(), '');
+});
+
+test('retirement immediately clears private content, stops stale actions and never retargets an orphaned draft', async () => {
+  const { view, root, state, type, send } = fixture();
+  await view.ready;
+  root.button('Reply').fire();
+  type('Unsent');
+  const old = state.watches[0], like = root.button('Like'), submit = send.bind(null), form = root.get('form');
+  old.retire();
+  assert.doesNotMatch(root.text(), /Friday|deadbeef|Bring decks|<img>/);
+  assert.equal(root.get('textarea'), undefined);
+  like.fire(); form.fire('submit');
+  assert.equal(state.writes.length, 0);
+  state.snapshot.replies = [];
+  root.button('Refresh discussion').fire();
+  await settle();
+  old.retire();
+  assert.match(root.text(), /no longer available/);
+  assert.equal(root.get('form'), undefined);
+  root.button('Discard reply').fire();
+  type('New');
+  submit();
+  await settle();
+  assert.equal(state.writes[0].parentId, undefined);
+});
+
+test('a lost reaction acknowledgment only allows exact retry, and refresh replaces stale counts', async () => {
+  const { view, root, handle, state } = fixture();
+  await view.ready;
+  handle.discuss = async input => {
+    state.pending = true; state.writes.push(input); throw new Error('Unknown');
+  };
+  const first = root.button('Like');
+  first.fire(); first.fire();
+  await settle();
+  assert.equal(view.canClose(), false);
+  assert.equal(root.button('Like'), undefined);
+  assert.equal(state.writes.length, 1);
+  assert.equal(state.writes[0].action, 'like');
+  state.snapshot.liked = true;
+  state.snapshot.likes = 2;
+  root.button('Retry same action').fire();
+  await settle();
+  assert.match(root.text(), /Unlike 2 likes/);
+  assert.equal(state.retries, 1);
+  assert.equal(view.canClose(), true);
+});
+
+test('late reads and changes cannot restore a retired screen or cross accounts', async () => {
+  const { view, root, handle, state } = fixture();
+  await view.ready;
+  const gate = Promise.withResolvers();
+  handle.thread = async (_, watch) => { state.watches.push(watch); return gate.promise; };
+  root.button('Refresh discussion').fire();
+  await settle();
+  state.watches.at(-1).retire();
+  gate.resolve(state.snapshot);
+  await settle();
+  assert.doesNotMatch(root.text(), /Friday/);
+  state.current = false;
+  view.back();
+  assert.equal(state.unavailable, 1);
+  assert.equal(root.text(), '');
+});

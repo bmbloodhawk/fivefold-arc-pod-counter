@@ -261,9 +261,9 @@ export function createCompetitionHub(adapter) {
   }
 
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
-  function socialScreen(mode) {
+  function socialScreen(mode, source) {
     if (!socialEnabled) return;
-    const label = mode === 'table' ? 'Compare decks' : mode === 'following' ? 'Following' : mode === 'friends' ? 'Friends' : 'New post';
+    const label = { table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', communityScreen);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -275,9 +275,14 @@ export function createCompetitionHub(adapter) {
       handleBack: () => current() && mounted?.back() === true };
     conversation = owner;
     const returnToFeed = () => { if (current()) void run(communityScreen); };
-    mounted = mode === 'table' ? adapter.mountDeckTable({ root, onBack: returnToFeed }) : adapter.mountCommunitySocial({ root, mode, handle: adapter.openCommunitySocial(),
-      isCurrent: current, onBack: returnToFeed, onChange: returnToFeed,
-      onUnavailable: () => { if (current()) retireConversation(); } });
+    if (mode === 'table') {
+      mounted = adapter.mountDeckTable({ root, onBack: returnToFeed });
+      return;
+    }
+    const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
+      onUnavailable: () => { if (current()) retireConversation(); } };
+    mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source })
+      : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed });
   }
   async function communityScreen(sourcePodId) {
     const lease = accountAccess(), navigation = navigationEpoch;
@@ -426,9 +431,15 @@ export function createCompetitionHub(adapter) {
       bind('#feedJoin', () => inviteForm('pod'));
       bind('#feedCreate', () => createForm('pod'));
       const current = privateScreen('Feed');
+      function canRedraw() {
+        if (!current() || conversation?.isScreenCurrent !== current || !adapter.isAccountAccessCurrent(lease)) return false;
+        if (!changingPost && !social?.hasUncertain?.()) return true;
+        message(changingPost ? 'Saving your change…' : 'Retry the last action on the post or refresh Feed to check it.');
+        return false;
+      }
       function preference(id, change, podId) {
         content.querySelector('#' + id)?.addEventListener('click', () => {
-          if (!current() || conversation?.isScreenCurrent !== current || !adapter.isAccountAccessCurrent(lease)) return;
+          if (!canRedraw()) return;
           change();
           writeLocal(preferenceKey, { recommended, pods: [...favorites], ...(friendFavorites.size ? { friends: [...friendFavorites] } : {}) });
           render(filter, podId ? { podId } : { id });
@@ -437,7 +448,7 @@ export function createCompetitionHub(adapter) {
       preference('feedLatest', () => { recommended = false; });
       preference('feedRecommended', () => { recommended = true; });
       for (const name of filters) content.querySelector('#filter' + name)?.addEventListener('click', () => {
-        if (current() && conversation?.isScreenCurrent === current && adapter.isAccountAccessCurrent(lease)) render(name, { id: 'filter' + name });
+        if (canRedraw()) render(name, { id: 'filter' + name });
       });
       if (focus) content.querySelector('#' + (focus.id ?? 'favorite' + visible.findIndex(row => row.podId === focus.podId)))?.focus();
       visible.forEach(({podId, entry, personal}, i) => {
@@ -454,6 +465,17 @@ export function createCompetitionHub(adapter) {
                 else retireConversation();
               };
             }, onChange: () => void run(communityScreen), onUnavailable: retireConversation });
+          if (adapter.mountPersonalDiscussion) {
+            const open = document.createElement('button');
+            open.type = 'button'; open.className = 'text-action';
+            open.textContent = 'Open discussion';
+            const { postId, authorRef } = personal;
+            open.addEventListener('click', () => {
+              if (!content.contains(root) || !canRedraw()) return;
+              void run(() => socialScreen('thread', { postId, authorRef }));
+            });
+            article.append(open);
+          }
           if (personal.friend) {
             const id = 'friendFavorite' + i, ref = personal.authorRef;
             const star = document.createElement('button');

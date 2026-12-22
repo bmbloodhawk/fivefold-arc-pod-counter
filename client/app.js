@@ -1,3 +1,4 @@
+import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=1';
 import { clearDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckTable } from './deck-table-view.mjs?v=1';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
@@ -16,13 +17,13 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=63';
+import { createCompetitionHub } from './competition-ui.js?v=64';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=18';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=3';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=4';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=3';
 import { mountNearbyView } from './nearby-view.mjs?v=34';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=10';
@@ -162,7 +163,7 @@ let comePlayBrowseHomeProbe;
 let pendingIntroductionLink = null, introductionRestoreReady = false, startupIntroductionPending = false;
 const competitionHub = createCompetitionHub({
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
-  mountDeckTable, mountCommunitySocial, renderPersonalPost,
+  mountDeckTable, mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,

@@ -1,0 +1,294 @@
+import { isDeepStrictEqual } from 'node:util';
+import { digest } from './competition-values.js';
+import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
+import { personalPostAuthor, personalPostSource } from './community-personal-posts.js';
+import { updateWithInvalidation, watchPendingRead } from './pending-read.js';
+
+const failure = (suffix = 'UNAVAILABLE', status = 503) =>
+  Object.assign(new Error('Discussion unavailable.'), { code: 'COMMUNITY_SOCIAL_' + suffix, status });
+const conflict = () => failure('CONFLICT', 409);
+const invalid = () => failure('INPUT', 400);
+const limit = () => failure('LIMIT', 409);
+const closed = { state: 'closed' }, reserved = { state: 'reserved' };
+const binding = account => digest(['personal-discussion-v1', account]);
+const path = account => 'account-history/personal-discussion-v1/' + binding(account) + '.json';
+const threadKey = postId => 'personal-thread/' + postId;
+const validId = id => typeof id === 'string' && /^personal_post_[a-f0-9]{64}$/.test(id);
+const validText = text => typeof text === 'string' && text.length > 0 && text.length <= 500
+  && text.trim() === text && !/[\p{Cc}\p{Cf}\p{Cs}]/u.test(text.replaceAll('\n', ''));
+const ref = (viewer, actor) => viewer === actor ? personalPostAuthor(actor) : friendId(viewer, actor);
+const author = (viewer, actor) => viewer === actor ? 'You' : 'Player ' + ref(viewer, actor).slice(0, 8);
+const ordered = (a, b) => a.createdAt - b.createdAt || (a.replyId < b.replyId ? -1 : a.replyId > b.replyId ? 1 : 0);
+const items = value => Object.entries(value ?? {});
+const map = value => value && exact(value, Object.keys(value));
+
+function capture(input, write) {
+  const fields = ['authorRef', 'postId'];
+  if (!hex(input?.authorRef) || !validId(input?.postId)) throw invalid();
+  if (write) {
+    const { requestId, action } = input;
+    if (!['reply', 'remove', 'like', 'unlike'].includes(action)
+      || typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{8,100}$/.test(requestId)) throw invalid();
+    fields.push('requestId', 'action');
+    if (action === 'remove') {
+      if (!hex(input.replyId)) throw invalid();
+      fields.push('replyId');
+    }
+    if (action === 'reply') {
+      fields.push('text');
+      if (!validText(input.text)) throw invalid();
+      if (Object.hasOwn(input, 'parentId')) {
+        if (!hex(input.parentId)) throw invalid();
+        fields.push('parentId');
+      }
+    }
+  }
+  if (!exact(input, fields)) throw invalid();
+  return Object.fromEntries(fields.map(field => [field, input[field]]));
+}
+
+function decode(raw, actor) {
+  if (raw === null || isDeepStrictEqual(raw, reserved) || isDeepStrictEqual(raw, closed)) return raw;
+  if (!exact(raw, ['state', 'actor', 'requests', 'last', ...(raw?.threads ? ['threads'] : [])])
+    || raw.state !== 'active' || raw.actor !== binding(actor) || !hex(raw.last)
+    || !map(raw.requests) || !hex(raw.requests[raw.last]) || items(raw.requests).length > 512
+    || items(raw.requests).some(([id, value]) => !hex(id) || !hex(value))
+    || !map(raw.threads ?? {}) || items(raw.threads).length > 128) throw failure();
+  for (const [postId, entry] of items(raw.threads)) {
+    if (!validId(postId) || !exact(entry, ['proof', 'liked', ...(entry?.replies ? ['replies'] : [])])
+      || !hex(entry.proof) || typeof entry.liked !== 'boolean'
+      || !map(entry.replies ?? {}) || items(entry.replies).length > 4) throw failure();
+    for (const [id, row] of items(entry.replies)) {
+      if (!hex(id) || !exact(row, ['text', 'createdAt', ...(row?.parentId ? ['parentId', 'parentProof'] : [])])
+        || !validText(row.text) || !Number.isSafeInteger(row.createdAt) || row.createdAt < 0 || row.createdAt > 8640000000000000
+        || row.parentId && (!hex(row.parentId) || !hex(row.parentProof))) throw failure();
+    }
+  }
+  return raw;
+}
+
+// Per-actor records contain only that actor's content, opaque source references
+// and consent witnesses. They never store root text or another player's name.
+export class CommunityPersonalDiscussion {
+  constructor(store, discovery, now = Date.now) {
+    this.store = store;
+    this.discovery = discovery;
+    this.pairs = new CommunityFriendshipStore(store);
+    this.now = now;
+  }
+  async #read(actor) {
+    return decode(await this.store.read(path(actor)), actor);
+  }
+  async pending(actor) {
+    const row = await this.#read(actor);
+    return !!row && row.state !== 'closed';
+  }
+  async erase(actor) {
+    const result = await updateWithInvalidation(this.store, path(actor), () => [actor, path(actor)], () => closed);
+    if (!isDeepStrictEqual(result, closed)) throw failure();
+    return { erased: true };
+  }
+  async export(actor) {
+    const finish = watchPendingRead(this.store, [actor, path(actor)]);
+    try {
+      return items((await this.#read(actor))?.threads).map(([postId, { liked, replies }]) => ({
+        postId, liked, replies: items(replies).map(([replyId, { text, createdAt }]) => ({ replyId, text, createdAt })).sort(ordered),
+      }));
+    } finally { if (finish()) throw conflict(); }
+  }
+
+  async #run(subject, target, input, watchAccess, operation) {
+    const { authority, manifest } = this.discovery;
+    if (!this.discovery.allowsSubject(subject)) throw failure('FORBIDDEN', 403);
+    const guards = [], track = guard => guards.push(guard);
+    const watch = keys => {
+      track(watchPendingRead(this.store, keys));
+      watchAccess?.(this.store, keys);
+    };
+    try {
+      return await authority.run(subject, target, {}, async viewer => {
+        if (!this.discovery.allowsPair(subject, viewer)) throw conflict();
+        const owner = [...manifest.accounts].find(actor => ref(viewer, actor) === input.authorRef);
+        if (!owner) throw conflict();
+        const { postId } = input;
+        watch([viewer, owner, postId]);
+        const scope = { viewer, owner, postId, watch, track, watchAccess };
+        return operation(scope, await this.#source(scope));
+      });
+    } finally { if (guards.map(finish => finish()).some(Boolean)) throw conflict(); }
+  }
+
+  async #edge(a, b, scope) {
+    if (a === b) return [];
+    scope.watch([digest(a + ':' + b), digest(b + ':' + a)]);
+    const { blocks } = this.discovery;
+    const epochs = await Promise.all([blocks.matchingVersion(a, b), blocks.matchingVersion(b, a)]);
+    return epochs.includes(null) ? null : epochs;
+  }
+  async #proof(actor, mode, scope) {
+    const { owner, postId, watch, track, watchAccess } = scope;
+    watch([actor]);
+    if (actor !== scope.viewer && await this.discovery.history.isAccountAvailable(actor) !== true) return null;
+    if (actor === owner) return digest([actor, postId, mode]);
+    if (mode === 'only-me') return null;
+    const epochs = await this.#edge(actor, owner, scope);
+    if (!epochs) return null;
+    let revision = 0;
+    if (mode === 'friends') {
+      const pair = await this.pairs.read(actor, owner, track, watchAccess);
+      if (pair?.state !== 'friends' || !await this.pairs.current(pair) || !await this.pairs.retained(actor, owner)) return null;
+      revision = pair.revision;
+    }
+    return digest([actor, owner, postId, mode, epochs, revision]);
+  }
+  async #source(scope) {
+    const { viewer, owner, postId } = scope;
+    const post = await personalPostSource(this.store, owner, postId);
+    if (!post || owner !== viewer && await this.discovery.history.isAccountAvailable(owner) !== true) throw conflict();
+    const proof = await this.#proof(viewer, post.audience, scope);
+    if (!proof) throw conflict();
+    return { post, proof };
+  }
+
+  async #entries(scope, source) {
+    const { owner, viewer, postId } = scope;
+    const actors = source.post.audience === 'only-me' ? [viewer] : this.discovery.manifest.accounts;
+    const entries = [];
+    for (const actor of actors) {
+      scope.watch([actor]);
+      const entry = (await this.#read(actor))?.threads?.[postId];
+      if (!entry) continue;
+      const proof = actor === viewer ? source.proof : await this.#proof(actor, source.post.audience, scope);
+      if (proof !== entry.proof) continue;
+      if (owner !== viewer && actor !== owner && !await this.#edge(actor, viewer, scope)) continue;
+      entries.push({ actor, entry });
+    }
+    return entries;
+  }
+  async #parentProof(scope, actor, parent, parentId) {
+    const epochs = await this.#edge(actor, parent, scope);
+    return epochs && digest([actor, parent, scope.postId, parentId, epochs]);
+  }
+
+  async thread(subject, target, body, watchAccess) {
+    const input = capture(body, false);
+    return this.#run(subject, target, input, watchAccess, async (scope, source) => {
+      const { viewer, owner, postId } = scope;
+      scope.watch([threadKey(postId)]);
+      const entries = await this.#entries(scope, source);
+      const parents = new Map(), children = [];
+      let likes = 0, liked = false;
+      for (const { actor, entry } of entries) {
+        if (entry.liked) {
+          likes++;
+          if (actor === viewer) liked = true;
+        }
+        for (const [replyId, { text, createdAt, parentId, parentProof }] of items(entry.replies)) {
+          const reply = { replyId, author: author(viewer, actor), mine: actor === viewer, text, createdAt };
+          if (parentId) children.push({ reply: { ...reply, parentId }, actor, parentProof });
+          else parents.set(replyId, { actor, reply, children: [] });
+        }
+      }
+      // Hidden or withdrawn parents suppress their entire branch, including
+      // children written by actors who would otherwise be visible.
+      for (const { actor, reply, parentProof } of children) {
+        const parent = parents.get(reply.parentId);
+        if (parent && parentProof === await this.#parentProof(scope, actor, parent.actor, reply.parentId)) {
+          parent.children.push(reply);
+        }
+      }
+      const replies = [...parents.values()].sort((a, b) => ordered(a.reply, b.reply))
+        .flatMap(parent => [parent.reply, ...parent.children.sort(ordered)]);
+      const post = { ...input, author: author(viewer, owner), mine: viewer === owner, ...source.post };
+      return { post, replies, likes, liked };
+    });
+  }
+
+  async #parent(scope, source, parentId) {
+    scope.watch([parentId]);
+    const parent = (await this.#entries(scope, source)).find(({ entry }) =>
+      entry.replies?.[parentId] && !entry.replies[parentId].parentId);
+    if (!parent) throw conflict();
+    const proof = await this.#parentProof(scope, scope.viewer, parent.actor, parentId);
+    if (!proof) throw conflict();
+    return { actor: parent.actor, proof };
+  }
+
+  // Reclaim one slot at capacity when a nested reply no longer has an
+  // accessible parent. Reply ids are immutable, even across remove/retry.
+  async #withdrawnChild(scope, source) {
+    const replies = (await this.#read(scope.viewer))?.threads?.[scope.postId]?.replies;
+    if (items(replies).length < 4 || !items(replies).some(([, row]) => row.parentId)) return;
+    const entries = await this.#entries(scope, source);
+    for (const [id, row] of items(replies)) {
+      if (!row.parentId) continue;
+      const parent = entries.find(({ entry }) => entry.replies?.[row.parentId]);
+      if (!parent || row.parentProof !== await this.#parentProof(scope, scope.viewer, parent.actor, row.parentId)) return id;
+    }
+  }
+
+  async discuss(subject, target, body) {
+    const input = capture(body, true);
+    return this.#run(subject, target, input, undefined, async (scope, source) => {
+      const { viewer, postId } = scope;
+      const { action, parentId, requestId, replyId, text } = input;
+      const parent = parentId && await this.#parent(scope, source, parentId);
+      const reclaim = action === 'reply' && await this.#withdrawnChild(scope, source);
+      const confirm = async () => {
+        await this.discovery.authority.confirm(subject, viewer);
+        if ((await this.#source(scope)).proof !== source.proof) throw conflict();
+        if (parent) {
+          const entry = (await this.#read(parent.actor))?.threads?.[postId];
+          if (!entry?.replies?.[parentId] || entry.replies[parentId].parentId
+            || entry.proof !== await this.#proof(parent.actor, source.post.audience, scope)
+            || parent.proof !== await this.#parentProof(scope, viewer, parent.actor, parentId)) throw conflict();
+        }
+      };
+      const request = digest([viewer, requestId]);
+      const witness = digest([input, source.proof, parent?.proof ?? null]);
+      const createdAt = this.now(), location = path(viewer);
+      const keys = [location, threadKey(postId), ...(replyId ? [replyId] : [])];
+      // Reserve before confirming identity so concurrent account erasure
+      // can close this record and defeat a delayed first write.
+      await this.store.update(location, raw => raw ?? reserved);
+      let expected;
+      const result = await updateWithInvalidation(this.store, location, () => keys, raw => {
+        const row = decode(raw, viewer);
+        if (!row || row.state === 'closed') throw conflict();
+        if (row.requests?.[request]) {
+          if (row.last !== request || row.requests[request] !== witness) throw conflict();
+          expected = row;
+          return raw;
+        }
+        const threads = { ...row.threads };
+        const previous = threads[postId]?.proof === source.proof ? threads[postId] : undefined;
+        const replies = { ...previous?.replies };
+        let liked = previous?.liked ?? false;
+        if (action === 'reply') {
+          if (reclaim && items(replies).length >= 4) delete replies[reclaim];
+          if (items(replies).length >= 4) throw limit();
+          const id = digest(['personal-reply-v1', viewer, postId, request]);
+          replies[id] = { text, createdAt, ...(parent ? { parentId, parentProof: parent.proof } : {}) };
+        } else if (action === 'remove') {
+          if (!replies[replyId]) throw conflict();
+          delete replies[replyId];
+        } else {
+          if (liked === (action === 'like')) throw conflict();
+          liked = !liked;
+        }
+        if (!liked && !items(replies).length) delete threads[postId];
+        else threads[postId] = { proof: source.proof, liked, ...(items(replies).length ? { replies } : {}) };
+        const requests = { ...row.requests, [request]: witness };
+        // Keep room for removing every active reply and reaction.
+        const active = items(threads).reduce((n, [, entry]) => n + Number(entry.liked) + items(entry.replies).length, 0);
+        if (items(threads).length > 128 || items(requests).length + active > 512) throw limit();
+        expected = decode({ state: 'active', actor: binding(viewer), requests, last: request,
+          ...(items(threads).length ? { threads } : {}) }, viewer);
+        return expected;
+      }, { beforeWrite: confirm });
+      if (!expected || !isDeepStrictEqual(result, expected)) throw failure();
+      await confirm();
+      return { saved: true };
+    });
+  }
+}
