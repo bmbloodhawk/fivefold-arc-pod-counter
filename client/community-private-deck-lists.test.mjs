@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { deckCsvBytes } from './community-deck-csv.mjs';
 import { normalizePrivateDeckList } from './community-private-deck-values.mjs';
 import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs';
 
@@ -134,7 +135,7 @@ test('invalid files and late reads cannot replace the last valid draft or send i
   const { root, state, tick, type, file, view } = await fixture(t);
   await file({ name: 'cards.txt', size: 30, text: async () => replacement });
   assert.equal(root.get('textarea').value, replacement);
-  for (const bad of [{ name: 'list.csv', size: 12, text: () => assert.fail() },
+  for (const bad of [{ name: 'list.xlsx', size: 12, text: () => assert.fail() },
     { name: 'bad.txt', size: 16385, text: () => assert.fail() },
     { name: 'bad.txt', size: 10, text: async () => '1 Missing unknown fixture card' },
     { name: 'bad.txt', size: 10, text: async () => '1 Ponder\nhttps://example.com' }]) {
@@ -203,5 +204,76 @@ test('private pair odds show one combined chance for overlapping pairs, then cle
   await tick();
   state.watches.at(-1).retire();
   assert.doesNotMatch(root.text(), /At least one recognized pair|Demonic Consultation/);
+  assert.deepEqual(state.writes, []);
+});
+
+const csvFile = (text = 'Quantity,Name,Set\r\n1,Ponder,private metadata\r\n36,Island,other detail') =>
+  ({ name: 'cards.CSV', size: text.length, text: async () => text });
+
+test('CSV previews the entire converted list and saves only after separate acceptance and save', async t => {
+  const { root, state, tick, type, file, view } = await fixture(t);
+  type('3 Forest'); await tick();
+  const save = root.button('Save list');
+  await file(csvFile());
+  assert.equal(save.disabled, true);
+  save.fire();
+  assert.match(root.text(), /Review CSV import.*37 cards.*1 metadata column ignored.*Nothing uploads until/);
+  assert.doesNotMatch(root.text(), /private metadata|other detail/);
+  const [draft, preview] = root.tree().filter(el => el.tag === 'textarea');
+  assert.equal(draft.value, '3 Forest');
+  assert.equal(preview.readOnly, true);
+  assert.equal(preview.value, replacement);
+  const stale = root.button('Use imported list');
+  root.button('Cancel').fire();
+  stale.fire();
+  await tick();
+  assert.equal(draft.value, '3 Forest');
+  assert.equal(root.button('Save list').disabled, false);
+  await file(csvFile());
+  view.back();
+  assert.equal(root.button('Use imported list'), undefined);
+  assert.equal(draft.value, '3 Forest');
+  await file(csvFile());
+  root.button('Use imported list').fire();
+  assert.equal(draft.value, replacement);
+  assert.equal(view.canClose(), false);
+  assert.deepEqual(state.writes, []);
+  root.button('Save list').fire();
+  await settle();
+  assert.deepEqual(state.writes, [{ deckId, revision: 1, action: 'save', text: replacement }]);
+});
+
+test('invalid or interrupted CSV imports leave edits intact and retired previews cannot be applied', async t => {
+  const { root, state, type, file, tick, view } = await fixture(t);
+  type('4 Forest');
+  let read = false;
+  for (const invalid of [
+    { name: 'huge.csv', size: deckCsvBytes + 1, text: () => { read = true; } },
+    csvFile('Quantity,Name\n1,Ponder\n0,Island'), csvFile('Quantity,Name\n1,https://example.invalid/'),
+    csvFile('Quantity,Name\n1,An unknown test card xyz'),
+  ]) {
+    await file(invalid); await tick();
+    assert.match(root.text(), /File not loaded/);
+    assert.equal(root.get('textarea').value, '4 Forest');
+    assert.equal(root.button('Save list').disabled, false);
+  }
+  assert.equal(read, false);
+  const gate = Promise.withResolvers();
+  const late = file({ ...csvFile(), text: () => gate.promise });
+  view.back();
+  gate.resolve(await csvFile().text()); await late;
+  assert.equal(root.button('Use imported list'), undefined);
+  await file(csvFile());
+  const first = root.button('Use imported list');
+  type('5 Mountain');
+  first.fire();
+  assert.equal(root.get('textarea').value, '5 Mountain');
+  await file(csvFile());
+  const last = root.button('Use imported list');
+  state.watches[0].retire();
+  last.fire();
+  assert.equal(root.get('textarea'), undefined);
+  root.button('Check saved version').fire(); await settle();
+  assert.equal(root.get('textarea').value, '5 Mountain');
   assert.deepEqual(state.writes, []);
 });

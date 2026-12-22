@@ -1,6 +1,6 @@
 import { createWeeklyScheduleRequest } from './community-weekly-schedule.mjs?v=1';
 import { mountPersonalMentions } from './community-personal-mentions.mjs?v=1';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=3';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs?v=4';
 import { createCommunityAvailabilityRequest, mountCommunityAvailability, clearCommunityAvailability } from './community-availability.mjs?v=2';
 import { createPersonalMessagesRequest, mountPersonalMessages } from './community-personal-messages.mjs?v=5';
 import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';

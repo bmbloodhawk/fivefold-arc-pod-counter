@@ -1,6 +1,7 @@
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=7';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
 import { normalizePrivateDeckList, privateDeckListBytes } from './community-private-deck-values.mjs?v=1';
+import { parseDeckCsv, deckCsvBytes } from './community-deck-csv.mjs?v=1';
 import { inspectDeckList } from './deck-match.mjs?v=5';
 
 const messages = {
@@ -258,9 +259,9 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     field.placeholder = '1 Sol Ring\n36 Forest';
     field.value = draft?.text ?? text ?? '';
     label.append(field);
-    const files = node('input'), fileLabel = node('label', 'Load plain text file', 'select-field');
-    files.type = 'file'; files.accept = '.txt,.dec,text/plain'; fileLabel.append(files);
-    const info = node('p'), result = node('div', '', 'community-social'), controls = actions();
+    const files = node('input'), fileLabel = node('label', 'Load text or CSV file', 'select-field');
+    files.type = 'file'; files.accept = '.txt,.dec,.csv,text/plain,text/csv'; fileLabel.append(files);
+    const info = node('p'), preview = node('div'), result = node('div', '', 'community-social'), controls = actions();
     info.setAttribute('role', 'status');
     const save = button('Save list', () => write({ deckId, revision, action: 'save', text: checked }), 'primary-action');
     const undo = discard();
@@ -283,6 +284,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     function start() {
       clearTimeout(timer);
       if (cancel) buttons();
+      preview.replaceChildren();
       save.disabled = true;
       checked = undefined;
       return ++generation;
@@ -318,22 +320,49 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       if (!file) return;
       files.value = '';
       const ticket = start();
+      result.replaceChildren();
       info.textContent = 'Checking file…';
+      const csv = /\.csv$/i.test(file.name);
+      cancel = () => { analyze(); files.focus(); };
+      controls.replaceChildren(button('Cancel', cancel));
       try {
-        if (!/\.(txt|dec)$/i.test(file.name) || file.size > privateDeckListBytes) throw new Error();
-        const analysis = await inspect(await file.text());
+        if (csv ? file.size > deckCsvBytes : !/\.(txt|dec)$/i.test(file.name) || file.size > privateDeckListBytes) throw new Error();
+        const content = await file.text();
         if (!current() || ticket !== generation) return;
-        field.value = analysis.canonical;
-        updateDraft();
-        show(analysis);
+        const parsed = csv ? parseDeckCsv(content) : null;
+        const analysis = await inspect(csv ? parsed.text : content);
+        if (!current() || ticket !== generation) return;
+        function apply() {
+          if (ticket !== generation) return;
+          start();
+          field.value = analysis.canonical;
+          updateDraft();
+          show(analysis);
+        }
+        if (!csv) return apply();
+        info.textContent = 'Review CSV import';
+        const converted = node('textarea'), convertedLabel = node('label', 'Converted list', 'select-field');
+        converted.readOnly = true;
+        converted.rows = 8;
+        converted.value = analysis.canonical;
+        convertedLabel.append(converted);
+        preview.append(node('p', parsed.cardCount + (parsed.cardCount === 1 ? ' card' : ' cards') +
+          ' · ' + parsed.ignoredColumns + (parsed.ignoredColumns === 1 ? ' metadata column ignored' : ' metadata columns ignored')),
+          convertedLabel, node('p', 'Using this list replaces your draft, including unsaved edits. Nothing uploads until you choose Save list.'));
+        controls.replaceChildren(button('Use imported list', apply), button('Cancel', cancel));
+        converted.focus();
       } catch {
         if (!current() || ticket !== generation) return;
-        analyze('File not loaded. Use plain text up to 16 KB with one quantity and card name per line. Your list is unchanged.');
+        analyze(csv ? 'File not loaded. Check the CSV headers, quantities, card names and board values. Your list is unchanged.'
+          : 'File not loaded. Use plain text up to 16 KB with one quantity and card name per line. Your list is unchanged.');
       }
     });
     body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision),
       node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. Links are unsupported.'),
-      label, fileLabel, info, controls, result);
+      label, fileLabel,
+      node('small', 'TXT or DEC up to 16 KB. CSV up to ' + Math.floor(deckCsvBytes / 1024) +
+        ' KB needs Quantity and Name headers. Board and Commander are optional. Review before replacing your draft.'),
+      info, preview, controls, result);
     buttons();
     analyze();
   }
