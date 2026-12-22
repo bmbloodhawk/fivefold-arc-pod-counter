@@ -821,13 +821,14 @@ test('Public Pod reports select the exact post and close on withdrawal', async (
     buttons(label)[0].click();
     await new Promise(setImmediate);
   }
-  const report = buttons('Report post')[1];
+  const reports = () => buttons('Report').filter(b => b.getAttribute('aria-label') === 'Report post');
+  const report = reports()[1];
   report.click();
   assert.equal(quote, 'Same text');
   assert.deepEqual(selected, { areaId: 'fixture-salem', listingId: 'nl_group', publicationRevision: 2, postRef: 'b'.repeat(64) });
   watch.retire();
   assert.equal(closed, 1);
-  assert.equal(buttons('Report post').length, 0);
+  assert.equal(reports().length, 0);
   selected = null;
   report.click();
   assert.equal(selected, null);

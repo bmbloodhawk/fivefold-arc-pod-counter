@@ -322,16 +322,19 @@ export function mountNearbyView({ root, handle, createPlanReader, mountSeatView,
                 if (controller.signal.aborted) { status.textContent = 'Posts closed. Return to Pods to check again.'; return; }
                 posts.append(node('p', 'Recent public posts'));
                 for (const post of data.posts) {
-                  const card = node('article', undefined, 'nearby-card');
+                  const card = node('article', undefined, 'nearby-card nearby-post');
                   const copy = node('p', post.text);
                   copy.style.whiteSpace = 'pre-wrap';
-                  card.append(node('small', new Date(post.createdAt).toLocaleDateString()), copy);
+                  const meta = node('div', undefined, 'nearby-post-meta');
+                  meta.append(node('small', new Date(post.createdAt).toLocaleDateString()));
+                  card.append(copy, meta);
                   if (canReport && post.postRef) {
                     const source = { areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision, postRef: post.postRef };
-                    const report = button('Report post', () => {
+                    const report = button('Report', () => {
                       if (!controller.signal.aborted) showChild(page, report, options => mountPodReport({ ...options, source, postText: post.text }));
-                    }, 'secondary-action');
-                    card.append(report);
+                    }, 'text-action');
+                    report.setAttribute('aria-label', 'Report post');
+                    meta.append(report);
                   }
                   posts.append(card);
                 }
