@@ -46,7 +46,7 @@ import { createExternalAttendanceRequest, parseExternalAttendanceFragment } from
 import { mountExternalAttendance } from './external-attendance-view.mjs?v=4';
 import { createComePlayBrowseRequest, createPublicComePlayRequest, parseComePlayFragment } from './public-come-play-request.mjs?v=13';
 import { mountPublicComePlay } from './public-come-play-view.mjs?v=12';
-import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=7';
+import { mountComePlayBrowse } from './come-play-browse-view.mjs?v=8';
 import { createPlayingNowRequest, parsePlayingNowFragment } from './playing-now-request.mjs?v=5';
 import { mountPlayingNow } from './playing-now-view.mjs?v=9';
 import { mountCommunityUpdatesFlow } from './community-updates-flow.mjs?v=56';

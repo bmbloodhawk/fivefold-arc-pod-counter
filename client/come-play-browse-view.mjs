@@ -25,7 +25,7 @@ export function mountComePlayBrowse({ root, handle, mountCard, isCurrent = () =>
   compare.append(node('summary', 'Compare start times'),
     node('p', 'Choose which clock to use. Your choices stay private for this visit. All events remain visible.'), fields);
   const deviceZone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const zone = preference('comePlayBrowseZone', 'Compare using', 'Event time', ['Device time · ' + deviceZone]);
+  const zone = preference('comePlayBrowseZone', 'Compare using', 'Event time', ['Device time']);
   const day = preference('comePlayBrowseDay', 'Preferred day', 'Any day', weekdays);
   const period = preference('comePlayBrowseTime', 'Preferred start time', 'Any time', periods);
   panel.append(form, compare, status, results); root.append(panel, child);
