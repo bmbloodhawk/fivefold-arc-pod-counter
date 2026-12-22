@@ -1543,19 +1543,26 @@ test('Community can keep an authorized Pod snapshot when the personal stream fai
   }
 });
 
-test('Community Latest preview keeps timeline order and expands before filtering older saves', async () => {
+test('Community Latest preview keeps timeline order and fetches only saved posts for older saves', async () => {
   const posts = Array.from({ length: 13 }, (_, i) => ({ createdAt: 40 - i, saved: i === 12 }));
   const calls = [];
+  let podReads = 0, actions, stream;
   const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_alice' },
     currentSession: { code: null }, tokenProvider: async () => 'fixture',
-    renderPersonalPost({ root, entry }) { root.textContent = String(entry.createdAt); return root; },
+    renderPersonalPost(input) { actions = input; input.root.textContent = String(input.entry.createdAt); return input.root; },
     openCommunitySocial: () => ({ isCurrent: () => true, close() {},
       async readLatest() { calls.push('latest'); return { posts: posts.slice(0, 12), hasMore: true }; },
+      async readFiltered(body, watch) {
+        stream = watch;
+        calls.push(body.filter);
+        return { posts: posts.filter(item => item.saved) };
+      },
       async read() { calls.push('full'); return { posts }; } }),
     responseFor(url) {
       const ok = value => ({ ok: true, json: async () => value });
       if (url.endsWith('/config')) return ok({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communitySocialEnabled: true });
       assert.equal(url, '/api/community/feed');
+      podReads++;
       return ok({ targetAccountId: 'acct_alice', data: { entries: [45, 20].map(createdAt => ({
         podId: 'pod_game', podName: 'Game Pod', entry: { kind: 'post', author: { label: 'Host' },
           createdAt, content: { text: 'Pod message ' + createdAt } } })) } });
@@ -1574,7 +1581,24 @@ test('Community Latest preview keeps timeline order and expands before filtering
   f.content.querySelector('#filterSaved').click(); await f.settle();
   assert.equal(f.content.querySelector('#personal0').textContent, '28');
   assert.doesNotMatch(f.content.innerHTML, /Pod message/);
-  assert.deepEqual(calls, ['latest', 'full', 'latest', 'full']);
+  assert.deepEqual(calls, ['latest', 'full', 'latest', 'Saved']);
+  const finish = actions.onBeforeRemove('save');
+  stream.retire();
+  posts[12].saved = false;
+  finish(); await f.settle();
+  assert.deepEqual(calls, ['latest', 'full', 'latest', 'Saved', 'Saved']);
+  assert.match(f.content.innerHTML, /No recent items for this filter/);
+  assert.doesNotMatch(f.content.innerHTML, /personal0|Pod message/);
+  assert.equal(podReads, 3);
+  f.content.querySelector('#filterPods').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Pod message 45/);
+  f.content.querySelector('#filterDiscussions').click(); await f.settle();
+  assert.match(f.content.innerHTML, /Pod message 20/);
+  assert.equal(podReads, 4);
+  assert.deepEqual(calls, ['latest', 'full', 'latest', 'Saved', 'Saved']);
+  f.content.querySelector('#filterAll').click(); await f.settle();
+  assert.equal(calls.at(-1), 'latest');
+  assert.equal(f.content.querySelector('#personal1').textContent, '40');
 });
 
 test('Friends favorites share feed preferences, preserve other choices and reject retired account access', async () => {

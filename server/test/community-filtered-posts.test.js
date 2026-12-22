@@ -8,10 +8,10 @@ import { moderatePersonalPost } from '../src/community-personal-posts.js';
 import { watchPendingRead } from '../src/pending-read.js';
 
 const conflict = { status: 409 };
-async function fixture() {
+async function fixture(extra = []) {
   const store = new MemoryAccountHistoryStore(), accountHistory = new AccountHistory({ store });
   const ids = {};
-  for (const name of ['viewer', 'friend', 'author', 'stranger']) ids[name] = await accountHistory.ensureAccount(name);
+  for (const name of ['viewer', 'friend', 'author', 'stranger', ...extra]) ids[name] = await accountHistory.ensureAccount(name);
   const accounts = Object.entries(ids).map(([providerSubject, accountId]) => ({ providerSubject, accountId }));
   const discovery = createNearbyDiscovery({ appEnv: 'test', accountHistory, manifest: { accounts, areas: ['fixture-salem'] } });
   let tick = 0;
@@ -29,8 +29,8 @@ async function fixture() {
     postId: post.postId, authorRef: ref(name) });
   const unfollow = name => follows.follow('viewer', viewer, { action: 'unfollow', requestId: 'unfollow_' + name, authorRef: ref(name) });
   const disconnect = () => friends.change('viewer', viewer, { action: 'unfriend', friendId: ref('friend'), requestId: 'unfriend_now', revision: 1 });
-  const save = (name, post) => posts.save('viewer', viewer, { action: 'save', requestId: 'save_' + post.postId.slice(-12),
-    postId: post.postId, authorRef: ref(name) });
+  const save = (name, post, action = 'save') => posts.save('viewer', viewer, { action, requestId: action + '_' + post.postId.slice(-12),
+    postId: post.postId, authorRef: name === 'viewer' ? post.authorRef : ref(name) });
   const remove = (name, post) => posts.remove(name, ids[name], { postId: post.postId });
   return { store, ids, discovery, read, publish, follow, unfollow, save, ref, disconnect, remove };
 }
@@ -94,7 +94,7 @@ test('exact viewer-local author selection requires the requested current relatio
   for (const bad of [f.ref('viewer'), f.ref('stranger'), friendId(f.ids.author, f.ids.friend), '0'.repeat(64)]) {
     await assert.rejects(f.read({ ...friends, authorRef: bad }), conflict);
   }
-  for (const body of [null, [], { limit: 12, filter: 'Mine' }, { authorRef }, { filter: 'Saved' }, { filter: 'All' },
+  for (const body of [null, [], { limit: 12, filter: 'Mine' }, { authorRef }, { filter: 'Saved', authorRef }, { filter: 'All' },
     { filter: 'friends' }, { filter: 'Mine', authorRef }, { filter: 'Games', authorRef }, { filter: 'Events', authorRef },
     { filter: 'Friends', authorRef: f.ids.friend }, { filter: 'Friends', authorRef: null }, { filter: 'Following', authorRef: 'A'.repeat(64) },
     { filter: 'Friends', contributors: [] }, { filter: ['Mine'] }]) {
@@ -146,4 +146,102 @@ test('focused reads without attribution skip unrelated post records and scoped r
     assert.deepEqual(await f.read(query, { contributors }), visible);
     assert.equal(reads.filter(key => key.includes('/personal-posts-v1/')).length, count);
   }
+});
+
+test('sparse Friends, Following and Saved at 50 accounts avoid unrelated author lookups and recheck only displayed rows', async t => {
+  const f = await fixture(Array.from({ length: 46 }, (_, i) => 'extra' + i));
+  for (const name of Object.keys(f.ids)) {
+    const post = await f.publish(name, 'From ' + name);
+    if (name === 'author') await f.follow(name, post);
+    if (name === 'stranger') await f.save(name, post);
+  }
+  const reads = [], read = f.store.read.bind(f.store);
+  f.store.read = key => { reads.push(key); return read(key); };
+  for (const [filter, expected] of [['Friends', 'friend'], ['Following', 'author'], ['Saved', 'stranger']]) {
+    reads.length = 0;
+    let contributors;
+    const result = await f.read({ filter }, { captureContributors: refs => { contributors = refs; } });
+    assert.deepEqual(result.posts.map(row => row.text), ['From ' + expected]);
+    const initial = reads.length;
+    const postReads = () => reads.filter(key => key.includes('/personal-posts-v1/')).length;
+    assert.equal(postReads(), 2);
+    assert.ok(initial <= 30);
+    t.diagnostic(filter + ' initial ' + initial + ' posts ' + postReads());
+    reads.length = 0;
+    assert.deepEqual(await f.read({ filter }, { contributors }), result);
+    assert.equal(postReads(), 2);
+    assert.ok(reads.length <= 30);
+    t.diagnostic(filter + ' recheck ' + reads.length + ' posts ' + postReads());
+  }
+});
+
+test('unnamed filters preserve only authorized public attributions and retire on relationship or save loss', async () => {
+  for (const filter of ['Friends', 'Following', 'Saved']) {
+    const f = await fixture(), source = await f.publish('author', 'Off-filter original');
+    const post = await f.publish('friend', 'Share', { sharedPostId: source.postId });
+    await f.follow('friend', post);
+    await f.save('friend', post);
+    const guards = [];
+    let contributors;
+    const snapshot = await f.read({ filter }, { captureContributors: refs => { contributors = refs; } },
+      (store, keys) => guards.push(watchPendingRead(store, keys)));
+    assert.deepEqual(snapshot.posts.map(p => p.text), ['Share']);
+    assert.equal(snapshot.posts[0].sharedFrom.postId, source.postId);
+    assert.equal(snapshot.posts[0].saved, true);
+    assert.equal(snapshot.posts[0].following, true);
+    assert.equal(snapshot.posts[0].friend, true);
+    assert.deepEqual(await f.read({ filter }, { contributors }), snapshot);
+    if (filter === 'Friends') await f.disconnect();
+    if (filter === 'Following') await f.unfollow('friend');
+    if (filter === 'Saved') await f.save('friend', post, 'unsave');
+    assert.equal(guards.map(release => release()).some(Boolean), true, filter);
+    assert.deepEqual(await f.read({ filter }, { contributors }), { posts: [] });
+    assert.deepEqual(await f.read({ filter }), { posts: [] });
+  }
+});
+
+test('Saved excludes neighboring posts, removed links, expired proofs and stale authorizations', async () => {
+  const f = await fixture();
+  const mine = await f.publish('viewer', 'Private', { audience: 'only-me' });
+  const friend = await f.publish('friend', 'Friends', { audience: 'friends' });
+  const other = await f.publish('author', 'Public');
+  await f.publish('author', 'Never saved');
+  for (const [name, post] of [['viewer', mine], ['friend', friend], ['author', other]]) await f.save(name, post);
+  const read = async () => (await f.read({ filter: 'Saved' })).posts.map(p => p.text);
+  assert.deepEqual(await read(), ['Public', 'Friends', 'Private']);
+  await f.discovery.blocks.block(f.ids.author, f.ids.viewer, 'Viewer');
+  const [{ id }] = await f.discovery.blocks.list(f.ids.author);
+  await f.discovery.blocks.unblock(f.ids.author, id);
+  assert.deepEqual(await read(), ['Friends', 'Private']);
+  await f.disconnect();
+  assert.deepEqual(await read(), ['Private']);
+  await f.remove('viewer', mine);
+  assert.deepEqual(await read(), []);
+});
+
+test('unresolved public links expand only for displayed rows and stop after the resolving batch', async () => {
+  const f = await fixture(Array.from({ length: 46 }, (_, i) => 'extra' + i));
+  const source = await f.publish('author', 'Original');
+  const share = await f.publish('friend', 'Share', { sharedPostId: source.postId });
+  const other = await f.publish('stranger', 'Other');
+  await f.follow('friend', share);
+  await f.follow('stranger', other);
+  const read = f.store.read.bind(f.store);
+  let count = 0;
+  f.store.read = key => {
+    if (key.includes('/personal-posts-v1/')) count++;
+    return read(key);
+  };
+  const query = { filter: 'Following' };
+  let contributors;
+  const snapshot = await f.read(query, { captureContributors: refs => { contributors = refs; } });
+  assert.equal(snapshot.posts[1].sharedFrom.postId, source.postId);
+  assert.equal(count, 9); // Viewer, two followed authors and one batch of six.
+  count = 0;
+  assert.deepEqual(await f.read(query, { contributors }), snapshot);
+  assert.equal(count, 4);
+  for (let i = 0; i < 31; i++) await f.publish('stranger', 'Later ' + i);
+  count = 0;
+  assert.equal((await f.read(query)).posts.length, 32);
+  assert.equal(count, 3);
 });

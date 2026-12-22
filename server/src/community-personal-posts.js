@@ -126,16 +126,17 @@ function feedQuery(input) {
   const targeted = exact(input, ['filter', 'authorRef']);
   if (!targeted && !exact(input, ['filter'])) throw invalid();
   const { filter, authorRef } = input;
-  if (!['Friends', 'Following', 'Mine', 'Games', 'Events'].includes(filter)
+  if (!['Friends', 'Following', 'Mine', 'Games', 'Events', 'Saved'].includes(filter)
     || targeted && (!['Friends', 'Following'].includes(filter)
       || typeof authorRef !== 'string' || !/^[a-f0-9]{64}$/.test(authorRef))) throw invalid();
   return targeted ? { filter, authorRef } : { filter };
 }
 
-function matchesFilter(row, filter) {
+function matchesFilter(row, filter, owner, saved) {
   switch (filter) {
     case 'Friends': return row.friend === true;
     case 'Following': return row.audience === 'public' && row.following === true;
+    case 'Saved': return saved.get(row.postId) === owner;
     case 'Mine': return row.mine;
     case 'Games': return ['game', 'invitation', 'result'].includes(row.topic);
     case 'Events': return row.topic === 'event';
@@ -289,22 +290,34 @@ export class CommunityPersonalPosts {
       for (const owner of owners) track(blocks.watchBetween(viewer, owner));
       return new Set(await blocks.blockedAmong(viewer, owners));
     };
-    let blocked = await checkBlocks(peer ? [peer] : focus ? [] : peers);
-    const following = await this.follows?.selected(viewer, track, watchAccess, focus ? new Set([focus]) : scope?.authors);
+    // An index entry is a hint only. Positive matches still pass all the
+    // visibility and relationship checks below, including on scoped rechecks.
+    const saved = filter === 'Saved' ? await this.saves?.candidates(viewer, track) : undefined;
+    if (filter === 'Saved' && !saved) throw conflict();
+    const indexed = !scope && !focus && filter === 'Friends' ? await this.friends.feedCandidates?.(viewer, track) : undefined;
+    let primary = focus ? new Set([focus]) : undefined;
+    if (indexed) primary = new Set(peers.filter(indexed));
+    if (saved && !scope) primary = new Set(saved.values());
+    const following = await this.follows?.selected(viewer, track, watchAccess, primary ?? scope?.authors);
+    if (!scope && !primary && filter === 'Following') {
+      primary = new Set(peers.filter(owner => following?.has(this.friends.friendId(viewer, owner))));
+    }
+    const initial = primary ? peers.filter(owner => primary.has(owner)) : peers;
+    const blocked = await checkBlocks(initial);
     if (peer && (blocked.has(peer) || filter === 'Following' && !following?.has(requested))) throw conflict();
     const own = await load(this.store, viewer);
     if (own.state === 'closed') throw conflict();
     const rows = [], originals = new Map(), shares = new Map();
     const authors = captureContributors && new Map();
     const add = (owner, post, row) => {
-      if ((!scope || scope.displayed.has(row.postId)) && (!focus || focus === owner) && matchesFilter(row, filter)) rows.push(row);
+      if ((!scope || scope.displayed.has(row.postId)) && (!focus || focus === owner) && matchesFilter(row, filter, owner, saved)) rows.push(row);
       authors?.set(row.postId, owner);
       if (post.sharedPostId) shares.set(row.postId, { owner, sourceId: post.sharedPostId });
       else if (post.audience === 'public') originals.set(row.postId, { owner, row });
     };
     for (const [id, post] of live(own)) if (selected(viewer, id)) add(viewer, post, self(viewer, id, post));
     const aliasFor = manifest.accounts.size > 2 && this.friends.feedAliases
-      ? this.friends.feedAliases(viewer, track, watchAccess)
+      ? this.friends.feedAliases(viewer, track, watchAccess, indexed)
       : peer => this.friends.friendAlias(viewer, peer, track, watchAccess);
     const collect = async (owner, sources) => {
       const candidates = live(await load(this.store, owner)).filter(([id, post]) => selected(owner, id)
@@ -327,27 +340,35 @@ export class CommunityPersonalPosts {
           ...(post.audience === 'public' && following?.has(authorRef) ? { following: true } : {}), ...content(post) });
       }
     };
-    // Resolve the named relationship even when that author has no posts.
-    // A focused page needs other authors only for its public attributions.
-    if (peer) await collect(peer);
-    const sources = focus && new Set(rows.map(row => shares.get(row.postId)?.sourceId).filter(id => id && !originals.has(id)));
-    const remaining = focus ? (sources.size ? peers.filter(owner => owner !== peer) : []) : peers;
-    if (focus && remaining.length) blocked = await checkBlocks(remaining);
-    const eligible = remaining.filter(owner => !blocked.has(owner));
-    // Keep all guards alive until a failed batch has finished. No background
-    // task may attach a watcher after the response is retired.
-    const batchSize = 6;
-    for (let i = 0; i < eligible.length; i += batchSize) {
-      const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(owner => collect(owner, sources)));
-      const failed = batch.find(result => result.status === 'rejected');
-      if (failed) throw failed.reason;
-    }
+    const collectBatch = async (owners, denied, sources) => {
+      const eligible = owners.filter(owner => !denied.has(owner));
+      // Keep all guards alive until a failed batch has finished. No background
+      // task may attach a watcher after the response is retired.
+      const batchSize = 6;
+      for (let i = 0; i < eligible.length; i += batchSize) {
+        const batch = await Promise.allSettled(eligible.slice(i, i + batchSize).map(owner => collect(owner, sources)));
+        const failed = batch.find(result => result.status === 'rejected');
+        if (failed) throw failed.reason;
+        if (sources && [...sources].every(id => originals.has(id))) break;
+      }
+    };
+    await collectBatch(initial, blocked);
     // Reauthorize the exact rendered page, including every originally saved
     // row. New posts and new saves wait for the viewer's next explicit read.
     rows.sort(order);
     const page = preview ? rows.slice(0, previewLimit) : filter ? rows.slice(0, maxLive) : rows;
     if (includeSaved) await this.saves?.decorate(viewer, page, track, watchAccess);
-    const posts = scope || preview || filter ? page : page.filter((post, index) => index < maxLive || post.saved);
+    const posts = saved ? page.filter(post => post.saved === true)
+      : scope || preview || filter ? page : page.filter((post, index) => index < maxLive || post.saved);
+    // Only an unresolved public attribution on a displayed row can expand
+    // the search beyond selected authors. Rechecks never leave their scope.
+    if (primary) {
+      const sources = new Set(posts.map(row => shares.get(row.postId)?.sourceId).filter(id => id && !originals.has(id)));
+      if (sources.size) {
+        const remaining = peers.filter(owner => !primary.has(owner));
+        if (remaining.length) await collectBatch(remaining, await checkBlocks(remaining), sources);
+      }
+    }
     // Include eligible originals outside the displayed page without a second
     // content scan. A third-party viewer also needs the source/sharer pair.
     const visibleIds = new Set(posts.map(post => post.postId));

@@ -71,11 +71,15 @@ export function createCommunityFriendships(discovery) {
     if (!track) return guarded(bind => friendAlias(viewer, peer, bind, watchAccess));
     return await accepted(viewer, peer, track, watchAccess) ? alias(viewer, peer, track, watchAccess) : null;
   }
-  function feedAliases(viewer, track, watchAccess) {
+  function feedCandidates(viewer, track) {
+    if (typeof track !== 'function' || !manifest.accounts.has(viewer)) throw friendFailure(403);
+    return repository.indexedPeers(viewer, track);
+  }
+  function feedAliases(viewer, track, watchAccess, index) {
     if (typeof track !== 'function' || !manifest.accounts.has(viewer)) throw friendFailure(403);
     // Share only this read's index lookup, even if authors resolve concurrently.
     // Every indexed peer still requires the complete current friendship proof.
-    let lookup;
+    let lookup = index;
     return async peer => {
       if (!enrolled(viewer, peer)) return null;
       const indexed = await (lookup ??= repository.indexedPeers(viewer, track));
@@ -173,5 +177,5 @@ export function createCommunityFriendships(discovery) {
       return { saved: true };
     });
   }
-  return { allowsSubject: subject => discovery.allowsSubject(subject), friendId, accepted, friendAlias, feedAliases, matchStatus, list, change };
+  return { allowsSubject: subject => discovery.allowsSubject(subject), friendId, accepted, friendAlias, feedAliases, feedCandidates, matchStatus, list, change };
 }

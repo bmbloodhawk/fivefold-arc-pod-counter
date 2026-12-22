@@ -90,6 +90,10 @@ export class CommunityPersonalSaves {
     cache?.set(scope, [a, b, revision]);
     return digest([viewer, owner, postId, mode, a, b, revision]);
   }
+  // Candidate selection only. decorate must independently verify each proof.
+  async candidates(viewer, track) {
+    return new Map(entries(await this.#read(viewer, track)).map(([id, item]) => [id, item.owner]));
+  }
   async decorate(viewer, posts, track, watchAccess) {
     const row = await this.#read(viewer, track, watchAccess), cache = new Map();
     for (const post of posts) {

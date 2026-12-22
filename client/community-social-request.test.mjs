@@ -399,7 +399,7 @@ test('filtered reads use the exact requested subset and retire with the private 
   const peer = { ...row, author: 'Zed', mine: false, friend: true };
   const followed = { ...peer, audience: 'public', following: true };
   let retired = false;
-  for (const [filter, item] of [['Friends', peer], ['Following', followed], ['Mine', row],
+  for (const [filter, item] of [['Friends', peer], ['Following', followed], ['Saved', { ...peer, saved: true }], ['Mine', row],
     ['Games', { ...row, topic: 'game' }], ['Games', { ...row, topic: 'invitation' }],
     ['Games', { ...row, topic: 'result' }], ['Events', { ...row, topic: 'event' }]]) {
     replies.read = { posts: [item] };
@@ -426,13 +426,13 @@ test('filtered reads reject incompatible scopes, page shapes, unrelated rows and
   const { handle, replies, watch, calls } = fixture(t);
   const input = { filter: 'Mine' };
   assert.throws(() => handle.readFiltered(input), { code: 'COMMUNITY_SOCIAL_INPUT' });
-  for (const bad of [null, {}, { filter: 'Saved' }, { filter: 'toString' }, { filter: 'Friends', name: 'Zed' },
+  for (const bad of [null, {}, { filter: 'saved' }, { filter: 'toString' }, { filter: 'Friends', name: 'Zed' },
     { filter: 'Following', authorRef: undefined }, { filter: 'Friends', authorRef: ref.toUpperCase() },
-    ...['Mine', 'Games', 'Events'].map(filter => ({ filter, authorRef: ref }))]) {
+    ...['Mine', 'Games', 'Events', 'Saved'].map(filter => ({ filter, authorRef: ref }))]) {
     assert.throws(() => handle.readFiltered(bad, watch), { code: 'COMMUNITY_SOCIAL_INPUT' });
   }
   assert.equal(calls.length, 0);
-  for (const [filter, item] of [['Friends', row], ['Following', { ...row, audience: 'public', mine: false }],
+  for (const [filter, item] of [['Friends', row], ['Saved', row], ['Following', { ...row, audience: 'public', mine: false }],
     ['Mine', { ...row, mine: false, friend: true }], ['Games', { ...row, topic: 'event' }],
     ['Events', { ...row, topic: 'game' }]]) {
     replies.read = { posts: [item] };

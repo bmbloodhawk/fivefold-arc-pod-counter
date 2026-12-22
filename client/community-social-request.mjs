@@ -41,6 +41,7 @@ function post(row, feed = false) {
 }
 const filters = {
   Friends: row => row.friend === true,
+  Saved: row => row.saved === true,
   Following: row => row.following === true && row.audience === 'public',
   Mine: row => row.mine === true,
   Games: row => ['game', 'invitation', 'result'].includes(row.topic),

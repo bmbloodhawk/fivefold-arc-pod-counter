@@ -25,13 +25,13 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=77';
+import { createCompetitionHub } from './competition-ui.js?v=78';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
 import { createNearbyRequest } from './nearby-request.mjs?v=25';
-import { createCommunitySocialRequest } from './community-social-request.mjs?v=16';
+import { createCommunitySocialRequest } from './community-social-request.mjs?v=17';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=9';
 import { mountNearbyView } from './nearby-view.mjs?v=56';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=19';
