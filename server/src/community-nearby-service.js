@@ -245,12 +245,14 @@ class NearbyDiscovery {
     if (status && mode !== 'normal') row.contact = { ...row.contact, availabilityMode: mode };
     return row;
   }
-  async browse(subject, target, input, limit, matching = true, friends, deckDetails = false, status = false, deckRoster = false, playerSkill = false, playMode = false, levels = false) {
+  async browse(subject, target, input, limit, matching = true, friends, deckDetails = false, status = false, deckRoster = false, playerSkill = false, playMode = false, levels = false, includeOwnerRevision = false) {
     if (!shape(input, ['areaId', 'preferences']) || !this.manifest.areas.has(input.areaId)) throw failure('NEARBY_INPUT', 400);
     const areaId = input.areaId;
     let preferences;
     try { rankNearbyPlayers({ viewer: input.preferences, candidates: [], rotationDay: 0, limit }); preferences = structuredClone(input.preferences); }
     catch { throw failure('NEARBY_INPUT', 400); }
+    const reportRevision = matching && includeOwnerRevision;
+    let ownRevision;
     const { accountId, data: eligible } = await currentListings(track => this.#run(subject, target, async viewer => {
       try {
         const candidates = (await this.#area(areaId)).filter(row => row.accountId !== viewer
@@ -267,7 +269,19 @@ class NearbyDiscovery {
         const viewerMode = await this.availability?.mode(viewer);
         // Only opted-in cards require matching reads. Never expose incoming
         // interest through the public revision, ranking or result counts.
-        const own = matching && candidates.some(item => item.captured.matching) ? await this.profiles.read(viewer, true) : null;
+        const choices = matching && candidates.some(item => item.captured.matching);
+        const own = choices || reportRevision ? await this.profiles.read(viewer, choices) : null;
+        if (reportRevision && own?.state !== 'closed') {
+          // A withdrawn card retains its revision. Interest changes do not
+          // advance it, and no audience or choice data is projected here.
+          ownRevision = own?.revision ?? 0;
+          if (own) {
+            const finish = watchPublication(this.history.store, nearbyProfilePath(viewer), ownRevision, this.blocks, viewer, viewer);
+            track(own, () => {
+              if (finish()) ownRevision = undefined;
+            });
+          }
+        }
         if (own?.matching && own.browseAreaId === areaId) {
           for (const { accountId, captured, guards } of candidates) {
             if (captured.matching) guards.push(watchPublication(this.history.store, nearbyProfilePath(viewer), own.revision, this.blocks, viewer, accountId));
@@ -284,12 +298,14 @@ class NearbyDiscovery {
         return eligible;
       } catch { throw failure('NEARBY_STORAGE'); }
     }));
+    if (reportRevision && ownRevision === undefined) throw failure('NEARBY_CONFLICT', 409);
     try {
       const rotationDay = Math.floor(this.now() / 86_400_000);
       const listings = new Map(eligible.map(row => [row.point.listingId, row]));
       const players = rankNearbyPlayers({ viewer: preferences, candidates: eligible.map(row => row.projection), rotationDay, limit })
         .map(row => ({ ...row, publicationRevision: listings.get(row.listingId).point.revision, ...listings.get(row.listingId).contact }));
-      return { accountId, data: limit === undefined ? { players } : { players, hasMore: eligible.length > limit } };
+      return { accountId, data: { players, ...(limit === undefined ? {} : { hasMore: eligible.length > limit }),
+        ...(reportRevision ? { ownRevision } : {}) } };
     } catch { throw failure('NEARBY_STORAGE'); }
   }
 }

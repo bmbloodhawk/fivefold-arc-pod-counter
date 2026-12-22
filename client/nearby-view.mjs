@@ -385,6 +385,17 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
     }
     const fitViews = [];
     const excluded = node('p', '', 'nearby-help');
+    const refreshListing = button('Refresh Nearby', () => {
+      if (!current(view) || doc.hidden || locked() || !staleFallback()) return;
+      void run({ send: () => handle.profile(), done: data => {
+        if (!current(view) || doc.hidden || childView || view.availability?.canClose() === false || !staleFallback()) return;
+        // Preserve the browsing area and search filters for this visit.
+        profile = data.profile;
+        void showList();
+      } });
+    }, 'secondary-action');
+    refreshListing.hidden = true;
+
     excluded.setAttribute('aria-live', 'polite');
     function preference(label, target, key, choices, initial = choices[0][0]) {
       const field = node('label', label, 'select-field'), select = node('select');
@@ -416,7 +427,9 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       separateCheck.textContent = separateCheck.hidden ? ''
         : 'This pasted list is separate from the decks you selected. Each saved deck uses only its own list warning.';
       const visible = fitViews.filter(item => item.card.parentNode === list);
-      excluded.textContent = staleFallback() ? 'Your temporary deck selection doesn’t match this listing. Reopen Nearby or choose private decks to resume suggestions.' : '';
+      refreshListing.hidden = !staleFallback() || !handle.profile;
+      excluded.textContent = !staleFallback() ? '' : 'Your listing changed or no longer matches your temporary deck selection. '
+        + (handle.profile ? 'Refresh Nearby' : 'Reopen Nearby') + ' or choose private decks to resume suggestions.';
       if (!visible.length) return;
       for (const item of visible) item.rank = item.update();
       const hidden = visible.filter(item => item.card.hidden).length;
@@ -475,7 +488,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
       passed.clear(); undo.hidden = true; void load();
     });
     undo.hidden = kind !== 'player' || !passed.size;
-    content.append(reminder, disclosure, undo, excluded, list, more);
+    content.append(reminder, disclosure, undo, excluded, refreshListing, list, more);
     let refreshOnReturn = !!doc.hidden;
     view.resumeBrowse = async () => {
       if (!refreshOnReturn || !current(view) || doc.hidden || childView) return;
@@ -521,6 +534,11 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
         if (schedule?.availability) query.availability = [...schedule.availability];
         const data = await handle.browse(type, area, query, limit, Boolean(openSocial), Boolean(view.availability));
         if (!currentRead()) return;
+        // An expired or cleared status carries no roster version. A fresh
+        // owner revision also detects changes made without a temporary status.
+        if (type === 'player' && data.ownRevision !== undefined && data.ownRevision !== profile.revision) {
+          mismatchedRevision = profile.revision;
+        }
         status.textContent = '';
         browseLimit = typeof data.hasMore === 'boolean' ? limit : browseStep;
         more.hidden = data.hasMore !== true;

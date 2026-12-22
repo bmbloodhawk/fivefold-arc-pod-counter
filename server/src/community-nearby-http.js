@@ -41,6 +41,8 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   if (browse && service.availability && availability !== undefined && availability !== '1') return error(400, 'NEARBY_INPUT');
   const friendships = req.headers['x-community-friendships'];
   if (browse && friendships !== undefined && (!matching || friendships !== '1')) return error(400, 'NEARBY_INPUT');
+  const ownerRevision = req.headers['x-nearby-owner-revision'];
+  if (browse && ownerRevision !== undefined && (!matching || ownerRevision !== '1')) return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
   if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');
   if ((save || browse || interest) && !media.test(String(req.headers['content-type'] ?? ''))) return error(415, 'NEARBY_INPUT', 'Use a JSON Nearby request.');
@@ -55,7 +57,7 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
     const result = get ? await service.get(subject, target, deckDetails, deckRoster, playerSkill, playMode, levels)
       : save ? await service.save(subject, target, await readBody(8192), matching, deckDetails, deckRoster, playerSkill, playMode, levels)
       : interest ? await service.interest(subject, target, await readBody(8192))
-      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined, deckDetails, availability === '1', deckRoster, playerSkill, playMode, levels);
+      : await service.browse(subject, target, await readBody(8192), browseLimit === undefined ? undefined : Number(browseLimit), matching, friendships === '1' ? friends : undefined, deckDetails, availability === '1', deckRoster, playerSkill, playMode, levels, ownerRevision === '1');
     // A legacy editor could show a matching-only listing as hidden.
     if (get && !matching && result.data.profile.matching) return error(409, 'NEARBY_CONFLICT');
     const opening = get && req.headers['x-nearby-visit'] === '1' && visit ? await visit(subject) : null;

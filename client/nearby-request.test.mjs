@@ -503,3 +503,31 @@ test('playstyle negotiates public summaries and rejects arbitrary descriptions',
   }
   handle.close();
 });
+
+test('only social player browsing accepts the owner revision and older responses remain readable', async () => {
+  const f = fixture(), handle = f.requests.open();
+  await handle.opened;
+  const browse = (kind = 'player', social = true) => handle.browse(kind, 'fixture-salem',
+    { availability: [], deckExpectations: [] }, 12, social);
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  const data = { players: [], hasMore: false };
+  reply(data);
+  assert.deepEqual(await browse(), data);
+  assert.equal(f.calls.at(-1).init.headers['x-nearby-owner-revision'], '1');
+  for (const ownRevision of [0, 17]) {
+    reply({ ...data, ownRevision });
+    assert.equal((await browse()).ownRevision, ownRevision);
+  }
+  for (const ownRevision of [null, '3', -1, 2.1, Number.MAX_SAFE_INTEGER + 1]) {
+    reply({ ...data, ownRevision });
+    await assert.rejects(browse(), { code: 'NEARBY_UNAVAILABLE' });
+  }
+  reply({ ...data, ownRevision: 3, owner: 'PRIVATE' });
+  await assert.rejects(browse(), { code: 'NEARBY_UNAVAILABLE' });
+  for (const kind of ['player', 'pod']) {
+    reply({ [kind + 's']: [], hasMore: false, ownRevision: 3 });
+    await assert.rejects(browse(kind, kind === 'pod'), { code: 'NEARBY_UNAVAILABLE' });
+    assert.equal(f.calls.at(-1).init.headers['x-nearby-owner-revision'], undefined);
+  }
+  handle.close();
+});

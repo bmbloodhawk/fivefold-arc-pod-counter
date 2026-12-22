@@ -143,7 +143,7 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           ...(['/api/community/nearby/profile', '/api/community/nearby/browse'].includes(call.path)
             ? { 'x-community-deck-details': '1', 'x-community-deck-roster': '1', 'x-community-player-skill': '1', 'x-community-play-mode': '1', 'x-community-disruption-level': '1', 'x-community-deck-traits': '1' } : {}),
           ...(call.availability ? { 'x-community-availability': '1' } : {}),
-          ...(call.friendships ? { 'x-community-friendships': '1' } : {}),
+          ...(call.friendships ? { 'x-community-friendships': '1', 'x-nearby-owner-revision': '1' } : {}),
           ...(call.postReports ? { 'x-nearby-post-reports': '1' } : {}),
           ...(call.visit ? { 'x-nearby-visit': '1' } : {}),
           ...(call.browseLimit ? { 'x-nearby-browse-limit': String(call.browseLimit) } : {}) }, ...(call.body ? { body: call.body } : {}) });
@@ -298,7 +298,9 @@ export function createNearbyRequest({ getAccountAccess, isAccountAccessCurrent, 
           browseLimit: limit, friendships, availability,
           validate: data => {
             if (exact(data, [key])) { publicRows(data[key], 12, friendships, kind === 'player', availability); return; }
-            if (!exact(data, [key, 'hasMore']) || typeof data.hasMore !== 'boolean') fail();
+            const versioned = friendships && Object.hasOwn(data ?? {}, 'ownRevision');
+            const fields = versioned ? [key, 'hasMore', 'ownRevision'] : [key, 'hasMore'];
+            if (!exact(data, fields) || typeof data.hasMore !== 'boolean' || versioned && !integer(data.ownRevision)) fail();
             publicRows(data[key], limit, friendships, kind === 'player', availability);
             if (data.hasMore && (data[key].length !== limit || limit === 50)) fail();
           },

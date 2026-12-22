@@ -1875,3 +1875,45 @@ test('a published window mismatch pauses listing fallback after clearing status 
   assert.doesNotMatch(text(), /Cached commander|Private commander/);
   assert.equal(reads, 2);
 });
+
+test('returning without an active status detects a remote publication change in the next browse', async t => {
+  const root = createRoot(), doc = root.ownerDocument;
+  const general = { bracket: 3, pace: 8, consistency: 'medium' };
+  const profile = { revision: 2, areaId: 'fixture-salem', deckExpectations: [], availability: [], discoverable: true,
+    matching: { ...general, roster: [{ ...general, commander: 'Old deck', earliest: 7, combo: 'none', disruption: [] }] } };
+  const players = [{ matching: general, reasons: [], introduction: '', displayName: 'Pilot', listingId: 'nl_a', choice: { state: 'available' } }];
+  let reads = 0, refreshes = 0;
+  const view = mountNearbyView({ root, openSocial() {}, handle: {
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
+    isCurrent: () => true, close() {}, interest() {},
+    async browse() { return { players, ownRevision: ++reads === 1 ? 2 : 3 }; },
+    async profile() {
+      if (++refreshes === 1) throw new Error('Check again.');
+      return { profile: { ...profile, revision: 3, matching: { ...general, roster: [
+        { ...profile.matching.roster[0], commander: 'Updated deck' },
+      ] } } };
+    },
+  } });
+  t.after(view.close);
+  await view.ready;
+  const text = () => root.querySelectorAll('p,strong').map(row => row.textContent).join(' ');
+  assert.match(text(), /Your best fit · Old deck/);
+  doc.setHidden(true); doc.setHidden(false);
+  await new Promise(setImmediate);
+  assert.equal(reads, 2);
+  assert.doesNotMatch(text(), /Old deck/);
+  assert.match(text(), /Refresh Nearby/);
+  assert.equal(root.querySelector('article').hidden, true);
+  const refresh = root.querySelectorAll('button').find(button => button.textContent === 'Refresh Nearby');
+  assert.equal(refresh.hidden, false);
+  refresh.click();
+  await new Promise(setImmediate);
+  assert.equal(root.querySelector('article').hidden, true);
+  assert.match(text(), /Check again/);
+  refresh.click();
+  await new Promise(setImmediate);
+  assert.match(text(), /Your best fit · Updated deck/);
+  assert.equal(root.querySelector('article').hidden, false);
+  refresh.click();
+  assert.equal(refreshes, 2);
+});

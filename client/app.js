@@ -32,12 +32,12 @@ import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pa
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=25';
+import { createNearbyRequest } from './nearby-request.mjs?v=26';
 import { mountContributions } from './community-contributions.mjs?v=1';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=2';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=25';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=10';
-import { mountNearbyView } from './nearby-view.mjs?v=68';
+import { mountNearbyView } from './nearby-view.mjs?v=69';
 import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=20';

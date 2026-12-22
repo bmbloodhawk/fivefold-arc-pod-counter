@@ -833,3 +833,89 @@ test('only the scoped synthetic trial exposes opted-in decks and a pause still h
   assert.equal((await status('unavailable', 1)).status, 200);
   assert.deepEqual(await players(paused), []);
 });
+
+test('Nearby owner revision is matching-only, absent by default and follows a separate worker through withdrawal', async t => {
+  const f = await fixture(t), app = await f.open();
+  const remote = new MemoryAccountHistoryStore();
+  remote.values = f.store.values;
+  const writer = await f.open({ accountHistory: new AccountHistory({ store: remote }) });
+  const body = { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } };
+  const header = 'x-nearby-owner-revision', requested = { ...matchingHeaders, [header]: '1' };
+  const browse = headers => app.call(prefix + '/browse', { method: 'POST', headers, body });
+  for (const headers of [{ [header]: '1' }, { ...matchingHeaders, [header]: '0' }, { ...requested, [header]: '1, 1' }]) {
+    const result = await browse(headers);
+    assert.equal(result.status, 400);
+    assert.equal(result.data.error.code, 'NEARBY_INPUT');
+  }
+  const path = nearbyProfilePath(f.accounts.viewer), read = f.store.read.bind(f.store);
+  let ownReads = 0;
+  f.store.read = key => { if (key === path) ownReads++; return read(key); };
+  assert.deepEqual(ok(await browse(matchingHeaders)).data, { players: [] });
+  assert.equal(ownReads, 0);
+  assert.deepEqual(ok(await browse(requested)).data, { players: [], ownRevision: 0 });
+  assert.equal(ownReads, 1);
+  const save = async (expectedRevision, discoverable, cards) => ok(await writer.call(prefix + '/profile', {
+    method: 'PUT', headers: rosterHeaders, body: { ...profile, expectedRevision, discoverable, matching: { ...general, roster: cards } },
+  })).data.profile.revision;
+  assert.equal(await save(0, true, roster), 1);
+  assert.deepEqual(ok(await browse(requested)).data, { players: [], ownRevision: 1 });
+  const changed = [...roster].reverse();
+  assert.equal(await save(1, true, changed), 2);
+  assert.equal(await save(1, true, changed), 2);
+  assert.deepEqual(ok(await browse(requested)).data, { players: [], ownRevision: 2 });
+  assert.equal(await save(2, false, changed), 3);
+  const before = structuredClone(f.store.values);
+  assert.deepEqual(ok(await browse({ ...requested, 'x-nearby-browse-limit': '1' })).data,
+    { players: [], hasMore: false, ownRevision: 3 });
+  assert.deepEqual(ok(await browse(matchingHeaders)).data, { players: [] });
+  assert.deepEqual(f.store.values, before);
+  await new NearbyProfiles({ store: remote }).close(f.accounts.viewer);
+  assert.equal((await browse(requested)).status, 409);
+});
+
+test('Nearby owner revision shares the matching read and never projects private choices or changes on interest', async t => {
+  const f = await fixture(t), app = await f.open();
+  for (const subject of ['viewer', 'player']) ok(await app.call(prefix + '/profile', { method: 'PUT', subject,
+    headers: matchingHeaders, body: { ...profile, expectedRevision: 0, matching: general } }));
+  const body = { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } };
+  const path = nearbyProfilePath(f.accounts.viewer), read = f.store.read.bind(f.store);
+  let ownReads = 0;
+  f.store.read = key => { if (key === path) ownReads++; return read(key); };
+  const inspect = async () => {
+    ownReads = 0;
+    const legacy = ok(await app.call(prefix + '/browse', { method: 'POST', headers: matchingHeaders, body })).data;
+    assert.equal(ownReads, 1);
+    const response = ok(await app.call(prefix + '/browse', { method: 'POST', body,
+      headers: { ...matchingHeaders, 'x-nearby-owner-revision': '1' } })).data;
+    assert.equal(ownReads, 2);
+    assert.deepEqual(response, { ...legacy, ownRevision: 1 });
+    assert.equal(Object.hasOwn(response.players[0], 'ownRevision'), false);
+    return response.players[0];
+  };
+  const { listingId, publicationRevision, choice } = await inspect();
+  ok(await app.call(prefix + '/interest', { method: 'POST', headers: matchingHeaders, body: {
+    revision: choice.revision, choiceVersion: choice.choiceVersion, interested: true,
+    target: { kind: 'player', areaId: profile.areaId, listingId, publicationRevision },
+  } }));
+  assert.equal((await inspect()).choice.state, 'interested');
+});
+
+test('Nearby owner revision retires a concurrent local edit during candidate reads', async t => {
+  const f = await fixture(t), app = await f.open(), profiles = new NearbyProfiles({ store: f.store });
+  for (const subject of ['viewer', 'player']) await profiles.save(f.accounts[subject], { ...profile, expectedRevision: 0, matching: general });
+  const read = f.store.read.bind(f.store);
+  let edited = false;
+  f.store.read = async key => {
+    if (!edited && key === nearbyProfilePath(f.accounts.player)) {
+      edited = true;
+      await profiles.save(f.accounts.viewer, { ...profile, discoverable: false, expectedRevision: 1, matching: general });
+    }
+    return read(key);
+  };
+  const result = await app.call(prefix + '/browse', { method: 'POST',
+    headers: { ...matchingHeaders, 'x-nearby-owner-revision': '1' },
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } });
+  assert.equal(edited, true);
+  assert.equal(result.status, 409);
+  assert.doesNotMatch(result.text, /ownRevision|players/);
+});
