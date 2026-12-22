@@ -1,3 +1,4 @@
+import { hidden, moderateItem, moderationFields } from './community-personal-moderation.js';
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { CommunityFriendshipStore, exact, friendId, hex } from './community-friendship-store.js';
@@ -47,9 +48,11 @@ function capture(input, write) {
   return Object.fromEntries(fields.map(field => [field, input[field]]));
 }
 
+const visibleReplies = (row, entry) => items(entry?.replies).filter(([id]) => !hidden(row, id));
+
 function decode(raw, actor) {
   if (raw === null || isDeepStrictEqual(raw, reserved) || isDeepStrictEqual(raw, closed)) return raw;
-  if (!exact(raw, ['state', 'actor', 'requests', 'last', ...(raw?.threads ? ['threads'] : [])])
+  if (!exact(raw, ['state', 'actor', 'requests', 'last', ...moderationFields(raw, hex, 512), ...(raw?.threads ? ['threads'] : [])])
     || raw.state !== 'active' || raw.actor !== binding(actor) || !hex(raw.last)
     || !map(raw.requests) || !hex(raw.requests[raw.last]) || items(raw.requests).length > 512
     || items(raw.requests).some(([id, value]) => !hex(id) || !hex(value))
@@ -57,7 +60,7 @@ function decode(raw, actor) {
   for (const [postId, entry] of items(raw.threads)) {
     if (!validId(postId) || !exact(entry, ['proof', 'liked', ...(entry?.replies ? ['replies'] : [])])
       || !hex(entry.proof) || typeof entry.liked !== 'boolean'
-      || !map(entry.replies ?? {}) || items(entry.replies).length > 4) throw failure();
+      || !map(entry.replies ?? {}) || items(entry.replies).length > 512 || visibleReplies(raw, entry).length > 4) throw failure();
     for (const [id, row] of items(entry.replies)) {
       if (!hex(id) || !exact(row, ['text', 'createdAt', ...(row?.parentId ? ['parentId', 'parentProof'] : [])])
         || !validText(row.text) || !Number.isSafeInteger(row.createdAt) || row.createdAt < 0 || row.createdAt > 8640000000000000
@@ -65,6 +68,12 @@ function decode(raw, actor) {
     }
   }
   return raw;
+}
+
+export function moderatePersonalReply(store, { authorId, postId, sourceBinding: { replyId } }, reportId, mode, confirm) {
+  return moderateItem(store, { path: path(authorId), decode: raw => decode(raw, authorId), id: replyId,
+    exists: row => Boolean(row.threads?.[postId]?.replies?.[replyId]),
+    keys: [path(authorId), threadKey(postId), replyId] }, reportId, mode, confirm);
 }
 
 // Per-actor records contain only that actor's content, opaque source references
@@ -150,24 +159,52 @@ export class CommunityPersonalDiscussion {
     return { post, proof };
   }
 
-  async #entries(scope, source) {
+  async #entries(scope, source, selected) {
     const { owner, viewer, postId } = scope;
-    const actors = source.post.audience === 'only-me' ? [viewer] : this.discovery.manifest.accounts;
+    const actors = source.post.audience === 'only-me' ? [viewer] : selected ?? this.discovery.manifest.accounts;
     const entries = [];
     for (const actor of actors) {
       scope.watch([actor]);
-      const entry = (await this.#read(actor))?.threads?.[postId];
+      const row = await this.#read(actor), entry = row?.threads?.[postId];
       if (!entry) continue;
       const proof = actor === viewer ? source.proof : await this.#proof(actor, source.post.audience, scope);
       if (proof !== entry.proof) continue;
       if (owner !== viewer && actor !== owner && !await this.#edge(actor, viewer, scope)) continue;
-      entries.push({ actor, entry });
+      entries.push({ actor, entry: { ...entry, replies: Object.fromEntries(visibleReplies(row, entry)) } });
     }
     return entries;
   }
   async #parentProof(scope, actor, parent, parentId) {
     const epochs = await this.#edge(actor, parent, scope);
     return epochs && digest([actor, parent, scope.postId, parentId, epochs]);
+  }
+
+  // Internal only. Resolve the exact Public item under the same visibility
+  // rules as the thread. Only the first report needs to locate its author.
+  async publicItem(viewer, owner, postId, replyId, track, watchAccess, selected) {
+    const watch = keys => {
+      track(watchPendingRead(this.store, keys));
+      watchAccess?.(this.store, keys);
+    };
+    watch([viewer, owner, postId]);
+    const scope = { viewer, owner, postId, watch, track, watchAccess };
+    let source;
+    try { source = await this.#source(scope); }
+    catch (error) { if (error?.code === 'COMMUNITY_SOCIAL_CONFLICT') return null; throw error; }
+    if (source.post.audience !== 'public') return null;
+    const item = ({ text, createdAt }) => ({ text, createdAt });
+    if (!replyId) return { actor: owner, item: item(source.post) };
+    watch([replyId]);
+    const entries = await this.#entries(scope, source, selected);
+    const author = entries.find(({ entry }) => entry.replies[replyId]);
+    if (!author) return null;
+    const reply = author.entry.replies[replyId];
+    if (!reply.parentId) return { actor: author.actor, item: item(reply) };
+    watch([reply.parentId]);
+    const parent = entries.find(({ entry }) => entry.replies[reply.parentId]);
+    if (!parent || parent.entry.replies[reply.parentId].parentId
+      || reply.parentProof !== await this.#parentProof(scope, author.actor, parent.actor, reply.parentId)) return null;
+    return { actor: author.actor, parent: parent.actor, item: item(reply) };
   }
 
   async thread(subject, target, body, watchAccess) {
@@ -217,7 +254,8 @@ export class CommunityPersonalDiscussion {
   // Reclaim one slot at capacity when a nested reply no longer has an
   // accessible parent. Reply ids are immutable, even across remove/retry.
   async #withdrawnChild(scope, source) {
-    const replies = (await this.#read(scope.viewer))?.threads?.[scope.postId]?.replies;
+    const row = await this.#read(scope.viewer);
+    const replies = Object.fromEntries(visibleReplies(row, row?.threads?.[scope.postId]));
     if (items(replies).length < 4 || !items(replies).some(([, row]) => row.parentId)) return;
     const entries = await this.#entries(scope, source);
     for (const [id, row] of items(replies)) {
@@ -238,8 +276,8 @@ export class CommunityPersonalDiscussion {
         await this.discovery.authority.confirm(subject, viewer);
         if ((await this.#source(scope)).proof !== source.proof) throw conflict();
         if (parent) {
-          const entry = (await this.#read(parent.actor))?.threads?.[postId];
-          if (!entry?.replies?.[parentId] || entry.replies[parentId].parentId
+          const actor = await this.#read(parent.actor), entry = actor?.threads?.[postId];
+          if (!entry?.replies?.[parentId] || hidden(actor, parentId) || entry.replies[parentId].parentId
             || entry.proof !== await this.#proof(parent.actor, source.post.audience, scope)
             || parent.proof !== await this.#parentProof(scope, viewer, parent.actor, parentId)) throw conflict();
         }
@@ -265,8 +303,8 @@ export class CommunityPersonalDiscussion {
         const replies = { ...previous?.replies };
         let liked = previous?.liked ?? false;
         if (action === 'reply') {
-          if (reclaim && items(replies).length >= 4) delete replies[reclaim];
-          if (items(replies).length >= 4) throw limit();
+          if (reclaim && visibleReplies(row, previous).length >= 4) delete replies[reclaim];
+          if (visibleReplies(row, { replies }).length >= 4) throw limit();
           const id = digest(['personal-reply-v1', viewer, postId, request]);
           replies[id] = { text, createdAt, ...(parent ? { parentId, parentProof: parent.proof } : {}) };
         } else if (action === 'remove') {
@@ -283,6 +321,7 @@ export class CommunityPersonalDiscussion {
         const active = items(threads).reduce((n, [, entry]) => n + Number(entry.liked) + items(entry.replies).length, 0);
         if (items(threads).length > 128 || items(requests).length + active > 512) throw limit();
         expected = decode({ state: 'active', actor: binding(viewer), requests, last: request,
+          ...(row.moderation ? { moderation: row.moderation } : {}),
           ...(items(threads).length ? { threads } : {}) }, viewer);
         return expected;
       }, { beforeWrite: confirm });

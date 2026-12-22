@@ -1,3 +1,4 @@
+import { hidden, moderateItem, moderationFields } from './community-personal-moderation.js';
 import { isDeepStrictEqual } from 'node:util';
 import { digest } from './competition-values.js';
 import { nearbyAccountId } from './database-nearby-query.js';
@@ -36,18 +37,19 @@ function capture(input) {
 function decode(raw, account) {
   if (raw === null || isDeepStrictEqual(raw, reservation)) return reservation;
   if (isDeepStrictEqual(raw, terminal)) return terminal;
-  if (!exact(raw, ['state', 'owner', 'posts']) || raw.state !== 'active' || raw.owner !== binding(account)
+  if (!exact(raw, ['state', 'owner', 'posts', ...moderationFields(raw, validId, maxRequests)]) || raw.state !== 'active' || raw.owner !== binding(account)
     || !raw.posts || !exact(raw.posts, Object.keys(raw.posts)) || Object.keys(raw.posts).length > maxRequests) throw failure();
   let count = 0;
   for (const [id, post] of Object.entries(raw.posts)) {
     if (!validId(id)) throw failure();
     if (post === false) continue; // A deleted retry token retains no text or audience.
     if (!exact(post, ['text', 'audience', 'createdAt', ...topicFields(post)]) || !validTopic(post) || !validText(post.text) || !audiences.has(post.audience)
-      || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000 || ++count > maxLive) throw failure();
+      || !Number.isSafeInteger(post.createdAt) || post.createdAt < 0 || post.createdAt > 8_640_000_000_000_000 || hidden(raw, id) && post.audience !== 'public' || !hidden(raw, id) && ++count > maxLive) throw failure();
   }
   return raw;
 }
-const live = row => Object.entries(row.posts ?? {}).filter(([, post]) => post !== false);
+const owned = row => Object.entries(row.posts ?? {}).filter(([, post]) => post !== false);
+const live = row => owned(row).filter(([id]) => !hidden(row, id));
 const self = (owner, postId, post) => ({ postId, authorRef: binding(owner), author: 'You', mine: true, ...post });
 async function load(store, owner) {
   try { return decode(await store.read(path(owner)), owner); }
@@ -82,7 +84,7 @@ export async function exportPersonalPosts(store, account, track) {
   if (track) track(finish);
   try {
     const row = await load(store, account);
-    return { posts: live(row).map(([id, post]) => self(account, id, post)).sort(order) };
+    return { posts: owned(row).map(([id, post]) => self(account, id, post)).sort(order) };
   } finally { if (!track && finish()) throw conflict(); }
 }
 export async function erasePersonalPosts(store, account) {
@@ -96,13 +98,18 @@ export async function personalPostSource(store, owner, postId, cache) {
   const row = cache?.get(location) ?? await load(store, owner);
   cache?.set(location, row);
   const post = row.posts?.[postId];
-  return post ? { ...post } : undefined;
+  return post && !hidden(row, postId) ? { ...post } : undefined;
 }
 export async function personalPostAudience(store, owner, postId, cache) {
   return (await personalPostSource(store, owner, postId, cache))?.audience;
 }
 export async function isPublicPersonalPost(store, owner, postId) {
   return await personalPostAudience(store, owner, postId) === 'public';
+}
+
+export function moderatePersonalPost(store, { authorId, postId }, reportId, mode, confirm) {
+  return moderateItem(store, { path: path(authorId), decode: raw => decode(raw, authorId), id: postId,
+    exists: row => row.posts?.[postId]?.audience === 'public', keys: [path(authorId), postId] }, reportId, mode, confirm);
 }
 
 export class CommunityPersonalPosts {
@@ -145,7 +152,7 @@ export class CommunityPersonalPosts {
         const row = current === reservation ? { state: 'active', owner: binding(owner), posts: {} } : current;
         const prior = row.posts[id];
         if (prior !== undefined) {
-          if (!prior || prior.text !== text || prior.audience !== audience || prior.topic !== topic) throw conflict();
+          if (!prior || hidden(row, id) || prior.text !== text || prior.audience !== audience || prior.topic !== topic) throw conflict();
           return raw;
         }
         if (Object.keys(row.posts).length >= maxRequests || live(row).length >= maxLive) throw failure('LIMIT', 409);

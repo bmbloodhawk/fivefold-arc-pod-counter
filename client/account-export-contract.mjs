@@ -66,7 +66,7 @@ export async function completeAccountExport(value, target, load) {
   const { reportPages, ...first } = fields(value, ['exportVersion', 'targetAccountId', 'export', 'sections', 'reportPages']);
   const manifest = captureAccountExportManifest(first, target);
   const preferences = manifest.export.preferences;
-  const pages = fields(reportPages, [], ['publicIntroductionReports', 'nearbyPlayerReports', 'publicComePlayReports', 'nearbyPodReports']);
+  const pages = fields(reportPages, [], ['publicIntroductionReports', 'nearbyPlayerReports', 'publicComePlayReports', 'nearbyPodReports', 'personalReports']);
   for (const [section, start] of Object.entries(pages)) {
     const rows = preferences[section] ??= [];
     if (!Array.isArray(rows)) throw invalid();

@@ -320,8 +320,8 @@ test('unavailable native crypto fails safely without accepting unchecked metadat
     await assert.rejects(validateCommunityInboxExportPage(receipt(), request(), hooks()), TypeError);
   } finally { Object.defineProperty(globalThis, 'crypto', descriptor); }
 });
-test('report continuations preserve complete preferences and reject a different owner, section, oversized or looping page', async () => {
-  const section = 'publicIntroductionReports', cursor = 'r_' + 'a'.repeat(64) + '.' + 'b'.repeat(64);
+for (const section of ['publicIntroductionReports', 'personalReports']) test(section + ' report continuations preserve complete preferences and reject a different owner, section, oversized or looping page', async () => {
+  const cursor = 'r_' + 'a'.repeat(64) + '.' + 'b'.repeat(64);
   const first = { ...manifest(), reportPages: { [section]: cursor } };
   first.export.preferences[section] = [{ reportId: 'older' }];
   const page = { targetAccountId: target, section, rows: [{ reportId: 'newer' }], nextCursor: null };

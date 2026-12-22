@@ -263,7 +263,7 @@ export function createCompetitionHub(adapter) {
   const feedKey = account => 'fivefold-arc:feed-order:' + account;
   function socialScreen(mode, source) {
     if (!socialEnabled) return;
-    const label = { table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', compose: 'New post' }[mode];
+    const label = { table: 'Compare decks', following: 'Following', friends: 'Friends', thread: 'Discussion', review: 'Review reports', compose: 'New post' }[mode];
     draw(label, '<div id="socialSurface"></div>', communityScreen);
     const root = content.querySelector('#socialSurface'), stamp = viewStamp;
     let mounted;
@@ -279,9 +279,14 @@ export function createCompetitionHub(adapter) {
       mounted = adapter.mountDeckTable({ root, onBack: returnToFeed });
       return;
     }
+    if (mode === 'review') {
+      mounted = adapter.openPersonalModeration({ root, isCurrent: current, onBack: returnToFeed,
+        onUnavailable: () => { if (current()) retireConversation(); } });
+      return;
+    }
     const options = { root, handle: adapter.openCommunitySocial(), isCurrent: current, onBack: returnToFeed,
       onUnavailable: () => { if (current()) retireConversation(); } };
-    mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source })
+    mounted = mode === 'thread' ? adapter.mountPersonalDiscussion({ ...options, source, openReport: adapter.openPersonalModeration })
       : adapter.mountCommunitySocial({ ...options, mode, onChange: returnToFeed });
   }
   async function communityScreen(sourcePodId) {
@@ -290,7 +295,7 @@ export function createCompetitionHub(adapter) {
     checkAccountAccess(lease);
     const available = id => document.querySelector('#' + id)?.hidden === false;
     const withSocial = socialEnabled && !sourcePodId;
-    let social, changingPost = false, retiredDuringChange = false;
+    let social, reviewer = false, changingPost = false, retiredDuringChange = false;
     const nav = `<nav class="community-tabs" aria-label="Community">
       ${button('feedRefresh', 'Feed', true)}
       ${withSocial && adapter.mountDeckTable ? button('feedTable', 'Compare decks') : ''}
@@ -317,6 +322,7 @@ export function createCompetitionHub(adapter) {
     const shell = html => {
       redrawing = true;
       try { draw('Community', nav + html); } finally { redrawing = false; }
+      addReviewerAction();
       bind('#feedTable', () => socialScreen('table'));
       bind('#feedCompose', () => socialScreen('compose'));
       bind('#feedFollowing', () => socialScreen('following'));
@@ -328,6 +334,16 @@ export function createCompetitionHub(adapter) {
       bind('#feedGames', () => document.querySelector('#comePlayBrowseButton').click());
       bind('#feedChallenges', () => document.querySelector('#privateChallengesButton').click());
     };
+    function addReviewerAction() {
+      if (!reviewer || !withSocial || content.querySelector('#feedReview')) return;
+      const tabs = content.querySelector('.community-tabs');
+      if (!tabs) return;
+      const action = document.createElement('button');
+      action.type = 'button'; action.id = 'feedReview'; action.className = 'secondary-action';
+      action.textContent = 'Review reports';
+      tabs.append(action);
+      bind('#feedReview', () => socialScreen('review'));
+    }
     function privateScreen(label) {
       const stamp = viewStamp;
       const current = () => stamp === viewStamp && dialog.open;
@@ -507,6 +523,14 @@ export function createCompetitionHub(adapter) {
       });
     }
     render('All');
+    if (withSocial && adapter.openPersonalModeration && adapter.checkPersonalReviewer) {
+      void adapter.checkPersonalReviewer().then(allowed => {
+        if (!allowed || conversation?.watch !== watch || controller.signal.aborted || navigationEpoch !== navigation
+          || !adapter.isAccountAccessCurrent(lease) || document.hidden) return;
+        reviewer = true;
+        addReviewerAction();
+      }).catch(() => {});
+    }
   }
   function visibilityNotice(pod) {
     const notice = pod.visibilityNotice;

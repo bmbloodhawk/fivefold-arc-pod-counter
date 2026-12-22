@@ -12,9 +12,9 @@ const areaId = 'fixture-salem';
 const preferences = { availability: [], deckExpectations: [] };
 const draft = { createRequestId: 'friends_post', text: 'Join our table?' };
 
-async function fixture(t) {
+async function fixture(t, extras = []) {
   const store = new MemoryAccountHistoryStore(), history = new AccountHistory({ store });
-  const names = ['alice', 'bob'], ids = {};
+  const names = ['alice', 'bob', ...extras], ids = {};
   for (const name of [...names, 'outsider']) ids[name] = await history.ensureAccount(name);
   const manifest = { areas: [areaId], accounts: names.map(providerSubject => ({ providerSubject, accountId: ids[providerSubject] })) };
   const registry = new PodGroupRegistry({ store }), setups = new TrackerSetupStore({ store, authorize: () => false });
@@ -99,7 +99,7 @@ async function fixture(t) {
 
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
-  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove']) {
+  for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -370,4 +370,40 @@ test('voluntary post types survive feed and discussion without accepting linked 
   for (const extra of [{ topic: 'match' }, { topic: null }, { topic: 'deck', deckId: 'deck_private' }, { topic: 'game', roomCode: 'private' }]) {
     assert.equal((await app.request('alice', social + 'publish', { ...draft, ...extra })).status, 400);
   }
+});
+
+test('personal moderation restricts review to a granted third person and hides only the reported public item', async t => {
+  const f = await fixture(t, ['reviewer']), app = await f.open();
+  const grant = 'account-history/personal-report-grants-v1/' + f.ids.reviewer + '.json';
+  await f.store.write(grant, { scope: 'personal-content', revision: 1, active: true });
+  assert.equal((await app.mutate('bob', 'reviewer', {})).reviewer, false);
+  assert.equal((await app.mutate('reviewer', 'reviewer', {})).reviewer, true);
+  const publish = (text, createRequestId) => app.mutate('alice', 'publish', { audience: 'public', text, createRequestId, topic: 'game' });
+  await publish('Keep visible', 'keep_visible');
+  await publish('Reported content', 'hide_this_one');
+  const feed = await app.snapshot('bob', 'read');
+  const { authorRef, postId } = feed.posts.find(row => row.text === 'Reported content');
+  const thread = await app.snapshot('bob', 'thread', { authorRef, postId });
+  const report = { authorRef, postId, reason: 'spam', requestId: 'report_public_item' };
+  assert.deepEqual(await app.mutate('bob', 'report', report), { saved: true });
+  assert.ok([403, 409].includes((await app.request('bob', social + 'queue', { offset: 0 })).status));
+  const queue = await app.mutate('reviewer', 'queue', { offset: 0 });
+  assert.equal(queue.items.length, 1);
+  assert.doesNotMatch(JSON.stringify(queue), /Reported content|Keep visible|alice|bob/);
+  const { reportId } = queue.items[0];
+  const context = await app.snapshot('reviewer', 'review', { reportId });
+  assert.equal(context.item.text, 'Reported content');
+  assert.equal(context.canHide, true);
+  assert.ok(!JSON.stringify(context).includes('Keep visible'));
+  const decide = { reportId, action: 'hide', requestId: 'hide_reported_item' };
+  assert.deepEqual(await app.mutate('reviewer', 'decide', decide), { state: 'hidden' });
+  await Promise.all([context.retired(), thread.retired(), feed.retired()]);
+  const remaining = await app.snapshot('bob', 'read');
+  assert.deepEqual(remaining.posts.map(row => row.text), ['Keep visible']);
+  await remaining.cancel();
+  const off = await f.open(false);
+  const receipt = await off.json('alice', '/api/account/export', undefined, 'GET', {
+    accept: ACCOUNT_EXPORT_ACCEPT, 'x-community-updates-representation': COMMUNITY_UPDATES_REPRESENTATION,
+  });
+  assert.ok(captureAccountExportManifest(receipt, f.ids.alice).export.preferences.personalPosts.some(row => row.text === 'Reported content'));
 });

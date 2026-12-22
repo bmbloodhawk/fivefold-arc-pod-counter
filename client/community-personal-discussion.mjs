@@ -1,9 +1,9 @@
 const audiences = { public: 'Public', friends: 'Friends', 'only-me': 'Only me' };
 
-export function mountPersonalDiscussion({ root, handle, source, isCurrent = () => true, onBack, onUnavailable }) {
+export function mountPersonalDiscussion({ root, handle, source, openReport, isCurrent = () => true, onBack, onUnavailable }) {
   const doc = root.ownerDocument;
   const target = { postId: source.postId, authorRef: source.authorRef };
-  let closed = false, writing = false, watch, pending, draft = '', parentId;
+  let closed = false, writing = false, report, watch, pending, draft = '', parentId;
   const current = () => !closed && isCurrent() && handle.isCurrent();
   function node(tag, text, className) {
     const el = doc.createElement(tag);
@@ -33,6 +33,8 @@ export function mountPersonalDiscussion({ root, handle, source, isCurrent = () =
     const previous = watch;
     watch = undefined;
     previous?.abort();
+    report?.close();
+    report = undefined;
     body.replaceChildren();
   }
   function resetDraft() { draft = ''; parentId = undefined; }
@@ -51,6 +53,7 @@ export function mountPersonalDiscussion({ root, handle, source, isCurrent = () =
     if (isCurrent()) onUnavailable?.();
   }
   function canClose() {
+    if (report) return report.canClose();
     if (writing) status.textContent = 'Wait for this action to finish.';
     else if (pending) status.textContent = 'Retry this action or leave without checking.';
     else if (draft.trim()) status.textContent = 'Send or discard your reply before leaving.';
@@ -61,6 +64,7 @@ export function mountPersonalDiscussion({ root, handle, source, isCurrent = () =
   }
   function back() {
     if (!current()) unavailable();
+    else if (report) report.back();
     else if (canClose()) onBack?.();
     return true;
   }
@@ -137,10 +141,24 @@ export function mountPersonalDiscussion({ root, handle, source, isCurrent = () =
         node('p', row.text, 'pod-group-text'));
       return card;
     }
+    function reportAction(bar, reply) {
+      if (!openReport || post.audience !== 'public' || (reply ?? post).mine) return;
+      bar.append(button(reply ? 'Report reply' : 'Report post', () => {
+        if (!canClose() || report || !watch) return;
+        const session = watch;
+        body.replaceChildren();
+        status.textContent = '';
+        const active = () => current() && session === watch;
+        const onBack = () => { if (active()) void load(); };
+        report = openReport({ root: body, post, reply, isCurrent: active, onBack, onUnavailable: onBack });
+      }, 'text-action'));
+    }
     const original = article(post, audiences[post.audience]);
     const like = button(liked ? 'Unlike' : 'Like', () => write({ action: liked ? 'unlike' : 'like' }));
     like.setAttribute('aria-pressed', String(liked));
-    original.append(actions(like, node('span', likes + (likes === 1 ? ' like' : ' likes'))));
+    const reactions = actions(like, node('span', likes + (likes === 1 ? ' like' : ' likes')));
+    reportAction(reactions);
+    original.append(reactions);
     body.append(original);
     const editor = node('div'), field = node('textarea');
     field.rows = 3; field.maxLength = 500; field.autocomplete = 'off'; field.required = true;
@@ -204,6 +222,7 @@ export function mountPersonalDiscussion({ root, handle, source, isCurrent = () =
           }
           field.focus();
         }));
+        reportAction(bar, reply);
         if (reply.mine) bar.append(button('Delete reply', () => {
           const cancel = button('Cancel', controls);
           bar.replaceChildren(node('p', parent ? 'Delete your reply?' : 'Delete your reply? Replies beneath it will also be hidden.'),

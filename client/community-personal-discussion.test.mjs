@@ -8,7 +8,7 @@ const post = { ...source, text: 'Friday games?', author: 'Player abc12345', audi
 const parent = { text: 'Bring decks', replyId: 'c'.repeat(64), author: 'Player deadbeef', mine: false, createdAt: 51 };
 const child = { text: '<img>fine', replyId: 'd'.repeat(64), parentId: parent.replyId, author: 'You', mine: true, createdAt: 52 };
 
-function fixture() {
+function fixture(openReport) {
   const doc = { defaultView: { crypto: { randomUUID: () => 'request_test' } }, createElement(tag) {
     const events = {};
     return { tag, ownerDocument: doc, children: [], textContent: '',
@@ -35,7 +35,7 @@ function fixture() {
     async discuss(body) { assert.equal(state.watches.at(-1).signal.aborted, true); state.writes.push(body); },
     async retry() { state.pending = false; state.retries++; },
   };
-  const view = mountPersonalDiscussion({ root, source, handle, onBack: () => state.back++, onUnavailable: () => state.unavailable++ });
+  const view = mountPersonalDiscussion({ root, source, handle, openReport, onBack: () => state.back++, onUnavailable: () => state.unavailable++ });
   function type(text) { const field = root.get('textarea'); field.value = text; field.oninput(); }
   const send = () => root.get('form').fire('submit');
   return { view, root, handle, state, type, send };
@@ -132,4 +132,32 @@ test('late reads and changes cannot restore a retired screen or cross accounts',
   view.back();
   assert.equal(state.unavailable, 1);
   assert.equal(root.text(), '');
+});
+
+test('a report stays bound to another player’s public item and closes on source retirement', async () => {
+  let screen, closes = 0;
+  const { view, root, state } = fixture(options => {
+    screen = options;
+    return { close() { closes++; }, back: options.onBack, canClose: () => true };
+  });
+  await view.ready;
+  assert.equal(root.button('Report post'), undefined);
+  assert.equal(root.button('Report reply'), undefined);
+  state.snapshot.post = { ...post, audience: 'public' };
+  root.button('Refresh discussion').fire();
+  await settle();
+  assert.equal(root.tree().filter(el => el.textContent === 'Report reply').length, 1);
+  root.button('Report reply').fire();
+  assert.equal(screen.reply.replyId, parent.replyId);
+  assert.equal(screen.isCurrent(), true);
+  view.back();
+  await settle();
+  assert.equal(closes, 1);
+  root.button('Report post').fire();
+  assert.equal(screen.reply, undefined);
+  state.watches.at(-1).retire();
+  assert.equal(screen.isCurrent(), false);
+  assert.equal(closes, 2);
+  assert.doesNotMatch(root.text(), /Friday games|Bring decks/);
+  view.close();
 });

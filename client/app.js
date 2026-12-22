@@ -1,4 +1,5 @@
-import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=1';
+import { createCommunityPersonalModerationRequest, mountPersonalModeration } from './community-personal-moderation.mjs?v=1';
+import { mountPersonalDiscussion } from './community-personal-discussion.mjs?v=2';
 import { clearDeckSelection } from './deck-selection.mjs?v=2';
 import { mountDeckTable } from './deck-table-view.mjs?v=1';
 import { mountDeckMatch } from './deck-match.mjs?v=3';
@@ -12,12 +13,12 @@ import { createInteractionAdvice } from './card-interaction-advice.js?v=1';
 import { commanderFallbackLabel } from './commander-source-flow.js?v=1';
 import { currentAccountSession, restoredAccountSession, isAccountSessionCurrent, subscribeAccountSessionInvalidation, emailAccountSession, googleAccountSession, sendAccountPasswordReset, signOutAccount, validateAccountPassword } from './account-auth.js?v=8';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js?v=2';
-import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, completeAccountExport, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=8';
+import { ACCOUNT_EXPORT_ACCEPT, COMMUNITY_POD_REPLIES_HEADER, COMMUNITY_UPDATES_REPRESENTATION, completeAccountExport, validateCommunityInboxExportPage, validateCommunityInboxStatePage } from './account-export-contract.mjs?v=9';
 import { createAccountScreen, saveRegistrationPreferredName } from './create-account.js?v=2';
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=65';
+import { createCompetitionHub } from './competition-ui.js?v=66';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=30';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -164,6 +165,13 @@ let pendingIntroductionLink = null, introductionRestoreReady = false, startupInt
 const competitionHub = createCompetitionHub({
   openCommunitySocial: () => createCommunitySocialRequest(privateChallengeOptions).open(),
   mountDeckTable, mountCommunitySocial, renderPersonalPost, mountPersonalDiscussion,
+  openPersonalModeration: options => mountPersonalModeration({ ...options,
+    handle: createCommunityPersonalModerationRequest(privateChallengeOptions).open() }),
+  async checkPersonalReviewer() {
+    const handle = createCommunityPersonalModerationRequest(privateChallengeOptions).open();
+    try { return (await handle.reviewer()).reviewer === true; }
+    finally { handle.close(); }
+  },
   getSession: () => ({ code: transport.roomCode, seatId: transport.seatId, connectionId: transport.connectionId, sessionEpoch: transport.sessionEpoch, snapshot: transport.snapshot }),
   getPendingSeatAssociation: currentSeatAssociation,
   getAccountToken: personalAccountToken,

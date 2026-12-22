@@ -2491,7 +2491,7 @@ export function createRealtimeServer(options = {}) {
       comePlayReportRepository?.export(accountId, pages && (cursor => { pages.publicComePlayReports = cursor; })) ?? [],
       nearbyPodReportRepository?.export(accountId, pages && (cursor => { pages.nearbyPodReports = cursor; })) ?? [],
       pushDevices?.export(accountId)]);
-    const social = socialData ? await socialData.export(accountId) : {};
+    const social = socialData ? await socialData.export(accountId, pages) : {};
     return reports.length || podReports.length || push || Object.keys(social).length ? { ...personal, preferences: { ...personal.preferences, ...social,
       ...(reports.length ? { publicComePlayReports: reports } : {}), ...(podReports.length ? { nearbyPodReports: podReports } : {}),
       ...(push ? { communityPush: push } : {}) } } : personal;
@@ -2815,7 +2815,7 @@ export function createRealtimeServer(options = {}) {
       if (url.pathname.startsWith('/api/community/social/') || req.url.startsWith('/api/community/social/')) {
         const handleSocial = watchAccess => communitySocialRoute({ req, url, service: communitySocial, watchAccess,
           verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitSocial });
-        if (communitySocial && req.method === 'POST' && ['/api/community/social/thread', '/api/community/social/following', '/api/community/social/read', '/api/community/social/list'].includes(req.url)
+        if (communitySocial && req.method === 'POST' && ['/api/community/social/review', '/api/community/social/thread', '/api/community/social/following', '/api/community/social/read', '/api/community/social/list'].includes(req.url)
           && req.headers.accept === 'text/event-stream') {
           const result = await podLive.openFeed(req, res, handleSocial);
           if (result !== true) sendPublicResponse(result);
@@ -3076,12 +3076,12 @@ export function createRealtimeServer(options = {}) {
           }
           const requestPages = req.headers['x-community-report-pages'];
           if (requestPages !== undefined && requestPages !== '1') {
-            const match = /^1\/(publicIntroductionReports|nearbyPlayerReports|publicComePlayReports|nearbyPodReports)\/(r_[a-f0-9]{64}\.[a-f0-9]{64})$/.exec(requestPages);
+            const match = /^1\/(publicIntroductionReports|nearbyPlayerReports|publicComePlayReports|nearbyPodReports|personalReports)\/(r_[a-f0-9]{64}\.[a-f0-9]{64})$/.exec(requestPages);
             if (!match) return deny(400, 'ACCOUNT_EXPORT_INPUT', 'Invalid account export request.');
             const [, section, cursor] = match;
             const reports = { publicIntroductionReports: new PublicIntroductionReports(accountHistory.store),
               nearbyPlayerReports: new NearbyPlayerReports(accountHistory.store),
-              publicComePlayReports: comePlayReportRepository, nearbyPodReports: nearbyPodReportRepository }[section];
+              publicComePlayReports: comePlayReportRepository, nearbyPodReports: nearbyPodReportRepository, personalReports: socialData?.reports }[section];
             if (!reports) return unavailable();
             const page = await personalExportAuthority.run(providerSubject, target, { capture: false },
               id => reports.exportPage(id, cursor));
