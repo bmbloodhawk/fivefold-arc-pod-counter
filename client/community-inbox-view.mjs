@@ -2,12 +2,13 @@ import { changeBrowserSubscription, signalDeviceChange, subscriptionDigest } fro
 
 const mounted = new WeakMap();
 
-export function mountCommunityInboxView({ root, handle, isForeground = () => true, onUnavailable, onOpenNotice, podNames = new Map() } = {}) {
+export function mountCommunityInboxView({ root, handle, isForeground = () => true, onUnavailable, onOpenNotice, podNames = new Map(), loadPodNames } = {}) {
   mounted.get(root)?.close();
   const doc = root.ownerDocument, win = doc.defaultView;
   let closed = false, suspended = false, busy = false, items = [], nextCursor = null, trail = [null];
   const controls = [], preferenceControls = []; let preferences, privateInvitationsAvailable = false, meetupAnnouncementsAvailable = false, friendlyChallengesAvailable = false;
   let pushDevice, mentionsAvailable = false, podRepliesAvailable = false;
+  let podLookupFailed = false;
   const section = doc.createElement('section'), status = doc.createElement('p'); status.setAttribute('role', 'status');
   const toolbar = doc.createElement('div'), list = doc.createElement('ol'), pagination = doc.createElement('div');
   toolbar.className = pagination.className = 'competition-actions'; list.className = 'community-updates-list'; list.setAttribute('role', 'list');
@@ -47,9 +48,24 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     const el = node('button', label); el.type = 'button'; el.className = 'secondary-action'; el.disabled = busy;
     collection.push(el); el.addEventListener('click', () => { if (live() && !busy) void run(action, { element: el, focused: doc.activeElement === el }); }); return el;
   }
+  async function checkMemberships() {
+    let names;
+    try { names = await loadPodNames(); }
+    catch { /* Keep global settings available and allow a separate retry. */ }
+    if (closed) return;
+    if (!handle.isCurrent()) return unavailable();
+    if (!live()) return;
+    podLookupFailed = !names;
+    podNames = names ?? new Map();
+    render();
+  }
   async function loadPreferences(context) {
     const saved = await handle.preferences();
     if (!live()) return;
+    if (context && loadPodNames) {
+      await checkMemberships();
+      if (!live()) return;
+    }
     preferences = saved.data.preferences;
     privateInvitationsAvailable = saved.data.privateInvitationsAvailable === true;
     meetupAnnouncementsAvailable = saved.data.meetupAnnouncementsAvailable === true;
@@ -209,6 +225,7 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
       if (preferences.mode === 'off') { status.textContent = 'Turn Updates on before enabling alerts.'; return; }
       if (!selected.some(kind => eligible.has(kind))) {
         status.textContent = podNames.size ? 'Enable a selected update in an unmuted Pod first.'
+          : podLookupFailed ? 'Retry Pod settings before saving device alerts.'
           : 'Open your Pods and check your update settings first.';
         status.scrollIntoView?.({ block: 'nearest' });
         return;
@@ -244,6 +261,16 @@ export function mountCommunityInboxView({ root, handle, isForeground = () => tru
     actions.append(button(preferences.mode === 'off' ? 'Turn quiet Updates on' : 'Turn Updates off', context => changePreferences({ mode: preferences.mode === 'off' ? 'quiet' : 'off' }, 0, context), preferenceControls),
       button(preferences.ownPostReplies ? 'Stop replies to my posts' : 'Allow replies to my posts', context => changePreferences({ ownPostReplies: !preferences.ownPostReplies }, 1, context), preferenceControls));
     settingsBody.append(actions);
+    if (podLookupFailed) {
+      settingsBody.append(node('p', 'Could not check your Pods. Your general update settings are still available.'),
+        button('Retry Pod settings', async context => {
+          if (!podLookupFailed) return;
+          await checkMemberships();
+          if (!live()) return;
+          drawPreferences();
+          context.restore = () => preferenceControls[podLookupFailed || podNames.size ? 2 : 0];
+        }, preferenceControls));
+    }
     if (podNames.size) {
       settingsBody.append(node('h3', 'Pod updates'));
       if (privateInvitationsAvailable) settingsBody.append(node('p', 'Choose which Pods can send private invitation updates here. You still allow the host to invite you for each meetup.'));

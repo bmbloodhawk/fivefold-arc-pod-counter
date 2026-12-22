@@ -54,6 +54,63 @@ test('Updates controls confirm absolute Off/category/Pod settings while preservi
   assert.match(f.root.textContent, /Reply to your post/); assert.match(f.root.textContent, /past updates stay/); view.close();
 });
 
+test('Updates loads Pod controls only on demand and retries failed membership checks without using old names', async () => {
+  const f = fixture(), changes = [];
+  f.item.podId = 'pod_old';
+  let loads = 0, prefs = { mode: 'quiet', ownPostReplies: true, pods: {} };
+  f.handle.preferences = async () => ({ data: { preferences: structuredClone(prefs), mentionsAvailable: true } });
+  f.handle.setPreferences = async change => {
+    changes.push(change);
+    if (change.mode) prefs.mode = change.mode;
+    if (change.podId) prefs.pods[change.podId] = { muted: change.muted };
+  };
+  const { mountCommunityUpdatesFlow } = await import('./community-updates-flow.mjs');
+  const view = mountCommunityUpdatesFlow({ root: f.root, inboxRequests: { open: () => f.handle },
+    podNames: new Map([['pod_old', 'Former Pod']]),
+    async loadPodNames() {
+      if (++loads === 1) throw Error('private failure');
+      return new Map([['pod_friday', 'Friday Pod']]);
+    } });
+  await view.ready;
+  assert.equal(loads, 0);
+  assert.match(f.root.textContent, /Former Pod/);
+  button(f, 'Load update settings').emit('click'); await flush();
+  assert.doesNotMatch(f.root.textContent, /Former Pod|private failure/);
+  assert.match(f.root.textContent, /Could not check your Pods/);
+  button(f, 'Turn Updates off').emit('click'); await flush();
+  assert.deepEqual(changes, [{ mode: 'off' }]);
+  assert.equal(loads, 1);
+  const retry = button(f, 'Retry Pod settings');
+  retry.focus(); retry.emit('click'); await flush();
+  assert.equal(loads, 2);
+  assert.doesNotMatch(f.root.textContent, /Former Pod|Retry Pod settings/);
+  assert.match(f.root.textContent, /Updates: Off.*Mentions from Friday Pod/);
+  assert.equal(f.document.activeElement, button(f, 'Mute Friday Pod'));
+  button(f, 'Mute Friday Pod').emit('click'); await flush();
+  assert.deepEqual(changes.at(-1), { podId: 'pod_friday', muted: true });
+  assert.ok(button(f, 'Unmute Friday Pod'));
+  assert.equal(loads, 2);
+  view.close();
+});
+
+test('a delayed Pod settings response is discarded after account loss or closure', async () => {
+  const { mountCommunityInboxView } = await import('./community-inbox-view.mjs');
+  for (const lost of ['account', 'closed']) {
+    const f = fixture(), pending = deferred();
+    f.handle.preferences = async () => ({ data: { preferences: { mode: 'quiet', ownPostReplies: true, pods: {} } } });
+    const view = mountCommunityInboxView({ root: f.root, handle: f.handle,
+      loadPodNames: () => pending.promise, onUnavailable: () => f.unavailable++ });
+    await view.ready;
+    button(f, 'Load update settings').emit('click'); await flush();
+    if (lost === 'account') f.current = false;
+    else view.close();
+    pending.release(new Map([['pod_old', 'Former Pod']])); await flush();
+    assert.equal(f.root.textContent, '');
+    assert.equal(f.closes, 1);
+    assert.equal(f.unavailable, Number(lost === 'account'));
+  }
+});
+
 test('Pod reply setting toggles only the chosen Pod and restores checkbox focus', async () => {
   const f = fixture(), changes = [], pods = {};
   f.handle.preferences = async () => ({ data: { podRepliesAvailable: true,

@@ -868,6 +868,7 @@ export function createCompetitionHub(adapter) {
   }
   function updatesScreen(previous) {
     if (!communityUpdatesEnabled || typeof adapter.mountCommunityUpdates !== 'function') return;
+    const lease = accountAccess();
     const returnHome = previous || (() => home('pod'));
     draw('Updates', '<div id="communityUpdatesSurface"></div>', returnHome);
     const root = content.querySelector('#communityUpdatesSurface'), navigation = navigationEpoch, stamp = viewStamp;
@@ -877,9 +878,26 @@ export function createCompetitionHub(adapter) {
       if (retired) return; retired = true; try { mounted?.close(); } finally { root.innerHTML = ''; }
     }, handleBack() { return current() && mounted?.back?.() === true; } };
     const current = () => !retired && conversation === owner && isScreenCurrent() && !document.hidden;
+    async function loadPodNames() {
+      const active = () => current() && lease?.status === 'authorized' && adapter.isAccountAccessCurrent(lease);
+      if (!active()) throw new Error('Updates changed.');
+      // A cached overview can label old notices, but cannot supply membership controls.
+      ownedPodNames = new Map(); ownedPodNamesLease = null;
+      const { pods } = await request('mine', { isCurrent: active });
+      if (!active() || !Array.isArray(pods)) throw new Error('Pod memberships unavailable.');
+      const names = new Map();
+      for (const pod of pods) {
+        if (!podRef(pod?.id) || names.has(pod.id) || typeof pod.name !== 'string' || !pod.name.trim()
+          || [...pod.name].length > 80 || /[\p{Cc}\p{Cf}<>]/u.test(pod.name)) throw new Error('Invalid Pod membership.');
+        names.set(pod.id, pod.name);
+      }
+      ownedPodNamesLease = lease;
+      ownedPodNames = names;
+      return new Map(names);
+    }
     conversation = owner;
     try {
-      mounted = adapter.mountCommunityUpdates({ root, isForeground: current,
+      mounted = adapter.mountCommunityUpdates({ root, isForeground: current, loadPodNames,
         podNames: ownedPodNamesLease && adapter.isAccountAccessCurrent?.(ownedPodNamesLease) === true ? new Map(ownedPodNames) : new Map(),
         onUnavailable: () => { if (current()) retireConversation(); } });
       if (typeof mounted?.close !== 'function') throw new TypeError();

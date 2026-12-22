@@ -1,4 +1,4 @@
-import { mountCommunityInboxView } from './community-inbox-view.mjs?v=16';
+import { mountCommunityInboxView } from './community-inbox-view.mjs?v=17';
 import { mountPodGroupView } from './pod-group-view.mjs?v=64';
 
 import { createPodFriendlyChallengesView } from './pod-friendly-challenges-view.mjs?v=8';
@@ -7,7 +7,7 @@ const mounted = new WeakMap();
 
 // One parent lease owns the list, selected child and Back restoration together.
 export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequests, invitationRequests, isForeground = () => true,
-  onUnavailable, podNames, mountDiscussion = mountPodGroupView } = {}) {
+  onUnavailable, podNames, loadPodNames, mountDiscussion = mountPodGroupView } = {}) {
   mounted.get(root)?.close();
   const handle = inboxRequests.open(); let closed = false, child = null, childMode = false, origin, returning = false, childStatus, childGeneration = 0;
   const owner = { close, back, ready: null }; mounted.set(root, owner);
@@ -104,6 +104,6 @@ export function mountCommunityUpdatesFlow({ root, inboxRequests, discussionsRequ
       if (generation === childGeneration && !current()) unavailable();
     } catch { source.close(); if (current()) { childMode = false; await view.resume(origin); } else unavailable(); }
   }
-  const view = mountCommunityInboxView({ root, handle, podNames, isForeground: () => !childMode && current(), onUnavailable: unavailable, onOpenNotice: openNotice });
+  const view = mountCommunityInboxView({ root, handle, podNames, loadPodNames, isForeground: () => !childMode && current(), onUnavailable: unavailable, onOpenNotice: openNotice });
   owner.ready = view.ready; return owner;
 }

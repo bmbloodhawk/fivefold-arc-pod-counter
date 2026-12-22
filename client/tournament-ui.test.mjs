@@ -759,6 +759,38 @@ test('Venue event links only appear in signed-in My Pods with their literal capa
   }
 });
 
+test('Community Updates can load current Pod memberships without first opening My Pods and rejects late account changes', async () => {
+  const accountAccess = { status: 'authorized', targetAccountId: 'acct_alice' };
+  const held = Promise.withResolvers();
+  let reads = 0, mounted;
+  const f = privateViewerHarness({ accountAccess, tokenProvider: async () => 'fixture', currentSession: { code: null },
+    mountCommunityUpdates(options) { mounted = options; return { close() {} }; },
+    responseFor(url) {
+      if (url.endsWith('/config')) return recoveryResponse({ enabled: true, podFeedEnabled: true, podConversationEnabled: true, communityUpdatesEnabled: true });
+      if (url === '/api/community/feed') return recoveryResponse({ targetAccountId: accountAccess.targetAccountId, data: { entries: [] } });
+      assert.equal(url, '/api/competitions/mine');
+      reads++;
+      if (reads === 1) return recoveryResponse({ pods: [conversationPod()] });
+      if (reads === 2) return recoveryResponse({ pods: [conversationPod(), conversationPod()] });
+      return held.promise;
+    } });
+  await f.hub.init();
+  f.elements.get('#communityButton').click(); await f.settle();
+  f.content.querySelector('#feedInbox').click(); await f.settle();
+  assert.equal(reads, 0);
+  assert.equal(mounted.podNames.size, 0);
+  const names = await mounted.loadPodNames();
+  assert.equal(names.size, 1);
+  assert.equal(names.get('pod_conversation'), 'Friday Pod');
+  await assert.rejects(mounted.loadPodNames());
+  const pending = mounted.loadPodNames(); await f.settle();
+  f.setAccess({ status: 'authorized', targetAccountId: 'acct_other' });
+  held.resolve(recoveryResponse({ pods: [conversationPod()] }));
+  await assert.rejects(pending);
+  await assert.rejects(mounted.loadPodNames());
+  assert.equal(reads, 3);
+});
+
 for (const flag of [undefined, false, true, 'true']) test(`actual Updates entry requires literal capability ${String(flag)} and retires with its screen`, async () => {
   const lease = { status: 'authorized', targetAccountId: 'acct_alice' }, mounts = [];
   const f = privateViewerHarness({ accountAccess: lease, tokenProvider: async () => 'fixture', currentSession: { code: null },
