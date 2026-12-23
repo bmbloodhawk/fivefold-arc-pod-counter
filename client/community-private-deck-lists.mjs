@@ -533,7 +533,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       if (!savedRating || reviewingFile || field.value !== text) return;
       const { reason, power, interaction, confidence, modeled, by5, by8 } = savedRating;
       const guidance = {
-        commander: 'Check the Commander heading to get an estimate.',
+        commander: 'Your list is saved. Check that your commander cards are under “Commander” and the other cards are under “Deck”.',
         size: 'A Commander estimate needs 100 cards including the commander.',
         unknown: 'Some cards could not be identified for this estimate.',
         unsupported: 'No estimate available. Check commander eligibility, deck colors and duplicate cards.',
@@ -701,7 +701,10 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       }
     });
     body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision), estimate,
-      node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. You can also paste a text export with set codes and collector numbers. Links are unsupported.'),
+      node('p', 'Use one card per line, such as 1 Sol Ring. Text exports with set codes and collector numbers work too. Links are unsupported.'),
+      node('p', ratingAvailable
+        ? 'You can save without headings. For a rating, put “Commander” on its own line before your commander cards and “Deck” before the rest.'
+        : 'Commander and Deck headings are optional.'),
       label, fileLabel,
       node('small', 'TXT or DEC up to 16 KB. CSV up to ' + Math.floor(deckCsvBytes / 1024) +
         ' KB needs Quantity and Name headers. Board and Commander are optional. Review before replacing your draft.'),

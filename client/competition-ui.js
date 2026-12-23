@@ -1063,7 +1063,15 @@ export function createCompetitionHub(adapter) {
     const oldCloseLabel = closeButton.getAttribute('aria-label'); closeButton.setAttribute('aria-label', 'Close Nearby');
     const current = () => !retired && conversation === owner && isScreenCurrent();
     const owner = { label: 'Nearby', surface: 'nearby', back: returnHome, isScreenCurrent,
-      close() { if (retired) return; retired = true; try { mounted?.close(); } finally { root.replaceChildren(); closeButton.setAttribute('aria-label', oldCloseLabel); } },
+      close() {
+        if (retired) return;
+        retired = true;
+        try { mounted?.close(); } finally {
+          root.replaceChildren();
+          if (oldCloseLabel === null) closeButton.removeAttribute('aria-label');
+          else closeButton.setAttribute('aria-label', oldCloseLabel);
+        }
+      },
       canClose: () => mounted?.canClose?.() !== false, handleBack: () => current() && mounted?.back?.() === true };
     conversation = owner;
     try {
@@ -2347,9 +2355,47 @@ export function createCompetitionHub(adapter) {
   contextButton.addEventListener('click', () => { adapter.closeTableMenu(); void run(tableScreen); });
   intermissionButton.addEventListener('click', () => void run(tableScreen));
   lobbyButton.addEventListener('click', () => void run(tableScreen));
+  // Retry only the public configuration. Replaying init here could reopen
+  // a private link or replace a screen the player opened while offline.
+  let retryConfig = false, reconnect = 0;
+  const refreshHome = () => { void loadConfig().catch(() => {}); };
+  window.addEventListener('online', () => {
+    reconnect++;
+    if (retryConfig) refreshHome();
+  });
+  async function loadConfig() {
+    const configRevision = ++storeConfigRevision, started = reconnect;
+    retryConfig = false;
+    let config;
+    try {
+      config = await request('config', { noAccount: true, viewAware: false });
+    } catch (error) {
+      if (configRevision === storeConfigRevision) {
+        retryConfig = true;
+        // The online event can beat rejection of the original offline fetch.
+        if (started !== reconnect) refreshHome();
+      }
+      throw error;
+    }
+    if (configRevision !== storeConfigRevision) return false;
+    storeReferencesEnabled = config.storeReferencesEnabled === true;
+    enabled = config.enabled === true; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true; communityUpdatesEnabled = config.communityUpdatesEnabled === true;
+    resetSocialAccess();
+    socialConfigured = config.communitySocialEnabled === true && typeof adapter.openCommunitySocial === 'function';
+    socialPilot = socialConfigured && config.communitySocialPilot === true;
+    checkSocialAccess();
+    podReportsEnabled = config.podReportsEnabled === true;
+    podFriendlyChallengesEnabled = config.podFriendlyChallengesEnabled === true;
+    podPlayerToPodHandoffEnabled = config.podPlayerToPodHandoffEnabled === true;
+    podToPodHandoffEnabled = config.podToPodHandoffEnabled === true;
+    podGameStoriesEnabled = config.podGameStoriesEnabled === true;
+    podMentionsEnabled = config.podMentionsEnabled === true;
+    if (communityButton) communityButton.hidden = !(enabled && podFeedEnabled && podConversationEnabled);
+    document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
+    return true;
+  }
   async function init() {
     const navigation = navigationEpoch;
-    const configRevision = ++storeConfigRevision;
     storeReferencesEnabled = false;
     const venueEntry = content.querySelector('#hubVenueEventLinks');
     if (venueEntry) venueEntry.hidden = true;
@@ -2358,23 +2404,7 @@ export function createCompetitionHub(adapter) {
     if (fragment) { retryFragment = fragment; history.replaceState(null, '', location.pathname + location.search); }
     if (fragment?.viewerToken) draw('Private event board', '<p>Opening this private read-only view…</p>');
     try {
-      const config = await request('config', { noAccount: true, viewAware: false });
-      if (configRevision === storeConfigRevision) storeReferencesEnabled = config.storeReferencesEnabled === true;
-      enabled = config.enabled; podDeletionEnabled = config.podDeletionEnabled === true; podInviteScannerEnabled = config.podInviteScannerEnabled === true; podConversationEnabled = config.podConversationEnabled === true; podChallengesEnabled = config.podChallengesEnabled === true; podFeedEnabled = config.podFeedEnabled === true; communityUpdatesEnabled = config.communityUpdatesEnabled === true;
-      if (configRevision === storeConfigRevision) {
-        resetSocialAccess();
-        socialConfigured = config.communitySocialEnabled === true && typeof adapter.openCommunitySocial === 'function';
-        socialPilot = socialConfigured && config.communitySocialPilot === true;
-        checkSocialAccess();
-      }
-      podReportsEnabled = config.podReportsEnabled === true;
-      podFriendlyChallengesEnabled = config.podFriendlyChallengesEnabled === true;
-      podPlayerToPodHandoffEnabled = config.podPlayerToPodHandoffEnabled === true;
-      podToPodHandoffEnabled = config.podToPodHandoffEnabled === true;
-      podGameStoriesEnabled = config.podGameStoriesEnabled === true;
-      podMentionsEnabled = config.podMentionsEnabled === true;
-      if (communityButton) communityButton.hidden = !(enabled && podFeedEnabled && podConversationEnabled);
-      document.querySelector('#myPodsButton').hidden = !enabled; document.querySelector('#tournamentsButton').hidden = !enabled;
+      if (!await loadConfig()) return;
       if (navigation !== navigationEpoch) return;
       if (!enabled) { if (fragment) draw('Invites unavailable', '<p>Pods and tournaments are not enabled on this server.</p>'); return; }
       retryFragment = fragment;

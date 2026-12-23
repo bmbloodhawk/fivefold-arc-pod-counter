@@ -556,6 +556,17 @@ test('no combo coverage is distinct from zero simulated casts and ratings never 
   assert.doesNotMatch(root.text(), /Experimental rating/);
 });
 
+test('unrated saved lists explain both required rating headings without preventing editing', async t => {
+  const { root, type, tick } = await fixture(t, { handle: { rating: async input => ({ ...input,
+    rating: { schema: 1, reason: 'commander' } }) } });
+  assert.match(root.text(), /Your list is saved.*Commander.*Deck/);
+  assert.match(root.text(), /save without headings.*For a rating.*Commander.*Deck/);
+  type(replacement);
+  await tick();
+  assert.doesNotMatch(root.text(), /Your list is saved/);
+  assert.ok(root.button('Save list'));
+});
+
 test('an unavailable estimate leaves local checks and saves working', async t => {
   const { root, type, tick, state } = await fixture(t, { handle: { async rating() { throw new Error('offline'); } } });
   await tick();

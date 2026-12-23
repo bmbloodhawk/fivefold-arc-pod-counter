@@ -22,7 +22,7 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=97';
+import { createCompetitionHub } from './competition-ui.js?v=98';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
@@ -191,7 +191,7 @@ const competitionHub = createCompetitionHub({
   mountMyResponses: lazyScreen(() => import('./community-my-responses.mjs?v=1'),
     ({ mountMyResponses }, options) => mountMyResponses(options)),
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), { includeVersions: false })(),
-  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=22'),
+  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=23'),
     ({ mountPrivateDeckLists, createPrivateDeckListsRequest }, options, open) => mountPrivateDeckLists({ ...options,
       gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
       handle: open(createPrivateDeckListsRequest(privateChallengeOptions)) })),
@@ -2315,7 +2315,7 @@ function refreshComePlayBrowseEntry(signedIn) {
     }).catch(() => {}).finally(() => { probe.close(); if (comePlayBrowseHomeProbe === probe) comePlayBrowseHomeProbe = undefined; });
   } catch { /* A missing capability or retired account leaves the entry hidden. */ }
 }
-function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
+function openSignIn({ returnToJoin = false } = {}) { profileLoadAttempt++; pendingSignInReturn = returnToJoin ? { view: 'join', code: $('#podCode').value.trim().toUpperCase(), step: joinStep } : null; myGamesDialog.querySelector('#myGamesTitle').textContent = 'Sign in'; myGamesStatus.textContent = globalThis.navigator?.onLine === false ? 'You’re offline. Reconnect to sign in. Guest play is still available.' : 'Save your profile, games, and decks. Guest play is always available.'; myGamesContent.hidden = true; accountPreferredNameField.hidden = true; accountDefaultPlayerCountField.hidden = true; accountDefaultRoundLimitField.hidden = true; accountInterfaceStyleField.hidden = true; accountPersonalSkinField.hidden = true; accountUsePersonalSkinField.hidden = true; accountSkinRewards.hidden = true; emailSignInFields.hidden = true; accountPassword.value = ''; myGamesSignInButton.hidden = false; emailSignInButton.hidden = false; emailSignInButton.textContent = 'Use email'; emailSignInButton.classList.replace('primary-action', 'secondary-action'); myGamesSignInButton.classList.replace('secondary-action', 'primary-action'); forgotPasswordButton.hidden = true; createAccountButton.hidden = false; saveAccountPreferencesButton.hidden = true; exportAccountButton.hidden = true; deleteAccountButton.hidden = true; signOutButton.hidden = true; if (registration.pending) myGamesStatus.textContent = 'Creating your account…'; renderAccountRecovery(); myGamesDialog.showModal(); }
 async function signInWithEmailPassword() {
   if (ownsProfileSignInUI()) return;
   if (!accountEmail.value || !accountPassword.value) { myGamesStatus.textContent = 'Enter both your email and password to sign in.'; return; }

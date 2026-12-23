@@ -186,9 +186,50 @@ function privateViewerHarness({ hash = '', configPending = null, accountAccess, 
     async watch() { content.querySelectorAll('[data-watch-round]')[0]?.click(); await settle(); },
     async poll() { const [id, timeout] = [...timeouts][0]; timeouts.delete(id); await timeout.fn(); await settle(); },
     hidden(value) { document.hidden = value; emit(documentEvents, 'visibilitychange'); },
+    online() { emit(windowEvents, 'online'); },
     pagehide() { emit(windowEvents, 'pagehide'); },
   };
 }
+
+test('online restores Home after an offline config miss without reopening an invite or replacing its error', async () => {
+  const pending = Promise.withResolvers();
+  let offline = true;
+  const f = privateViewerHarness({ hash: '#watch=event_one&viewer=viewer_secret', responseFor() {
+    if (offline) throw new Error('offline');
+    return pending.promise;
+  } });
+  const buttons = ['#communityButton', '#myPodsButton', '#tournamentsButton'].map(id => f.elements.get(id));
+  for (const button of buttons) button.hidden = true;
+  await f.hub.init();
+  const message = f.content.innerHTML;
+  assert.ok(f.hub.isOpen());
+  assert.match(message, /offline/);
+  offline = false;
+  f.online(); f.online(); await f.settle();
+  assert.ok(buttons.every(button => button.hidden));
+  assert.equal(f.requests.length, 2);
+  pending.resolve(recoveryResponse({ enabled: true, podFeedEnabled: true, podConversationEnabled: true }));
+  await f.settle();
+  f.online(); await f.settle();
+  assert.ok(buttons.every(button => !button.hidden));
+  assert.equal(f.content.innerHTML, message);
+  assert.equal(f.requests.length, 2);
+  assert.ok(f.requests.every(row => row.url === '/api/competitions/config'));
+});
+
+test('online during a failing config read keeps all gates closed when retry returns disabled', async () => {
+  const held = Promise.withResolvers();
+  let reads = 0;
+  const f = privateViewerHarness({ responseFor: () => ++reads === 1 ? held.promise
+    : recoveryResponse({ enabled: false, podFeedEnabled: true, podConversationEnabled: true }) });
+  const init = f.hub.init();
+  f.online();
+  held.reject(new Error('offline'));
+  await init; await f.settle();
+  f.online(); await f.settle();
+  assert.equal(reads, 2);
+  for (const id of ['#communityButton', '#myPodsButton', '#tournamentsButton']) assert.equal(f.elements.get(id).hidden, true);
+});
 
 test('private viewer entry opens before pending configuration so saved-seat recovery remains blocked', async () => {
   const { promise, resolve } = Promise.withResolvers();
@@ -1951,6 +1992,22 @@ test('crowded feed scopes filters before display and does not reveal unrelated p
   assert.match(f.content.innerHTML, /These posts are unavailable/);
   assert.doesNotMatch(f.content.innerHTML, /personal0|Friend|Recent/);
   assert.equal(podReads, 3);
+});
+
+test('leaving Nearby restores the original accessible name of Close', async () => {
+  const f = privateViewerHarness({ accountAccess: { status: 'authorized', targetAccountId: 'acct_1' },
+    currentSession: { code: null }, mountNearby() { return { close() {} }; } });
+  await f.hub.init();
+  const close = f.elements.get('#competitionClose');
+  for (const label of [null, 'Close Community']) {
+    if (label !== null) close.setAttribute('aria-label', label);
+    f.hub.openNearby();
+    await f.settle();
+    assert.equal(close.getAttribute('aria-label'), 'Close Nearby');
+    close.click();
+    await f.settle();
+    assert.equal(close.getAttribute('aria-label'), label);
+  }
 });
 
 test('Nearby saved areas stay on device per account and stale pickers cannot change them', async () => {
