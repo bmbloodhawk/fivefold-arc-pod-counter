@@ -4,6 +4,12 @@ import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { createContext, runInContext } from 'node:vm';
 import { renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js';
+import { clearDeckGameNotes } from './deck-game-notes.mjs';
+import { clearDeckSelection } from './deck-selection.mjs';
+import { clearDeckReviewReceipts } from './deck-review-receipts.mjs';
+import { clearCommunityAvailability } from './community-availability.mjs';
+import { forgetRequestActivity } from './community-request-activity.mjs';
+import { forgetVenueFavorites } from './come-play-venue-favorites.mjs';
 import { createAccountDeletionRecovery } from './account-deletion-recovery.js';
 
 const app = (await readFile(new URL('./app.js', import.meta.url), 'utf8')).replace(/\r\n/g, '\n');
@@ -89,6 +95,13 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     if (!sessions.has(value)) sessions.set(value, Object.freeze({ uid: 'fixture-' + value, token: value, sessionKey: sessionKeys.get(value) }));
     return sessions.get(value);
   };
+  const removedStorage = [], sessionValues = new Map();
+  const sessionStorage = {
+    getItem: key => sessionValues.get(key) ?? null,
+    setItem: (key, value) => sessionValues.set(key, value),
+    removeItem(key) { removedStorage.push(key); sessionValues.delete(key); },
+  };
+  const window = { confirm: () => confirmDelete, sessionStorage, localStorage: storage };
   const context = createContext({
     gameAlerts: { reconnect() {} }, retireBrowserSubscription,
     awardProfileEpoch: 0, editingDeckId: 'deck_A', deckCommanderColors: [['R'], ['G']],
@@ -177,8 +190,12 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
     appearanceCatchUp: { reset() {} }, unlockedAchievementsByGame: new Map(),
     savedGameKey: null, savingGameKey: null, savedGameMoment: null,
     clearAccountAppearance() {}, retireAccountExport() {}, applyAccountPreferences() {}, competitionHub: { authChanged() {} },
-    removedStorage: [], sessionStorage: { removeItem(key) { context.removedStorage.push(key); } },
-    window: { confirm: () => confirmDelete },
+    removedStorage, sessionStorage, window,
+    clearDeckGameNotes: id => clearDeckGameNotes(id, window),
+    clearDeckSelection: id => clearDeckSelection(id, window),
+    clearDeckReviewReceipts: id => clearDeckReviewReceipts(id, window),
+    clearCommunityAvailability: id => clearCommunityAvailability(id, window),
+    forgetRequestActivity, forgetVenueFavorites,
     async loadSetupDecks() { context.setupDecks = token === 'token_A' ? [copy(privateDeck)] : []; },
     showView() {}, showJoinStep() {},
   });
@@ -244,8 +261,13 @@ function fixture({ failSignOut = false, pendingLookup = false, pendingWrite = fa
 
 test('successful sign-out removes the previous private deck editor and cached library', async () => {
   const f = fixture();
+  const key = 'fivefold-arc:deck-game-notes:v1:acct_token_';
+  f.context.sessionStorage.setItem(key + 'A', '{}');
+  f.context.sessionStorage.setItem(key + 'B', '{}');
   await f.context.signOut();
   f.assertCleared();
+  assert.equal(f.context.sessionStorage.getItem(key + 'A'), null);
+  assert.equal(f.context.sessionStorage.getItem(key + 'B'), '{}');
   assert.equal(f.context.homeAccountSignedIn, false);
 });
 

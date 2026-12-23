@@ -1,4 +1,10 @@
 import assert from 'node:assert/strict';
+import { clearDeckSelection } from './deck-selection.mjs';
+import { clearDeckReviewReceipts } from './deck-review-receipts.mjs';
+import { clearCommunityAvailability } from './community-availability.mjs';
+import { forgetRequestActivity } from './community-request-activity.mjs';
+import { forgetVenueFavorites } from './come-play-venue-favorites.mjs';
+import { clearDeckGameNotes } from './deck-game-notes.mjs';
 import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -86,12 +92,18 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
   const controllerOptions = { storage, fetchImpl, getSession: () => reader.currentSession(),
     getRestoredSession: () => reader.restoredSession(), isSessionCurrent: session => reader.isCurrent(session) };
   const controller = createAccountDeletionRecovery(controllerOptions);
+  const sessionStorage = new Storage();
   const context = createContext({ console, URL, URLSearchParams, Promise, Object, Map, Set,
     accountRecovery: controller, createAccountDeletionRecovery: options => createAccountDeletionRecovery({ ...options, ...controllerOptions }),
     currentAccountSession: () => reader.currentSession(), restoredAccountSession: () => reader.restoredSession(),
     isAccountSessionCurrent: session => reader.isCurrent(session), subscribeAccountSessionInvalidation: listener => reader.subscribeInvalidation(listener),
     currentAccountToken: async () => auth.currentUser?.getIdToken(), restoredAccountToken: async () => auth.currentUser?.getIdToken(),
-    localStorage: storage, sessionStorage: new Storage(), fetch: fetchImpl,
+    localStorage: storage, sessionStorage, fetch: fetchImpl,
+    clearDeckGameNotes: accountId => clearDeckGameNotes(accountId, context.window),
+    clearDeckSelection: accountId => clearDeckSelection(accountId, context.window),
+    clearDeckReviewReceipts: accountId => clearDeckReviewReceipts(accountId, context.window),
+    clearCommunityAvailability: accountId => clearCommunityAvailability(accountId, context.window),
+    forgetRequestActivity, forgetVenueFavorites,
     $: selector => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); }, $$: () => [],
     dom: { createName: element(), joinName: element(), roundLimitMinutes: element(), landing: element(), joinSeatView: element() },
     myGamesDialog: element(), myGamesContent: element(), myGamesStatus: element(), myDecksDialog: element(),
@@ -110,7 +122,7 @@ async function mounted(t, { confirm = false, store = new MemoryAccountHistorySto
     gameAlerts: { reconnect() {} }, retireBrowserSubscription,
     renderHomeAccount(value) { context.homeAccountSignedIn = value; }, applyAccountPreferences() {}, loadSetupDecks: async () => {},
     competitionHub: { authChanged() {} }, showView() {}, showJoinStep() {}, retireAccountExport() {},
-    window: { confirm() { order.push('confirm'); return confirm; } },
+    window: { localStorage: storage, sessionStorage, confirm() { order.push('confirm'); return confirm; } },
   });
   const start = appSource.indexOf('// Account recovery host.');
   if (start >= 0) runInContext(appSource.slice(start, appSource.indexOf('// End account recovery host.', start)), context);

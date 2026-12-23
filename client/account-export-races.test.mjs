@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { clearDeckGameNotes } from './deck-game-notes.mjs';
 import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -102,8 +103,11 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
   const element = () => ({ hidden: false, disabled: false, textContent: '', open: false, listeners: {},
     addEventListener(name, callback) { this.listeners[name] = callback; }, close() { this.open = false; } });
   const meetupBlocks = { ...element(), remove() { delete context.accountMeetupInvitationBlocks; } };
+  const notes = new Map([['fivefold-arc:deck-game-notes:v1:acct_A', 'A'], ['fivefold-arc:deck-game-notes:v1:acct_B', 'B']]);
   context = createContext({
     retireBrowserSubscription,
+    sessionStorage: { removeItem: key => notes.delete(key) },
+    clearDeckGameNotes: accountId => clearDeckGameNotes(accountId, context),
     awardProfileEpoch: 0, profileLoadAttempt: 0, signOutInFlight: false, homeAccountSignedIn: !noToken, accountExportSession: null,
     signOutButton: element(), homeSignOutButton: element(), homeAccountMessage: element(),
     myGamesStatus: element(), myDecksStatus: element(), myGamesDialog: element(), myDecksDialog: element(),
@@ -191,6 +195,7 @@ function fixture({ stage, noToken = false, httpFailure = false, podPages = [{ ta
     await context.signOut(); // The real app sign-out function retires pending account work.
     assert.equal(context.homeAccountSignedIn, false);
     assert.equal(account, null);
+    assert.deepEqual([...notes.values()], ['B']);
     retired = true;
     if (action === 'switch' || action === 'recreated') {
       context.resetAwardProfile(); account = action === 'switch' ? 'B' : 'recreated'; context.useIdentity(); context.renderHomeAccount(true);

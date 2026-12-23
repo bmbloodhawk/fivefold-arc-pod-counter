@@ -13,6 +13,8 @@ function fixture() {
   const context = vm.createContext({
     state: null, awaitingConfirmedResync: false, optimisticLifeDelta: 0,
     syncBannerTimer: null, transport: { status: 'local' },
+    activityClears: 0,
+    competitionHub: { clearRequestActivity() { context.activityClears++; } },
     connectionPresentation, clearTimeout() {}, lifeBatcher: { clear() {} },
     dom: { connectionButton: element(), connectionText: element(), disconnectBanner: element(), connectionDetail: element(), syncBanner: element() },
   });
@@ -34,6 +36,7 @@ test('a genuine shared-table reconnect retains its pending confirmed acknowledge
   ui.state = { localSimulation: false };
   ui.dom.syncBanner.hidden = false;
   ui.renderConnection('disconnected');
+  assert.equal(ui.activityClears, 1);
   assert.equal(ui.awaitingConfirmedResync, true);
   assert.equal(ui.dom.syncBanner.hidden, true);
   ui.renderConnection('waiting');
@@ -59,5 +62,6 @@ test('a local preview cannot leave a shared resync acknowledgement pending', () 
   const ui = fixture();
   ui.state = { localSimulation: true };
   ui.renderConnection('disconnected');
+  assert.equal(ui.activityClears, 0);
   assert.equal(ui.awaitingConfirmedResync, false);
 });

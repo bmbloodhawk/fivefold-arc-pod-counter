@@ -1,3 +1,4 @@
+import { clearDeckGameNotes } from './deck-game-notes.mjs';
 import assert from 'node:assert/strict';
 import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import { readFile } from 'node:fs/promises';
@@ -50,6 +51,7 @@ function fixture({ waitForToken = false } = {}) {
   const button = element();
   const context = createContext({
     retireBrowserSubscription,
+    clearDeckGameNotes: accountId => clearDeckGameNotes(accountId, context),
     renderSavedDeckLibrary,
     currentAccountToken: () => waitForToken ? token.promise : Promise.resolve('account_token'),
     googleAccountToken: () => waitForToken ? token.promise : Promise.resolve('account_token'),
