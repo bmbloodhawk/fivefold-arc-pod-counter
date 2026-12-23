@@ -562,7 +562,7 @@ export function mountNearbyPublication({ root, handle, podId, publicFromVersion,
       form.append(areaLabel); updateLocation();
     }
     checkbox(form, 'Receive new challenges', 'acceptChallenges');
-    if (!podId) {
+    if (!podId && handle.matchingEnabled === true) {
       const holder = node('label'), toggle = node('input'), preferences = node('div');
       toggle.type = 'checkbox'; toggle.checked = !!draft.matching; holder.className = 'nearby-check';
       holder.append(toggle, doc.createTextNode('Allow mutual matching'));

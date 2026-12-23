@@ -22,17 +22,17 @@ import { createAccountScreen, saveRegistrationPreferredName } from './create-acc
 import { JoinQrScanner } from './join-qr-scanner.js?v=5';
 import { GameWakeLock } from './game-wake-lock.js?v=1';
 import { applyCollectionVisual } from './collection-visual.js?v=4';
-import { createCompetitionHub } from './competition-ui.js?v=96';
+import { createCompetitionHub } from './competition-ui.js?v=97';
 import { createGameAlertPause, retireBrowserSubscription } from './game-alert-pause.mjs?v=3';
 import { createCommunityInboxRequest } from './community-inbox-request.mjs?v=36';
 import { createPrivateChallengeRequest } from './private-challenge-request.mjs?v=2';
 import { mountPrivateChallengeView } from './private-challenge-view.mjs?v=3';
-import { createNearbyRequest } from './nearby-request.mjs?v=26';
+import { createNearbyRequest } from './nearby-request.mjs?v=27';
 import { mountRequestActivity, forgetRequestActivity } from './community-request-activity.mjs?v=3';
 import { createCommunitySocialRequest } from './community-social-request.mjs?v=26';
 import { mountCommunitySocial, renderPersonalPost } from './community-social-view.mjs?v=11';
-import { mountNearbyView } from './nearby-view.mjs?v=72';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
+import { mountNearbyView } from './nearby-view.mjs?v=73';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=21';
 import { createPublicIntroductionRequest, parseIntroductionFragment } from './public-introduction-request.mjs?v=6';
 import { mountPublicIntroduction } from './public-introduction-view.mjs?v=21';
 import { mountPublicReportReview } from './public-report-review-view.mjs?v=10';
@@ -211,7 +211,7 @@ const competitionHub = createCompetitionHub({
   waitForInitialAccount: () => initialAccountReady,
   isAccountAccessCurrent: isPersonalLeaseCurrent,
   mountPrivateChallenges: options => mountPrivateChallengeView({ ...options, showBack: false, handle: privateChallengeRequests.open() }),
-  mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open({ visit: true }),
+  mountNearby: options => mountNearbyView({ ...options, handle: nearbyRequests.open({ visit: true, matchingEnabled: !!options.openSocial }),
     openAvailability: options.openSocial ? settings => {
       const lease = currentPersonalAccess();
       requirePersonalLease(lease);
@@ -4480,7 +4480,9 @@ $('#comePlayBrowseButton').addEventListener('click', event => { pendingIntroduct
 addDeckButton.addEventListener('click', beginNewDeck);
 cancelDeckEditorButton.addEventListener('click', cancelDeckEditor);
 closeMyDecksButton.addEventListener('click', closeMyDecks);
-libraryCheck = mountDeckMatch({ doc: document, root: $('#privateDeckCheck'), library: true });
+// Keep local deck-list analysis off during the code-only rollout.
+const libraryCheckEnabled = false;
+if (libraryCheckEnabled) libraryCheck = mountDeckMatch({ doc: document, root: $('#privateDeckCheck'), library: true });
 myDecksDialog.addEventListener('cancel', event => {
   if (deckEditorOpen) { event.preventDefault(); cancelDeckEditor(); }
 });

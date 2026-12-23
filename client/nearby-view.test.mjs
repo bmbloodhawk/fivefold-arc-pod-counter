@@ -691,7 +691,7 @@ test('public listing previews optional estimates and leaves unsolicited requests
   const root = createRoot(), saved = [];
   const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
     displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [] };
-  const view = mountNearbyPublication({ root, handle: {
+  const view = mountNearbyPublication({ root, handle: { matchingEnabled: true,
     opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
     profile: async () => ({ profile }),
     saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: 2, matching: body.matching } }; },
@@ -835,6 +835,7 @@ test('Public Pod reports select the exact post and close on withdrawal', async (
     isCurrent: () => true, close() {},
     browse: async () => ({ players: [], pods: [{ listingId: 'nl_group', publicationRevision: 2,
       displayName: 'Friday games', introduction: '', reasons: [] }] }),
+    matchingEnabled: true,
     async publicPodPosts(target, access, enabled) {
       assert.equal(enabled, true);
       watch = access;
@@ -866,7 +867,7 @@ test('extra deck estimates need separate consent, coherent turns and a current p
   const matching = { bracket: 3, pace: 8, consistency: 'medium' };
   const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
     displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [], matching };
-  const view = mountNearbyPublication({ root, handle: {
+  const view = mountNearbyPublication({ root, handle: { matchingEnabled: true,
     opened: Promise.resolve({ enabled: true }), isCurrent: () => true,
     profile: async () => ({ profile }),
     saveProfile: async body => { saved.push(body); return { profile: { ...profile, revision: saved.length + 1, matching: body.matching } }; },
@@ -1036,7 +1037,7 @@ async function rosterEditor(t, deckChoices = [], syntheticOnly = true, rosterEna
   const matching = { bracket: 3, pace: 8, consistency: 'medium' };
   const profile = { revision: 1, discoverable: true, acceptChallenges: false, areaId: 'fixture-salem',
     displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [], matching };
-  const view = mountNearbyPublication({ root, deckChoices, rosterEnabled, handle: {
+  const view = mountNearbyPublication({ root, deckChoices, rosterEnabled, handle: { matchingEnabled: true,
     opened: Promise.resolve({ enabled: true, syntheticOnly }), isCurrent: () => true,
     profile: async () => ({ profile }),
     saveProfile: async body => {
@@ -1602,7 +1603,7 @@ test('Nearby passes the current library watch to publication and releases it on 
   const view = mountNearbyView({ root, openSocial() {}, async loadMatchingDecks(watch) {
     watches.push(watch);
     return { accountId: 'acct_1', decks: [deck], isCurrent: () => !watch.signal.aborted };
-  }, handle: {
+  }, handle: { matchingEnabled: true,
     opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: {} } }),
     isCurrent: () => true, close() {}, interest() {}, profile: async () => ({ profile }),
     browse: async () => ({ players: [] }),
@@ -1942,4 +1943,33 @@ test('returning without an active status detects a remote publication change in 
   assert.equal(root.querySelector('article').hidden, false);
   refresh.click();
   assert.equal(refreshes, 2);
+});
+
+test('Nearby without matching keeps profile editing, challenge and block without deck selection or interest actions', async t => {
+  const root = createRoot(), profile = { revision: 1, discoverable: true, acceptChallenges: true, areaId: 'fixture-salem',
+    displayName: 'Pilot', introduction: '', deckExpectations: [], availability: [] };
+  const view = mountNearbyView({ root, handle: { matchingEnabled: false,
+    opened: Promise.resolve({ enabled: true, syntheticOnly: true, initial: { profile, controls: { requests: true, pods: true } } }),
+    isCurrent: () => true, profile: async () => ({ profile }), close() {},
+    publicPodPosts() { assert.fail('No public post calls'); },
+    browse: async () => ({ pods: [{ displayName: 'Friday', introduction: '', reasons: [], listingId: 'nl_pod', publicationRevision: 2 }], players: [{ displayName: 'Robin', introduction: '', reasons: [], listingId: 'nl_peer', publicationRevision: 1 }] }),
+  } });
+  t.after(view.close);
+  await view.ready;
+  const button = text => root.querySelectorAll('button').find(node => node.textContent === text);
+  assert.ok(button('Challenge'));
+  assert.ok(button('Block player'));
+  for (const label of ['Interested', 'Pass', 'Check cards']) assert.equal(button(label), undefined);
+  assert.ok(!root.querySelectorAll('p').some(node => /mutual matching/.test(node.textContent)));
+  button('Pods').click();
+  await new Promise(setImmediate);
+  assert.ok(button('Challenge'));
+  assert.equal(button('Public posts'), undefined);
+  button('Players').click();
+  await new Promise(setImmediate);
+  button('My public listing').click();
+  await new Promise(setImmediate);
+  const labels = root.querySelectorAll('label').flatMap(el => el.children.map(child => child.textContent));
+  assert.ok(labels.includes('Receive new challenges'));
+  assert.ok(!labels.includes('Allow mutual matching'));
 });

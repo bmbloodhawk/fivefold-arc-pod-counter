@@ -45,7 +45,7 @@ async function editor(t, { initial = [], choices = true, commander = deck.comman
     const { expectedRevision, ...value } = saves.at(-1);
     return { profile: { ...value, revision: expectedRevision + 1 } };
   }
-  const view = mountNearbyPublication({ root, deckChoices: choices ? [choice] : [], reviewReceipts, rosterEnabled: true, handle: {
+  const view = mountNearbyPublication({ root, deckChoices: choices ? [choice] : [], reviewReceipts, rosterEnabled: true, handle: { matchingEnabled: true,
     opened: Promise.resolve({ enabled: true, syntheticOnly: true }), isCurrent: () => true,
     profile: async () => ({ profile }), retry: async () => result(),
     async saveProfile(input) {

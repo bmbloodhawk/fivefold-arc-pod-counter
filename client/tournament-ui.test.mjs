@@ -1389,20 +1389,35 @@ test('Pod menu reserves role assignment for the owner and membership controls fo
   const members = ['owner', 'admin', 'moderator', 'member'].map(id => ({
     id, name: id, status: 'active', role: ['owner', 'admin'].includes(id) ? 'admin' : 'member', moderator: id === 'moderator'
   }));
-  function render(me, settings = false, historyPolicy = 'full') {
+  function render(me, settings = false, historyPolicy = 'full', podPolicyWritesEnabled) {
     let html = '';
     const viewer = members.find(row => row.id === me);
     const content = { querySelectorAll: () => [], querySelector: () => ({
       insertAdjacentHTML(_where, fragment) { html += fragment; }
     }) };
-    const context = createContext({ adapter: {}, content, escape, button, bind() {}, podReportsEnabled: true, podFeedEnabled: true,
+    const context = createContext({ adapter: {}, content, escape, button, bind() {}, socialEnabled: () => false, podReportsEnabled: true, podFeedEnabled: true,
       podDeletionEnabled: true, draw(_title, fragment) { html = fragment; } });
     runInContext(extract('  function podMenu(', '  function stopReportReview('), context);
     const open = settings ? context.podSettings : context.podMenu;
-    open({ me, historyPolicy, visibility: 'private', ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
+    open({ me, historyPolicy, podPolicyWritesEnabled, visibility: 'private', ownerId: 'owner', canManageAdmins: me === 'owner', canDelete: me === 'owner',
       role: viewer.role, moderator: viewer.moderator, audit: [], members: [...members,
         { id: 'former', name: 'former', status: 'removed', banned: true }] });
     return html;
+  }
+  for (const me of ['owner', 'admin']) {
+    const menu = render(me, false, 'full', false);
+    assert.doesNotMatch(menu, /data-(ban|unban|moderator)=|appoint admins or moderators/);
+    assert.match(menu, /data-remove="member"/);
+    assert.match(menu, /podSettings/);
+    assert.match(menu, /podReviewReports/);
+    const settings = render(me, true, 'full', false);
+    assert.doesNotMatch(settings, /podHistoryPolicy|podVisibility/);
+    assert.match(settings, /podRename/);
+    if (me === 'owner') {
+      assert.match(menu, /data-admin="admin" data-enabled="false"/);
+      assert.match(menu, /data-admin="member" data-enabled="true"/);
+      assert.match(settings, /podDelete/);
+    } else assert.doesNotMatch(menu, /data-admin=|data-remove="owner"/);
   }
   const owner = render('owner'), admin = render('admin'), moderator = render('moderator'), member = render('member');
   for (const html of [owner, admin]) {
@@ -1459,8 +1474,66 @@ test('report review keeps a single seat watch through detail and decision and ig
   assert.equal(calls[3].watch.signal.aborted, true);
 });
 
-async function visibilityHub(acknowledge) {
-  const pod = { ...conversationPod(), visibility: 'public', visibilityNotice: { visibility: 'public', version: 11 } };
+test('Pod policy writes off still submits ordinary admin and removal actions after confirmation', async () => {
+  const pod = { id: 'pod_fixture', podPolicyWritesEnabled: false, me: 'owner', role: 'admin',
+    canManageAdmins: true, ownerId: 'owner', audit: [], members: [
+      { id: 'owner', name: 'Owner', status: 'active', role: 'admin' },
+      { id: 'peer', name: 'Peer', status: 'active', role: 'member' },
+    ] };
+  const actions = [], clicks = {};
+  let confirm;
+  const content = { querySelector: () => ({ insertAdjacentHTML() {} }), querySelectorAll(selector) {
+    assert.doesNotMatch(selector, /ban|moderator/);
+    const role = selector === '[data-admin]' ? 'admin' : 'remove';
+    return [{ dataset: { [role]: 'peer', enabled: 'true' }, setAttribute() {},
+      addEventListener(_event, click) { clicks[role] = click; } }];
+  } };
+  const context = createContext({ adapter: {}, content, escape, button, draw() {}, bind() {}, message() {},
+    socialEnabled: () => false, podReportsEnabled: true, route: (...parts) => parts.join('/'),
+    run: next => next(), confirmScreen(_heading, _text, approve) { confirm = approve; },
+    async request(path, options) {
+      if (options) actions.push({ path, body: { ...options.body } });
+      return pod;
+    },
+  });
+  runInContext(extract('  function podMenu(', '  function stopReportReview('), context);
+  context.podMenu(pod);
+  for (const action of ['admin', 'remove']) {
+    confirm = null;
+    const before = actions.length;
+    clicks[action]();
+    assert.equal(actions.length, before);
+    await confirm();
+    assert.deepEqual(actions.at(-1), { path: 'pod/pod_fixture/members',
+      body: { action, targetId: 'peer', ...(action === 'admin' ? { enabled: true } : {}) } });
+  }
+});
+
+test('Pod policy writes off preserves Nearby listing management without a public post grant', () => {
+  const mounts = [];
+  const context = createContext({
+    adapter: { mountNearbyPublication(options) { mounts.push(options); } },
+    content: { querySelector: () => ({}) }, dialog: { open: true }, draw() {},
+    navigationEpoch: 0, viewStamp: 1, conversation: null,
+  });
+  runInContext(extract('  function podPublicListing(', '  async function createForm('), context);
+  for (const podPolicyWritesEnabled of [false, true, undefined]) {
+    context.podPublicListing({ id: 'pod_fixture', publicFromVersion: 11, podPolicyWritesEnabled });
+    assert.equal(mounts.at(-1).podId, 'pod_fixture');
+    assert.equal(mounts.at(-1).publicFromVersion, podPolicyWritesEnabled === false ? undefined : 11);
+  }
+  assert.equal(mounts.length, 3);
+});
+
+test('Pod policy writes off hides visibility acknowledgement even with a prior notice', async () => {
+  const f = await visibilityHub(() => assert.fail('No acknowledgement expected'), false);
+  assert.doesNotMatch(f.content.innerHTML, /Visibility changed|podAckVisibility/);
+  assert.match(f.content.innerHTML, /podManage/);
+  assert.deepEqual(f.calls, []);
+});
+
+async function visibilityHub(acknowledge, podPolicyWritesEnabled) {
+  const pod = { ...conversationPod(), podPolicyWritesEnabled, visibility: 'public', visibilityNotice: { visibility: 'public', version: 11 } };
   const calls = [];
   const f = await conversationHub({ responseFor: async (url, options) => {
     if (url === '/api/competitions/mine') return recoveryResponse({ pods: [

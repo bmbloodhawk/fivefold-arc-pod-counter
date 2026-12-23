@@ -51,7 +51,7 @@ test('public rows reject private fields, missing revision and over-limit respons
 });
 
 test('Nearby negotiates a bounded expanded prefix without changing the legacy browse body', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const request = { areaId: 'fixture-salem', preferences: { deckExpectations: [], availability: [] } };
   const rows = Array.from({ length: 14 }, (_, index) => ({
     listingId: 'nl_fixture_' + index, publicationRevision: 1, displayName: 'Fixture ' + index, introduction: '', reasons: [],
@@ -135,7 +135,7 @@ test('Nearby visit validates one profile, controls and area contract and refresh
   const controls = { requests: true, pods: true, playerReports: false, podReports: true, podFollows: false };
   const discovery = { enabled: true, syntheticOnly: true };
   f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile, discovery, controls } }));
-  const handle = f.requests.open({ visit: true });
+  const handle = f.requests.open({ visit: true, matchingEnabled: true });
   assert.deepEqual(await handle.opened, { ...discovery, initial: { profile, controls } });
   assert.equal(f.calls.length, 1); assert.equal(f.calls[0].path, '/api/community/nearby/profile');
   assert.equal(f.calls[0].init.headers['x-nearby-visit'], '1');
@@ -277,7 +277,7 @@ test('Nearby Pod post reads accept only public text and time, and creation pins 
 });
 
 test('optional matching details require the exact public fields and are negotiated only for player profiles and browsing', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const legacy = { bracket: 3, pace: 8, consistency: 'medium' };
   const matching = { ...legacy, earliest: 3, combo: 'incidental', disruption: ['stax', 'control'] };
   const profile = owned({ ...desired(), matching });
@@ -318,7 +318,7 @@ test('optional matching details require the exact public fields and are negotiat
 });
 
 test('Nearby accepts only requested coarse availability on player cards, never a private schedule or exact expiry', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const prefs = { deckExpectations: [], availability: ['sat-evening'] };
   const peer = { listingId: 'nl_peer', publicationRevision: 1, displayName: 'Robin', introduction: '', reasons: [] };
   const reply = fields => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { players: [{ ...peer, ...fields }] } }));
@@ -347,7 +347,7 @@ test('Nearby negotiates ordered player rosters, leaving older profiles and Pod c
   f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile,
     discovery: { enabled: true, syntheticOnly: true },
     controls: { requests: true, pods: false, playerReports: false, podReports: false, podFollows: false } } }));
-  const handle = f.requests.open({ visit: true });
+  const handle = f.requests.open({ visit: true, matchingEnabled: true });
   assert.deepEqual((await handle.opened).initial.profile, profile);
   assert.equal(f.calls[0].init.headers['x-community-deck-roster'], '1');
   const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
@@ -374,7 +374,7 @@ test('Nearby negotiates ordered player rosters, leaving older profiles and Pod c
 });
 
 test('Nearby rejects private or malformed roster fields before publishing and on owner and peer reads', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   for (const rows of [[], Array(7).fill(selected), ...[{ deckId: 'private' }, { deckName: 'private' }, { cards: [] },
     { power: 500 }, { skill: 3 }, { commander: 'https://example.com' }, { commander: ' ' }, { earliest: 10 }]
     .map(fields => [selected, { ...selected, ...fields }])]) {
@@ -390,7 +390,7 @@ test('Nearby rejects private or malformed roster fields before publishing and on
 });
 
 test('Nearby roster receipts ignore object key order but preserve exact selections, order and retry payload', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const reply = body => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data: { profile: owned(body) } }));
   const body = structuredClone(withRoster(roster));
   reply({ ...desired(), matching: general });
@@ -409,7 +409,7 @@ test('Nearby roster receipts ignore object key order but preserve exact selectio
 });
 
 test('Nearby skill is an optional player choice independent of the selected decks', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
   for (const matching of [{ ...general, skill: 1 }, { ...general, skill: 5, roster }, { ...general, roster }, general]) {
     const body = { ...desired(), matching }, profile = owned(body);
@@ -439,7 +439,7 @@ test('Nearby skill is an optional player choice independent of the selected deck
 });
 
 test('Nearby play mode accepts explicit choices only and never sends a private filter in browse', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
   for (const playMode of ['in-person', 'remote', 'both']) {
     const matching = { ...general, skill: 2, roster, playMode };
@@ -463,7 +463,7 @@ test('Nearby play mode accepts explicit choices only and never sends a private f
 });
 
 test('overall disruption is negotiated for profiles and browse only, with exact nested level receipts', async t => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
   const matching = { ...selected, disruptionLevel: 'light', skill: 3, playMode: 'both',
     roster: [{ ...selected, disruptionLevel: 'heavy' }] };
@@ -485,7 +485,7 @@ test('overall disruption is negotiated for profiles and browse only, with exact 
 });
 
 test('playstyle negotiates public summaries and rejects arbitrary descriptions', async () => {
-  const f = fixture(), handle = f.requests.open(); await handle.opened;
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true }); await handle.opened;
   const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
   const matching = { ...selected, playstyle: 'control', skill: 3, playMode: 'both',
     roster: [{ ...selected, disruptionLevel: 'heavy', playstyle: 'midrange' }] };
@@ -505,7 +505,7 @@ test('playstyle negotiates public summaries and rejects arbitrary descriptions',
 });
 
 test('only social player browsing accepts the owner revision and older responses remain readable', async () => {
-  const f = fixture(), handle = f.requests.open();
+  const f = fixture(), handle = f.requests.open({ matchingEnabled: true });
   await handle.opened;
   const browse = (kind = 'player', social = true) => handle.browse(kind, 'fixture-salem',
     { availability: [], deckExpectations: [] }, 12, social);
@@ -529,5 +529,32 @@ test('only social player browsing accepts the owner revision and older responses
     await assert.rejects(browse(kind, kind === 'pod'), { code: 'NEARBY_UNAVAILABLE' });
     assert.equal(f.calls.at(-1).init.headers['x-nearby-owner-revision'], undefined);
   }
+  handle.close();
+});
+test('default Nearby visit keeps ordinary profile and browse without matching headers, actions or extra fields', async () => {
+  const f = fixture(), profile = owned(desired());
+  const reply = data => f.respond(() => Response.json({ targetAccountId: 'acct_viewer', data }));
+  reply({ profile, discovery: { enabled: true, syntheticOnly: true },
+    controls: { requests: true, pods: false, playerReports: false, podReports: false, podFollows: false } });
+  const handle = f.requests.open({ visit: true });
+  assert.deepEqual((await handle.opened).initial.profile, profile);
+  assert.equal(handle.matchingEnabled, false);
+  assert.equal(handle.interest, undefined);
+  reply({ profile });
+  assert.deepEqual(await handle.saveProfile(desired()), { profile });
+  const standard = { players: [{ listingId: 'nl_peer', publicationRevision: 1, displayName: 'Robin', introduction: '', reasons: [] }] };
+  reply(standard);
+  assert.deepEqual(await handle.browse('player', target.areaId, discoveryPreferences, 12, true, true), standard);
+  assert.equal(f.calls.length, 3);
+  for (const { init } of f.calls) {
+    assert.deepEqual(Object.keys(init.headers).filter(key => key === 'x-nearby-matching' || key.startsWith('x-community-')
+      || key === 'x-nearby-owner-revision'), []);
+  }
+  await assert.rejects(handle.saveProfile({ ...desired(), matching: general }), { code: 'NEARBY_INPUT' });
+  assert.equal(f.calls.length, 3);
+  reply({ profile: { ...profile, matching: general } });
+  await assert.rejects(handle.profile(), { code: 'NEARBY_UNAVAILABLE' });
+  reply(peerRows(general));
+  await assert.rejects(handle.browse('player', target.areaId, discoveryPreferences), { code: 'NEARBY_UNAVAILABLE' });
   handle.close();
 });

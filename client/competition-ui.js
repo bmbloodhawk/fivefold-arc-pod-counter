@@ -871,6 +871,7 @@ export function createCompetitionHub(adapter) {
     }
   }
   function visibilityNotice(pod) {
+    if (pod.podPolicyWritesEnabled === false) return null;
     const notice = pod.visibilityNotice;
     if (!Number.isSafeInteger(notice?.version) || notice.version < 1
       || !['private', 'public', 'hidden'].includes(notice.visibility)
@@ -1151,7 +1152,8 @@ export function createCompetitionHub(adapter) {
     const current = () => !retired && conversation === owner && isScreenCurrent();
     conversation = owner;
     try {
-      mounted = adapter.mountNearbyPublication({ root, podId: pod.id, publicFromVersion: pod.publicFromVersion, isCurrent: current, onBack: returnMenu,
+      mounted = adapter.mountNearbyPublication({ root, podId: pod.id,
+        ...(pod.podPolicyWritesEnabled === false ? {} : { publicFromVersion: pod.publicFromVersion }), isCurrent: current, onBack: returnMenu,
         onUnavailable: () => { if (current()) retireConversation(); } });
     } catch { if (conversation === owner) retireConversation(); }
     if (!current()) owner.close();
@@ -1461,6 +1463,7 @@ export function createCompetitionHub(adapter) {
     });
   }
   function podMenu(pod) {
+    const policyWrites = pod.podPolicyWritesEnabled !== false;
     const ownerRules = Object.hasOwn(pod, 'ownerId');
     const canManageAdmins = ownerRules ? pod.canManageAdmins : pod.role === 'admin';
     const owner = pod.members.find(row => row.id === pod.ownerId), successor = pod.members.find(row => row.id === pod.nextOwnerId);
@@ -1471,26 +1474,26 @@ export function createCompetitionHub(adapter) {
       const manage = active && row.id !== pod.me && row.id !== pod.ownerId;
       const controls = [];
       if (manage && canManageAdmins) {
-        if (row.role === 'member' && (podReportsEnabled || row.moderator)) {
+        if (policyWrites && row.role === 'member' && (podReportsEnabled || row.moderator)) {
           controls.push(`<button type="button" class="secondary-action" data-moderator="${id}" data-enabled="${!row.moderator}">${row.moderator ? 'Remove moderator role' : 'Make moderator'}</button>`);
         }
         controls.push(`<button type="button" data-admin="${id}" data-enabled="${row.role !== 'admin'}" class="secondary-action">${row.role === 'admin' ? 'Remove admin role' : 'Make admin'}</button>`);
       }
       if (manage && (!ownerRules || canManageAdmins || row.role !== 'admin')) {
         controls.push(`<button type="button" data-remove="${id}" class="text-action">Remove member</button>`);
-        if (row.role !== 'admin' || pod.ownerId === pod.me) controls.push(`<button type="button" data-ban="${id}" class="danger-action">Ban member</button>`);
+        if (policyWrites && (row.role !== 'admin' || pod.ownerId === pod.me)) controls.push(`<button type="button" data-ban="${id}" class="danger-action">Ban member</button>`);
       }
-      if (row.banned) controls.push(`<button type="button" data-unban="${id}" class="secondary-action">Lift ban</button>`);
+      if (policyWrites && row.banned) controls.push(`<button type="button" data-unban="${id}" class="secondary-action">Lift ban</button>`);
       const label = `<strong>${escape(row.name)}</strong> · ${row.banned ? 'Banned' : role}`;
       if (!controls.length) return `<div class="competition-member">${label}</div>`;
       return `<details class="competition-member"><summary>${label}</summary>
         <div class="competition-actions">${controls.join('')}</div></details>`;
     }
     const banned = pod.role === 'admin' ? pod.members.filter(row => row.status === 'removed' && row.banned) : [];
-    draw('Pod menu', `${ownerRules ? `<p>${owner ? `Owner: <strong>${escape(owner.name)}</strong>. Only the owner can appoint admins or moderators, or delete this Pod.` : 'Pod ownership needs review before admin changes or deletion. Your games and results remain available.'}</p>` : ''}
+    draw('Pod menu', `${ownerRules ? `<p>${owner ? `Owner: <strong>${escape(owner.name)}</strong>. Only the owner can appoint admins${policyWrites ? ' or moderators,' : ''} or delete this Pod.` : 'Pod ownership needs review before admin changes or deletion. Your games and results remain available.'}</p>` : ''}
       <div class="competition-actions">${button('podInvite', 'Invite someone')}${button('podLeave', 'Leave Pod')}${noAdmins ? button('podTakeover', 'Become an admin') : ''}</div>
       ${pod.historyRestricted ? '<p class="competition-help">You can see discussions started since you last joined this Pod. Your game history is unchanged.</p>' : ''}
-      ${(canManageAdmins && podReportsEnabled) || pod.moderator ? `<p class="competition-help">${pod.moderator ? 'You are a moderator. ' : ''}Moderators can remove discussion content and review Pod reports. They cannot manage members or Pod settings.</p>` : ''}
+      ${(policyWrites && canManageAdmins && podReportsEnabled) || pod.moderator ? `<p class="competition-help">${pod.moderator ? 'You are a moderator. ' : ''}Moderators can remove discussion content and review Pod reports. They cannot manage members or Pod settings.</p>` : ''}
       ${pod.role === 'admin' ? `<h3>Members</h3><div class="competition-list">${pod.members.filter(row => row.status === 'active').map(memberCard).join('')}</div>` : ''}
       ${banned.length ? `<details><summary>Banned members (${banned.length})</summary>${banned.map(memberCard).join('')}</details>` : ''}
       <details><summary>Recent membership changes</summary>${pod.audit.map(item => `<p>${escape(item.actor)} · ${escape(item.action.replaceAll('_', ' '))}${item.targetId ? ` · ${escape(pod.members.find(row => row.id === item.targetId)?.name || 'Deleted member')}` : ''} · ${dateLabel(item.at)}</p>`).join('') || '<p>No membership changes.</p>'}</details>`, () => podScreen(pod.id));
@@ -1525,7 +1528,7 @@ export function createCompetitionHub(adapter) {
     bind('#podTakeover', async () => { await request(route('pod', pod.id, 'members'), { body: { action: 'takeover' } }); await podScreen(pod.id); });
     const memberName = id => pod.members.find(row => row.id === id)?.name || 'Member';
     const refreshMembers = async text => { podMenu(await request(route('pod', pod.id))); message(text); };
-    for (const action of ['ban', 'unban']) {
+    for (const action of policyWrites ? ['ban', 'unban'] : []) {
       content.querySelectorAll('[data-' + action + ']').forEach(node => {
         const targetId = node.dataset[action], name = memberName(targetId), ban = action === 'ban';
         node.setAttribute('aria-label', `${node.textContent} · ${name}`);
@@ -1539,7 +1542,7 @@ export function createCompetitionHub(adapter) {
           }, () => podMenu(pod)), node));
       });
     }
-    for (const role of ['admin', 'moderator']) {
+    for (const role of policyWrites ? ['admin', 'moderator'] : ['admin']) {
       content.querySelectorAll('[data-' + role + ']').forEach(node => {
         const targetId = node.dataset[role], enabled = node.dataset.enabled === 'true', name = memberName(targetId);
         const title = role === 'admin' ? 'an admin' : 'a moderator';
@@ -1564,10 +1567,11 @@ export function createCompetitionHub(adapter) {
   function podSettings(pod, restorePublicListing = false) {
     if (pod.role !== 'admin') return podMenu(pod);
     const owner = Boolean(pod.ownerId && pod.ownerId === pod.me && pod.canManageAdmins && !pod.ownershipNeedsReview);
-    const historyControl = owner && ['full', 'since-joining'].includes(pod.historyPolicy) && (podFeedEnabled || podConversationEnabled);
+    const canSetPolicy = owner && pod.podPolicyWritesEnabled !== false;
+    const historyControl = canSetPolicy && ['full', 'since-joining'].includes(pod.historyPolicy) && (podFeedEnabled || podConversationEnabled);
     const full = pod.historyPolicy === 'full';
     const labels = { private: 'Private', hidden: 'Hidden', public: 'Public' };
-    const visibilityControl = owner && Object.hasOwn(labels, pod.visibility);
+    const visibilityControl = canSetPolicy && Object.hasOwn(labels, pod.visibility);
     const canDelete = podDeletionEnabled && (!Object.hasOwn(pod, 'ownerId') || pod.canDelete);
     const row = (id, name, value) => `<button class="competition-row" id="${id}" type="button"><strong>${name}</strong><span>${value} <b aria-hidden="true">›</b></span></button>`;
     const backToSettings = () => podSettings(pod);

@@ -4,7 +4,7 @@ import { mountDeckSelection } from './deck-selection.mjs?v=16';
 import { mountDeckMatch } from './deck-match.mjs?v=15';
 import { compareDecks, rankDeckPairs, nearbyPairPriority, similarExperience } from './deck-fit.mjs?v=12';
 import { appendNearbyPreferences } from './nearby-preferences.mjs?v=2';
-import { mountNearbyPublication } from './nearby-publication-view.mjs?v=20';
+import { mountNearbyPublication } from './nearby-publication-view.mjs?v=21';
 import { nearbyFixtureAreas, findPlayingAreas, playingAreasWithinMiles, appendAreaCredit } from './nearby-areas.mjs?v=3';
 let sequence = 0;
 const blockCopy = 'Stop direct contact and hide each other in discovery. You will no longer see each other’s posts, replies or plans in shared Pods. Mentions and replies between you won’t send new alerts.';
@@ -586,7 +586,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
             const labels = { ready: 'Ready now', planning: 'Planning a game', connections: 'Open to connections', unavailable: 'Unavailable' };
             card.append(node('p', labels[row.availabilityMode], 'nearby-help'));
           }
-          if (type === 'player' && !row.matching) fitViews.push({ card, update(ranks) {
+          if (type === 'player' && !row.matching && (profile.matching || handle.interest)) fitViews.push({ card, update(ranks) {
             card.hidden = (outsideMode() || staleFallback() || selectedDecks?.length === 0) && !existing;
             return matched ? [0] : (ranks.missing ??= rankWithoutSummary());
           } });
@@ -776,7 +776,7 @@ export function mountNearbyView({ root, handle, areaFavorites, openSocial, onMes
               actions.append(block);
             } else actions.append(challenge);
           }
-          if (type === 'pod' && typeof handle.publicPodPosts === 'function') {
+          if (type === 'pod' && handle.matchingEnabled === true && typeof handle.publicPodPosts === 'function') {
             actions.append(button('Public posts', () => {
               if (!current(view) || locked()) return;
               const target = { kind: 'pod', areaId: area, listingId: row.listingId, publicationRevision: row.publicationRevision };
