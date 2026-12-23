@@ -275,6 +275,16 @@
 .pod-feed-meta strong { flex: 1 1 8rem; min-inline-size: 0; overflow-wrap: anywhere; }
 .pod-feed-meta time { min-inline-size: 0; max-inline-size: 100%; overflow-wrap: anywhere; color: var(--muted); font-size: .8rem; }
 
+/* Evidence for the saved, private deck revision. */
+.rating-details { min-width: 0; border-top: 1px solid var(--line); }
+.rating-details > summary { min-height: 44px; padding-block: 11px; cursor: pointer; color: var(--brass); font-weight: 700; }
+.rating-evidence { display: grid; gap: 8px; font-size: .94rem; line-height: 1.45; overflow-wrap: anywhere; }
+.rating-evidence .rating-summary { padding-bottom: 4px; font-size: 1rem; }
+.rating-evidence > strong { padding-top: 10px; border-top: 1px solid var(--line); }
+.rating-evidence small { color: var(--muted); font-size: .87rem; }
+.rating-evidence dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 5px 10px; margin: 0; }
+.rating-evidence dd { margin: 0; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+
 /* Personal updates and friend requests */
 .community-social, .social-compose, .social-friend { display: grid; gap: 12px; min-width: 0; }
 .social-compose label { display: grid; gap: 8px; }

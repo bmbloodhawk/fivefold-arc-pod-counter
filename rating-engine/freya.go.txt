@@ -1,0 +1,48 @@
+
+// Sequential requests, all deck input in memory. No original CLI or file paths.
+var staticCombos []KnownCombo
+var currentDeck string
+
+func main() {
+    if len(os.Args)==3 && os.Args[1]=="--prepare" {
+        imported, _, err := LoadSpellbookCache(os.Args[2])
+        if err != nil || len(imported)==0 { panic("missing spellbook") }
+        enc := json.NewEncoder(os.Stdout)
+        for _, combo := range imported {
+            if enc.Encode(combo) != nil { panic("write failed") }
+        }
+        return
+    }
+    file, err := os.Open("combos.jsonl")
+    if err != nil { panic("missing combos") }
+    dec := json.NewDecoder(file)
+    imported := make([]KnownCombo, 0, 140000)
+    for dec.More() {
+        var combo KnownCombo
+        if dec.Decode(&combo)!=nil { panic("invalid combo data") }
+        imported=append(imported, combo)
+    }
+    file.Close()
+    if err != nil || len(imported) == 0 { panic("missing combo data") }
+    MergeKnownCombos(KnownCombos, imported)
+    ImportedCombos = imported
+    staticCombos = allKnownCombos()
+    oracle, err := loadOracle("oracle-cards.json")
+    if err != nil { panic("missing oracle") }
+    mech, err := BuildMechanicDB("oracle-cards.json")
+    if err != nil { panic("missing mechanics") }
+    enc := json.NewEncoder(os.Stdout)
+    if enc.Encode("ready") != nil { return }
+    scan := bufio.NewScanner(os.Stdin)
+    for scan.Scan() {
+        if json.Unmarshal(scan.Bytes(), &currentDeck) != nil { return }
+        rep, err := analyzeDeckFile("local.txt", oracle, mech)
+        currentDeck = ""
+        if err != nil || rep.Profile == nil || rep.TotalCards != 100 || len(rep.UnresolvedCards) > 0 {
+            if enc.Encode(nil) != nil { return }
+            continue
+        }
+        t := ClassifyCEDHPowerTier(rep.Profile, rep)
+        if enc.Encode(map[string]any{"score": t.Score, "signals": t.Signals}) != nil { return }
+    }
+}

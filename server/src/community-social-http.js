@@ -107,7 +107,7 @@ export function socialAccountData(store) {
   };
 }
 
-export function createCommunitySocial(discovery, now, competitions = null, podConversation = null) {
+export function createCommunitySocial(discovery, now, competitions = null, podConversation = null, deckRating) {
   const friends = createCommunityFriendships(discovery);
   const follows = new CommunityPersonalFollows({ discovery, friends });
   const saves = new CommunityPersonalSaves(discovery.history.store, discovery.history);
@@ -118,7 +118,7 @@ export function createCommunitySocial(discovery, now, competitions = null, podCo
   const messages = new CommunityPersonalMessages(discovery, now, competitions, friends);
   const availability = new CommunityAvailability(discovery.history.store, discovery, now);
   const weekly = new CommunityWeeklySchedule(discovery.history.store, discovery);
-  const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery);
+  const deckLists = new CommunityPrivateDeckLists(discovery.history.store, discovery, deckRating);
   const deckShares = new CommunityDeckShares(discovery.history.store, discovery, deckLists);
   const contributions = podConversation?.registry ? new CommunityPodContributions(discovery, podConversation) : null;
   const plannedDecks = new CommunityPlannedDecks(discovery, podConversation);
@@ -134,7 +134,7 @@ export async function communitySocialRoute({ req, url, service, verifySubject, r
   const contributions = service?.contributions && ['my-contributions', 'withdraw-contribution'].includes(operation);
   const weekly = ['weekly-schedule', 'set-weekly-schedule'].includes(operation);
   const availability = ['availability', 'set-availability'].includes(operation);
-  const deckEvidence = operation === 'deck-observation' || operation === 'deck-results';
+  const deckEvidence = ['deck-observation', 'deck-results', 'deck-rating'].includes(operation);
   const deckLists = deckEvidence || ['deck-list', 'set-deck-list', 'deck-versions'].includes(operation);
   const planned = ['planned-decks', 'planned-deck'].includes(operation);
   const deckShares = ['deck-shares', 'shared-decks', 'share-deck'].includes(operation);

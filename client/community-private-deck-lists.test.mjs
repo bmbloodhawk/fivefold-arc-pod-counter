@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deckCsvBytes } from './community-deck-csv.mjs';
 import { normalizePrivateDeckList } from './community-private-deck-values.mjs';
-import { createPrivateDeckListsRequest, mountPrivateDeckLists } from './community-private-deck-lists.mjs';
+import { createPrivateDeckListsRequest, mountPrivateDeckLists, ratingSummary } from './community-private-deck-lists.mjs';
 
 const deckId = 'deck_one', original = '1 Sol Ring', replacement = '1 Ponder\n36 Island';
 const settle = () => new Promise(resolve => setImmediate(resolve));
@@ -21,6 +21,7 @@ test('canonical text preserves quantities, Commander and Deck while rejecting un
 test('only guarded owner snapshots and exact idempotent list changes use the local social routes', async t => {
   const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
   let snapshot = { deckId, revision: 0, text: null }, receipt;
+  let enabled = false;
   const calls = [];
   const handle = createPrivateDeckListsRequest({
     getAccountAccess: () => lease, getAccountToken: async () => 'test', isAccountAccessCurrent: value => value === lease,
@@ -34,7 +35,7 @@ test('only guarded owner snapshots and exact idempotent list changes use the loc
         const data = JSON.stringify({ targetAccountId: lease.targetAccountId, data: snapshot });
         return new Response(new ReadableStream({ start(controller) {
           controller.enqueue(new TextEncoder().encode('data: ' + data + '\n\n'));
-        } }), { headers: { 'content-type': 'text/event-stream' } });
+        } }), { headers: { 'content-type': 'text/event-stream', ...(enabled ? { 'x-fivefold-rating': '1' } : {}) } });
       }
       assert.ok(url.endsWith('/set-deck-list'));
       if (!receipt) throw new Error('Lost');
@@ -44,6 +45,8 @@ test('only guarded owner snapshots and exact idempotent list changes use the loc
   t.after(handle.close);
   const watch = { signal: new AbortController().signal, retire() {} };
   assert.deepEqual(await handle.read({ deckId }, watch), snapshot);
+  enabled = true;
+  assert.deepEqual(await handle.read({ deckId }, watch), { ...snapshot, ratingAvailable: true });
   assert.throws(() => handle.read({ deckId }));
   assert.throws(() => handle.read({ deckId, name: 'private' }, watch));
   for (const patch of [{ deckId: 'deck_two' }, { text: original }, { revision: 1, text: '1x Sol Ring' }, { notes: 'private' }]) {
@@ -84,7 +87,7 @@ async function fixture(t, history = {}) {
   const root = doc.createElement('section');
   const state = { row: { deckId, text: original, revision: 1 }, watches: [], writes: [], exits: 0 };
   const handle = { ...history.handle, opened: Promise.resolve(true), isCurrent: () => !state.closed, close() { state.closed = true; },
-    async read(input, watch) { assert.deepEqual(input, { deckId }); state.watches.push(watch); return structuredClone(state.row); },
+    async read(input, watch) { assert.deepEqual(input, { deckId }); state.watches.push(watch); return { ...structuredClone(state.row), ratingAvailable: true }; },
     async set(input) {
       assert.ok(state.watches.at(-1).signal.aborted);
       state.writes.push(input);
@@ -482,4 +485,163 @@ test('private game history requires a pregame mark and a player choice, preserve
   assert.equal(storage.size, 0);
   assert.doesNotMatch(root.text(), /Games with this deck/);
   assert.deepEqual(state.writes, []);
+});
+
+const sampleRating = { schema: 1, engine: '0.1.0', power: 68, interaction: 3, modeled: 2,
+  by5: 6, by8: 17, confidence: 'partial' };
+
+test('owner rating is a read for one revision with a strictly bounded response', async t => {
+  const lease = { status: 'authorized', targetAccountId: 'acct_self', sessionKey: {}, uid: 'self', profileEpoch: 1, hostEpoch: 1, viewGeneration: 1 };
+  const input = { deckId, revision: 1 };
+  let value;
+  const handle = createPrivateDeckListsRequest({
+    getAccountAccess: () => lease, getAccountToken: async () => 'test', isAccountAccessCurrent: value => value === lease,
+    fetchImpl: async (url, options) => {
+      if (url.endsWith('/capability')) return Response.json({ enabled: true, syntheticOnly: true });
+      assert.equal(url, '/api/community/social/deck-rating');
+      assert.deepEqual(JSON.parse(options.body), input);
+      return Response.json({ targetAccountId: lease.targetAccountId, data: value });
+    },
+  }).open();
+  t.after(handle.close);
+  assert.throws(() => handle.rating({ ...input, text: original }));
+  assert.throws(() => handle.rating({ ...input, revision: 0 }));
+  for (const rating of [null, { schema: 1, reason: 'commander' }, sampleRating, explainedRating]) {
+    value = { ...input, rating };
+    assert.deepEqual(await handle.rating(input), value);
+  }
+  for (const patch of [{ deckId: 'deck_other' }, { revision: 2 }, { text: original },
+    ...[{ explanation: { ...explainedRating.explanation, extra: true } }, { power: 101 }, { interaction: 0 }, { by5: 18 }, { by8: 102 }, { schema: 2 },
+      { modeled: -1 }, { engine: '01.0.1' }, { confidence: 'certain' }, { text: original }]
+      .map(change => ({ rating: { ...sampleRating, ...change } }))]) {
+    value = { ...input, rating: sampleRating, ...patch };
+    await assert.rejects(handle.rating(input), { code: 'COMMUNITY_SOCIAL_UNAVAILABLE' });
+    assert.equal(handle.hasUncertain(), false);
+  }
+});
+
+test('a slow rating cannot block saving or overwrite a newer rating, edits or retirement', async t => {
+  const pending = [];
+  const { root, state, type, tick } = await fixture(t, { handle: { rating: input => new Promise(resolve =>
+    pending.push({ input, finish: rating => resolve({ ...input, rating }) })) } });
+  assert.deepEqual(pending[0].input, { deckId, revision: 1 });
+  type(replacement);
+  await tick();
+  root.button('Save list').fire();
+  await settle();
+  assert.deepEqual(pending[1].input, { deckId, revision: 2 });
+  pending[1].finish(sampleRating);
+  await settle();
+  assert.match(root.text(), /Experimental rating.*Only you.*Power 68\/100.*Interaction 3\/5.*Partial confidence.*turn 5 in 6%.*turn 8 in 17%/);
+  pending[0].finish({ ...sampleRating, power: 99 });
+  await settle();
+  assert.doesNotMatch(root.text(), /Power 99/);
+  type(original);
+  assert.doesNotMatch(root.text(), /Experimental rating/);
+  await tick();
+  type(replacement);
+  assert.match(root.text(), /Power 68/);
+  assert.equal(pending.length, 2);
+  state.watches.at(-1).retire();
+  assert.doesNotMatch(root.text(), /Power 68/);
+});
+
+test('no combo coverage is distinct from zero simulated casts and ratings never run on drafts', async t => {
+  const { root, type, tick } = await fixture(t, { handle: { rating: async input => ({ ...input,
+    rating: { ...sampleRating, modeled: 0, by5: 0, by8: 0, confidence: 'limited' } }) } });
+  assert.match(root.text(), /Limited confidence.*No combos modeled/);
+  assert.doesNotMatch(root.text(), /0% of simulations/);
+  type(replacement);
+  await tick();
+  assert.doesNotMatch(root.text(), /Experimental rating/);
+});
+
+test('an unavailable estimate leaves local checks and saves working', async t => {
+  const { root, type, tick, state } = await fixture(t, { handle: { async rating() { throw new Error('offline'); } } });
+  await tick();
+  assert.doesNotMatch(root.text(), /Experimental rating|offline/);
+  type(replacement);
+  await tick();
+  root.button('Save list').fire();
+  await settle();
+  assert.equal(state.writes.length, 1);
+  assert.match(root.text(), /Change saved/);
+});
+
+test('delayed owner estimates cannot appear over a file preview or after an account change', async t => {
+  const pending = [];
+  const { root, state, file, tick } = await fixture(t, { handle: { rating: input => new Promise(resolve =>
+    pending.push(() => resolve({ ...input, rating: sampleRating }))) } });
+  await file({ name: 'other.txt', size: replacement.length, text: async () => replacement });
+  pending[0]();
+  await settle();
+  assert.match(root.text(), /Review text import/);
+  assert.doesNotMatch(root.text(), /Experimental rating/);
+  root.button('Cancel').fire();
+  await tick();
+  assert.match(root.text(), /Power 68/);
+  state.watches.at(-1).retire();
+  root.button('Check saved version').fire();
+  await settle();
+  state.closed = true;
+  pending[1]();
+  await settle();
+  assert.equal(root.children.length, 0);
+});
+
+const explainedRating = { ...sampleRating, explanation: {
+  votes: [3, 5, 4, 4, 4], mana4: 40, support: 9, eligibleTutors: 3, disruption: [2, 5, 1, 0],
+  pairs: [['Demonic Consultation', "Thassa's Oracle"], ['Tainted Pact', "Thassa's Oracle"]],
+  points: [52.5, 4, 4.5, 3.75, 3.25],
+} };
+
+test('owner explanation uses native disclosure, stored evidence and no new request, then retires with its source', async t => {
+  let calls = 0;
+  const { root, state, type } = await fixture(t, { handle: { rating: async input => {
+    calls++;
+    return { ...input, rating: explainedRating };
+  } } });
+  const details = root.get('details');
+  assert.equal(details.children[0].tag, 'summary');
+  assert.equal(details.children[0].textContent, 'Why this rating?');
+  assert.ok(!details.open);
+  assert.equal(details.children[1].children[0].textContent, ratingSummary(explainedRating));
+  details.open = true;
+  assert.match(details.text(), /Strongest grade.*Mana base 5\/5.*Lowest grade.*Game Changers 3\/5/);
+  assert.match(details.text(), /Deck structure 52.5\/70.*Acceleration 4\/10.*Combo access 4.5\/10.*Commander support 3.8\/5.*Strategy 3.3\/5/);
+  assert.match(details.text(), /turn 4 in 40%.*turn 5 in 6%.*turn 8 in 17%.*does not guarantee a win/);
+  assert.match(details.text(), /commander themes 9.*Demonic Consultation \+ Thassa's Oracle.*Tainted Pact.*Eligible tutors 3/);
+  assert.match(details.text(), /Interaction is rated separately.*Counterspells 2.*Spot removal 5.*Sweepers 1.*Denial 0/);
+  type(replacement);
+  assert.doesNotMatch(root.text(), /Why this rating|Demonic Consultation/);
+  type(original);
+  assert.ok(root.get('details'));
+  assert.equal(calls, 1);
+  state.watches[0].retire();
+  assert.doesNotMatch(root.text(), /Why this rating|Demonic Consultation/);
+});
+
+test('explained lists without modeled pairs keep mana evidence and avoid fabricated zero-speed odds', async t => {
+  const rating = { ...sampleRating, modeled: 0, power: 42, by5: 0, by8: 0,
+    explanation: { ...explainedRating.explanation, votes: [3, 3, 3, 3, 3], pairs: [], eligibleTutors: 0,
+      points: [35, 4, 0, 2, 1] } };
+  const { root } = await fixture(t, { handle: { rating: async input => ({ ...input, rating }) } });
+  assert.match(root.text(), /Combo speed unknown.*All five structure grades are 3\/5.*turn 4 in 40%.*No combos modeled/);
+  assert.doesNotMatch(root.text(), /turn 5 in|turn 8 in|Strongest grade/);
+});
+
+test('rating summary distinguishes grade evidence, incomplete coverage and rounded simulations', () => {
+  for (const absent of [null, { schema: 1, reason: 'size' }, sampleRating]) assert.equal(ratingSummary(absent), '');
+  const summary = (votes, overrides = {}, changes = {}) => ratingSummary({ ...explainedRating, ...changes,
+    explanation: { ...explainedRating.explanation, votes, ...overrides } });
+  assert.match(ratingSummary(explainedRating), /mana base scores well.*Three cards can search.*at least one combo/);
+  assert.match(summary([1, 5, 4, 1, 5]), /mana base.*less certain about how your deck can win/);
+  assert.match(summary([2, 3, 2, 3, 5]), /cost less mana.*relatively few cards that search/);
+  assert.match(summary([3, 3, 3, 3, 3], {}, { modeled: 0 }), /9 cards.*themes/);
+  assert.match(summary([2, 2, 2, 2, 2], { support: 0, mana4: 0, eligibleTutors: 0 }, { by8: 0 }),
+    /five mana.*less than 1%.*turn 8.*less than 1%/);
+  assert.doesNotMatch(summary([1, 1, 1, 1, 1], { support: 0 }, { modeled: 0 }), /strength|combo|turn 8|can search/i);
+  assert.equal(summary([3, 5, 4, 3, 2], { eligibleTutors: 4 }, { modeled: 1 }),
+    'Your mana base scores well, but your spells tend to cost more mana. Four cards can search for a piece of the combo we tested.');
+  assert.match(summary([3, 5, 4, 3, 2], { eligibleTutors: 1 }), /One card can search/);
 });

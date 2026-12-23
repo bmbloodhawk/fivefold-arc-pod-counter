@@ -189,7 +189,7 @@ const competitionHub = createCompetitionHub({
   mountMyResponses: lazyScreen(() => import('./community-my-responses.mjs?v=1'),
     ({ mountMyResponses }, options) => mountMyResponses(options)),
   readPrivateDeckLibrary: () => matchingDeckReader(currentPersonalAccess(), { includeVersions: false })(),
-  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=19'),
+  openPrivateDeckLists: lazyScreen(() => import('./community-private-deck-lists.mjs?v=22'),
     ({ mountPrivateDeckLists, createPrivateDeckListsRequest }, options, open) => mountPrivateDeckLists({ ...options,
       gameNotes: createDeckGameNotes({ accountId: currentPersonalAccess().targetAccountId, isCurrent: options.isCurrent }),
       handle: open(createPrivateDeckListsRequest(privateChallengeOptions)) })),

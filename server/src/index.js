@@ -17,6 +17,7 @@ import { CompetitionRecovery } from './competition-recovery.js';
 import { liveStreamLimitsFromEnv } from './live-stream-limits.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
+import { deckRatingFromEnvironment } from './community-deck-rating.js';
 import { communitySocialStagingOptions } from './community-social-staging.js';
 import { nearbyStagingCohortFromEnvironment, publicGamesFromEnvironment } from './community-nearby-staging.js';
 
@@ -103,6 +104,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   ...socialOptions,
+  deckRating: socialOptions.communitySocialRehearsal === 'on' ? deckRatingFromEnvironment(process.env) : undefined,
   nearbyStagingCohort: nearbyStagingCohortFromEnvironment(process.env),
   publicStagingGames: publicGamesFromEnvironment(process.env),
   publicGuestMode: process.env.POD_COMMUNITY_PUBLIC_GUESTS,

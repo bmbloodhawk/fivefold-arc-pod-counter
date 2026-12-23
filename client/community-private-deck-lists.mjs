@@ -1,3 +1,4 @@
+import { validRating } from './deck-rating-values.mjs?v=1';
 import { appendReferencePairs } from './deck-reference-pairs.mjs?v=1';
 import { createPublicCardRequest, exactPublicObject as exact } from './public-card-request.mjs?v=10';
 import { readPrivateSnapshot } from './community-snapshot.mjs?v=1';
@@ -19,14 +20,21 @@ const version = value => Number.isSafeInteger(value) && value >= 0;
 
 export function createPrivateDeckListsRequest(options) {
   const transport = createPublicCardRequest(options, { route: '/api/community/social', prefix: 'COMMUNITY_SOCIAL', messages,
-    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true });
+    otherDefinitive: ['COMMUNITY_SOCIAL_LIMIT'], resolveRetryConflict: true,
+    projectResponse: (data, response) => response.headers.get('x-fivefold-rating') === '1'
+      ? { ...data, ratingAvailable: true } : data });
   return { close: transport.close, open() {
     const { call, ...handle } = transport.open();
-    function history(operation, input) {
+    function revisionRead(operation, input) {
       if (!exact(input, ['deckId', 'revision']) || !id(input.deckId) || !version(input.revision) || !input.revision) throw failure('INPUT');
       const { deckId, revision } = input, marking = operation === 'deck-observation';
       const date = n => version(n) && n > 0 && n <= 8640000000000000;
       return call(operation, { deckId, revision }, data => {
+        if (operation === 'deck-rating') {
+          if (!exact(data, ['deckId', 'revision', 'rating']) || data.deckId !== deckId
+            || data.revision !== revision || !validRating(data.rating)) throw failure('UNAVAILABLE');
+          return;
+        }
         if (!exact(data, ['deckId', 'revision', ...(marking ? ['observedAt'] : ['games', 'hasMore'])])
           || data.deckId !== deckId || data.revision !== revision) throw failure('UNAVAILABLE');
         if (marking) {
@@ -42,8 +50,9 @@ export function createPrivateDeckListsRequest(options) {
       });
     }
     return { ...handle,
-      observe: input => history('deck-observation', input),
-      results: input => history('deck-results', input),
+      rating: input => revisionRead('deck-rating', input),
+      observe: input => revisionRead('deck-observation', input),
+      results: input => revisionRead('deck-results', input),
       read(body, watch) {
         if (!exact(body, ['deckId']) || !id(body.deckId) || !watch?.signal || typeof watch.retire !== 'function') throw failure('INPUT');
         const { deckId } = body;
@@ -76,6 +85,50 @@ async function inspect(text) {
   const report = inspectDeckList(canonical, index?.cards, index?.spellbook);
   if (report.skipped || index && !report.matched) throw new Error('No reliable card matches. Check names and list format.');
   return { canonical, report, date: index?.date };
+}
+
+// Rounded simulation percentages cannot distinguish zero from very rare setups.
+const simulatedPercent = value => value ? value + '%' : 'less than 1%';
+
+export function ratingSummary(rating) {
+  if (!rating?.explanation) return '';
+  const { votes, support, mana4, eligibleTutors } = rating.explanation;
+  const high = Math.max(...votes), low = Math.min(...votes);
+  const strengths = [
+    'Cards on the Game Changers list contribute strongly to this score',
+    'Your mana base scores well',
+    'Your deck has strong support for finding specific cards',
+    'The model sees a clear path to winning',
+    'Your spells tend to cost less mana',
+  ];
+  const limits = [
+    'cards on the Game Changers list contribute little to this score',
+    'your mana base is a weak point in this estimate',
+    'the model found relatively few cards that search for spells',
+    'the model is less certain about how your deck can win',
+    'your spells tend to cost more mana',
+  ];
+  const mana = 'The deck had at least five mana on turn 4 in ' + simulatedPercent(mana4) + ' of simulations.';
+  const theme = 'The model found ' + support + ' cards that fit your commander’s themes.';
+  const lines = [];
+  if (high >= 4) {
+    const best = [1, 4, 2, 3, 0].find(i => votes[i] === high);
+    const weak = [4, 1, 3, 2, 0].find(i => votes[i] === low);
+    lines.push(strengths[best] + (low <= 2 ? ', but ' + limits[weak] : '') + '.');
+  } else {
+    lines.push(support >= 6 ? theme : mana);
+  }
+  if (rating.modeled && eligibleTutors) {
+    const count = ['', 'One', 'Two', 'Three', 'Four', 'Five', 'Six', 'Seven', 'Eight', 'Nine'][eligibleTutors] || eligibleTutors;
+    lines.push(count + (eligibleTutors === 1 ? ' card' : ' cards') + ' can search for a piece of ' +
+      (rating.modeled === 1 ? 'the combo we tested.' : 'at least one combo we tested.'));
+  } else if (rating.modeled) {
+    lines.push('By turn 8, ' + simulatedPercent(rating.by8) +
+      ' of simulations had the cards and mana for at least one tested pair.');
+  } else if (high >= 4) {
+    lines.push(support >= 6 ? theme : mana);
+  }
+  return lines.join(' ');
 }
 
 export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, onBack, onUnavailable, decks, gameNotes }) {
@@ -154,7 +207,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     reset();
     selected = undefined;
     status.textContent = '';
-    body.append(node('p', 'Only you can read these lists. Checking cards runs on this device. Save list stores the text in your account. Nothing is posted or shared.'));
+    body.append(node('p', 'Only you can read these lists. Draft checks run on this device. Saved lists stay in your account and may receive a private server estimate. Nothing is posted or shared.'));
     if (!choices.size) {
       body.append(node('p', 'Add an active deck in My Decks first.'));
       return;
@@ -424,12 +477,96 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
         }
         content.append(row);
       }
-      if (count) content.append(node('p', count + ' confirmed here. Results reflect the players and opponents too. No power rating is calculated.'));
+      if (count) content.append(node('p', count + ' confirmed here. Results reflect the players and opponents too. These results do not affect the deck estimate.'));
     }
     draw();
     return panel;
   }
-  function editor({ deckId, text, revision }) {
+  function ratingDetails(rating) {
+    const { explanation, modeled, by5, by8, engine } = rating;
+    const { votes, mana4, support, eligibleTutors, disruption, pairs, points } = explanation;
+    const labels = ['Game Changers', 'Mana base', 'Nonland tutor density', 'Win-line confidence', 'Mana efficiency (lower average cost scores higher)'];
+    const factors = ['Deck structure', 'Acceleration', 'Combo access', 'Commander support', 'Strategy'];
+    const maximum = [70, 10, 10, 5, 5];
+    const details = node('details', '', 'rating-details');
+    const content = node('div', '', 'rating-evidence');
+    details.append(node('summary', 'Why this rating?'), content);
+    content.append(node('p', ratingSummary(rating), 'rating-summary'));
+    function breakdown(names, values) {
+      const list = node('dl');
+      names.forEach((name, i) => list.append(node('dt', name), node('dd', values[i])));
+      return list;
+    }
+    const high = Math.max(...votes), low = Math.min(...votes);
+    const grade = n => labels.filter((_, i) => votes[i] === n).join(', ') + ' ' + n + '/5';
+    if (high !== low) {
+      content.append(breakdown(['Strongest grade', 'Lowest grade'], [grade(high), grade(low)]));
+    } else content.append(node('p', 'All five structure grades are ' + high + '/5.'));
+    content.append(node('strong', 'Power points'),
+      breakdown(factors, points.map((value, i) => Math.round(value * 10) / 10 + '/' + maximum[i])),
+      node('small', 'Figures are rounded. Structure grades include ' +
+        labels.map((label, i) => label.toLowerCase() + ' ' + votes[i] + '/5').join(', ') + '.'),
+      node('small', 'Cards matching commander themes ' + support),
+      node('strong', 'Speed in simulations'),
+      node('p', 'Five or more mana on turn 4 in ' + simulatedPercent(mana4) + ' of runs.'));
+    if (modeled) {
+      content.append(node('p', 'The deck had the cards and mana for at least one tested pair by turn 5 in ' + simulatedPercent(by5) + ' of runs and by turn 8 in ' + simulatedPercent(by8) + '.'),
+        node('small', 'Having both cards does not guarantee a win. Extra steps may be needed. Simulations assume no opponents respond. Percentages are rounded.'),
+        node('strong', 'Modeled pairs ' + modeled + (modeled > pairs.length ? ' (first three shown)' : '')));
+      for (const pair of pairs) content.append(node('p', pair.join(' + ')));
+      content.append(node('small', 'Eligible tutors ' + eligibleTutors + ' · Can search for a combo piece.'));
+    } else content.append(node('p', 'No combos modeled. Combo speed is unknown. Other ways to win may be missed.'));
+    content.append(node('strong', 'Interaction is rated separately'),
+      node('small', 'These card text counts are separate from the interaction grade.'),
+      breakdown(['Counterspells', 'Spot removal', 'Sweepers', 'Denial'], disruption.map(String)),
+      node('small', 'Counts can overlap or miss effects. Interaction adds no direct power points. Model ' + engine + '.'));
+    return details;
+  }
+  function editor({ deckId, text, revision, ratingAvailable }) {
+    const estimate = node('div');
+    estimate.hidden = true;
+    estimate.setAttribute('aria-live', 'polite');
+    let savedRating, reviewingFile = false;
+    function renderEstimate() {
+      estimate.replaceChildren();
+      estimate.hidden = true;
+      if (!savedRating || reviewingFile || field.value !== text) return;
+      const { reason, power, interaction, confidence, modeled, by5, by8 } = savedRating;
+      const guidance = {
+        commander: 'Check the Commander heading to get an estimate.',
+        size: 'A Commander estimate needs 100 cards including the commander.',
+        unknown: 'Some cards could not be identified for this estimate.',
+        unsupported: 'No estimate available. Check commander eligibility, deck colors and duplicate cards.',
+      };
+      const card = node('section', '', 'social-friend');
+      card.append(node('strong', 'Experimental rating · Only you'));
+      if (reason) card.append(node('small', guidance[reason]));
+      else {
+        card.append(node('p', 'Power ' + power + '/100 · Interaction ' + interaction + '/5'),
+          node('small', (confidence === 'limited' ? 'Limited' : 'Partial') + ' confidence. Does not affect matchmaking.'));
+        if (savedRating.explanation) {
+          if (!modeled) card.append(node('small', 'Combo speed unknown.'));
+          card.append(ratingDetails(savedRating));
+        } else if (modeled) card.append(node('small', 'The deck had the cards and mana for a tested pair by turn 5 in ' + simulatedPercent(by5) +
+          ' of simulations and by turn 8 in ' + simulatedPercent(by8) + '. These rounded estimates assume no opponents respond and do not predict wins.'));
+        else card.append(node('small', 'No combos modeled. Combo speed is unknown.'));
+      }
+      estimate.append(card);
+      estimate.hidden = false;
+    }
+    async function loadEstimate() {
+      const source = watch;
+      try {
+        const data = await handle.rating({ deckId, revision });
+        if (source !== watch || !body.contains(estimate)) return;
+        if (!current()) return unavailable();
+        if (data.deckId !== deckId || data.revision !== revision) return;
+        savedRating = data.rating;
+        renderEstimate();
+      } catch {
+        if (source === watch && !current()) unavailable();
+      }
+    }
     const field = node('textarea'), label = node('label', 'Private list', 'select-field');
     field.rows = 8; field.autocomplete = 'off'; field.spellcheck = false;
     field.placeholder = '1 Sol Ring\n36 Forest';
@@ -456,11 +593,15 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
     function updateDraft() {
       draft = field.value === (text ?? '') ? undefined : { revision, text: field.value };
       undo.hidden = !draft;
+      renderEstimate();
     }
     function start() {
       clearTimeout(timer);
+      reviewingFile = false;
       if (cancel) buttons();
       preview.replaceChildren();
+      estimate.replaceChildren();
+      estimate.hidden = true;
       save.disabled = true;
       checked = undefined;
       return ++generation;
@@ -540,6 +681,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       files.value = '';
       const ticket = start();
       result.replaceChildren();
+      reviewingFile = true;
       info.textContent = 'Checking file…';
       const csv = /\.csv$/i.test(file.name);
       cancel = () => { analyze(); files.focus(); };
@@ -558,7 +700,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
           : 'File not loaded. Use plain text up to 16 KB with one quantity and card name per line. Your list is unchanged.');
       }
     });
-    body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision),
+    body.replaceChildren(node('h4', choices.get(deckId)), node('small', 'Saved revision ' + revision), estimate,
       node('p', 'Paste or type one card per line, such as 1 Sol Ring. Optional headings are Commander and Deck. You can also paste a text export with set codes and collector numbers. Links are unsupported.'),
       label, fileLabel,
       node('small', 'TXT or DEC up to 16 KB. CSV up to ' + Math.floor(deckCsvBytes / 1024) +
@@ -566,6 +708,7 @@ export function mountPrivateDeckLists({ root, handle, isCurrent = () => true, on
       info, preview, controls, result);
     buttons();
     analyze();
+    if (text && ratingAvailable && handle.rating) void loadEstimate();
   }
   const ready = (async () => {
     try {

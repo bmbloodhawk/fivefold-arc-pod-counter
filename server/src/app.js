@@ -2635,7 +2635,7 @@ export function createRealtimeServer(options = {}) {
   }
   const socialRequested = pilotActive || appEnv === 'test' && options.communitySocialTestEnabled === true;
   const communitySocial = socialData && socialRequested && nearbyDiscovery && feedEnabled && conversationEnabled
-    ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation) : null;
+    ? createCommunitySocial(nearbyDiscovery, options.now, competitions, podConversation, options.deckRating) : null;
   const recheckNearbyPod = createSocialRechecks({ interval: options.nearbyPodRecheckMs });
   const recheckPodFeed = createSocialRechecks({ interval: options.podFeedRecheckMs });
   const recheckPodReport = createSocialRechecks({ interval: options.podReportRecheckMs });
@@ -2868,6 +2868,9 @@ export function createRealtimeServer(options = {}) {
           verifySubject: verifyPodSubject, readBody: limit => readJson(req, limit), admit: admitSocial });
         if (communitySocial && req.method === 'POST' && isCommunitySocialStream(req.url)
           && req.headers.accept === 'text/event-stream') {
+          if (options.deckRating && url.pathname === '/api/community/social/deck-list') {
+            res.setHeader('x-fivefold-rating', '1');
+          }
           const result = await podLive.openFeed(req, res, handleSocial, retire =>
             check && recheckSocial(check, retire));
           if (result !== true) sendPublicResponse(result);

@@ -53,7 +53,9 @@ function record(account, previous, lists) {
 // The ordinary Saved Deck, game, Nearby profile and discovery records never
 // include this text. Only the owner can read this separate bounded collection.
 export class CommunityPrivateDeckLists {
-  constructor(store, discovery) {
+  #rate;
+  constructor(store, discovery, deckRating) {
+    this.#rate = deckRating;
     this.store = store;
     this.discovery = discovery;
   }
@@ -141,13 +143,14 @@ export class CommunityPrivateDeckLists {
           if (expectedRevision !== undefined) {
             const list = decode(await this.store.read(location), account)?.lists?.[deckId];
             if (invalidated || !list?.text || list.revision !== expectedRevision) throw conflict();
+            return list.text;
           }
         };
-        await check();
+        const text = await check();
         const result = await operation(account, location, key, async () => {
           await authority.confirm(subject, account);
           await check();
-        });
+        }, text);
         await check();
         return result;
       });
@@ -206,7 +209,13 @@ export class CommunityPrivateDeckLists {
     if (!exact(input, ['deckId', 'revision']) || !deckNoteId(input.deckId)
       || !revision(input.revision) || input.revision === 0) throw invalid();
     const { deckId, revision: expected } = input;
-    return this.#run(subject, target, deckId, account => read(account, deckId, expected), undefined, expected);
+    return this.#run(subject, target, deckId, (account, _location, _key, _confirm, text) =>
+      read(account, deckId, expected, text), undefined, expected);
+  }
+
+  async ['deck-rating'](subject, target, input) {
+    return this.#readRevision(subject, target, input, async (_, deckId, revision, text) =>
+      ({ deckId, revision, rating: await this.#rate?.(text) ?? null }));
   }
 
   async ['deck-observation'](subject, target, input) {

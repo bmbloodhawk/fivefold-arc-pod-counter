@@ -105,7 +105,7 @@ async function fixture(t, extras = [], rehearsal = false) {
 test('mounted social routes default off before auth, and reject out-of-cohort or unguarded reads', async t => {
   const f = await fixture(t), off = await f.open(false);
   for (const name of ['capability', 'list', 'read', 'change', 'publish', 'remove', 'make-private', 'save', 'follow', 'following', 'thread', 'discuss', 'review', 'report', 'queue', 'reviewer', 'decide', 'messages', 'inbox', 'send', 'receive', 'block', 'availability', 'set-availability',
-    'weekly-schedule', 'set-weekly-schedule', 'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
+    'weekly-schedule', 'set-weekly-schedule', 'deck-rating', 'mentions', 'set-mentions', 'planned-deck', 'planned-decks', 'message-permissions', 'message-permission', 'message-request', 'message-requests', 'message-report', 'message-reviewer', 'message-queue', 'message-review', 'message-reviewed']) {
     const response = await off.request('alice', social + name, name === 'capability' ? undefined : {});
     assert.equal(response.status, 404);
   }
@@ -1547,4 +1547,55 @@ test('mounted owner responses withdraw a parent and retire the thread and mentio
   const [child] = (await app.mutate('alice', 'my-responses', list)).items;
   assert.equal(child.text, 'Child');
   assert.deepEqual(await app.mutate('alice', 'withdraw-response', { token: child.token, requestId: 'withdraw_child' }), { saved: true });
+});
+
+test('deck rating uses only current owner text and discards results after an edit or account change', async t => {
+  const f = await fixture(t), history = new AccountHistory({ store: f.store });
+  const { deckId } = await history.createDeck(f.ids.alice, { name: 'Private', commanderName: 'Talrand' });
+  const seen = [], point = { deckId, revision: 1 }, path = social + 'deck-rating';
+  const rating = { schema: 1, reason: 'size' };
+  let hook;
+  const worker = await f.open(true, { deckRating: async text => {
+    seen.push(text);
+    await hook?.();
+    return rating;
+  } });
+  const edit = await f.open();
+  await edit.mutate('alice', 'set-deck-list', { deckId, action: 'save', revision: 0, text: '1 Sol Ring\r\n1 Island' });
+  const before = structuredClone(f.store.values);
+  assert.deepEqual(await edit.mutate('alice', 'deck-rating', point), { ...point, rating: null });
+  for (const invalid of [{ ...point, text: '1 Island' }, { ...point, revision: 0 }, { deckId }])
+    assert.equal((await worker.request('alice', path, invalid)).status, 400);
+  assert.equal((await worker.request('bob', path, point)).status, 409);
+  assert.equal((await worker.request('alice', path, { ...point, revision: 2 })).status, 409);
+  assert.equal((await worker.request('outsider', path, point)).status, 403);
+  for (const [session, header] of [[worker, '1'], [edit, null]]) {
+    const res = await session.request('alice', social + 'deck-list', { deckId }, 'POST', { accept: 'text/event-stream' });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-fivefold-rating'), header);
+    await res.body.cancel();
+  }
+  assert.deepEqual(seen, []);
+  const read = f.store.read.bind(f.store);
+  let reads = 0;
+  f.store.read = (...args) => { reads++; return read(...args); };
+  await worker.mutate('alice', 'deck-observation', point);
+  const baseline = reads;
+  reads = 0;
+  assert.deepEqual(await worker.json('alice', path, point), { targetAccountId: f.ids.alice, data: { ...point, rating } });
+  assert.ok(baseline > 0);
+  assert.equal(reads, baseline);
+  f.store.read = read;
+  assert.deepEqual(seen, ['1 Sol Ring\n1 Island']);
+  assert.deepEqual(f.store.values, before);
+  hook = () => edit.mutate('alice', 'set-deck-list', { ...point, action: 'save', text: '2 Island' });
+  assert.equal((await worker.request('alice', path, point)).status, 409);
+  hook = async () => {
+    const result = await edit.request('alice', '/api/account', { targetAccountId: f.ids.alice,
+      deletionId: '42345678-1234-1234-1234-123456789abc' }, 'DELETE');
+    assert.equal(result.status, 204);
+  };
+  assert.equal((await worker.request('alice', path, { deckId, revision: 2 })).status, 409);
+  assert.deepEqual(seen, ['1 Sol Ring\n1 Island', '1 Sol Ring\n1 Island', '2 Island']);
+  assert.equal(await history.isAccountAvailable(f.ids.alice), false);
 });
