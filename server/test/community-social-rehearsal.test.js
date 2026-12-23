@@ -130,7 +130,7 @@ test('separate staging adapters retain private data duties with competitions shu
   assert.equal(await history.isAccountAvailable(other), true);
 });
 
-// Start the executable twice against the same disposable loopback database.
+// Start the executable in three modes against the same disposable loopback database.
 // Stubs are confined to the child. No developer environment is passed through.
 async function startTrialProcess(env, accountId, db, signal, deckId) {
   const moduleUrl = name => JSON.stringify(new URL('../src/' + name + '.js', import.meta.url).href);
@@ -157,7 +157,19 @@ async function startTrialProcess(env, accountId, db, signal, deckId) {
           const path = origin + '/api/community/social/';
           const capability = await fetch(path + 'capability', { headers });
           let result;
-          if (process.env.POD_COMMUNITY_SOCIAL_MODE) {
+          if (!process.env.POD_COMMUNITY_SOCIAL_MODE && process.env.COMPETITIONS_ENABLED === 'true') {
+            const api = origin + '/api/';
+            const send = (route, body) => fetch(api + route, { headers, method: 'POST', body: JSON.stringify(body) });
+            const pod = await send('competitions/pods', { name: 'Opening night', displayName: 'Owner' });
+            const route = 'competitions/pod/' + (await pod.json()).id;
+            const detail = await fetch(api + route, { headers });
+            const history = await send(route + '/members', { action: 'history', historyPolicy: 'since-joining' });
+            const nearby = await fetch(api + 'community/nearby/capability', { headers });
+            const interest = await send('community/nearby/interest', {});
+            result = { capability: capability.status, pod: pod.status, detail: detail.status,
+              policy: (await detail.json()).podPolicyWritesEnabled, history: history.status,
+              nearby: nearby.status, interest: interest.status };
+          } else if (process.env.POD_COMMUNITY_SOCIAL_MODE) {
             const post = await fetch(path + 'publish', { headers, method: 'POST',
               body: JSON.stringify({ createRequestId: 'startup_test', audience: 'only-me', text: 'Restart test' }) });
             const save = (revision, text) => fetch(path + 'set-deck-list', { headers, method: 'POST',
@@ -206,6 +218,10 @@ test('executable retains export and erasure after removing every staging feature
   const scope = { accounts: [{ providerSubject: 'author', accountId }, { providerSubject: 'peer', accountId: peer }],
     pods: ['pod_trial'], plans: [{ podId: 'pod_trial', planId: 'plan_' + 'c'.repeat(64) }], areas: ['fixture-salem'] };
   const { deckId } = await history.createDeck(accountId, { name: 'Synthetic deck', commanderName: 'Kess' });
+  const phaseOne = settings(scope);
+  for (const key of Object.keys(phaseOne)) if (key.startsWith('POD_COMMUNITY_')) delete phaseOne[key];
+  assert.deepEqual(await startTrialProcess(phaseOne, accountId, db, t.signal, deckId),
+    { capability: 404, pod: 201, detail: 200, policy: false, history: 403, nearby: 200, interest: 404 });
   assert.deepEqual(await startTrialProcess(settings(scope), accountId, db, t.signal, deckId),
     { capability: 200, post: 200, first: 200, edit: 200 });
 

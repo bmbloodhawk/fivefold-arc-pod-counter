@@ -50,8 +50,9 @@ function decode(value) {
 // Nearby and Pod services share the account store, but not the same service instance.
 const blockListeners = new WeakMap();
 export class MeetupInvitationBlocks {
-  constructor(store) {
+  constructor(store, { podPolicyWritesEnabled = true } = {}) {
     this.store = store;
+    this.podPolicyWritesEnabled = podPolicyWritesEnabled === true;
   }
 
   onBlock(listener) {
@@ -168,11 +169,15 @@ export class MeetupInvitationBlocks {
       // Even when the last entry goes away, retain the new version.
       const version = current.blockVersion ?? 0;
       if (version === Number.MAX_SAFE_INTEGER) throw corrupt();
+      const next = { state: 'active', blockVersion: version + 1, ...(Object.keys(blocks).length ? { blocks } : {}) };
+      // A global generation safely retires earlier consent on legacy records.
+      // Existing pair generations must keep advancing through a pilot pause.
+      if (!this.podPolicyWritesEnabled && !current.matchingVersions) return next;
       // Only opaque pair keys are retained, never the labels or block IDs.
       // At capacity, advance the baseline for everyone instead of evicting a
       // marker into an older baseline that could revive pre-block consent.
       const marks = { ...(current.matchingVersions ?? { base: version }), [selected]: version + 1 };
-      return { state: 'active', blockVersion: version + 1, ...(Object.keys(blocks).length ? { blocks } : {}),
+      return { ...next,
         ...(Object.keys(marks).length <= limit + 1 ? { matchingVersions: marks } : {}) };
     });
     return Object.values(value.blocks ?? {});

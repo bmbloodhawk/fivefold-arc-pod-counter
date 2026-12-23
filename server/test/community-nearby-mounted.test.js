@@ -273,7 +273,7 @@ test('Nearby browser transport publishes, matches and withdraws without sharing 
     const lease = { uid: subject, status: 'authorized', targetAccountId: f.accounts[subject], sessionKey: 'testing',
       hostEpoch: 1, profileEpoch: 1, viewGeneration: 1 };
     return createNearbyRequest({ getAccountAccess: () => lease, isAccountAccessCurrent: () => true, getAccountToken: async () => subject,
-      fetchImpl: (path, options) => fetch('http://127.0.0.1:' + app.server.address().port + path, options) }).open();
+      fetchImpl: (path, options) => fetch('http://127.0.0.1:' + app.server.address().port + path, options) }).open({ matchingEnabled: true });
   }
   const a = client('viewer'), b = client('player');
   await Promise.all([a.opened, b.opened]);
@@ -918,4 +918,54 @@ test('Nearby owner revision retires a concurrent local edit during candidate rea
   assert.equal(edited, true);
   assert.equal(result.status, 409);
   assert.doesNotMatch(result.text, /ownRevision|players/);
+});
+
+test('paused Nearby matching preserves the legacy storage shape on publish, edit and withdrawal', async t => {
+  const f = await fixture(t), app = await f.open({ podPolicyWritesEnabled: false });
+  const path = prefix + '/profile', location = nearbyProfilePath(f.accounts.viewer);
+  const headers = { ...matchingHeaders, 'x-community-deck-details': '1' };
+  let revision = 0, listingId;
+  for (const desired of [profile, { ...profile, introduction: 'Hello!' }, { ...profile, discoverable: false }]) {
+    const input = { method: 'PUT', body: { ...desired, expectedRevision: revision }, headers: revision ? headers : {} };
+    const result = ok(await app.call(path, input)).data.profile;
+    listingId ??= result.listingId;
+    revision++;
+    assert.deepEqual(result, { ...desired, revision, listingId });
+    assert.deepEqual(ok(await app.call(path, input)).data.profile, result);
+    assert.deepEqual(ok(await app.call(path)).data.profile, result);
+    assert.deepEqual(await f.store.read(location), { schemaVersion: 1, state: 'active', ...result,
+      browseAreaId: desired.discoverable ? desired.areaId : null });
+  }
+  const before = structuredClone(f.store.values);
+  for (const extra of [{ matching: general }, { choiceVersion: 1 }, { interests: [] }])
+    assert.equal((await app.call(path, { method: 'PUT', headers, body: { ...profile, expectedRevision: revision, ...extra } })).status, 400);
+  assert.deepEqual(f.store.values, before);
+});
+
+test('paused Nearby matching rejects a real choice and withholds matching-only cards and private fields', async t => {
+  const f = await fixture(t), active = await f.open(), paused = await f.open({ podPolicyWritesEnabled: false });
+  const path = prefix + '/profile', headers = { ...matchingHeaders, 'x-nearby-owner-revision': '1' };
+  for (const subject of ['viewer', 'player']) ok(await active.call(path, { method: 'PUT', subject, headers,
+    body: { ...profile, expectedRevision: 0, matching: general } }));
+  const browse = async app => ok(await app.call(prefix + '/browse', { method: 'POST', headers,
+    body: { areaId: profile.areaId, preferences: { deckExpectations: [], availability: [] } } })).data;
+  const { listingId, publicationRevision, choice } = (await browse(active)).players[0];
+  const before = structuredClone(f.store.values);
+  const input = { method: 'POST', headers, body: {
+    revision: choice.revision, choiceVersion: choice.choiceVersion, interested: true,
+    target: { kind: 'player', areaId: profile.areaId, listingId, publicationRevision },
+  } };
+  assert.equal((await paused.call(prefix + '/interest', input)).status, 404);
+  assert.equal((await paused.call(path, { headers })).status, 409);
+  assert.equal((await paused.call(path, { headers, method: 'PUT', body: { ...profile, expectedRevision: 1 } })).status, 409);
+  const legacy = await browse(paused);
+  assert.equal(legacy.players[0].listingId, listingId);
+  for (const key of ['matching', 'choice', 'direct', 'friendship']) assert.equal(Object.hasOwn(legacy.players[0], key), false);
+  assert.equal(Object.hasOwn(legacy, 'ownRevision'), false);
+  assert.deepEqual(f.store.values, before);
+  ok(await active.call(prefix + '/interest', input));
+  assert.equal((await browse(active)).players[0].choice.state, 'interested');
+  ok(await active.call(path, { method: 'PUT', subject: 'player', headers,
+    body: { ...profile, acceptChallenges: false, expectedRevision: 1, matching: general } }));
+  assert.deepEqual((await browse(paused)).players, []);
 });

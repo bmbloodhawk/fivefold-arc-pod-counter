@@ -2329,8 +2329,9 @@ export function createRealtimeServer(options = {}) {
   const validRegistry = registry instanceof PodGroupRegistry;
   const compatiblePodDeletion = domain => validRegistry && domain instanceof Competitions
     && domain.podContentEraser === registry && !domain.identityStore && !domain.scopeStore;
+  const podPolicyWritesEnabled = options.podPolicyWritesEnabled !== false;
   const configuredCompetitions = options.competitions ?? (options.competitionStore ? new Competitions({
-    store: options.competitionStore, now: options.now, podOwnershipEnabled: ["staging", "production"].includes(appEnv),
+    store: options.competitionStore, podPolicyWritesEnabled, now: options.now, podOwnershipEnabled: ["staging", "production"].includes(appEnv),
     podContentEraser: validRegistry ? registry : null,
   }) : null);
   // A domain that can repair a Pod without its eraser must not serve that Pod.
@@ -2475,7 +2476,7 @@ export function createRealtimeServer(options = {}) {
   const nearbyPodReportRepository = podPrivacyReady ? new NearbyPodReports(registry.store, registry) : null;
   const nearbyPodReports = createNearbyPodReportService({ ...publicOptions, manifest: publicAccounts ?? options.nearbyPodReportTestManifest,
     accountHistory, discovery: nearbyPodDiscovery, reports: nearbyPodReportRepository, registry, competitions, now: options.now,
-    resolvePost: options.podConversationEnabled === true && options.podFeedEnabled === true ? resolveNearbyPodPost : undefined });
+    resolvePost: podPolicyWritesEnabled && options.podConversationEnabled === true && options.podFeedEnabled === true ? resolveNearbyPodPost : undefined });
   const nearbyRequests = createNearbyRequestService({ appEnv, cohortOnly: Boolean(stagingNearby), manifest: stagingNearby ?? options.nearbyRequestTestManifest,
     podPrivacyReady, accountHistory, competitions, registry, now: options.now });
   const guests = publicGameGuests(appEnv, publicScope, options.publicGuestMode, accountHistory);
@@ -2521,7 +2522,7 @@ export function createRealtimeServer(options = {}) {
   const scopedChallengeAccess = conversationEnabled && options.podScopedChallengeAccessEnabled === true
     && competitions.podOwnershipEnabled && competitions.store === coordinateCompetitionWrites(registry.store)
     ? new PodScopedChallengeAccess({ accountHistory, competitions, registry }) : null;
-  const invitationBlocks = podPrivacyReady ? new MeetupInvitationBlocks(accountHistory.store) : undefined;
+  const invitationBlocks = podPrivacyReady ? new MeetupInvitationBlocks(accountHistory.store, { podPolicyWritesEnabled }) : undefined;
   const privateChallengeReady = nominalPodToPlayerMode !== 'off' && ['staging', 'test'].includes(appEnv) && podPrivacyReady
     && competitions instanceof Competitions && competitions.store === coordinateCompetitionWrites(registry.store)
     && competitionEraser.store === competitions.store
@@ -2656,7 +2657,7 @@ export function createRealtimeServer(options = {}) {
     nearbyDiscovery.availability = availability;
     if (nearbyRequests) nearbyRequests.players.availability = availability;
   }
-  const nearbyPodPosts = nearbyPodDiscovery && feedEnabled && conversationEnabled
+  const nearbyPodPosts = podPolicyWritesEnabled && nearbyPodDiscovery && feedEnabled && conversationEnabled
     ? createNearbyPodPosts(nearbyPodDiscovery, podConversation, event => podLive.publish(event)) : null;
   const podLive = createPodGroupLive({ service: podConversation, liveAudience, verifySubject: verifyPodSubject,
     recheck: createSocialRechecks({ interval: options.podLiveRecheckMs }),
@@ -2935,7 +2936,8 @@ export function createRealtimeServer(options = {}) {
           };
           return { status: 200, data: { discovery: { enabled: true, ...(stagingAreas ?? { syntheticOnly: true }) }, controls } };
         };
-        const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery, verifySubject: verifyPodSubject,
+        const nearby = await nearbyRoute({ req, url, service: nearbyDiscovery,
+          matchingEnabled: podPolicyWritesEnabled || Boolean(communitySocial), verifySubject: verifyPodSubject,
           readBody: limit => readJson(req, limit), admit: admitNearby, visit, friends: communitySocial?.friends });
         if (nearby) {
           const capability = req.url === '/api/community/nearby/capability';

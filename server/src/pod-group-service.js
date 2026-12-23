@@ -1079,8 +1079,13 @@ export class PodGroupService {
     const captured = captureGroupStage({ podId, kind, createRequestId, ownerId: target, ...(parentId === undefined ? {} : { parentId }) }, content);
     return this.#run(subject, target, podId, false, 'create', async (accountId, initial, confirmSeat) => {
       const scope = { ...captured.scope, ownerId: accountId };
-      const rootVersion = kind === 'comment' ? undefined : initial.scope.version;
-      if (publicPost && (initial.scope.visibility !== 'public' || initial.scope.publicFromVersion !== publicPost.audience.publicFromVersion)) {
+      // Rollback readers require exact locator keys. Keep evidence for Pods
+      // that already restrict a seat, even after the policy editor is paused.
+      const policyWrites = this.competitions.podPolicyWritesEnabled !== false;
+      const rootVersion = kind !== 'comment' && (policyWrites || initial.scope.historyPolicy === 'since-joining'
+        || Object.values(initial.scope.members).some(member => Object.hasOwn(member, 'historyFromVersion')))
+        ? initial.scope.version : undefined;
+      if (publicPost && (!policyWrites || initial.scope.visibility !== 'public' || initial.scope.publicFromVersion !== publicPost.audience.publicFromVersion)) {
         throw safeFailure({ code: 'GROUP_CONTENT_CONFLICT' });
       }
       if (kind === 'comment') {

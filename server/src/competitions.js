@@ -83,7 +83,8 @@ const exactFields = (value, fields) => value && typeof value === 'object' && !Ar
 // deployment keeps the legacy default until the compatible-writer rollout gate.
 export class Competitions {
   constructor({ store, now = () => Date.now(), createId = () => randomBytes(18).toString('base64url'), identityStore = null,
-    scopeStore = null, createPartitionedGroups = Boolean(scopeStore), podOwnershipEnabled = false, podContentEraser = null } = {}) {
+    scopeStore = null, createPartitionedGroups = Boolean(scopeStore), podOwnershipEnabled = false,
+    podPolicyWritesEnabled = true, podContentEraser = null } = {}) {
     if (!store?.read || !store?.update) throw new TypeError('Competition storage requires conditional updates.');
     this.store = coordinateCompetitionWrites(store); this.now = now; this.createId = createId;
     if (podContentEraser !== null && typeof podContentEraser?.erasePod !== 'function') throw new TypeError('Pod content cleanup requires an erasePod method.');
@@ -92,6 +93,7 @@ export class Competitions {
     if (scopeStore && !identityStore) throw new TypeError('Partitioned group control requires scoped identities.');
     this.scopeStore = scopeStore;
     this.podOwnershipEnabled = Boolean(podOwnershipEnabled && !identityStore && !scopeStore);
+    this.podPolicyWritesEnabled = podPolicyWritesEnabled === true;
     this.createPartitionedGroups = createPartitionedGroups;
     this.directoryView = identityStore ? new CompetitionDirectoryView({ store: this.store, identities: identityStore }) : null;
     this.tableClaims = identityStore ? new CompetitionTableClaims({ store: this.store }) : null;
@@ -309,6 +311,8 @@ export class Competitions {
   podDto(scope, directory, identityId) {
     const me = this.member(scope, identityId);
     const ownership = this.podOwnershipEnabled ? podOwnership(scope, directory) : null;
+    // A paused writer must still validate and enforce the stored settings.
+    const visibility = podVisibility(scope), historyPolicy = podHistoryPolicy(scope);
     const moderation = member => member.role === 'member' && member.moderator === true && active(member)
       && directory.identities[member.identityId] ? { moderator: true } : {};
     const canReviewBan = member => me.role === 'admin' && member?.kind === 'member' && directory.identities[member.identityId];
@@ -321,9 +325,10 @@ export class Competitions {
     return {
       id: scope.id, kind: 'pod', name: scope.name, createdAt: scope.createdAt, version: scope.version,
       me: me.id, role: me.role, ...moderation(me), members,
-      visibility: podVisibility(scope), ...visibilityNotice(scope, me),
-      ...(ownership?.ownerId === me.id && scope.visibility === 'public' ? { publicFromVersion: scope.publicFromVersion } : {}),
-      historyPolicy: podHistoryPolicy(scope), historyRestricted: me.historyFromVersion !== undefined,
+      ...(this.podPolicyWritesEnabled ? { visibility, historyPolicy,
+        ...(ownership?.ownerId === me.id && visibility === 'public' ? { publicFromVersion: scope.publicFromVersion } : {}),
+      } : { podPolicyWritesEnabled: false }),
+      ...visibilityNotice(scope, me), historyRestricted: me.historyFromVersion !== undefined,
       ...(ownership ? { ownerId:ownership.ownerId, nextOwnerId:ownership.nextOwnerId,
         ownershipNeedsReview:ownership.needsReview, canManageAdmins:ownership.ownerId===me.id, canDelete:ownership.ownerId===me.id } : {}),
       audit: scope.audit.slice(-30).filter(item => !['member_banned', 'member_unbanned'].includes(item.action)
@@ -465,7 +470,8 @@ export class Competitions {
     const result = { pods: [], tournaments: [] };
     // Account erasure retires directory access but leaves anonymous seats.
     // Watch from the first lookup through the last scope without extra reads.
-    const finishAccount = previewPods ? null : watchPendingRead(this.store, [accountId]);
+    const notices = this.podPolicyWritesEnabled && !previewPods;
+    const finishAccount = notices ? watchPendingRead(this.store, [accountId]) : null;
     const pending = [];
     try {
       const directory = this.identityStore ? null : await this.directory();
@@ -477,7 +483,7 @@ export class Competitions {
       for (const id of previewPods ? candidates.slice(0, previewPods) : candidates) {
         const kind = id.startsWith('pod_') ? 'pod' : 'tournament';
         let scope, row;
-        if (kind === 'pod' && !previewPods) {
+        if (kind === 'pod' && notices) {
           const finish = watchPendingRead(this.store, [id, id + '/' + identityId, id + '/visibility', id + '/notice/' + identityId]);
           pending.push(() => { if (finish() && row) delete row.visibilityNotice; });
         }
@@ -487,7 +493,7 @@ export class Competitions {
           && (kind === 'pod' ? active(item) : ['active', 'pending', 'left'].includes(item.status)));
         if (!me) continue;
         row = { id, kind, name: scope.name, role: me.role, status: scope.status || 'active',
-          ...(kind === 'pod' && !previewPods ? visibilityNotice(scope, me) : {}) };
+          ...(kind === 'pod' && notices ? visibilityNotice(scope, me) : {}) };
         result[kind === 'pod' ? 'pods' : 'tournaments'].push(row);
       }
     } finally {
@@ -593,6 +599,9 @@ export class Competitions {
   }
   async podMemberAction(accountId, id, input = {}) {
     const { action, targetId, enabled, name, historyPolicy, visibility, version } = input ?? {};
+    if (!this.podPolicyWritesEnabled && ['visibility', 'history', 'ackVisibility', 'ban', 'unban', 'moderator'].includes(action)) {
+      throw competitionError('Pod policy changes are unavailable.', 403, 'POD_POLICY_DISABLED');
+    }
     if (action === 'ackVisibility' && (!exactFields(input, ['action', 'version']) || !Number.isSafeInteger(version) || version < 1)) {
       throw competitionError('Choose a valid Pod visibility notice.');
     }

@@ -8,7 +8,7 @@ const error = (status, code, message = 'Nearby is unavailable.') => reply(status
 // GET capability; GET/PUT profile (full state + expectedRevision); POST browse
 // ({areaId, preferences:{deckExpectations,availability}}). Own operations require
 // x-account-target. No request carries provider/account IDs or a client listing ID.
-export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit, visit, friends }) {
+export async function nearbyRoute({ req, url, service, verifySubject, readBody, admit, visit, friends, matchingEnabled = true }) {
   if (!url.pathname.startsWith(base) && !req.url.startsWith(base)) return null;
   const missing = () => error(404, 'NEARBY_UNAVAILABLE');
   if (!service) return missing();
@@ -18,30 +18,34 @@ export async function nearbyRoute({ req, url, service, verifySubject, readBody, 
   const interest = req.method === 'POST' && url.pathname === base + '/interest';
   const browse = req.method === 'POST' && url.pathname === base + '/browse';
   if (req.url !== url.pathname || ![capability, get, save, browse, interest].some(Boolean)) return missing();
+  // During the legacy-only phase, even an upgraded tab must receive
+  // the old browse shape and cannot opt into writing new matching data.
+  if (interest && matchingEnabled !== true) return missing();
+  const extensions = matchingEnabled === true ? req.headers : {};
   // Older builds validate exact card shapes and assume every visible player
   // accepts direct challenges. Never return a mutual-only card to those builds.
-  const matching = req.headers['x-nearby-matching'] === '1';
-  if (!matching && (interest || req.headers['x-nearby-matching'] !== undefined)) return error(400, 'NEARBY_INPUT');
-  const deckDetails = req.headers['x-community-deck-details'] === '1';
-  if (req.headers['x-community-deck-details'] !== undefined && (!matching || !deckDetails)) return error(400, 'NEARBY_INPUT');
-  const deckRoster = req.headers['x-community-deck-roster'] === '1';
-  if (req.headers['x-community-deck-roster'] !== undefined && (!deckDetails || !deckRoster)) return error(400, 'NEARBY_INPUT');
-  const playerSkill = req.headers['x-community-player-skill'] === '1';
-  if (req.headers['x-community-player-skill'] !== undefined && (!deckRoster || !playerSkill)) return error(400, 'NEARBY_INPUT');
-  const requestedMode = req.headers['x-community-play-mode'];
+  const matching = extensions['x-nearby-matching'] === '1';
+  if (!matching && (interest || extensions['x-nearby-matching'] !== undefined)) return error(400, 'NEARBY_INPUT');
+  const deckDetails = extensions['x-community-deck-details'] === '1';
+  if (extensions['x-community-deck-details'] !== undefined && (!matching || !deckDetails)) return error(400, 'NEARBY_INPUT');
+  const deckRoster = extensions['x-community-deck-roster'] === '1';
+  if (extensions['x-community-deck-roster'] !== undefined && (!deckDetails || !deckRoster)) return error(400, 'NEARBY_INPUT');
+  const playerSkill = extensions['x-community-player-skill'] === '1';
+  if (extensions['x-community-player-skill'] !== undefined && (!deckRoster || !playerSkill)) return error(400, 'NEARBY_INPUT');
+  const requestedMode = extensions['x-community-play-mode'];
   if (requestedMode !== undefined && (!playerSkill || requestedMode !== '1')) return error(400, 'NEARBY_INPUT');
   // A new client may send this header against an older, non-social pilot.
   const playMode = requestedMode === '1' && Boolean(friends);
-  const requestedLevel = req.headers['x-community-disruption-level'];
+  const requestedLevel = extensions['x-community-disruption-level'];
   if (requestedLevel !== undefined && (requestedMode !== '1' || requestedLevel !== '1')) return error(400, 'NEARBY_INPUT');
-  const requestedTraits = req.headers['x-community-deck-traits'];
+  const requestedTraits = extensions['x-community-deck-traits'];
   if (requestedTraits !== undefined && (requestedLevel !== '1' || requestedTraits !== '1')) return error(400, 'NEARBY_INPUT');
   const levels = playMode && requestedLevel === '1' && (requestedTraits === '1' ? 'traits' : true);
-  const availability = req.headers['x-community-availability'];
+  const availability = extensions['x-community-availability'];
   if (browse && service.availability && availability !== undefined && availability !== '1') return error(400, 'NEARBY_INPUT');
-  const friendships = req.headers['x-community-friendships'];
+  const friendships = extensions['x-community-friendships'];
   if (browse && friendships !== undefined && (!matching || friendships !== '1')) return error(400, 'NEARBY_INPUT');
-  const ownerRevision = req.headers['x-nearby-owner-revision'];
+  const ownerRevision = extensions['x-nearby-owner-revision'];
   if (browse && ownerRevision !== undefined && (!matching || ownerRevision !== '1')) return error(400, 'NEARBY_INPUT');
   const browseLimit = req.headers['x-nearby-browse-limit'];
   if (browse && browseLimit !== undefined && !validNearbyBrowseLimitHeader(browseLimit)) return error(400, 'NEARBY_INPUT');

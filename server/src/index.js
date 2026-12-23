@@ -67,7 +67,9 @@ const trackerSetups = podRegistry ? new TrackerSetupStore({
 }) : null;
 const podContentPrivacy = retainPodData ? { registry: podRegistry, setups: trackerSetups } : undefined;
 // Existing shared identities must remain erasable after a feature rollback.
-const competitionEraser = competitionPrivacyStore ? new Competitions({ store: competitionPrivacyStore,
+// Keep global Pod policy changes off even during a roster-scoped Social trial.
+const podPolicyWritesEnabled = false;
+const competitionEraser = competitionPrivacyStore ? new Competitions({ store: competitionPrivacyStore, podPolicyWritesEnabled,
   podOwnershipEnabled: ["staging", "production"].includes(appEnv), podContentEraser: podRegistry }) : null;
 const appearanceSkins = await loadAppearanceSkins({
   path: resolve(staticDir, "appearance-collection.enc"),
@@ -101,7 +103,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   webPushTransport,
   studioReleaseRegistry, studioRewardSkins: studioReleaseRegistry.rewardSkins, studioReservedSkins: studioReleaseRegistry.reservedSkins,
   ...streamLimits, appEnv, staticDir, ledger, appearanceCatalog, accountVerifier, accountHistory, appearanceSkins,
-  durableRecoveryEnabled, competitionStore, competitionEraser, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
+  durableRecoveryEnabled, competitionStore, competitionEraser, podPolicyWritesEnabled, lookupCommanderIdentity: createLocalCommanderIdentityLookup(cardIdentityIndex),
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   ...socialOptions,
   deckRating: socialOptions.communitySocialRehearsal === 'on' ? deckRatingFromEnvironment(process.env) : undefined,
