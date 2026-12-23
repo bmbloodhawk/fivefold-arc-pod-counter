@@ -1,3 +1,4 @@
+import { manaIdentity } from './mana-symbols.js';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { readFile } from 'node:fs/promises';
@@ -29,6 +30,7 @@ function fields(count = 1) {
     querySelectorAll(selector) { return selector.startsWith('input') ? inputs : selector.startsWith('[data-lookup') ? [button] : []; },
   };
   const context = {
+    manaIdentity,
     dom: { createCommanderNames: null },
     lookupCommanderIdentity(name) { requests.push(name); return new Promise((yes, no) => { resolve = yes; reject = no; }); },
     commanderColorsFromFields: () => inputs.map(input => String(input.dataset.commanderColors || '').split(',').filter(Boolean)),

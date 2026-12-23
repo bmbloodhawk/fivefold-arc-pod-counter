@@ -91,34 +91,20 @@ html.game-skin-active #gameView[data-design-title-rule="double"] .pod-label::aft
   }
   #gameView[data-commander-treatment="prismatic-glass"][data-interface-style] .pod-seat .identity-rail {
     display: flex; justify-content: center; align-items: center; gap: 2px;
-    inset: auto 3px 4px; height: 7px; pointer-events: none;
+    inset: auto 3px 4px; height: 12px; pointer-events: none;
     background: none; border: 0; box-shadow: none;
   }
   #gameView[data-commander-treatment="prismatic-glass"] .commander-jewel {
-    display: block; flex: 0 1 12px; height: 7px; position: relative; pointer-events: none;
-    clip-path: polygon(20% 0,80% 0,100% 50%,80% 100%,20% 100%,0 50%);
-    background: linear-gradient(155deg,#fcf3d9,#827d70 31%,#28262a 52%,#b4b0a3 84%,#554d43);
-  }
-  .commander-jewel[data-mana="W"] { --gem: #f7ce75; }
-  .commander-jewel[data-mana="U"] { --gem: #429fdd; }
-  .commander-jewel[data-mana="B"] { --gem: #232323; }
-  .commander-jewel[data-mana="R"] { --gem: #e65e4c; }
-  .commander-jewel[data-mana="G"] { --gem: #43ac79; }
-  .commander-jewel::before {
-    content: ''; position: absolute; inset: 1px; clip-path: inherit;
-    background: conic-gradient(from 30deg at 38% 30%,#fff2 0 57deg,#160e233b 58deg 120deg,#0608198c 121deg 173deg,#fff2 174deg 236deg,#ffffff8c 237deg 282deg,transparent 283deg),var(--gem,#c9d5d9);
-  }
-  .commander-jewel[data-mana="B"]::before {
-    background: conic-gradient(from 30deg at 38% 30%,#363636 0 57deg,#202020 58deg 120deg,#101010 121deg 173deg,#383838 174deg 236deg,#858585 237deg 252deg,#272727 253deg),var(--gem);
+    display: block; flex: 0 1 12px; height: 12px; position: relative; pointer-events: none;
+    background: var(--mana-icon) center / contain no-repeat;
   }
   #gameView[data-commander-treatment="prismatic-glass"] .commander-dial-jewels {
     display: block; position: absolute; inset: 0; z-index: 2; pointer-events: none;
   }
   #gameView[data-commander-treatment="prismatic-glass"] .commander-dial-jewels .commander-jewel {
-    position: absolute; left: var(--jewel-x); top: var(--jewel-y); width: 9%; height: 5.4%;
+    position: absolute; left: var(--jewel-x); top: var(--jewel-y); width: 9%; height: 9%;
     transform: translate(-50%,-50%) rotate(var(--jewel-angle));
   }
-  .commander-dial-jewels .commander-jewel::before { inset: 12% 8%; }
   html.game-skin-active[data-renderer-version="2"] #gameView[data-commander-treatment="prismatic-glass"] .dial-face {
     border-radius: 50%;
     background: radial-gradient(closest-side,#111620 0 51%,#242a30 61%,#797568 62%,#141a21 64%,transparent 66% 80%,#77766f 81%,#202329 83%,#34383d 87%,#a29c8c 88%,#15181d 90%,transparent 91%);

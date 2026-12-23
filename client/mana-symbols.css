@@ -1,0 +1,11 @@
+[data-mana=W], .practice-color:has(input[value=W]), .commander-preview-controls label:has(input[value=W]) { --mana-icon: url('./icons/mana-W.svg'); }
+[data-mana=U], .practice-color:has(input[value=U]), .commander-preview-controls label:has(input[value=U]) { --mana-icon: url('./icons/mana-U.svg'); }
+[data-mana=B], .practice-color:has(input[value=B]), .commander-preview-controls label:has(input[value=B]) { --mana-icon: url('./icons/mana-B.svg'); }
+[data-mana=R], .practice-color:has(input[value=R]), .commander-preview-controls label:has(input[value=R]) { --mana-icon: url('./icons/mana-R.svg'); }
+[data-mana=G], .practice-color:has(input[value=G]), .commander-preview-controls label:has(input[value=G]) { --mana-icon: url('./icons/mana-G.svg'); }
+[data-mana=C] { --mana-icon: url('./icons/mana-C.svg'); }
+.mana-symbol, label[data-mana]::before, .practice-color::after, .commander-preview-controls fieldset label:has(input[value])::after {
+  content: ''; display: inline-block; width: 20px; height: 20px; flex: none;
+  vertical-align: middle; background: var(--mana-icon) center / contain no-repeat;
+}
+label[data-mana]::before, .practice-color::after, .commander-preview-controls fieldset label:has(input[value])::after { margin-right: 4px; }

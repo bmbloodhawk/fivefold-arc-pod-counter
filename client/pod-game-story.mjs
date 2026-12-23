@@ -1,3 +1,4 @@
+import { appendManaIcons } from './mana-symbols.js?v=1';
 import { personalMomentValue } from './personal-moment-values.mjs?v=1';
 import { captureDeckNoteIntent, capturePublicDeckNote, deckNoteFactLabel } from './deck-field-note-values.mjs?v=1';
 export const GAME_STORY_FIELDS = Object.freeze(['commanderName', 'gameFormat', 'tableSize', 'result', 'place', 'durationMs']);
@@ -107,7 +108,9 @@ export function renderGameStory(doc, input) {
   title.textContent = deckNote ? 'Deck field note' : story.attachment ? 'Game story · From my saved game' : 'Game story';
   section.append(title);
   if (story.attachment) { const list = doc.createElement('dl'); for (const [field, value] of Object.entries(story.attachment.facts)) {
-    const row = doc.createElement('div'), name = doc.createElement('dt'), body = doc.createElement('dd'), label = deckNote ? deckNoteFactLabel(field, value) : gameStoryFactLabel(field, value); name.textContent = label[0]; body.textContent = label[1]; row.append(name, body); list.append(row); } section.append(list); } return section;
+    const row = doc.createElement('div'), name = doc.createElement('dt'), body = doc.createElement('dd'), label = deckNote ? deckNoteFactLabel(field, value) : gameStoryFactLabel(field, value); name.textContent = label[0]; body.textContent = label[1];
+    if (deckNote && field === 'colors') appendManaIcons(doc, body, value);
+    row.append(name, body); list.append(row); } section.append(list); } return section;
 }
 export function capturePodStoryExportEntries(input) {
   if (!Array.isArray(input) || input.length > 20) throw invalid();

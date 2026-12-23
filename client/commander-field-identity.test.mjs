@@ -1,3 +1,4 @@
+import { manaIdentity } from './mana-symbols.js';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
@@ -46,7 +47,7 @@ function container() {
 function fixture() {
   const create = container(), join = container(), lookups = [], radios = new Map();
   const dom = { createCommanderNames: create, joinCommanderNames: join, createDeck: { value: '' }, joinDeck: { value: '' } };
-  const context = createContext({ dom, selectedDeckId: '', setupDecks: [
+  const context = createContext({ manaIdentity, dom, selectedDeckId: '', setupDecks: [
     { deckId: 'tymna', commanderNames: ['Tymna the Weaver'], commanderColors: [['W', 'B']], colors: ['W', 'B'] },
     { deckId: 'krenko', commanderNames: ['Krenko, Mob Boss'], commanderColors: [['R']], colors: ['R'] },
   ], IDENTITY_ORDER: ['W', 'U', 'B', 'R', 'G'], sessionStorage: { setItem() {} },

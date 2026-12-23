@@ -117,7 +117,7 @@ h1 { max-width: 560px; margin: 0; font-family: Georgia, "Times New Roman", serif
 .commander-manual-colors { display: grid; gap: 8px; }
 .commander-color-chooser { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .commander-color-chooser legend { width: 100%; }
-.commander-color-chooser label { display: flex; gap: 4px; align-items: center; min-height: 34px; color: var(--brass); font-weight: 800; }
+.commander-color-chooser label { display: flex; gap: 4px; align-items: center; min-width: 44px; min-height: 44px; color: var(--brass); font-weight: 800; }
 .commander-color-chooser input { min-height: auto; accent-color: var(--brass); }
 fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 legend, .select-field { font-weight: 750; }
@@ -1409,7 +1409,7 @@ dialog:not(#victoryDialog) { max-height:calc(100dvh - 24px); overflow-y:auto; ov
 .box-head { position: sticky; top: 0; z-index: 2; padding: max(10px, env(safe-area-inset-top)) 0 8px; background: #101824; }
 #deckBoxes h2 { font: 1.6rem Georgia,serif; }
 #deckBoxes .text-action, .box-credit a { color: #99e6d6; }
-#deckBoxes input { width: 100%; margin: 8px 0; padding: 10px; color: white; background: #09121b; border: 1px solid #50626d; border-radius: 12px; font-size: 16px; }
+#deckBoxes input[type=search] { width: 100%; margin: 8px 0; padding: 10px; color: white; background: #09121b; border: 1px solid #50626d; border-radius: 12px; font-size: 16px; }
 .box-head nav { display: flex; border-radius: 12px; background: #09121b; padding: 3px; }
 .box-head nav button { flex: 1; min-width: 0; min-height: 44px; border: none; background: none; border-radius: 9px; color: #cbdfef; font-size: .82rem; padding: 2px; }
 .box-head nav [aria-pressed=true] { background: #234848; color: #adf4df; }
@@ -1427,14 +1427,34 @@ dialog:not(#victoryDialog) { max-height:calc(100dvh - 24px); overflow-y:auto; ov
 .deck-box .box-badge { position: absolute; right: 0; top: 0; display: grid; place-items: center; width: 44px; height: 44px; min-height: 44px; border: 0; padding: 0; font-size: 21px; color: #ffd071; background: radial-gradient(circle,#07131fef 52%,transparent 55%); }
 .deck-box span.box-badge { pointer-events: none; }
 .box-colors { display: flex; gap: 3px; flex-wrap: wrap; }
-.box-colors i { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; font: bold 11px system-ui; background: #ccd3dc; color: #121924; }
-.box-colors [data-color=W] { background:#fff1c0; }
-.box-colors [data-color=U] { background:#8ed4ff; }
-.box-colors [data-color=B] { background:#bdaaca; }
-.box-colors [data-color=R] { background:#ff9882; }
-.box-colors [data-color=G] { background:#91deb0; }
 .box-actions { display:grid; padding: 6px; gap: 6px; }
 .box-actions button, #deckBoxes .box-more { border: 1px solid #50626d; background: #223b4c; color: white; border-radius: 8px; }
 .box-actions p, #deckBoxes .box-credit { color: #c2ccda; }
 .box-actions [data-remove-deck] { color: #ffb9b6; }
 @media (max-height: 510px) { .box-head { position: static; } }
+
+.box-colors .mana-symbol { width: 18px; height: 18px; }
+#deckEditor label:has(input[name=deckColors]) { display: inline-flex; align-items: center; gap: 5px; min-height: 44px; margin-right: 8px; }
+#deckEditor input[name=deckColors] { width: 18px; min-height: 18px; }
+.mana-row { display: grid; grid-template-columns: repeat(6,minmax(0,1fr)); margin-top: 6px; }
+.mana-row button {
+  display: grid; place-items: center; position: relative; min-width: 0; padding: 0;
+  min-height: 44px; background: transparent; border-radius: 10px; border: 2px solid transparent;
+}
+.mana-row .mana-symbol { width: min(36px, 9vw); height: min(36px, 9vw); }
+.mana-row [aria-pressed=true] { border-color: #f5d594; background: #58452a; }
+.mana-row [aria-pressed=true]::after {
+  content: '✓'; position: absolute; bottom: -2px; right: -2px; font: bold 12px/16px system-ui;
+  width: 16px; border-radius: 50%; color: #17140f; background: #f5d594;
+}
+.mana-options:not([hidden]) { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; font-size:.81rem; }
+.mana-options label:not([hidden]) { display:flex; align-items:center; gap: 4px; min-height:44px; }
+.mana-options input { width:18px; height:18px; min-height:18px; margin:0; }
+.mana-options button { margin-left:auto; padding:4px; font-size:inherit; min-height:44px; }
+@media (max-height: 600px) { #deckBoxes .box-head { position: static; } }
+
+@media (max-width: 350px) { #myDecksDialog { padding-inline: 7px; } }
+#commanderTaxQuickButton .commander-tax-quick-title { display: flex; align-items: center; gap: 6px; }
+.commander-tax-quick-title > span:first-child { overflow: hidden; text-overflow: ellipsis; }
+.tax-colors { display: inline-flex; gap: 2px; flex: none; }
+.tax-colors .mana-symbol { width: 14px; height: 14px; }
