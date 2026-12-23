@@ -13,7 +13,7 @@ test('the offline shell includes the shared production appearance renderer and v
   for (const path of ['./renderer-bridge.js?v=11','./commander-art-regions.js','./commander-region-renderer.js','./studio-reward-rule.js','./appearance-practice.js','./appearance-practice.css','./commander-glass-art.js','./appearance-validation.js','./renderer-theme.css?v=1']) assert.ok(shell.includes(url(path)), `${path} is available offline`);
 });
 
-function worker({ offline = false, quota = false, stores = new Map() } = {}) {
+function worker({ offline = false, quota = false, stores = new Map(), artResponse } = {}) {
   const listeners = new Map();
   const requests = [];
   let unavailable = offline;
@@ -42,6 +42,7 @@ function worker({ offline = false, quota = false, stores = new Map() } = {}) {
     requests.push(target);
     if (unavailable) throw new TypeError('Offline');
     const parsed = new URL(target);
+    if (artResponse && parsed.hostname === 'cards.scryfall.io') return artResponse();
     if (parsed.pathname === failedAsset) return new Response('not found', { status: 404 });
     if (parsed.pathname.endsWith('/status.png')) return new Response('error', { status: 500 });
     if (parsed.pathname.endsWith('/private.png')) return new Response('private', { headers: { 'Cache-Control': 'private, max-age=20' } });
@@ -270,4 +271,59 @@ test('every delivered push displays a silent generic notification even in an ope
   handlers.get('push')({ data: { text: () => 'private' }, waitUntil: p => { pending = p; } });
   await pending;
   assert.deepEqual(shown, [['Fivefold Arc', { body: 'You have an update.', silent: true, tag: 'community-updates' }]]);
+});
+
+const artURL = 'https://cards.scryfall.io/art_crop/front/1/c/1cb06c70-7ff2-4c88-9931-1bfe8a3226d9.jpg?';
+const artResponse = () => new Response('art', { headers: { 'Content-Type': 'image/jpeg' } });
+function artRequest(app, address, options = {}) {
+  const request = new Request(address, { mode: 'cors', ...options });
+  Object.defineProperty(request, 'destination', { value: 'image' });
+  return app.dispatch('fetch', request);
+}
+
+test('offline gallery includes the index and reuses versioned art after a worker restart', async () => {
+  assert.ok(shell.includes(url('./commander-art.json?v=1')));
+  const app = worker({ artResponse });
+  await artRequest(app, artURL + 1);
+  const next = worker({ stores: app.stores, offline: true });
+  assert.equal(await (await artRequest(next, artURL + 1)).text(), 'art');
+  assert.equal(next.requests.length, 0);
+  await assert.rejects(artRequest(next, artURL + 2), /Offline/);
+});
+
+test('concurrent commander art writes keep only 80 images without evicting the shell', async () => {
+  const app = worker({ artResponse });
+  await app.dispatch('activate');
+  await Promise.all(Array.from({ length: 84 }, (_, n) => artRequest(app, artURL + n)));
+  assert.ok(await app.caches.match(url('./index.html')));
+  assert.equal(await app.caches.match(artURL + 3), undefined);
+  assert.ok(await app.caches.match(artURL + 4));
+  assert.ok(await app.caches.match(artURL + 83));
+});
+
+test('art cache skips credentials, non-image requests, other origins, failures and oversized files', async () => {
+  const address = artURL + 1;
+  const app = worker({ artResponse });
+  for (const options of [{ credentials: 'include' }, { cache: 'no-store' }, { headers: { Authorization: 'test' } }, { mode: 'no-cors' }]) {
+    assert.equal(await artRequest(app, address, options), undefined);
+  }
+  assert.equal(await app.get(address), undefined);
+  assert.equal(await artRequest(app, address.replace('cards.scryfall.io', 'example.org')), undefined);
+  assert.equal(app.requests.length, 0);
+  for (const response of [
+    new Response('error', { status: 404 }),
+    new Response('not art', { headers: { 'Content-Type': 'text/html' } }),
+    new Response('private', { headers: { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private' } }),
+    new Response(new Uint8Array(256 * 1024 + 1), { headers: { 'Content-Type': 'image/jpeg' } }),
+  ]) {
+    const bad = worker({ artResponse: () => response });
+    await artRequest(bad, address);
+    assert.equal(await bad.caches.match(address), undefined);
+  }
+  app.storageDenied(true);
+  assert.equal(await (await artRequest(app, address)).text(), 'art');
+  app.storageDenied(false);
+  app.quota(true);
+  assert.equal(await (await artRequest(app, address)).text(), 'art');
+  assert.equal(await app.caches.match(address), undefined);
 });

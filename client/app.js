@@ -52,7 +52,7 @@ import { nextGameStarterPolicy } from './next-game-starter.js?v=1';
 import { tournamentTableFlow } from './tournament-table-flow.mjs?v=1';
 import { renderSeatOrder } from './seat-order.js?v=1';
 import { renderIntermissionPanel } from './intermission-panel.js?v=1';
-import { openDeckBoxes, renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=2';
+import { openDeckBoxes, renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=3';
 import { mountExplorationCommission } from './exploration-commission.js?v=1';
 import { createRendererBridge, normalizePreviewFixture, previewMessageAllowed } from './renderer-bridge.js?v=11';
 

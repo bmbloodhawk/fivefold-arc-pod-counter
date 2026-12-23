@@ -65,6 +65,7 @@ function paintArt(root) {
     const img = document.createElement('img');
     img.alt = '';
     img.loading = 'lazy';
+    img.crossOrigin = 'anonymous';
     img.referrerPolicy = 'no-referrer';
     const credit = document.createElement('small');
     credit.textContent = card.artist;
