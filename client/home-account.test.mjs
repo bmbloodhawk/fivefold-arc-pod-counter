@@ -1,3 +1,4 @@
+import { clearDeckGameNotes } from './deck-game-notes.mjs';
 import assert from 'node:assert/strict';
 import { retireBrowserSubscription } from './game-alert-pause.mjs';
 import { readFile } from 'node:fs/promises';
@@ -52,6 +53,10 @@ function accountFixture(t, providerSignOut = async () => {}) {
     $: selector => { if (!nodes.has(selector)) nodes.set(selector, element()); return nodes.get(selector); },
     selectedDeckId: 'saved-deck', setupDecks: ['saved-deck'], savedDecks: ['saved-deck'],
     resetAwardProfile() { context.awardProfileEpoch++; }, clearAccountAppearance() {}, retireAccountExport() {},
+    removedKeys: [],
+    clearDeckGameNotes: accountId => clearDeckGameNotes(accountId, {
+      sessionStorage: { removeItem: key => context.removedKeys.push(key) },
+    }),
     clearPrivateDeckState() { context.selectedDeckId = ''; context.setupDecks = []; context.savedDecks = []; }, competitionHub: { authChanged() {} },
     async signOutAccount() { await providerSignOut(); auth.currentUser = null; emit(null); },
   });
@@ -190,7 +195,8 @@ test('guest and signed-in Home keep account status and sign out visible', t => {
     assert.equal(view.signInButton.hidden, signedIn);
     assert.equal(view.$('#joinSignInDeckButton').hidden, signedIn);
     assert.equal(view.myGamesButton.disabled, !signedIn);
-    assert.equal(view.myDecksButton.disabled, !signedIn);
+    assert.equal(view.myDecksButton.disabled, false);
+    assert.equal(view.myDecksButton.textContent, signedIn ? 'My decks' : 'Commander gallery');
   }
 });
 
@@ -210,8 +216,10 @@ test('signing out waits for completion, blocks repeats, then restores guest Home
   assert.equal(account.context.homeSignOutButton.disabled, true, 'account refresh cannot unlock a pending sign-out');
   await account.signOut();
   assert.equal(calls, 1);
+  account.context.removedKeys.length = 0;
   finish();
   await attempt;
+  assert.ok(account.context.removedKeys.includes('fivefold-arc:deck-game-notes:v1:acct_home_owner'));
   assert.equal(account.context.accountSignedInStatus.textContent, 'Signed out');
   assert.equal(account.context.homeSignOutButton.textContent, 'Sign out');
   assert.equal(account.context.homeSignOutButton.disabled, true);

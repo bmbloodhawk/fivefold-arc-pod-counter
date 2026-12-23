@@ -87,6 +87,7 @@ export function createTrackerProfileEditor({ container, loadSetup, saveSetup, re
   function field(parent, key, label, value, onInput, numeric = false) {
     const wrapper = element('div', undefined, 'tracker-profile-field');
     const id = opaque('field'), labelNode = element('label', label), input = element('input'), error = element('p', '', 'tracker-profile-error');
+    if (numeric && /\.[WUBRGC]$/.test(key)) labelNode.setAttribute('data-mana', key.at(-1));
     labelNode.setAttribute('for', id); input.setAttribute('id', id); input.setAttribute('name', key);
     input.setAttribute('type', 'text'); input.setAttribute('aria-invalid', 'false'); input.setAttribute('required', ''); input.value = value;
     if (numeric) input.setAttribute('inputmode', key.endsWith('.count') && label.includes('signed') ? 'text' : 'numeric');

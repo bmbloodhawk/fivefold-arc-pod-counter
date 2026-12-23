@@ -1,3 +1,4 @@
+import { appendManaIcons } from './mana-symbols.js?v=1';
 import { captureDeckNoteIntent, deckNoteFactLabel } from './deck-field-note-values.mjs?v=1';
 import { renderGameStory } from './pod-game-story.mjs?v=5';
 
@@ -46,6 +47,7 @@ export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSub
       caption.append(input, node('span', title));
       parent.append(caption);
     } else parent.append(caption, input);
+    return caption;
   }
   function button(title, action) {
     const element = node('button', title);
@@ -119,7 +121,8 @@ export function createDeckFieldNoteComposer({ doc, handle, podName, live, canSub
       input.type = 'checkbox';
       input.name = 'deckNoteFact_' + field;
       input.checked = false;
-      label(name + ' · ' + display, input, facts, true);
+      const caption = label(name + ' · ' + display, input, facts, true);
+      if (field === 'colors') appendManaIcons(doc, caption, value);
       checks.set(field, input);
     }
   }

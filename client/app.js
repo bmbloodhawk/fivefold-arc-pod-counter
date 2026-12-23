@@ -65,7 +65,8 @@ import { nextGameStarterPolicy } from './next-game-starter.js?v=1';
 import { tournamentTableFlow } from './tournament-table-flow.mjs?v=1';
 import { renderSeatOrder } from './seat-order.js?v=1';
 import { renderIntermissionPanel } from './intermission-panel.js?v=1';
-import { renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=1';
+import { manaIdentity, manaSymbol } from './mana-symbols.js?v=1';
+import { mountColorFilters, openDeckBoxes, renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=4';
 import { mountExplorationCommission } from './exploration-commission.js?v=1';
 import { createRendererBridge, normalizePreviewFixture, previewMessageAllowed } from './renderer-bridge.js?v=11';
 
@@ -87,6 +88,7 @@ const ELIMINATION_ART = { life: 'assets/elimination-skull-v1.png', poison: 'asse
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const dom = {
+  deckBoxes: $('#deckBoxes'),
   nextGameStarter: $('#nextGameStarter'), nextGameStarterHelp: $('#nextGameStarterHelp'), cancelNextGameStartButton: $('#cancelNextGameStartButton'),
   intermissionSetupButton: $('#intermissionSetupButton'), commanderSetupTitle: $('#commanderSetupTitle'), commanderSetupEyebrow: $('#commanderSetupEyebrow'), commanderSetupStatus: $('#commanderSetupStatus'),
   undoEliminationButton: $('#undoEliminationButton'), eliminationUndoStatus: $('#eliminationUndoStatus'),
@@ -1739,7 +1741,8 @@ function offerDeckCommanderMatches(results, isCurrent) {
     result.reason.matches.slice(0, 5).forEach(card => {
       const button = document.createElement('button');
       button.type = 'button'; button.className = 'secondary-action';
-      button.textContent = `${card.name} · ${card.colors.join('') || 'Colorless'}`;
+      button.textContent = card.name;
+      button.insertAdjacentHTML?.('beforeend', ' ' + manaIdentity(card.colors));
       button.addEventListener('click', () => {
         if (profileEpoch !== awardProfileEpoch || attempt !== deckColorLookupAttempt || !isCurrent()
           || !myDecksDialog.open || !deckEditorOpen || !panel.contains(button)) return;
@@ -1781,7 +1784,8 @@ async function confirmDeckCommanderColors() {
     deckCommanderColors = cards.map(card => normaliseIdentity(card.colors));
     const colors = normaliseIdentity(deckCommanderColors.flat());
     setDeckColors(colors, cards.map(card => card.name));
-    deckCommanderStatus.textContent = `✓ Confirmed: ${colors.join('') || 'Colorless'}`;
+    deckCommanderStatus.textContent = '✓ Confirmed ';
+    deckCommanderStatus.insertAdjacentHTML?.('beforeend', manaIdentity(colors));
     return true;
   } catch (error) {
     if (!unchangedDraft()) return false;
@@ -1794,6 +1798,12 @@ function beginDeckEdit(deckId) { const deck = savedDecks.find(item => item.deckI
 let deckSaveAttempt = 0;
 function clearPrivateDeckState({ signedIn = false } = {}) {
   libraryCheck?.clear();
+  const filters = deckLibraryView.querySelector?.('#libraryColors');
+  if (filters) mountColorFilters(filters, renderDeckLibrary);
+  if (dom.deckBoxes?.open) {
+    dom.deckBoxes.close();
+    dom.deckBoxes.replaceChildren();
+  }
   deckSaveAttempt++; invalidateDeckCommanderMatches(); deckLibraryRequest++;
   deckEditorOpen = false; deckEditor.hidden = true; deckLibraryView.hidden = false;
   deckSearch.value = ''; deckSearch.disabled = true; addDeckButton.disabled = true; myDecksTitle.textContent = 'My decks';
@@ -2250,7 +2260,8 @@ function renderHomeAccount(signedIn) {
   homeAccountMessage.hidden = true;
   homeAccountMessage.textContent = '';
   myGamesButton.disabled = !signedIn;
-  myDecksButton.disabled = !signedIn;
+  myDecksButton.disabled = false;
+  myDecksButton.textContent = signedIn ? 'My decks' : 'Commander gallery';
   signInButton.hidden = signedIn;
   $('#joinSignInDeckButton').hidden = signedIn;
   // Closing Profile retires the current account view and refreshes these controls.
@@ -2622,13 +2633,13 @@ function applyCommanderIdentity(input, status, card) {
   input.value = card.name;
   input.dataset.commanderColors = card.colors.join(',');
   delete input.dataset.commanderLookupFailed;
-  status.textContent = `✓ Confirmed: ${card.colors.join('') || 'Colorless'}`;
+  status.innerHTML = `✓ Confirmed ${manaIdentity(card.colors)}`;
 }
 function showCommanderMatchChoices(field, input, status, matches) {
   field.querySelector('.commander-match-choices')?.remove();
   const choices = document.createElement('div');
   choices.className = 'commander-match-choices';
-  choices.innerHTML = `<small>Choose the card you meant:</small>${matches.map((card, index) => `<button type="button" class="secondary-action" data-card-match="${index}">${escapeHtml(card.name)} · ${escapeHtml(card.colors.join('') || 'Colorless')}</button>`).join('')}`;
+  choices.innerHTML = `<small>Choose the card you meant:</small>${matches.map((card, index) => `<button type="button" class="secondary-action" data-card-match="${index}">${escapeHtml(card.name)} · ${manaIdentity(card.colors)}</button>`).join('')}`;
   choices.querySelectorAll('[data-card-match]').forEach(button => button.addEventListener('click', () => {
     applyCommanderIdentity(input, status, matches[Number(button.dataset.cardMatch)]);
     choices.remove();
@@ -2652,7 +2663,7 @@ async function confirmUnresolvedCommanderDetails(container, count, isCurrent = (
       if (!current()) return { colors: [], unresolved: [name] };
       input.value = card.name;
       input.dataset.commanderColors = card.colors.join(',');
-      if (status) status.textContent = `✓ Confirmed: ${card.colors.join('') || 'Colorless'}`;
+      if (status) status.innerHTML = `✓ Confirmed ${manaIdentity(card.colors)}`;
     } catch (error) {
       if (!current()) return { colors: [], unresolved: [name] };
       unresolved.push(name);
@@ -2677,9 +2688,9 @@ async function lookupCardInteraction(first, second) {
 function renderCommanderNameFields(container, count, names = [], identities = []) {
   if (!container) return;
   const current = [...container.querySelectorAll('input[name^="commanderName"]')].map(input => ({ name: input.value, colors: input.dataset.commanderColors || '' }));
-  container.innerHTML = Array.from({ length: count }, (_, slot) => { const prior = current[slot]; const name = names[slot] ?? prior?.name ?? ''; const colors = normaliseIdentity((identities[slot] ?? (name === prior?.name ? prior.colors : '')).toString().split(',').filter(Boolean)); const identity = colors.length ? `✓ Confirmed: ${colors.join('')}` : 'Confirm the card to apply its color identity.'; const colorData = colors.length ? ` data-commander-colors="${escapeHtml(colors.join(','))}"` : ''; return `<div class="commander-identity-field"><label class="select-field">Commander ${count === 2 ? slot === 0 ? 'A' : 'B' : ''} name <small>(optional)</small><input name="commanderName${slot}" type="text" maxlength="60" autocomplete="off" placeholder="e.g. Atraxa, Praetors’ Voice" value="${escapeHtml(name)}"${colorData}></label><button class="commander-lookup" data-lookup-commander="${slot}" type="button">Find commander details</button><small class="commander-lookup-status" aria-live="polite">${identity}</small></div>`; }).join('');
+  container.innerHTML = Array.from({ length: count }, (_, slot) => { const prior = current[slot]; const name = names[slot] ?? prior?.name ?? ''; const colors = normaliseIdentity((identities[slot] ?? (name === prior?.name ? prior.colors : '')).toString().split(',').filter(Boolean)); const identity = colors.length ? `✓ Confirmed ${manaIdentity(colors)}` : 'Confirm the card to apply its color identity.'; const colorData = colors.length ? ` data-commander-colors="${escapeHtml(colors.join(','))}"` : ''; return `<div class="commander-identity-field"><label class="select-field">Commander ${count === 2 ? slot === 0 ? 'A' : 'B' : ''} name <small>(optional)</small><input name="commanderName${slot}" type="text" maxlength="60" autocomplete="off" placeholder="e.g. Atraxa, Praetors’ Voice" value="${escapeHtml(name)}"${colorData}></label><button class="commander-lookup" data-lookup-commander="${slot}" type="button">Find commander details</button><small class="commander-lookup-status" aria-live="polite">${identity}</small></div>`; }).join('');
   container.querySelectorAll('input[name^="commanderName"]').forEach(input => input.addEventListener('input', () => { delete input.dataset.commanderColors; input.closest('.commander-identity-field').querySelector('.commander-match-choices')?.remove(); const status = input.closest('.commander-identity-field').querySelector('.commander-lookup-status'); status.textContent = 'Name changed. Confirm the card to apply its color identity.'; }));
-  container.querySelectorAll('[data-lookup-commander]').forEach(button => button.addEventListener('click', async () => { const field = button.closest('.commander-identity-field'); const input = field.querySelector('input'); const status = field.querySelector('.commander-lookup-status'); const name = input.value.trim(); if (!name) { input.focus(); return; } const expectedColors = input.dataset.commanderColors; const current = () => container.querySelector(`input[name="commanderName${button.dataset.lookupCommander}"]`) === input && input.value.trim() === name && input.dataset.commanderColors === expectedColors; button.disabled = true; status.textContent = 'Finding commander…'; try { const card = await lookupCommanderIdentity(name); if (!current()) return; applyCommanderIdentity(input, status, card); field.querySelector('.commander-manual-colors')?.remove(); } catch (error) { if (!current()) return; delete input.dataset.commanderColors; if (error.matches?.length) showCommanderMatchChoices(field, input, status, error.matches); else { input.dataset.commanderLookupFailed = 'true'; status.textContent = error.message; if (container === dom.createCommanderNames && !field.querySelector('.commander-manual-colors')) { field.insertAdjacentHTML('beforeend', '<div class="commander-manual-colors"><button type="button" class="secondary-action" data-enter-colors>Enter colors manually</button><button type="button" class="text-action" data-skip-colors>Keep without colors</button></div>'); field.querySelector('[data-enter-colors]').addEventListener('click', () => { const chooser = document.createElement('fieldset'); chooser.className = 'commander-color-chooser'; chooser.innerHTML = '<legend>Color identity</legend>W U B R G'.split(' ').map(color => `<label><input type="checkbox" value="${color}">${color}</label>`).join(''); chooser.addEventListener('change', () => { input.dataset.commanderColors = [...chooser.querySelectorAll('input:checked')].map(item => item.value).join(','); status.textContent = `Manual identity: ${input.dataset.commanderColors || 'Colorless'}`; }); field.querySelector('.commander-manual-colors').replaceWith(chooser); }); field.querySelector('[data-skip-colors]').addEventListener('click', () => { status.textContent = 'Kept without a color identity.'; field.querySelector('.commander-manual-colors').remove(); }); } } } finally { button.disabled = false; } }));
+  container.querySelectorAll('[data-lookup-commander]').forEach(button => button.addEventListener('click', async () => { const field = button.closest('.commander-identity-field'); const input = field.querySelector('input'); const status = field.querySelector('.commander-lookup-status'); const name = input.value.trim(); if (!name) { input.focus(); return; } const expectedColors = input.dataset.commanderColors; const current = () => container.querySelector(`input[name="commanderName${button.dataset.lookupCommander}"]`) === input && input.value.trim() === name && input.dataset.commanderColors === expectedColors; button.disabled = true; status.textContent = 'Finding commander…'; try { const card = await lookupCommanderIdentity(name); if (!current()) return; applyCommanderIdentity(input, status, card); field.querySelector('.commander-manual-colors')?.remove(); } catch (error) { if (!current()) return; delete input.dataset.commanderColors; if (error.matches?.length) showCommanderMatchChoices(field, input, status, error.matches); else { input.dataset.commanderLookupFailed = 'true'; status.textContent = error.message; if (container === dom.createCommanderNames && !field.querySelector('.commander-manual-colors')) { field.insertAdjacentHTML('beforeend', '<div class="commander-manual-colors"><button type="button" class="secondary-action" data-enter-colors>Enter colors manually</button><button type="button" class="text-action" data-skip-colors>Keep without colors</button></div>'); field.querySelector('[data-enter-colors]').addEventListener('click', () => { const chooser = document.createElement('fieldset'); chooser.className = 'commander-color-chooser'; chooser.innerHTML = '<legend>Color identity</legend>' + IDENTITY_ORDER.map(color => `<label><input type="checkbox" value="${color}">${manaSymbol(color)}</label>`).join(''); chooser.addEventListener('change', () => { input.dataset.commanderColors = [...chooser.querySelectorAll('input:checked')].map(item => item.value).join(','); status.innerHTML = `Manual identity ${manaIdentity(input.dataset.commanderColors.split(',').filter(Boolean))}`; }); field.querySelector('.commander-manual-colors').replaceWith(chooser); }); field.querySelector('[data-skip-colors]').addEventListener('click', () => { status.textContent = 'Kept without a color identity.'; field.querySelector('.commander-manual-colors').remove(); }); } } } finally { button.disabled = false; } }));
 }
 function selectedCommanderCount(formName) { return Number($(`input[name="${formName}"]:checked`)?.value || 1); }
 function refreshSetupCommanderNames() { renderCommanderNameFields(dom.createCommanderNames, selectedCommanderCount('commanderCount')); renderCommanderNameFields(dom.joinCommanderNames, selectedCommanderCount('joinCommanderCount')); }
@@ -3208,7 +3219,9 @@ function renderCommanderTaxQuick(player, inspectingSharedSeat) {
     return `<span class="commander-tax-quick-value"><strong>${escapeHtml(source.slot || 'A')}</strong><span>+${tax}</span></span>`;
   }).join('') || '<span class="commander-tax-quick-value"><strong>A</strong><span>+0</span></span>';
   const accessibleValues = sources.map(source => `${displaySource(source)} current tax +${(state.commanderCastCounts[source.id] || 0) * 2}`).join(', ') || 'current tax +0';
-  dom.commanderTaxQuickButton.innerHTML = `<span class="commander-tax-quick-title">${escapeHtml(title)}</span><span class="commander-tax-quick-name">${escapeHtml(names)}</span><span class="commander-tax-quick-values">${values}</span>`;
+  const colors = playerIdentity(player);
+  const symbols = colors.length ? `<span class="tax-colors" aria-hidden="true">${manaIdentity(colors)}</span>` : '';
+  dom.commanderTaxQuickButton.innerHTML = `<span class="commander-tax-quick-title"><span>${escapeHtml(title)}</span>${symbols}</span><span class="commander-tax-quick-name">${escapeHtml(names)}</span><span class="commander-tax-quick-values">${values}</span>`;
   dom.commanderTaxQuickButton.setAttribute('aria-label', `${displayPlayer(player)} ${accessibleValues}${inspectingSharedSeat ? ', read only' : ''}. Open commander tax.`);
 }
 function confirmLifeChange(playerId) {
@@ -4081,8 +4094,9 @@ async function openCardCamera() {
 }
 function renderCardLookup(card) {
   const retrieved = new Date(card.retrievedAt).toLocaleString();
+  const manaText = text => escapeHtml(text).replace(/\{([WUBRGC])\}/g, (_, code) => manaSymbol(code));
   const faces = card.faces?.length ? `<details><summary>Show card faces</summary>${card.faces.map(face => `<p><strong>${escapeHtml(face.name)}</strong>${face.typeLine ? ` · ${escapeHtml(face.typeLine)}` : ''}<br>${escapeHtml(face.oracleText || 'No Oracle rules text is listed for this face.').replace(/\n/g, '<br>')}</p>`).join('')}</details>` : '';
-  return `<article><h3>${escapeHtml(card.name)}</h3><p>${escapeHtml([card.manaCost, card.typeLine].filter(Boolean).join(' · '))}</p>${card.oracleText ? `<p class="card-oracle-text">${escapeHtml(card.oracleText).replace(/\n/g, '<br>')}</p>` : '<p>No Oracle rules text is listed for this card.</p>'}${faces}${card.rulings?.length ? `<details><summary>Show published rulings (${card.rulings.length})</summary><ul class="card-rulings">${card.rulings.map(ruling => `<li><p>${escapeHtml(ruling.comment)}</p><small>${escapeHtml(ruling.source)} · ${escapeHtml(ruling.publishedAt)}</small></li>`).join('')}</ul></details>` : '<p class="field-help">No published rulings were returned for this card.</p>'}<p class="field-help">Card data from ${card.scryfallUrl ? `<a href="${escapeHtml(card.scryfallUrl)}" target="_blank" rel="noreferrer">Scryfall</a>` : 'Scryfall'}; retrieved ${escapeHtml(retrieved)}. ${card.gathererUrl ? `<a href="${escapeHtml(card.gathererUrl)}" target="_blank" rel="noreferrer">Check official Gatherer</a>` : 'Use official Gatherer for rules confirmation.'} <a href="https://magic.wizards.com/en/rules" target="_blank" rel="noreferrer">Comprehensive Rules</a></p></article>`;
+  return `<article><h3>${escapeHtml(card.name)}</h3><p>${manaText([card.manaCost, card.typeLine].filter(Boolean).join(' · '))}</p>${card.oracleText ? `<p class="card-oracle-text">${manaText(card.oracleText).replace(/\n/g, '<br>')}</p>` : '<p>No Oracle rules text is listed for this card.</p>'}${faces}${card.rulings?.length ? `<details><summary>Show published rulings (${card.rulings.length})</summary><ul class="card-rulings">${card.rulings.map(ruling => `<li><p>${escapeHtml(ruling.comment)}</p><small>${escapeHtml(ruling.source)} · ${escapeHtml(ruling.publishedAt)}</small></li>`).join('')}</ul></details>` : '<p class="field-help">No published rulings were returned for this card.</p>'}<p class="field-help">Card data from ${card.scryfallUrl ? `<a href="${escapeHtml(card.scryfallUrl)}" target="_blank" rel="noreferrer">Scryfall</a>` : 'Scryfall'}; retrieved ${escapeHtml(retrieved)}. ${card.gathererUrl ? `<a href="${escapeHtml(card.gathererUrl)}" target="_blank" rel="noreferrer">Check official Gatherer</a>` : 'Use official Gatherer for rules confirmation.'} <a href="https://magic.wizards.com/en/rules" target="_blank" rel="noreferrer">Comprehensive Rules</a></p></article>`;
 }
 function renderInteractionAdvice(advice, first, second) { return `<section class="interaction-advice"><h3>Best-effort rules explanation</h3><p class="field-help"><strong>Result:</strong> ${escapeHtml(advice.result)}</p><p class="field-help"><strong>Assumptions:</strong> ${escapeHtml(advice.assumptions)}</p><p><strong>How it works:</strong></p><ol>${advice.steps.map(step => `<li>${escapeHtml(step)}</li>`).join('')}</ol><p><strong>Why:</strong> ${escapeHtml(advice.why)}</p><p class="field-help">${escapeHtml(advice.limitations)}</p><p class="field-help">To clarify: ${escapeHtml(advice.questions.join(' '))}</p><p class="field-help"><strong>Sources:</strong> ${first.gathererUrl ? `<a href="${escapeHtml(first.gathererUrl)}" target="_blank" rel="noreferrer">${escapeHtml(first.name)} on Gatherer</a>` : escapeHtml(first.name)}${second.gathererUrl ? ` · <a href="${escapeHtml(second.gathererUrl)}" target="_blank" rel="noreferrer">${escapeHtml(second.name)} on Gatherer</a>` : ` · ${escapeHtml(second.name)}`} · <a href="https://magic.wizards.com/en/rules" target="_blank" rel="noreferrer">Comprehensive Rules</a></p></section>`; }
 function renderCommunityCombos(result) {
@@ -4239,6 +4253,45 @@ $('#createPodButton').addEventListener('click', () => void loadSetupDecks());
 $('#createPodButton').addEventListener('click', () => { selectedDeckId = ''; try { sessionStorage.removeItem('fivefold-arc:selected-deck'); } catch {} dom.createDeck.value = ''; });
 $('#joinSignInDeckButton').addEventListener('click', () => openSignIn({ returnToJoin: true }));
 function selectSetupDeck(event) { selectedDeckId = event.currentTarget.value || ''; try { sessionStorage.setItem('fivefold-arc:selected-deck', selectedDeckId); } catch {} if (selectedDeckId && (event.currentTarget === dom.createDeck || event.currentTarget === dom.joinDeck)) { const deck = setupDecks.find(item => item.deckId === selectedDeckId); const commanderNames = deck?.commanderNames?.length ? deck.commanderNames : [deck?.commanderName].filter(Boolean); const joining = event.currentTarget === dom.joinDeck; if (commanderNames.length) { const container = joining ? dom.joinCommanderNames : dom.createCommanderNames; const identities = savedDeckCommanderColors(deck, commanderNames.length); $(`input[name="${joining ? 'joinCommanderCount' : 'commanderCount'}"][value="${commanderNames.length}"]`).checked = true; renderCommanderNameFields(container, commanderNames.length, commanderNames, identities); if (identities.length !== commanderNames.length) void confirmUnresolvedCommanderDetails(container, commanderNames.length); } } }
+async function deckGameHistory() {
+  const lease = await personalAccountLease();
+  if (!lease?.session.token) throw new Error('Sign in again.');
+  const response = await personalFetch(lease, '/api/account/history', {
+    headers: { authorization: 'Bearer ' + lease.session.token },
+  });
+  if (!response.ok) throw new Error('History unavailable.');
+  const { history } = await response.json();
+  return history.games || history.recentGames || [];
+}
+
+function browseSetupDecks(select) {
+  const inGame = select === dom.commanderDeck;
+  const draft = commanderSetupDraft, epoch = awardProfileEpoch;
+  const decks = sortSetupDecks(inGame ? commanderDecks : setupDecks);
+  openDeckBoxes({
+    dialog: dom.deckBoxes, escapeHtml, history: deckGameHistory,
+    decks, guest: !homeAccountSignedIn && !decks.length,
+    choose(deck) {
+      if (epoch !== awardProfileEpoch || (inGame && (!draft || draft !== commanderSetupDraft || draft.saving || !dom.commanderCountDialog.open))) return;
+      select.value = deck?.deckId || '';
+      select.dispatchEvent(new Event('change'));
+      if (deck?.deckId) return;
+      const joining = select === dom.joinDeck;
+      const field = inGame ? 'gameCommanderCount' : joining ? 'joinCommanderCount' : 'commanderCount';
+      const container = inGame ? dom.gameCommanderNames : joining ? dom.joinCommanderNames : dom.createCommanderNames;
+      $(`input[name="${field}"][value="1"]`).checked = true;
+      renderCommanderNameFields(container, 1, [deck?.commanderName || ''], [deck?.colors || []]);
+      if (deck && !deck.colors.length) {
+        applyCommanderIdentity(container.querySelector('input'), container.querySelector('.commander-lookup-status'), { name: deck.commanderName, colors: [] });
+      }
+      if (!deck) container.querySelector('input')?.focus();
+    },
+  });
+}
+for (const select of [dom.createDeck, dom.joinDeck, dom.commanderDeck]) {
+  $(`#${select.id}Browse`).addEventListener('click', () => browseSetupDecks(select));
+}
+dom.commanderCountDialog.addEventListener('close', () => dom.deckBoxes.close());
 dom.createDeck.addEventListener('change', selectSetupDeck); dom.joinDeck.addEventListener('change', selectSetupDeck);
 dom.commanderDeck.addEventListener('change', selectCommanderDeck);
 dom.gameCommanderNames.addEventListener('input', markCommanderSetupManual);
@@ -4470,7 +4523,10 @@ createAccountButton.addEventListener('click', () => {
   myGamesDialog.close(); accountPassword.value = '';
   showView(registrationView); registration.open(accountEmail.value);
 });
-myDecksButton.addEventListener('click', openMyDecks);
+myDecksButton.addEventListener('click', () => {
+  if (homeAccountSignedIn) openMyDecks();
+  else openDeckBoxes({ dialog: dom.deckBoxes, decks: [], guest: true, escapeHtml });
+});
 $('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
 $('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
 $('#publicIntroductionButton').addEventListener('click', () => { pendingIntroductionLink = null; competitionHub.openPublicIntroduction(); });
@@ -4490,6 +4546,7 @@ myDecksDialog.addEventListener('close', () => {
   if (!myDecksDialog.open) libraryCheck?.clear();
   if (!myDecksDialog.open && deckEditorOpen) { resetDeckEditorDraft(); showDeckLibrary({ focus: false }); }
 });
+mountColorFilters($('#libraryColors'), renderDeckLibrary);
 deckSearch.addEventListener('input', renderDeckLibrary);
 deckSearch.addEventListener('search', renderDeckLibrary);
 myDecksSignInButton.addEventListener('click', () => showMyDecks(true)); saveAccountPreferencesButton.addEventListener('click', () => void saveAccountPreferences());

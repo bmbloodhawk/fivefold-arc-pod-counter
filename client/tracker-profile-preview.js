@@ -98,6 +98,7 @@ export function createTrackerPreview({ container = null, onStatus = () => {} } =
         const rowControls = new Map(); controls.set(rowId, rowControls);
         for (const key of Object.keys(row.defaults)) {
           const name = fieldName(key), wrapper = element('div'), caption = element('label', name), output = element('output');
+          if (row.kind === 'mana') caption.setAttribute('data-mana', key);
           wrapper.setAttribute('class', 'tracker-preview-control');
           const id = `${prefix}-${rowId}-${key}`; output.setAttribute('id', id); caption.setAttribute('for', id);
           const down = button('−', () => adjust(rowId, key, -1), `Decrease ${row.label}: ${name}`);
