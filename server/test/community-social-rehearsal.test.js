@@ -1,9 +1,10 @@
+import { PodGroupService } from '../src/pod-group-service.js';
 import { PersonalMessageStore } from '../src/community-personal-messages-store.js';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import test from 'node:test';
 import { randomBytes } from 'node:crypto';
-import { communitySocialStagingOptions } from '../src/community-social-staging.js';
+import { communitySocialStagingOptions, stagingScopePin } from '../src/community-social-staging.js';
 import { nearbyStagingCohortFromEnvironment } from '../src/community-nearby-staging.js';
 import assert from 'node:assert/strict';
 import { startCompetitionRestFixture } from '../../qa/competition-rest-fixture.mjs';
@@ -24,6 +25,30 @@ function settings(scope) {
     POD_COMMUNITY_CURSOR_KEY: randomBytes(32).toString('base64url'),
   };
 }
+
+test('independent staging pin binds exactly one validated fictional roster and cannot enable Social alone', () => {
+  const scope = { accounts: ['first', 'second'].map(providerSubject => ({ providerSubject, accountId: 'acct_' + providerSubject })),
+    areas: ['fixture-salem'], pods: ['pod_test'], plans: [{ podId: 'pod_test', planId: 'plan_' + 'a'.repeat(64) }] };
+  const pin = stagingScopePin(scope);
+  const env = { ...settings(scope), POD_COMMUNITY_SOCIAL_SCOPE: pin };
+  const mode = patch => communitySocialStagingOptions({ ...env, ...patch }).communitySocialRehearsal;
+  assert.match(pin, /^sha256:[0-9a-f]{64}$/);
+  assert.equal(mode({}), 'on');
+  const reordered = scope.accounts.map(({ accountId, providerSubject }) => ({ accountId, providerSubject }));
+  assert.equal(mode({ POD_NEARBY_STAGING_COHORT: JSON.stringify({ ...scope, accounts: reordered }) }), 'on');
+  for (const patch of [
+    { accounts: [...scope.accounts].reverse() }, { areas: ['fixture-salem-south'] }, { pods: ['pod_test', 'pod_other'] },
+    { plans: [{ podId: 'pod_test', planId: 'plan_' + 'b'.repeat(64) }] },
+    { accounts: [scope.accounts[0], { ...scope.accounts[1], providerSubject: 'changed' }] },
+    { accounts: [scope.accounts[0], { ...scope.accounts[1], accountId: 'acct_changed' }] },
+  ]) assert.equal(mode({ POD_NEARBY_STAGING_COHORT: JSON.stringify({ ...scope, ...patch }) }), 'privacy');
+  const town = { ...scope, areas: ['us-or-salem'] };
+  assert.equal(mode({ POD_NEARBY_STAGING_COHORT: JSON.stringify(town), POD_COMMUNITY_SOCIAL_SCOPE: stagingScopePin(town) }), 'privacy');
+  for (const patch of [{ POD_COMMUNITY_SOCIAL_MODE: 'preflight' }, { POD_COMMUNITY_SOCIAL_SCOPE: pin + ' ' },
+    { POD_COMMUNITY_SOCIAL_SCOPE: 'sha256:' }, { POD_COMMUNITY_AUDIENCE_KEY: undefined },
+    { POD_COMMUNITY_PUBLIC_MODE: 'on' }, { POD_COMMUNITY_WEB_PUSH_MODE: 'on' }]) assert.equal(mode(patch), 'privacy');
+  assert.equal(mode({ APP_ENV: 'production' }), undefined);
+});
 
 test('startup retains privacy by default and requires two matching fictional scopes and distinct adapter keys', () => {
   const pods = ['pod_fixture'];
@@ -157,7 +182,9 @@ async function startTrialProcess(env, accountId, db, signal, deckId) {
           const path = origin + '/api/community/social/';
           const capability = await fetch(path + 'capability', { headers });
           let result;
-          if (!process.env.POD_COMMUNITY_SOCIAL_MODE && process.env.COMPETITIONS_ENABLED === 'true') {
+          if (process.env.POD_COMMUNITY_SOCIAL_MODE === 'preflight' || process.env.POD_COMMUNITY_SOCIAL_SCOPE?.startsWith('sha256:')) {
+            result = { capability: capability.status };
+          } else if (!process.env.POD_COMMUNITY_SOCIAL_MODE && process.env.COMPETITIONS_ENABLED === 'true') {
             const api = origin + '/api/';
             const send = (route, body) => fetch(api + route, { headers, method: 'POST', body: JSON.stringify(body) });
             const pod = await send('competitions/pods', { name: 'Opening night', displayName: 'Owner' });
@@ -205,8 +232,43 @@ async function startTrialProcess(env, accountId, db, signal, deckId) {
       DURABLE_ROOM_RECOVERY_ENABLED: 'false',
     },
   });
+  if (env.POD_COMMUNITY_SOCIAL_MODE === 'preflight') {
+    const probe = JSON.parse(/^Community staging preflight (.+)$/m.exec(stdout)?.[1]);
+    return { ...JSON.parse(/^TRIAL (.+)$/m.exec(stdout)?.[1]), probe };
+  }
   return JSON.parse(/^TRIAL (.+)$/m.exec(stdout)?.[1]);
 }
+
+test('executable only opens the pinned pilot after independently verifying the group', { timeout: 60000 }, async t => {
+  const db = await startCompetitionRestFixture();
+  t.after(() => db.close());
+  const ledger = new FirebasePlaytestLedger({ databaseUrl: db.url, clientEmail: 'fixture@example.invalid', privateKey: 'local' });
+  ledger.accessToken = async () => 'local-fixture-only';
+  const history = new AccountHistory({ store: accountHistoryStoreForEnvironment(ledger, 'staging') });
+  const accountId = await history.ensureAccount('author'), peer = await history.ensureAccount('peer');
+  const store = competitionStoreForEnvironment(ledger, 'staging');
+  const registry = new PodGroupRegistry({ store, reportStore: history.store });
+  const domain = new Competitions({ store, podContentEraser: registry, podOwnershipEnabled: true, podPolicyWritesEnabled: false });
+  const { id: podId } = await domain.createPod(accountId, { name: 'Pilot', displayName: 'Host' });
+  const groups = new PodGroupService({ accountHistory: history, competitions: domain, registry });
+  const { data: { entry } } = await groups.create('author', accountId, {
+    podId, kind: 'meetup', createRequestId: 'trial_fixture_meetup', content: { title: 'Sample game',
+      startsAt: Date.now() + 86400000, timeZone: 'America/Los_Angeles',
+      place: { kind: 'private-area', label: 'Private sample' }, status: 'scheduled' },
+  });
+  const scope = { accounts: [{ providerSubject: 'author', accountId }, { providerSubject: 'peer', accountId: peer }],
+    pods: [podId], plans: [{ podId, planId: entry.id }], areas: ['fixture-salem'] };
+  const env = settings(scope);
+  delete env.POD_COMMUNITY_SOCIAL_SCOPE;
+  const preflight = await startTrialProcess({ ...env, POD_COMMUNITY_SOCIAL_MODE: 'preflight' }, accountId, db, t.signal);
+  assert.deepEqual(preflight, { capability: 404, probe: { ready: true, accounts: 2, pods: 1, plans: 1, pin: stagingScopePin(scope) } });
+  const pinned = { ...env, POD_COMMUNITY_SOCIAL_SCOPE: preflight.probe.pin };
+  assert.equal((await startTrialProcess(pinned, accountId, db, t.signal)).capability, 200);
+  const outsider = await history.ensureAccount('outside');
+  const invite = await domain.invite(accountId, 'pod', podId);
+  await domain.joinPod(outsider, invite.token, { displayName: 'Outside' });
+  assert.equal((await startTrialProcess(pinned, accountId, db, t.signal)).capability, 404);
+});
 
 test('executable retains export and erasure after removing every staging feature switch', { timeout: 50000 }, async t => {
   const db = await startCompetitionRestFixture();

@@ -17,6 +17,15 @@ The local build defaults to social access off. No deployment or change to hosted
 - POD_COMMUNITY_AUDIENCE_KEY and POD_COMMUNITY_CURSOR_KEY are separate 32-byte keys in canonical unpadded base64url. Each purpose needs the same stable value across workers. Manage them only in the approved service secret store.
 - Verify staging account history and both storage adapters, the registry, export and erasure support. Keep unrelated switches unchanged. No fixture sign-in stubs belong on a hosted service.
 
+## Verify an approved roster in place
+
+Render’s connector lists setting names without returning their values. To avoid duplicating private identifiers, the staging service accepts a SHA-256 fingerprint in the existing POD_COMMUNITY_SOCIAL_SCOPE setting as an alternative to the full approved JSON. The fingerprint binds every participant, Pod, plan and area in order. It cannot authenticate a player.
+
+1. With Social off, set POD_COMMUNITY_SOCIAL_MODE to preflight on the approved staging service. This mode keeps Social off. Check the private service log for Community staging preflight on the expected deployment. It reports verified counts and, on success, the fingerprint. Do not paste the fingerprint or raw roster in shared evidence.
+2. Verify the counts and intended group independently. A valid roster requires a known owner for each Pod, current eligible members and a future scheduled meetup with its original host. An expired plan, an unrelated member or a storage error requires review. Do not add people to the trial to clear a failed check.
+3. For an approved activation, set POD_COMMUNITY_SOCIAL_SCOPE to the exact fingerprint and POD_COMMUNITY_SOCIAL_MODE to synthetic with the two stable keys specified above. Never regenerate the approved value as part of startup. A changed roster closes access. The pinned mode repeats the eligibility check at startup with a 15-second deadline. If eligibility lapses, including when a meetup passes, Social stays paused on restart. This check does not replace runtime permissions.
+4. Verify the revision, capability, outside account and participant behavior. To pause, set POD_COMMUNITY_SOCIAL_MODE to off and retain both keys and all privacy services.
+
 ## Evidence for a later approved trial
 
 Start with a Friends post from a phone. Verify absence before acceptance, presence after acceptance and loss of access on removal from another session. Verify a nonparticipant still gets only their authorized Pod experience. Check old private discussions after a visibility change. Test availability and withdrawal of a shared deck on a second device. Verify blocked contact and report history. Record request counts, latency, worker consistency and installed-client behavior. Keep private content out of logs. Stop at any unexpected audience, missing withdrawal, broken account operation or unbounded cost.

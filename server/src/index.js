@@ -18,7 +18,8 @@ import { liveStreamLimitsFromEnv } from './live-stream-limits.js';
 import { PodGroupRegistry } from './pod-group-registry.js';
 import { TrackerSetupStore } from './tracker-setup-store.js';
 import { deckRatingFromEnvironment } from './community-deck-rating.js';
-import { communitySocialStagingOptions } from './community-social-staging.js';
+import { trialReadiness } from './community-trial-readiness.js';
+import { communitySocialStagingOptions, stagingScopePin } from './community-social-staging.js';
 import { nearbyStagingCohortFromEnvironment, publicGamesFromEnvironment } from './community-nearby-staging.js';
 
 const port = Number(process.env.PORT ?? 8787);
@@ -71,6 +72,36 @@ const podContentPrivacy = retainPodData ? { registry: podRegistry, setups: track
 const podPolicyWritesEnabled = false;
 const competitionEraser = competitionPrivacyStore ? new Competitions({ store: competitionPrivacyStore, podPolicyWritesEnabled,
   podOwnershipEnabled: ["staging", "production"].includes(appEnv), podContentEraser: podRegistry }) : null;
+const nearbyStagingCohort = nearbyStagingCohortFromEnvironment(process.env);
+const trialCheck = appEnv === 'staging' && process.env.POD_COMMUNITY_SOCIAL_MODE === 'preflight';
+const pinnedTrial = socialOptions.communitySocialRehearsal === 'on'
+  && process.env.POD_COMMUNITY_SOCIAL_SCOPE?.startsWith('sha256:');
+
+// A preflight is read-only and never activates Social. Recheck the pinned
+// cohort before serving it, including on a later configuration restart.
+async function verifyTrial() {
+  if (!nearbyStagingCohort || !accountHistory || !competitionStore || !podRegistry
+      || process.env.POD_COMMUNITY_PUBLIC_MODE === 'on' || process.env.POD_COMMUNITY_WEB_PUSH_MODE === 'on') {
+    return { ready: false, prerequisites: false };
+  }
+  let timeout;
+  try {
+    const result = await Promise.race([
+      trialReadiness({ cohort: nearbyStagingCohort, accountHistory, competitions: competitionEraser, registry: podRegistry }),
+      new Promise(resolve => { timeout = setTimeout(() => resolve({ ready: false, timeout: true }), 15000); }),
+    ]);
+    return result;
+  } catch {
+    return { ready: false, unavailable: true };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+if (pinnedTrial) {
+  const verified = await verifyTrial();
+  if (!verified.ready) socialOptions.communitySocialRehearsal = 'privacy';
+  console.log('Community staging check', JSON.stringify(verified));
+}
 const appearanceSkins = await loadAppearanceSkins({
   path: resolve(staticDir, "appearance-collection.enc"),
   key: process.env.APPEARANCE_PACK_KEY || (appEnv === "staging" ? process.env.STAGING_APPEARANCE_PACK_KEY : ""),
@@ -107,7 +138,7 @@ const { server, service, competitions, competitionTables, closePrivateChallengeL
   podContentPrivacy, podConversationEnabled: podPrivacyRequired && podConversationMode === 'on',
   ...socialOptions,
   deckRating: socialOptions.communitySocialRehearsal === 'on' ? deckRatingFromEnvironment(process.env) : undefined,
-  nearbyStagingCohort: nearbyStagingCohortFromEnvironment(process.env),
+  nearbyStagingCohort,
   publicStagingGames: publicGamesFromEnvironment(process.env),
   publicGuestMode: process.env.POD_COMMUNITY_PUBLIC_GUESTS,
   podChallengesEnabled: podPrivacyRequired && process.env.POD_CHALLENGE_MODE === 'on',
@@ -131,6 +162,10 @@ server.listen(port, "0.0.0.0", () => {
   console.log(`Fivefold Arc realtime server listening on port ${port}`);
   // Optional storage discovery must never delay casual Table availability.
   void competitionRecovery?.tick();
+  if (trialCheck) void verifyTrial().then(result => {
+    const pin = result.ready ? stagingScopePin(nearbyStagingCohort) : undefined;
+    console.log('Community staging preflight', JSON.stringify({ ...result, pin }));
+  });
 });
 
 async function shutdown() {

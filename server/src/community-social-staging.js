@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { configuredNearbyAreas, nearbyStagingCohortFromEnvironment } from './community-nearby-staging.js';
 
@@ -5,6 +6,14 @@ function key(value) {
   if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(value)) return null;
   const bytes = Buffer.from(value, 'base64url');
   return bytes.length === 32 && bytes.toString('base64url') === value ? bytes : null;
+}
+
+// Hash only a validated cohort. Keep array order significant, as for a JSON
+// scope, but ignore object key order. The pin is configuration, never a login.
+export function stagingScopePin({ accounts, areas, pods, plans }) {
+  const snapshot = [accounts.map(a => [a.providerSubject, a.accountId]), areas, pods,
+    plans.map(p => [p.podId, p.planId])];
+  return 'sha256:' + createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
 }
 
 // The existing Nearby roster alone is not approval to join Social. Pin a
@@ -25,7 +34,9 @@ export function communitySocialStagingOptions(env) {
   const raw = env.POD_COMMUNITY_SOCIAL_SCOPE;
   if (!roster || !configuredNearbyAreas(roster.areas)?.syntheticOnly || typeof raw !== 'string' || raw.length > 8192) return paused;
   try {
-    if (!isDeepStrictEqual(JSON.parse(raw), roster)) return paused;
+    if (raw.startsWith('sha256:')) {
+      if (raw !== stagingScopePin(roster)) return paused;
+    } else if (!isDeepStrictEqual(JSON.parse(raw), roster)) return paused;
   } catch { return paused; }
   return { ...paused, communitySocialRehearsal: 'on' };
 }
