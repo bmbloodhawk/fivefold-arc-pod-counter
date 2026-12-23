@@ -98,3 +98,36 @@ for (const flow of ['create', 'join']) test(`switching saved decks in ${flow} tr
   assert.equal(f.input(0, target).value, 'Krenko, Mob Boss'); assert.deepEqual(f.colors(target), [['R']]);
   assert.equal(f.context.selectedDeckId, 'krenko'); assert.equal(f.lookups.length, 0);
 });
+
+for (const flow of ['create', 'join']) test(`deck boxes in ${flow} unlink the saved deck for public picks and ignore retired account choices`, () => {
+  const f = fixture(), ctx = f.context;
+  const select = ctx.dom[flow + 'Deck'], target = ctx.dom[flow + 'CommanderNames'];
+  let picker;
+  Object.assign(ctx, {
+    Event, commanderSetupDraft: null, awardProfileEpoch: 1, homeAccountSignedIn: true,
+    openDeckBoxes(options) { picker = options; }, deckGameHistory: async () => [],
+  });
+  select.dispatchEvent = () => ctx.selectSetupDeck({ currentTarget: select });
+  runInContext(sourceFunction('sortSetupDecks') + '\n' + sourceFunction('browseSetupDecks'), ctx);
+  ctx.browseSetupDecks(select);
+  assert.equal(picker.guest, false);
+  picker.choose(picker.decks.find(deck => deck.deckId === 'tymna'));
+  assert.equal(ctx.selectedDeckId, 'tymna');
+  assert.deepEqual(f.colors(target), [['W', 'B']]);
+  ctx.browseSetupDecks(select);
+  picker.choose({ commanderName: 'Veyran, Voice of Duality', colors: ['U', 'R'] });
+  assert.equal(ctx.selectedDeckId, '');
+  assert.deepEqual(f.colors(target), [['U', 'R']]);
+  ctx.browseSetupDecks(select);
+  ctx.awardProfileEpoch++;
+  picker.choose(picker.decks[0]);
+  assert.equal(ctx.selectedDeckId, '');
+  assert.equal(f.input(0, target).value, 'Veyran, Voice of Duality');
+  ctx.setupDecks = [];
+  ctx.homeAccountSignedIn = false;
+  ctx.browseSetupDecks(select);
+  assert.equal(picker.guest, true);
+  assert.equal(picker.decks.length, 0);
+  picker.choose(null);
+  assert.equal(f.input(0, target).value, '');
+});

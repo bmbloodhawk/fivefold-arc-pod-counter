@@ -52,7 +52,7 @@ import { nextGameStarterPolicy } from './next-game-starter.js?v=1';
 import { tournamentTableFlow } from './tournament-table-flow.mjs?v=1';
 import { renderSeatOrder } from './seat-order.js?v=1';
 import { renderIntermissionPanel } from './intermission-panel.js?v=1';
-import { renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=1';
+import { openDeckBoxes, renderDeckLibrary as renderSavedDeckLibrary } from './deck-library-view.js?v=2';
 import { mountExplorationCommission } from './exploration-commission.js?v=1';
 import { createRendererBridge, normalizePreviewFixture, previewMessageAllowed } from './renderer-bridge.js?v=11';
 
@@ -74,6 +74,7 @@ const ELIMINATION_ART = { life: 'assets/elimination-skull-v1.png', poison: 'asse
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const dom = {
+  deckBoxes: $('#deckBoxes'),
   nextGameStarter: $('#nextGameStarter'), nextGameStarterHelp: $('#nextGameStarterHelp'), cancelNextGameStartButton: $('#cancelNextGameStartButton'),
   intermissionSetupButton: $('#intermissionSetupButton'), commanderSetupTitle: $('#commanderSetupTitle'), commanderSetupEyebrow: $('#commanderSetupEyebrow'), commanderSetupStatus: $('#commanderSetupStatus'),
   undoEliminationButton: $('#undoEliminationButton'), eliminationUndoStatus: $('#eliminationUndoStatus'),
@@ -1691,6 +1692,10 @@ function savedDeckCommanderColors(deck, count) { if (Array.isArray(deck?.command
 function beginDeckEdit(deckId) { const deck = savedDecks.find(item => item.deckId === deckId); if (!deck) return; resetDeckEditorDraft(); editingDeckId = deckId; const names = deck.commanderNames || [deck.commanderName]; deckCommanderColors = savedDeckCommanderColors(deck, names.length); $(`input[name="deckCommanderCount"][value="${names.length}"]`).checked = true; deckCommanderName.value = names[0] || ''; deckCommanderNameTwo.value = names[1] || ''; deckCommanderNameTwoField.hidden = names.length !== 2; deckName.value = deck.name || ''; deckNotes.value = deck.notes || ''; deckFavorite.checked = deck.favorite === true; setDeckColors(deck.colors || [], Array.isArray(deck.colors) ? names : null); deckCommanderStatus.textContent = 'Check the commander colors after editing a commander name.'; createDeckButton.textContent = 'Update deck'; myDecksStatus.textContent = `Editing ${deck.commanderName}. Make your correction, then choose Update deck.`; openDeckEditor(); }
 let deckSaveAttempt = 0;
 function clearPrivateDeckState({ signedIn = false } = {}) {
+  if (dom.deckBoxes?.open) {
+    dom.deckBoxes.close();
+    dom.deckBoxes.replaceChildren();
+  }
   deckSaveAttempt++; invalidateDeckCommanderMatches(); deckLibraryRequest++;
   deckEditorOpen = false; deckEditor.hidden = true; deckLibraryView.hidden = false;
   deckSearch.value = ''; deckSearch.disabled = true; addDeckButton.disabled = true; myDecksTitle.textContent = 'My decks';
@@ -2138,7 +2143,8 @@ function renderHomeAccount(signedIn) {
   homeAccountMessage.hidden = true;
   homeAccountMessage.textContent = '';
   myGamesButton.disabled = !signedIn;
-  myDecksButton.disabled = !signedIn;
+  myDecksButton.disabled = false;
+  myDecksButton.textContent = signedIn ? 'My decks' : 'Commander gallery';
   signInButton.hidden = signedIn;
   $('#joinSignInDeckButton').hidden = signedIn;
   // Closing Profile retires the current account view and refreshes these controls.
@@ -4125,6 +4131,42 @@ $('#createPodButton').addEventListener('click', () => void loadSetupDecks());
 $('#createPodButton').addEventListener('click', () => { selectedDeckId = ''; try { sessionStorage.removeItem('fivefold-arc:selected-deck'); } catch {} dom.createDeck.value = ''; });
 $('#joinSignInDeckButton').addEventListener('click', () => openSignIn({ returnToJoin: true }));
 function selectSetupDeck(event) { selectedDeckId = event.currentTarget.value || ''; try { sessionStorage.setItem('fivefold-arc:selected-deck', selectedDeckId); } catch {} if (selectedDeckId && (event.currentTarget === dom.createDeck || event.currentTarget === dom.joinDeck)) { const deck = setupDecks.find(item => item.deckId === selectedDeckId); const commanderNames = deck?.commanderNames?.length ? deck.commanderNames : [deck?.commanderName].filter(Boolean); const joining = event.currentTarget === dom.joinDeck; if (commanderNames.length) { const container = joining ? dom.joinCommanderNames : dom.createCommanderNames; const identities = savedDeckCommanderColors(deck, commanderNames.length); $(`input[name="${joining ? 'joinCommanderCount' : 'commanderCount'}"][value="${commanderNames.length}"]`).checked = true; renderCommanderNameFields(container, commanderNames.length, commanderNames, identities); if (identities.length !== commanderNames.length) void confirmUnresolvedCommanderDetails(container, commanderNames.length); } } }
+async function deckGameHistory() {
+  const lease = await personalAccountLease();
+  if (!lease?.session.token) throw new Error('Sign in again.');
+  const response = await personalFetch(lease, '/api/account/history', {
+    headers: { authorization: 'Bearer ' + lease.session.token },
+  });
+  if (!response.ok) throw new Error('History unavailable.');
+  const { history } = await response.json();
+  return history.games || history.recentGames || [];
+}
+
+function browseSetupDecks(select) {
+  const inGame = select === dom.commanderDeck;
+  const draft = commanderSetupDraft, epoch = awardProfileEpoch;
+  const decks = sortSetupDecks(inGame ? commanderDecks : setupDecks);
+  openDeckBoxes({
+    dialog: dom.deckBoxes, escapeHtml, history: deckGameHistory,
+    decks, guest: !homeAccountSignedIn && !decks.length,
+    choose(deck) {
+      if (epoch !== awardProfileEpoch || (inGame && (!draft || draft !== commanderSetupDraft || draft.saving || !dom.commanderCountDialog.open))) return;
+      select.value = deck?.deckId || '';
+      select.dispatchEvent(new Event('change'));
+      if (deck?.deckId) return;
+      const joining = select === dom.joinDeck;
+      const field = inGame ? 'gameCommanderCount' : joining ? 'joinCommanderCount' : 'commanderCount';
+      const container = inGame ? dom.gameCommanderNames : joining ? dom.joinCommanderNames : dom.createCommanderNames;
+      $(`input[name="${field}"][value="1"]`).checked = true;
+      renderCommanderNameFields(container, 1, [deck?.commanderName || ''], [deck?.colors || []]);
+      if (!deck) container.querySelector('input')?.focus();
+    },
+  });
+}
+for (const select of [dom.createDeck, dom.joinDeck, dom.commanderDeck]) {
+  $(`#${select.id}Browse`).addEventListener('click', () => browseSetupDecks(select));
+}
+dom.commanderCountDialog.addEventListener('close', () => dom.deckBoxes.close());
 dom.createDeck.addEventListener('change', selectSetupDeck); dom.joinDeck.addEventListener('change', selectSetupDeck);
 dom.commanderDeck.addEventListener('change', selectCommanderDeck);
 dom.gameCommanderNames.addEventListener('input', markCommanderSetupManual);
@@ -4356,7 +4398,10 @@ createAccountButton.addEventListener('click', () => {
   myGamesDialog.close(); accountPassword.value = '';
   showView(registrationView); registration.open(accountEmail.value);
 });
-myDecksButton.addEventListener('click', openMyDecks);
+myDecksButton.addEventListener('click', () => {
+  if (homeAccountSignedIn) openMyDecks();
+  else openDeckBoxes({ dialog: dom.deckBoxes, decks: [], guest: true, escapeHtml });
+});
 $('#privateChallengesButton').addEventListener('click', () => competitionHub.openPrivateChallenges());
 $('#nearbyButton').addEventListener('click', () => competitionHub.openNearby());
 $('#publicIntroductionButton').addEventListener('click', () => { pendingIntroductionLink = null; competitionHub.openPublicIntroduction(); });

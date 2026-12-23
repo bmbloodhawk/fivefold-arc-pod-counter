@@ -10,7 +10,7 @@
   <link rel="manifest" href="manifest.webmanifest?v=2">
   <link rel="icon" href="icons/arc-mark.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" sizes="180x180" href="icons/centered40-180.png">
-  <link rel="stylesheet" href="styles.css?v=258">
+  <link rel="stylesheet" href="styles.css?v=263">
   <link rel="stylesheet" href="collection-visual.css?v=6">
   <link rel="stylesheet" href="competition.css?v=24">
   <link rel="stylesheet" href="dial-layout.css?v=19">
@@ -52,7 +52,7 @@
           <button id="comePlayBrowseButton" class="secondary-action account-action" type="button" hidden>Come Play</button>
           <button id="tournamentsButton" class="secondary-action" type="button" hidden>Tournaments</button>
           <button id="myGamesButton" class="secondary-action account-action" type="button" disabled>My profile</button>
-          <button id="myDecksButton" class="secondary-action account-action" type="button" disabled>My decks</button>
+          <button id="myDecksButton" class="secondary-action account-action" type="button">Commander gallery</button>
           <button id="privateChallengesButton" class="secondary-action account-action" type="button" hidden>Private challenges</button>
           <button id="signInButton" class="text-action home-sign-in" type="button">Sign in for profile and decks</button>
         </div>
@@ -150,6 +150,7 @@
         </section>
         <section class="create-step commander-setup-step" data-create-step="3" hidden>
           <p class="eyebrow">STEP 3 OF 4</p>
+          <button type="button" class="secondary-action" id="createDeckBrowse">Choose a deck or commander</button>
           <label id="createDeckField" class="select-field" hidden>My deck <small>(optional)</small><select id="createDeck"><option value="">No deck selected</option></select></label>
           <fieldset class="choice-field">
             <legend>Your commander <small>(optional)</small></legend>
@@ -236,6 +237,7 @@
         </section>
         <section class="join-step" data-join-step="4" hidden>
           <p class="eyebrow">STEP 4 OF 4</p>
+          <button type="button" class="secondary-action" id="joinDeckBrowse">Choose a deck or commander</button>
           <label id="joinDeckField" class="select-field" hidden>My deck <small>(optional)</small><select id="joinDeck"><option value="">No deck selected</option></select></label>
           <button id="joinSignInDeckButton" class="secondary-action" type="button">Sign in to use a saved deck</button>
           <fieldset class="choice-field">
@@ -559,6 +561,7 @@
       <p id="commanderSetupEyebrow" class="eyebrow" hidden>NEXT GAME</p>
       <h2 id="commanderSetupTitle">My commander setup</h2>
       <p id="commanderCountDetail">Change your commander names for this table. Your current game and seat stay in place.</p>
+      <button type="button" class="secondary-action" id="commanderDeckBrowse">Choose a deck or commander</button>
       <label id="commanderDeckField" class="select-field" hidden>My saved deck <small>(optional)</small><select id="commanderDeck"><option value="">Enter commanders manually</option></select></label>
       <fieldset class="choice-field">
         <legend class="sr-only">Commander count</legend>
@@ -812,6 +815,7 @@
     <form method="dialog"><h2 id="savedPlaytestsTitle">Saved playtests</h2><div id="savedPlaytestsContent"></div><div class="dialog-actions"><button value="close" class="primary-action">Done</button></div></form>
   </dialog>
   <dialog id="myGamesDialog" aria-labelledby="myGamesTitle"><form method="dialog"><h2 id="myGamesTitle">Sign in</h2><p id="myGamesStatus">Save your profile, games, and decks. Guest play is always available.</p><section id="accountRecoveryPanel" aria-label="Account recovery" hidden><p role="status">Saved account data needs a recovery check. Guest Table play remains available.</p><div id="accountRecoveryOperations"></div><button id="retryAccountAssociationButton" type="button" class="secondary-action" hidden>Retry account link</button><button id="setupAccountButton" type="button" class="secondary-action" hidden>Set up saved profile</button><button id="retryAccountRecoveryButton" type="button" class="text-action">Check account recovery</button></section><div id="myGamesContent" hidden></div><label id="accountPreferredNameField" class="select-field" hidden>Preferred name <small>(used to prefill new tables)</small><input id="accountPreferredName" maxlength="24" autocomplete="name"></label><label id="accountDefaultPlayerCountField" class="select-field" hidden>Default Table size<select id="accountDefaultPlayerCount"><option value="2">2 players</option><option value="3">3 players</option><option value="4">4 players</option><option value="5">5 players</option><option value="6">6 players</option><option value="7">7 players</option><option value="8">8 players</option></select></label><label id="accountDefaultRoundLimitField" class="select-field" hidden>Default round limit <small>(optional)</small><input id="accountDefaultRoundLimit" type="number" inputmode="numeric" min="1" max="999" placeholder="No limit"></label><label id="accountInterfaceStyleField" class="select-field" hidden>Interface style <small>(changes only this phone's gameplay presentation)</small><select id="accountInterfaceStyle"><option value="button">Button</option><option value="dial">Dial</option></select></label><label id="accountPersonalSkinField" class="select-field" hidden>My skin <small>(used only when you opt in below)</small><select id="accountPersonalSkin" aria-label="My skin"><option value="">Standard shared appearance</option></select></label><label id="accountUsePersonalSkinField" class="select-field" hidden><input id="accountUsePersonalSkin" type="checkbox"> Use my saved skin when I sign in <small>A choice in the game menu takes priority.</small></label><section id="accountSkinRewards" class="account-skin-rewards" aria-labelledby="accountSkinRewardsTitle" hidden><h3 id="accountSkinRewardsTitle">Achievement skins</h3><ul></ul></section><section id="accountExportSections" aria-label="Data export sections" hidden><h3>Additional data sections</h3><button id="exportPodContentButton" type="button" class="text-action" hidden>Export Pod content</button><p id="exportPodContentStatus"></p><button id="exportCommunityInboxButton" type="button" class="text-action" hidden>Export Updates</button><p id="exportCommunityInboxStatus"></p></section><label id="emailSignInFields" class="select-field" hidden>Email<input id="accountEmail" type="email" autocomplete="email"><small>Password</small><input id="accountPassword" type="password" minlength="6" autocomplete="current-password"></label><div class="dialog-actions"><button id="myGamesSignInButton" type="button" class="primary-action">Sign in with Google</button><button id="emailSignInButton" type="button" class="secondary-action">Use email</button><button id="forgotPasswordButton" type="button" class="text-action" hidden>Forgot password?</button><button id="createAccountButton" type="button" class="secondary-action" hidden>Create account</button><button id="saveAccountPreferencesButton" type="button" class="text-action" hidden>Save preferences</button><button id="exportAccountButton" type="button" class="text-action" hidden>Export my data</button><button id="deleteAccountButton" type="button" class="text-action" hidden>Delete my account data</button><button id="signOutButton" type="button" class="text-action" hidden>Sign out</button><button value="close" class="secondary-action">Close</button></div></form></dialog>
+  <dialog id="deckBoxes" aria-label="Choose a deck or commander"></dialog>
   <dialog id="myDecksDialog" aria-labelledby="myDecksTitle">
     <header class="deck-library-header"><h2 id="myDecksTitle">My decks</h2><button id="closeMyDecksButton" type="button" class="text-action">Close</button></header>
     <p id="myDecksStatus" role="status" aria-live="polite">Loading your decks…</p>
@@ -830,6 +834,6 @@
   </dialog>
   <p id="competitionSetupStatus" role="status" hidden></p>
   <script src="vendor/jsqr.js?v=1"></script>
-  <script type="module" src="app.js?v=486"></script>
+  <script type="module" src="app.js?v=593"></script>
 </body>
 </html>

@@ -190,7 +190,8 @@ test('guest and signed-in Home keep account status and sign out visible', t => {
     assert.equal(view.signInButton.hidden, signedIn);
     assert.equal(view.$('#joinSignInDeckButton').hidden, signedIn);
     assert.equal(view.myGamesButton.disabled, !signedIn);
-    assert.equal(view.myDecksButton.disabled, !signedIn);
+    assert.equal(view.myDecksButton.disabled, false);
+    assert.equal(view.myDecksButton.textContent, signedIn ? 'My decks' : 'Commander gallery');
   }
 });
 
